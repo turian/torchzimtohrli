@@ -40,8 +40,11 @@ unresolved. Changing only D(0) by 2⁻¹⁰ must also prevent agreement.
 
 We retain the decisions for both perturbations, including the terminal pair,
 maximum indices, scaling direction, variance zeros, structure floor and
-similarity clamp. We check the unpadded dimensions, maximum indices and
-path from the origin to the first edge before comparing decisions.
+similarity clamp. We check the unpadded dimensions and path from the origin
+to the first edge before comparing decisions. A wrong maximum index can be
+in range and repeat on every perturbation. We independently sort the
+absolute unscaled bins, preserving frame order and then band order on ties,
+to check each winning index, value and gap to the runner-up.
 We report individual gaps in their original units. A tie
 or changed decision makes the directional comparison unstable.
 
@@ -113,8 +116,12 @@ The probe records device, capability, CUDA build version and driver
 information when available. In `settings` we record the deterministic
 algorithm and warning flags, autocast, float32 precision and thread counts.
 For CUDA we also record matrix multiplication and cuDNN precision and the
-cuDNN deterministic and benchmark flags. We read these settings again
-before each unchanged replay. We leave the process settings intact.
+cuDNN deterministic and benchmark flags. We record `settings` immediately
+before each unchanged replay and `settings_after` when it returns. Both
+snapshots of `repeat` must match the original settings. We compare the
+two snapshots of the separate CPU replay with each other. We withhold
+a pass on any difference. Changes that revert between reads can escape
+this check.
 
 We compare the original gradient with `repeat` on the same device and
 require exact equality. In a CUDA run, `cpu` reports a separate gradient

@@ -109,14 +109,18 @@ once with the [native cuts](https://github.com/turian/verifyzimtohrli/blob/217f4
 Each window has at most one nonzero term. We require exact finite
 binary32 values and accept either sign of zero.
 
-Exit 0 means these checks passed. Exit 1 identifies a candidate shape
-or dtype mismatch, or the first changed schedule, case, sample and
+Exit 0 means these checks passed. Exit 1 identifies a non-tensor result,
+a shape or dtype mismatch, or the first changed schedule, case, sample and
 operand. We check each operand before combining tensors so that implicit
-promotion cannot hide a precision change. We can add `--difference FILE`
-to retain the compared shapes, types or binary32 words in a new private
-file. If the file exists or the write fails, we warn and keep exit 1.
+promotion cannot hide a precision change.
 Exit 2 indicates that missing or invalid evidence or an unavailable
 environment blocked the comparison.
+
+We can add `--difference FILE` to retain the compared shapes, types or
+binary32 words. We close a complete JSON record with mode `0600` before
+linking it to the requested name. We never overwrite an existing file.
+If serialization, writing or linking fails, we warn and keep exit 1.
+The console omits the private values and path.
 
 We rely on the upstream build for the pristine frame controls. This
 probe leaves frame energies, dense inputs, CUDA and release tolerances

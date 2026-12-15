@@ -7,6 +7,7 @@ import sys
 import pytest
 import torch
 
+from tools.probe_gradients import replay_settings
 from torchzimtohrli import _filterbank, distance, distance_batch
 from torchzimtohrli._alignment import align
 from torchzimtohrli._api import _diagnose
@@ -102,20 +103,32 @@ def _chunk_observations(trace):
 def chunk_report(replay_device):
     report = {
         "device": str(replay_device), "torch": torch.__version__,
-        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
-        "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
-        "threads": torch.get_num_threads(),
+        "settings": replay_settings(replay_device.type),
         "same_device_repeat": "UNMEASURED", "cross_device_error": "UNMEASURED",
         "verdict": "FAIL",
     }
     if replay_device.type == "cuda":
-        report.update(
-            gpu=torch.cuda.get_device_name(replay_device), cuda=torch.version.cuda,
-            cudnn_deterministic=torch.backends.cudnn.deterministic,
-            cudnn_benchmark=torch.backends.cudnn.benchmark,
-        )
+        report.update(gpu=torch.cuda.get_device_name(replay_device), cuda=torch.version.cuda)
     yield report
     print("\nCHUNK_REPLAY " + json.dumps(report, sort_keys=True), flush=True)
+
+
+def _check_chunk_repeat(report, baseline, replay):
+    original = report["settings"]
+    repeat = report["repeat"] = {}
+
+    def check(key):
+        repeat[key] = replay_settings(original["device"])
+        if repeat[key] != original:
+            report.update(verdict="BLOCKED", same_device_repeat="BLOCKED")
+            pytest.fail(f"same-device settings changed at {key}")
+
+    report["same_device_repeat"] = "FAIL"
+    check("settings")
+    restored = replay()
+    check("settings_after")
+    torch.testing.assert_close(restored, baseline, rtol=0, atol=0)
+    report["same_device_repeat"] = "PASS"
 
 
 def _check_overlap_reset(x, y, monkeypatch, report):
@@ -133,9 +146,12 @@ def _check_overlap_reset(x, y, monkeypatch, report):
             reset = True
         return frames, carry
 
-    size = 564
-    report["repeat_chunk_size"] = size
-    baseline = _chunk_observations(_diagnose(x, y, chunk_size=size))
+    size = report["repeat_chunk_size"]
+
+    def replay():
+        return _chunk_observations(_diagnose(x, y, chunk_size=size))
+
+    baseline = replay()
     with monkeypatch.context() as fault:
         fault.setattr(_filterbank, "_process", drop_once)
         broken = _diagnose(x, y, chunk_size=size)
@@ -149,10 +165,7 @@ def _check_overlap_reset(x, y, monkeypatch, report):
     report["reset"] = {"lane_frame_band": first, "intact": before, "dropped": after}
     assert 0 <= after < before
 
-    report["same_device_repeat"] = "FAIL"
-    restored = _chunk_observations(_diagnose(x, y, chunk_size=size))
-    torch.testing.assert_close(restored, baseline, rtol=0, atol=0)
-    report["same_device_repeat"] = "PASS"
+    _check_chunk_repeat(report, baseline, replay)
     return baseline
 
 
@@ -164,8 +177,12 @@ def test_chunk_sizes_preserve_decisions_and_windows(replay_device, monkeypatch, 
     x[0, 0, [31, 549, 564, 1128]] = x.new_tensor([0.5, -0.75, 1.0, -0.5])
     y = x.roll(13, -1) * 0.5
     capacity = x.size(-1) + 1
-    sizes = (1, 2, 7, 16, 31, 64)
-    chunk_report.update(shape=list(x.shape), single_chunk_capacity=capacity, split_sizes=sizes)
+    repeat_size = 564
+    sizes = (1, 2, 7, 16, 31, 64, repeat_size)
+    chunk_report.update(
+        shape=list(x.shape), single_chunk_capacity=capacity, split_sizes=sizes,
+        repeat_chunk_size=repeat_size,
+    )
     whole = _diagnose(x, y, chunk_size=capacity)
     assert whole.drive.shape == (4, 1129)
     assert whole.energy.shape == (4, 3, 128)
@@ -173,14 +190,55 @@ def test_chunk_sizes_preserve_decisions_and_windows(replay_device, monkeypatch, 
     assert whole.paths[1, :3].tolist() == [[0, 0], [1, 1], [2, 2]]
     assert torch.equal(whole.distances, distance_batch(x, y, reduction="none"))
     expected = _chunk_observations(whole)
-    baseline = _check_overlap_reset(x, y, monkeypatch, chunk_report)
-    torch.testing.assert_close(baseline, expected, rtol=0, atol=0)
     for size in sizes:
-        actual = _chunk_observations(_diagnose(x, y, chunk_size=size))
+        if size == chunk_report["repeat_chunk_size"]:
+            actual = _check_overlap_reset(x, y, monkeypatch, chunk_report)
+        else:
+            actual = _chunk_observations(_diagnose(x, y, chunk_size=size))
         torch.testing.assert_close(
             actual, expected, rtol=0, atol=0, msg=lambda error: f"chunk_size={size}\n{error}"
         )
+    assert chunk_report["same_device_repeat"] == "PASS"
     chunk_report["verdict"] = "PASS"
+
+
+@torch.no_grad()
+def test_chunk_repeat_detects_settings_drift_after_scoring():
+    # One sample beyond the lookahead. Only estimate lane 2 can see the
+    # last sample in its first FIR window, even across the 31-sample split.
+    x = torch.zeros(2, 2, 32)
+    y = torch.zeros_like(x)
+    y[1, 0, -1] = 1.0
+    original = replay_settings("cpu")
+
+    def replay():
+        return _chunk_observations(_diagnose(x, y, chunk_size=31))
+
+    baseline = replay()
+    assert baseline["drive"][:, 0].nonzero().flatten().tolist() == [6]
+    assert baseline["energy"].any(dim=(1, 2)).nonzero().flatten().tolist() == [6]
+    scores = distance_batch(x, y, reduction="none")
+    assert torch.equal(scores, baseline["distances"])
+    assert (scores != scores[0, 0]).nonzero().tolist() == [[1, 0]]
+
+    def drift_after_scoring():
+        result = replay()
+        torch.use_deterministic_algorithms(not original["deterministic_algorithms"])
+        return result
+
+    broken = {"settings": original}
+    try:
+        with pytest.raises(pytest.fail.Exception, match="settings_after"):
+            _check_chunk_repeat(broken, baseline, drift_after_scoring)
+        assert broken["same_device_repeat"] == broken["verdict"] == "BLOCKED"
+        assert broken["repeat"]["settings"] == original != broken["repeat"]["settings_after"]
+    finally:
+        torch.use_deterministic_algorithms(
+            original["deterministic_algorithms"], warn_only=original["deterministic_warn_only"]
+        )
+    restored = {"settings": original}
+    _check_chunk_repeat(restored, baseline, replay)
+    assert restored["same_device_repeat"] == "PASS"
 
 
 def test_two_equal_duration_paths_can_have_different_lengths():
