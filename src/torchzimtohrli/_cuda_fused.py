@@ -3,7 +3,7 @@
 # Adapted from google/zimtohrli bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94,
 # cpp/zimt/zimtohrli.{h,cc}. We fuse the forward recurrences within each
 # independent lane and reuse the PyTorch parameter tables.
-"""Experimental complete-waveform CUDA front end. No autograd registration."""
+"""Complete-waveform CUDA front end for forward scoring without gradients."""
 
 from functools import cache
 
@@ -11,6 +11,7 @@ import torch
 from torch import Tensor
 
 from . import _filterbank, _resonator
+from ._inputs import check_extent
 
 # One thread per output sample. Preserve the four groups of eight products,
 # including the right-hand zero padding within each individual waveform.
@@ -116,6 +117,28 @@ def _checked(result):
 
 
 @cache
+def available(device: torch.device) -> bool:
+    """Check compiler and launcher availability without compiling a kernel."""
+    if torch.version.cuda is None:
+        return False
+    try:
+        from cuda.bindings import nvrtc
+        from torch.cuda._utils import _cuda_load_module
+
+        major, minor = torch.cuda.get_device_capability(device)
+        architectures = _checked(nvrtc.nvrtcGetSupportedArchs())
+    except (ImportError, OSError, AttributeError):
+        return False
+    return callable(_cuda_load_module) and 10 * major + minor in architectures
+
+
+def needs_grad(pcm: Tensor) -> bool:
+    return (torch.is_grad_enabled() and pcm.requires_grad) or (
+        torch.autograd.forward_ad.unpack_dual(pcm).tangent is not None
+    )
+
+
+@cache
 def _kernels(device: torch.device):
     # The CUDA wheel supplies NVRTC. These kernels need no CUDA toolkit
     # headers, filesystem lookup, external compiler or build directory.
@@ -144,14 +167,17 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
     """Return [lanes, samples] drive and [lanes, frames, 128] energy."""
     if not pcm.is_cuda:
         raise ValueError("cuda_fused requires CUDA waveforms")
-    if torch.is_grad_enabled() or torch.autograd.forward_ad.unpack_dual(pcm).tangent is not None:
-        raise RuntimeError("cuda_fused requires torch.no_grad() and no forward-mode tangents")
+    if needs_grad(pcm):
+        raise RuntimeError("cuda_fused cannot track gradients or forward-mode tangents")
     if pcm.ndim != 2 or pcm.dtype != torch.float32 or not pcm.is_contiguous():
         raise ValueError("cuda_fused requires contiguous float32 lanes")
     lanes, samples = pcm.shape
     # Both sides are packed together. Bound every kernel offset to signed int32.
-    if not (1 <= lanes <= 128 and 1 <= samples <= 384_000):
-        raise ValueError("cuda_fused supports up to 64 pairs of 384000 samples each")
+    if lanes == 0 or lanes % 2 or samples == 0:
+        raise ValueError("cuda_fused requires nonempty pairs of waveforms")
+    check_extent(lanes // 2, samples)
+    if not available(pcm.device):
+        raise RuntimeError("cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch")
     with torch.cuda.device(pcm.device):
         taps = pcm.new_tensor((_resonator._RESONATOR, _resonator._LINEAR))
         coeff = _filterbank._coefficients(pcm.device)

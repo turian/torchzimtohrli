@@ -15,7 +15,7 @@ def _check_fs(fs: int) -> None:
 
 
 def zimtohrli(
-    preds: Tensor, target: Tensor, fs: int = 48_000, *, backend: str = "torch"
+    preds: Tensor, target: Tensor, fs: int = 48_000, *, backend: str = "auto"
 ) -> Tensor:
     """Return raw distances between predictions and references, lower is closer.
 
@@ -25,9 +25,10 @@ def zimtohrli(
     For shape (batch, channels, time), use .mean(-1) on the result for one
     arithmetic channel mean per example.
 
-    The default "torch" backend supports autograd. Experimental "cuda_fused"
-    requires CUDA, torch.no_grad() and at most 384000 samples per waveform.
-    It compiles the forward front end on first use and has no backward pass.
+    The default "auto" uses fused CUDA kernels for compatible forward calls
+    with at least 4096 samples. CPU, shorter clips and gradient tracking use
+    "torch". Explicit "cuda_fused" requires CUDA and rejects gradient tracking.
+    Kernels compile once per device on first use.
     """
     if not isinstance(backend, str):
         raise TypeError("backend must be a string")

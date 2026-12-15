@@ -22,7 +22,7 @@ def summarize(seconds, batch, samples):
     return dict(pairs_per_second=rate, audio_seconds_per_second=rate * samples / 48_000)
 
 
-def measure(batch, samples, training, device="cuda", backend="torch"):
+def measure(batch, samples, training, device="cuda", backend="auto"):
     import torch
 
     cuda = device == "cuda"
@@ -120,7 +120,7 @@ def main(argv=None):
     parser.add_argument("--batch", type=int, required=True, choices=(16, 32))
     parser.add_argument("--samples", type=int, required=True, choices=(256, 1137, 384000))
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
-    parser.add_argument("--backend", choices=("torch", "cuda_fused"), default="torch")
+    parser.add_argument("--backend", choices=("auto", "torch", "cuda_fused"), default="auto")
     args = parser.parse_args(argv)
     request = dict(vars(args), training=args.samples != 384000)
     try:
