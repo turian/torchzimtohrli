@@ -82,6 +82,33 @@ def test_irregular_carry_and_reset_control():
     assert (reference != reset).nonzero()[0].tolist() == [0, 40]
 
 
+def test_final_impulse_distinguishes_premature_flush_from_state_loss():
+    signal = torch.zeros(1, 33)
+    signal[0, 32] = -1
+    blocks = []
+    carried = _run(signal.split([3, 28, 1, 1], dim=1), signal, blocks)
+    assert torch.equal(carried, drive(signal))
+    assert [block.drive.size(1) for block in blocks] == [1, 1, 31]
+
+    # Window 1 first sees the impulse at tap 31. Window 2 begins the flush.
+    # Round each operation on the two pinned taps and coefficients to f32.
+    first, onset, tail = blocks
+    assert first.drive.item() == 0
+    assert onset.resonator_fir.item() == -0.010964231565594673
+    assert onset.linear_fir.item() == 0.4145253300666809
+    assert tail.resonator_fir[0, 0].item() == 0.007273019291460514
+    assert tail.acc0[0, 0].item() == -0.0031221015378832817
+
+    # Flushing before the last sample loses lookahead at t=1. In contrast,
+    # resetting just the recurrence at the flush preserves both FIR inputs.
+    premature = torch.cat((drive(signal[:, :32]), drive(signal[:, 32:])), dim=1)
+    assert (premature != carried).nonzero()[0].tolist() == [0, 1]
+    zero = torch.zeros(1)
+    reset_x, _ = next(_resonate(tail.resonator_fir, zero, zero))
+    assert torch.equal(reset_x, tail.resonator_fir[:, 0])
+    assert not torch.equal(reset_x, tail.acc0[:, 0])
+
+
 def test_sustained_input_changes_windows_only_at_the_right_edge():
     signal = torch.full((1, 65), 0.5)
     trace = trace_drive(signal, chunk_size=16)

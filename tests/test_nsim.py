@@ -5,6 +5,7 @@ import math
 import pytest
 import torch
 
+from torchzimtohrli import _nsim
 from torchzimtohrli._nsim import nsim, reduce_channels
 
 
@@ -60,6 +61,36 @@ def test_window_boundaries_and_repeated_frames(rows, bins):
         wanted = torch.tensor(list(values.values())).reshape(rows, bins)
         torch.testing.assert_close(actual, wanted, atol=2e-5, rtol=2e-6)
     assert result.item() == pytest.approx(expected, abs=5e-7)
+
+
+def test_first_window_shift_distinguishes_widened_prefixes(monkeypatch):
+    # Each increment is below half a float32 ULP at 128 and 144.
+    # The two together survive if we keep the prefix in float64.
+    ulp = 2**-19  # spacing just above 16
+    a = torch.full((2, 9, 1), 16.0, dtype=torch.float32)
+    a[:, 7:] += 3 * ulp
+    b = torch.full_like(a, 8.0)
+    paths = torch.arange(9).repeat(2, 2, 1).transpose(1, 2)
+    lengths = torch.tensor([8, 9])
+
+    def means():
+        trace = {}
+        nsim(a, b, paths, lengths, trace=trace)
+        return trace["mean_a"].squeeze(-1)
+
+    expected = torch.tensor([[2, 4, 6, 8, 10, 12, 14, 16, last] for last in (0.0, 16.0)])
+    assert torch.equal(means(), expected)
+    original = _nsim._trailing_sum
+
+    def widened(values, width, dim):
+        return original(values.double(), width, dim).to(values.dtype)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_nsim, "_trailing_sum", widened)
+        wrong = means()
+    assert (wrong != expected).nonzero().tolist() == [[1, 8]]
+    assert wrong[1, 8].item() == 16 + ulp
+    assert torch.equal(means(), expected)
 
 
 def test_native_supplied_frame_example():

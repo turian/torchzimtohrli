@@ -36,6 +36,12 @@ with `uv run --locked pytest tests/test_resonator.py`. An impulse at sample
 isolates the decay because subsequent windows see only zeros. We also
 check a reset after sample 39, a stale accumulator and an asymmetric batch.
 
+We distinguish two boundary faults with a negative impulse at sample 32
+and chunks of 3, 28, 1 and 1 samples. Flushing before the final sample
+loses tap 31 at output 1. If we instead reset the accumulators when the
+final padding arrives, both filters still see the correct samples. The
+first accumulator then differs at output 2, the first padded window.
+
 Our float32 FIR reduction uses eight partial sums and a fixed binary tree.
 [Highway's Dot32](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L89-L101)
 can vary SIMD width and fuse multiply-adds. Agreement with
