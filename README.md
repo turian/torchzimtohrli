@@ -76,28 +76,35 @@ recordings. The current gradient limit is much shorter.
 
 ## How fast is scoring?
 
-For **32 eight-second stereo pairs**, we measured **1.279 s** on an
-NVIDIA L4 with the default scorer and **2.391 s** with four Google CPU
-workers on the same host. At 16 pairs the CPU workers were slightly
-faster. We include transfers and the complete alignment in these
-[three-batch measurements](docs/streaming.md#automatic-cuda-forward-scoring).
+For **32 eight-second stereo pairs**, the installed PyTorch wheel took
+**1.312 s** on an NVIDIA L4. Four Google CPU workers took **2.163 s**
+on the same host. Google had the lower latency for one pair and the
+lower batch time at 14 and 16 pairs.
 
-| Stereo pairs | Google CPU, 1 worker | Google CPU, 4 workers | PyTorch L4 | L4 audio seconds per second |
+| Stereo pairs | Google CPU workers | Google CPU | PyTorch L4 | L4 audio seconds per second |
 | ---: | ---: | ---: | ---: | ---: |
-| 16 | 4.118 s | 1.074 s | 1.155 s | 110.8 |
-| 32 | 7.663 s | 2.391 s | 1.279 s | 200.2 |
+| 1 | 1 | 0.254 s | 0.967 s | 8.3 |
+| 14 | 4 | 1.047 s | 1.204 s | 93.0 |
+| 16 | 4 | 1.086 s | 1.200 s | 106.7 |
+| 32 | 4 | 2.163 s | 1.312 s | 195.1 |
+
+We [timed the wheel built from merged source](https://github.com/turian/torchzimtohrli/issues/11#issuecomment-7734305783)
+on a four-vCPU Intel guest (family 6, model 85). Each row averages three
+disjoint batches after a first call and a replay. We include transfers,
+validation, alignment and score retrieval. First CUDA calls took 1.66–1.81 s.
+The largest channel gap from Google was 5.96 × 10⁻⁸. These generated
+timing inputs give us no listening evidence.
+
+At our 14-pair checkpoint, batching on the L4 took 1.156 s versus
+13.965 s for sequential CUDA calls on the same inputs in one trial.
+We exceeded our 2× batching target. We missed the separate target of
+beating four Google workers at this width. We also report
+[an earlier run and the timing procedure](docs/streaming.md#automatic-cuda-forward-scoring).
 
 We use the same call on CPU and CUDA. On supported CUDA installations
 we compile the forward filters on first use for at least 4,096 samples.
 We keep the PyTorch operations for smaller inputs and when tracking
 gradients. See [backend selection](docs/api.md#automatic-execution).
-
-These timings use deterministic performance inputs. The first calls,
-including compilation, took 1.66 and 1.78 seconds respectively. A single
-eight-second stereo pair took 1.03 seconds in one warm CUDA trial.
-We saw the largest gain from processing many independent pairs together.
-We still need a retained wheel and licensed A–B recordings to measure
-production throughput.
 
 ### Earlier eager implementation
 

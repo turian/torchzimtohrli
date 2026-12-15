@@ -116,8 +116,17 @@ def test_automatic_dispatch_preserves_gradients_and_explicit_controls(monkeypatc
     baseline = zimtohrli(preds, target, backend="torch")
     zimtohrli(preds[:-1], target[:-1])
     assert not calls
-    _close(zimtohrli(preds, target), baseline)
+    from test_cuda import _DeviceWatch
+
+    # This call must use the fused front end. The device monitor catches
+    # host tensors and counts the four validation reads and final check.
+    before = preds.clone(), target.clone()
+    with _DeviceWatch(preds.device) as watch:
+        observed = zimtohrli(preds, target)
     assert calls == [(2, 4096)]
+    assert watch.scalar_reads <= 5 and observed.device == preds.device
+    assert torch.equal(preds, before[0]) and torch.equal(target, before[1])
+    _close(observed, baseline)
     with torch.inference_mode():
         _close(zimtohrli(preds, target), baseline)
     assert len(calls) == 2
@@ -136,10 +145,21 @@ def test_automatic_dispatch_preserves_gradients_and_explicit_controls(monkeypatc
 def test_complete_long_clip_keeps_the_partial_final_frame():
     target = torch.zeros(816_000, device="cuda")
     preds = target.clone()
-    preds[-529:] = 0.5
+    # There are 456 samples in the final block. Start far enough into
+    # that block that even the FIR lookahead leaves all full frames silent.
+    first = preds.numel() - preds.numel() % 564
+    preds[first + 32:] = 0.5
+    a, b = target[None, None], preds[None, None]
+    _, trace = _score(a, b, diagnostics=True, backend="cuda_fused")
+    assert trace.energy.shape == (2, first // 564 + 1, 128)
+    assert trace.energy[:, :-1].count_nonzero() == 0
+    assert trace.energy[1, -1].amax() > 0
     changed = zimtohrli(preds, target)
     assert changed.isfinite() and changed > 0
-    _close(zimtohrli(target, target), torch.zeros_like(changed))
+    dropped = zimtohrli(preds[:first], target[:first])
+    _close(dropped, torch.zeros_like(changed))
+    _close(zimtohrli(preds, target), changed)
+
 
 @cuda
 @torch.no_grad()
