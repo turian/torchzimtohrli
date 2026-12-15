@@ -16,9 +16,12 @@ import tarfile
 import tempfile
 import wave
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from email.parser import BytesParser
 from importlib.metadata import version as installed_version
 from pathlib import Path
+from typing import BinaryIO
 from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +36,25 @@ MODULES = {
     "_perceptual", "_resonator", "functional", "metric",
 }
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
+
+
+@contextmanager
+def _regular_file(path: Path, kind: str) -> Iterator[BinaryIO]:
+    """Inspect and read one descriptor. O_NOFOLLOW applies to the final name."""
+    if not getattr(os, "O_NOFOLLOW", None) or not getattr(os, "O_NONBLOCK", None):
+        raise RuntimeError("distribution checks require POSIX O_NOFOLLOW and O_NONBLOCK")
+    message = f"expected a regular {kind}: {path.name}"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise ValueError(message) from error
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(message)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            yield stream
+    finally:
+        os.close(fd)
 
 
 def validate_wheel(files: dict[str, bytes]) -> None:
@@ -132,7 +154,8 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
 
 def audit(archive: Path) -> dict:
     files = {}
-    payload = archive.read_bytes()
+    with _regular_file(archive, "archive") as stream:
+        payload = stream.read()
     wheel = archive.suffix == ".whl"
     if wheel:
         with zipfile.ZipFile(io.BytesIO(payload)) as z:
@@ -203,9 +226,20 @@ print(path, sys.version, torch.__version__, torchmetrics.__version__)
 """
 
 
-def installed(archive: Path, work: Path, receipt: dict) -> dict[str, int]:
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != receipt["sha256"]:
+def _stage_archive(archive: Path, work: Path, expected_sha256: str) -> Path:
+    """Give uv a private copy of the exact bytes rechecked after audit."""
+    with _regular_file(archive, "archive") as stream:
+        payload = stream.read()
+    if hashlib.sha256(payload).hexdigest() != expected_sha256:
         raise ValueError(f"archive changed after audit: {archive.name}")
+    staged = work / archive.name
+    with staged.open("xb") as stream:
+        stream.write(payload)
+    return staged
+
+
+def installed(archive: Path, work: Path, receipt: dict) -> dict[str, int]:
+    archive = _stage_archive(archive, work, receipt["sha256"])
     env = dict(os.environ, UV_PROJECT_ENVIRONMENT=str(work / ".venv"), UV_OFFLINE="1")
     env.pop("VIRTUAL_ENV", None)
     env.pop("PYTHONPATH", None)
@@ -272,7 +306,8 @@ def installed(archive: Path, work: Path, receipt: dict) -> dict[str, int]:
 
 def verify_manifest(path: Path, expected_sha256: str) -> None:
     """Recheck a copied pair against a separately retained manifest digest."""
-    raw = path.read_bytes()
+    with _regular_file(path, "manifest") as stream:
+        raw = stream.read()
     if hashlib.sha256(raw).hexdigest() != expected_sha256:
         raise ValueError("manifest SHA-256 mismatch")
     manifest = json.loads(raw)
@@ -289,18 +324,8 @@ def verify_manifest(path: Path, expected_sha256: str) -> None:
     if source["metadata"]["name"] != NAME or source["metadata"]["version"] != VERSION:
         raise ValueError("unexpected package name or version")
     for name, row in zip(ARCHIVES, rows, strict=True):
-        archive = path.parent / name
-        try:
-            fd = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError as error:
-            raise ValueError(f"expected a regular archive: {name}") from error
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise ValueError(f"expected a regular archive: {name}")
-            with os.fdopen(fd, "rb", closefd=False) as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        finally:
-            os.close(fd)
+        with _regular_file(path.parent / name, "archive") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if digest != row["sha256"]:
             raise ValueError(f"archive SHA-256 mismatch: {name}")
 

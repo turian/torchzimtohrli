@@ -3,9 +3,12 @@
 We run the [distribution audit](../tools/check_dist.py) in the
 [offline packaging job](packaging.md) for the wheel and the source archive.
 We compute each archive’s SHA-256 and its module hashes from the same bytes.
-We check the archive digest again before staging its installation. The source
-archive has an extra `src/` prefix, so we compare module names relative to
-the package directory in both formats.
+We check the archive digest again before installation and write those
+verified bytes to a new file in the private installation directory. We give
+uv that copy so replacing the original archive after the check cannot
+change the installation input. The source archive has an extra `src/`
+prefix, so we compare module names relative to the package directory in
+both formats.
 
 We locate the package in each fresh environment before importing it. We
 require the expected installation path and compare each top-level Python
@@ -48,11 +51,17 @@ uv run --locked --offline --no-sync python -I tools/check_dist.py \
   --verify-manifest dist/manifest.json --expected-sha256 "$EXPECTED_SHA256"
 ```
 
-This mode uses only the standard library. It checks the exact manifest
-bytes before resolving either archive. We require POSIX no-follow support
-and hash the same regular file we opened and inspected. We reject symbolic
-links and named pipes. In CI we copy the pair to a fresh
-directory, replace each archive in turn with the other archive’s bytes,
-require a digest failure naming that file, and verify the restored copy.
+This mode uses only the standard library. We check the exact manifest
+bytes before opening either archive. For the manifest and both archives,
+we require POSIX `O_NOFOLLOW` and `O_NONBLOCK`. We inspect the open
+descriptor and read only regular files through that descriptor. This
+rejects a symbolic link at the final filename and avoids waiting for a
+writer on a named pipe. We allow links in parent directories, so we choose
+a trusted staging directory. The archive audit and installation recheck
+use the same rule.
+
+In CI we copy the pair to a fresh directory and replace each archive in turn
+with the other archive’s bytes. We require a digest failure naming that file
+and verify the restored copy.
 This checks local retrieval. [Candidate retention and approval](https://github.com/turian/torchzimtohrli/issues/25)
 remain separate.

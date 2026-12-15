@@ -8,9 +8,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tools.check_dist import (
-    ARCHIVES, INFO, MODULES, NAME, SCHEMA, VERSION, validate_wheel, verify_manifest,
+    ARCHIVES, INFO, MODULES, NAME, SCHEMA, VERSION, _stage_archive, validate_wheel, verify_manifest,
 )
 
 
@@ -29,7 +30,7 @@ class DistributionChecks(unittest.TestCase):
             validate_wheel(files | {wheel: data.replace(b"py3", b"py2")})
 
     def test_manifest_pin_and_source_identity_before_retrieval(self):
-        # No files should be opened when the pin or the payload comparison fails.
+        # No archives should be opened when the pin or the payload comparison fails.
         rows = [{"filename": name, "metadata": {}, "module_sha256": {}} for name in ARCHIVES]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "manifest.json"
@@ -43,11 +44,39 @@ class DistributionChecks(unittest.TestCase):
                     verify_manifest(path, hashlib.sha256(data).hexdigest())
                 rows[1][field].clear()
 
+    def test_install_stages_only_the_rechecked_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "install"
+            work.mkdir()
+            for name in ARCHIVES:
+                archive = root / name
+                payload = name.encode()
+                digest = hashlib.sha256(payload).hexdigest()
+                saved = root / "saved"
+                saved.write_bytes(payload)
+                archive.symlink_to(saved)
+                with self.assertRaisesRegex(ValueError, "expected a regular archive"):
+                    _stage_archive(archive, work, digest)
+                archive.unlink()
+                archive.write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "archive changed after audit"):
+                    _stage_archive(archive, work, digest)
+                saved.replace(archive)
+                staged = _stage_archive(archive, work, digest)
+                self.assertEqual(staged, work / name)
+                archive.write_bytes(b"changed again")
+                self.assertEqual(staged.read_bytes(), payload)
+
     def test_detached_cli_checks_pinned_identity_and_regular_files(self):
         script = Path(__file__).resolve().parents[1] / "tools/check_dist.py"
         with tempfile.TemporaryDirectory() as directory:
-            stage = Path(directory)
+            root = Path(directory)
+            stage = root / "stage"
+            stage.mkdir()
             path = stage / "manifest.json"
+            linked = root / "linked"
+            linked.symlink_to(stage, target_is_directory=True)
             rows = []
             for name in ARCHIVES:
                 payload = name.encode()
@@ -59,12 +88,15 @@ class DistributionChecks(unittest.TestCase):
                     "module_sha256": {f"{module}.py": "a" * 64 for module in MODULES},
                 })
 
-            def check(error=None):
+            def write_manifest():
                 data = json.dumps({"schema": SCHEMA, "artifacts": rows}).encode()
                 path.write_bytes(data)
+                return hashlib.sha256(data).hexdigest()
+
+            def check(digest, error=None):
                 result = subprocess.run(
-                    [sys.executable, "-I", "-S", script, "--verify-manifest", path,
-                     "--expected-sha256", hashlib.sha256(data).hexdigest()],
+                    [sys.executable, "-I", "-S", script, "--verify-manifest", linked / path.name,
+                     "--expected-sha256", digest],
                     cwd=stage, capture_output=True, text=True, timeout=10,
                 )
                 if error is None:
@@ -74,25 +106,37 @@ class DistributionChecks(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(error, result.stderr)
 
-            check()
+            check(write_manifest())
             for field in ("name", "version"):
                 for row in rows:
                     row["metadata"][field] += ".changed"
-                check("unexpected package name or version")
+                check(write_manifest(), "unexpected package name or version")
                 for row in rows:
                     row["metadata"][field] = row["metadata"][field].removesuffix(".changed")
             for row in rows:
                 del row["module_sha256"]["metric.py"]
-            check("unexpected module inventory")
+            check(write_manifest(), "unexpected module inventory")
             for row in rows:
                 row["module_sha256"]["metric.py"] = "a" * 64
-            archive = stage / ARCHIVES[0]
-            saved = archive.rename(stage / "saved")
-            archive.symlink_to(saved)
-            check("expected a regular archive")
-            archive.unlink()
-            os.mkfifo(archive)
-            check("expected a regular archive")
-            archive.unlink()
-            saved.rename(archive)
-            check()
+            digest = write_manifest()
+            check(digest)
+            for flag in ("O_NOFOLLOW", "O_NONBLOCK"):
+                with patch.object(os, flag, None):
+                    delattr(os, flag)
+                    with self.assertRaisesRegex(RuntimeError, "require POSIX O_NOFOLLOW"):
+                        verify_manifest(path, digest)
+                verify_manifest(path, digest)
+
+            # A linked parent is allowed. A link or FIFO at the final name
+            # must fail even if the saved file has the expected digest.
+            for file, kind in ((path, "manifest"), (stage / ARCHIVES[0], "archive")):
+                for fault in ("symlink", "fifo"):
+                    saved = file.rename(stage / "saved")
+                    if fault == "symlink":
+                        file.symlink_to(saved)
+                    else:
+                        os.mkfifo(file)
+                    check(digest, f"expected a regular {kind}: {file.name}")
+                    file.unlink()
+                    saved.rename(file)
+                    check(digest)
