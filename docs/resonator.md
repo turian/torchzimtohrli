@@ -21,6 +21,40 @@ The second accumulator uses the new first accumulator. We add the linear
 branch only to the drive. The real-arithmetic update is linear in its
 operands. We make no stability claim from that observation.
 
+## Deriving the tap digests
+
+We start from the [pinned header](https://raw.githubusercontent.com/google/zimtohrli/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.h)
+saved as `zimtohrli.h`. We read the two arrays in declaration order and
+pack each as 32 little-endian binary32 words. The following command
+reproduces the [two expected SHA-256 digests](../tests/test_resonator.py)
+without importing the scorer or running the native implementation.
+
+```sh
+uv run --locked --offline --no-sync python - <<'PY'
+import hashlib
+import struct
+from pathlib import Path
+
+header = Path("zimtohrli.h").read_bytes()
+assert hashlib.sha256(header).hexdigest() == "a8f52791a5ec89e505605f3eecd8e89d91ebe50260f42609e23732d477955814"
+for name in ("reso_kernel", "linear_kernel"):
+    body = header.decode().split(name + "[kKernelSize] = {")[1].split("};")[0]
+    taps = [float(word.strip().removesuffix("f")) for word in body.split(",") if word.strip()]
+    print(name, hashlib.sha256(struct.pack("<32f", *taps)).hexdigest())
+PY
+```
+
+For the CPU gain sweep we place one impulse at sample 1. Only taps 1
+and 0 contribute, in that order. We [predict both filter outputs, both
+states and the drive](../tests/test_resonator.py) by rounding each
+coefficient, input, product and sum separately to binary32. With a
+32-sample chunk, the first call emits one sample. We inject a reset at
+each recurrence call and check that both filters still agree while the
+first active lane loses state at sample 1. We then remove the reset and
+repeat the original comparison. These are predictions for separate
+float32 operations on CPU. They do not establish the rounding behavior
+of a fused implementation.
+
 ## Replaying a disagreement
 
 We use `_resonator.trace_drive` on short float32 tensors of shape

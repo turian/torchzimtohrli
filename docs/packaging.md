@@ -63,3 +63,6 @@ or native reference binaries. The
 [candidate freeze](https://github.com/turian/torchzimtohrli/issues/25)
 requires separately retained, reviewed bytes and a retrieval check. A rebuild
 requires fresh qualification.
+
+We check [the installed module bytes](installed.md) before scoring. For the
+listening benchmark we also [check the complete ODAQ stage](odaq.md).

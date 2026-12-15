@@ -7,6 +7,7 @@ import torch
 
 from torchzimtohrli import _nsim
 from torchzimtohrli._nsim import nsim, reduce_channels
+from torchzimtohrli._perceptual import scale_pair
 
 
 def _scalar(a, b, path):
@@ -94,7 +95,7 @@ def test_first_window_shift_distinguishes_widened_prefixes(monkeypatch):
 
 
 def test_native_supplied_frame_example():
-    # Adapted from the NSIMTest at the pinned Google revision, Apache-2.0.
+    # Adapted from WindowMeanTest and NSIMTest at the pinned Google revision, Apache-2.0.
     # Copyright 2025 The Zimtohrli Authors. All Rights Reserved.
     a = torch.arange(25, dtype=torch.float32).reshape(1, 5, 5)
     path = torch.arange(5).repeat(1, 2, 1).transpose(1, 2)
@@ -102,10 +103,36 @@ def test_native_supplied_frame_example():
     similarity = nsim(
         a, a + 5, path, torch.tensor([5]), step_window=3, channel_window=3, trace=trace
     )
+    # Google checks each cell for exact float equality. This includes the
+    # first subtraction on each axis and their intersection at (3, 3).
+    expected = torch.tensor([
+        [0, 1 / 9, 3 / 9, 6 / 9, 1],
+        [5 / 9, 12 / 9, 21 / 9, 3, 33 / 9],
+        [15 / 9, 33 / 9, 6, 7, 8],
+        [30 / 9, 7, 11, 12, 13],
+        [5, 93 / 9, 16, 17, 18],
+    ], dtype=torch.float32)
+    torch.testing.assert_close(trace["mean_a"][0], expected, rtol=0, atol=0)
     # Both corners use a divisor of nine, even at the incomplete boundary.
     assert trace["mean_b"][0, 0, 0].item() == pytest.approx(5 / 9)
     assert trace["mean_a"][0, -1, -1].item() == pytest.approx(18)
     assert similarity.item() == pytest.approx(0.97899121, abs=2e-7)
+
+
+def test_pinned_scaled_spectrogram_distance():
+    # Adapted from Google's DistanceWithoutDtwReturnsDistanceWithinBoundsForScaledSpectrograms,
+    # including its expected float and absolute tolerance. Apache-2.0.
+    # Copyright 2025 The Zimtohrli Authors. All Rights Reserved.
+    a = torch.arange(50, dtype=torch.float32).reshape(1, 10, 5)
+    diagonal = torch.arange(10).repeat(1, 2, 1).transpose(1, 2)
+    lengths = torch.tensor([10])
+    x, y = scale_pair(a, 2 * a)
+    distance = 1 - nsim(x, y, diagonal, lengths)
+    expected = torch.tensor([0.000929296], dtype=torch.float32)
+    torch.testing.assert_close(distance, expected, atol=1e-7, rtol=0)
+    # Omitting pair scaling leaves this same diagonal outside Google's interval.
+    unscaled = 1 - nsim(a, 2 * a, diagonal, lengths)
+    assert (unscaled - expected).abs().item() > 1e-7
 
 
 def test_padding_has_no_observations_or_gradients():

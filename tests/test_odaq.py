@@ -73,10 +73,16 @@ def test_exact_length_buckets(tmp_path, pairs):
         {"id": "new_trial/UN0.5k.wav"},  # group mismatch
         {"id": "trial0/reference.wav"},
         {"id": "../escape.wav"},
+        {"id": "trial0/REFERENCE.wav"},
+        {"id": "trial0/.hidden.wav"},
+        {"id": "trial0/nested/name.wav"},
+        {"id": "trial0/C:drive.wav"},
+        {"id": "trial0/bad\\name.wav"},
         {"reference_sha256": "0" * 64},
         {"estimate_sha256": "../escape"},
         {"samples_per_channel": True},
         {"channels": 1},
+        {"channels": 2.0},
     ],
 )
 def test_invalid_inventory(tmp_path, pairs, change):
@@ -111,6 +117,120 @@ def test_out_of_range_estimate_preserves_operand_role(tmp_path, pairs):
     (tmp_path / f"{digest}.f32le").write_bytes(raw)
     pairs[0]["estimate_sha256"] = digest
     output = tmp_path / "scores.json"
-    with pytest.raises(ValueError, match="estimate samples"):
+    pin = seal(tmp_path, pairs)
+    with pytest.raises(ValueError, match="^estimate samples must be finite"):
+        odaq.run(tmp_path, pin, output, "cpu")
+    assert not output.exists()
+
+    # Exercise the scorer itself, even though preflight rejects this stage.
+    # Both diagnostics mention both roles, so require the leading operand.
+    row = odaq.inventory(tmp_path, pin)[0]
+    with pytest.raises(ValueError, match="^estimate samples must lie"):
+        odaq.score(tmp_path, [row], "cpu")
+    swapped = dict(row, estimate_sha256=row["reference_sha256"], reference_sha256=digest)
+    with pytest.raises(ValueError, match="^reference samples must lie"):
+        odaq.score(tmp_path, [swapped], "cpu")
+
+
+@pytest.mark.parametrize("constant", [float("nan"), float("inf"), float("-inf")])
+def test_reject_nonfinite_numbers_before_manifest_validation(tmp_path, pairs, constant):
+    pairs[-1]["samples_per_channel"] = constant
+    with pytest.raises(ValueError, match="^nonfinite JSON number"):
+        odaq.inventory(tmp_path, seal(tmp_path, pairs))
+
+
+@pytest.mark.parametrize("field", ["sample_rate", "estimate_sha256"])
+def test_duplicate_json_fields_at_any_depth(tmp_path, pairs, field):
+    seal(tmp_path, pairs)
+    manifest = tmp_path / "manifest.json"
+    text = manifest.read_text()
+    # Duplicate the correct value, so an ordinary last-value-wins reader passes.
+    value = 48_000 if field == "sample_rate" else pairs[-1][field]
+    item = f'"{field}": {json.dumps(value)}'
+    start, sep, end = text.rpartition(item)
+    assert sep
+    raw = (start + item + ", " + item + end).encode()
+    manifest.write_bytes(raw)
+    with pytest.raises(ValueError, match="duplicate JSON field"):
+        odaq.inventory(tmp_path, hashlib.sha256(raw).hexdigest())
+
+
+def test_staging_paths_and_manifest_pin(tmp_path, pairs):
+    digest = seal(tmp_path, pairs)
+    for wrong in (None, "../outside", "A" * 64, "0" * 63):
+        with pytest.raises(ValueError, match="SHA-256"):
+            odaq.inventory(tmp_path, wrong)
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match="staging directory"):
+        odaq.inventory(alias, digest)
+    manifest = tmp_path / "manifest.json"
+    manifest.symlink_to(manifest.rename(tmp_path / "elsewhere"))
+    with pytest.raises(ValueError, match="regular file"):
+        odaq.inventory(tmp_path, digest)
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("oversize", "816000"),
+        ("conflicting_length", "inconsistent PCM length"),
+        ("missing", "regular file"),
+        ("symlink", "regular file"),
+        ("truncated", "PCM length"),
+        ("corrupt", "SHA-256"),
+        ("nan", "estimate samples"),
+        ("infinite", "estimate samples"),
+        ("outside", "estimate samples"),
+    ],
+)
+def test_last_batch_defect_blocks_every_forward_call(tmp_path, pairs, fault, reason, monkeypatch):
+    # Give only the final estimate a new payload, outside all earlier batches.
+    n = pairs[-1]["samples_per_channel"]
+    last = {"nan": float("nan"), "infinite": float("inf"), "outside": -1.01}.get(fault, 0.5)
+    raw = struct.pack(f"<{2 * n}f", *([0.0] * (2 * n - 1) + [last]))
+    digest = hashlib.sha256(raw).hexdigest()
+    pairs[-1]["estimate_sha256"] = digest
+    path = tmp_path / f"{digest}.f32le"
+    if fault != "missing":
+        path.write_bytes(raw)
+    if fault == "oversize":
+        for pair in pairs[-7:]:
+            pair["samples_per_channel"] = 816_001
+    elif fault == "conflicting_length":
+        pairs[-1]["estimate_sha256"] = pairs[0]["estimate_sha256"]
+    elif fault == "symlink":
+        path.symlink_to(path.rename(tmp_path / "elsewhere"))
+    elif fault == "truncated":
+        path.write_bytes(raw[:-4])
+    elif fault == "corrupt":
+        path.write_bytes(bytes(len(raw)))
+
+    def unexpected_score(*args):
+        pytest.fail("scoring started before the final batch passed preflight")
+
+    monkeypatch.setattr(odaq, "score", unexpected_score)
+    output = tmp_path / "result.json"
+    with pytest.raises(ValueError, match=reason):
         odaq.run(tmp_path, seal(tmp_path, pairs), output, "cpu")
     assert not output.exists()
+
+
+def test_estimate_identical_to_reference_keeps_its_trial_key(tmp_path, pairs):
+    pairs[-1]["estimate_sha256"] = pairs[-1]["reference_sha256"]
+    records = odaq.inventory(tmp_path, seal(tmp_path, pairs))
+    odaq.preflight(tmp_path, records)
+    assert [p["id"] for batch in odaq.batches(records) for p in batch].count(pairs[-1]["id"]) == 1
+    assert len(records) == 210
+
+
+@pytest.mark.parametrize("lanes", [29, 64])
+def test_eight_second_boundary_above_whole_trial_tier(lanes):
+    import torch
+    from torchzimtohrli._inputs import prepare_pair
+
+    # Exercise the same input gate without allocating a long recording or
+    # running the full recurrence. The two limits meet between 28 and 29 lanes.
+    signal = torch.tensor(0.25).expand(lanes, 1, 384_000)
+    ref, est = prepare_pair(signal, signal, batched=True, sample_rate=48_000, reduction="none")
+    assert ref is signal and est is signal

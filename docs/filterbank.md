@@ -54,6 +54,17 @@ to about 902. We replay both cases from the same boundary state and then
 restore the original phase. These are analytical predictions pending
 comparison with native traces.
 
+We also check when [the second full block triggers normalization](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L492-L514).
+We double the phasor magnitude after 1,126 silent samples to exaggerate
+drift, then end a chunk one sample before the boundary. In separate lanes
+we inject unit impulses at zero-based samples 1,127 and 1,128. The
+[magnitude correction](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L185-L197)
+must preserve the first injection at twice the gain and restore the gain
+for the second. Through sample 1,129 we predict respective tail energies
+$(2gw)^2(1+9w^2)$ and $(gw)^2$. An early correction quarters the first
+energy. A late correction quadruples the second. This deliberate perturbation
+tests the timing of the correction and says nothing about natural drift.
+
 We restrict this prototype to a direct scalar check and an eager lane
 and band vectorization. The sample order remains serial. With $L$
 lanes we carry eight arrays of $128L$ floats for the accumulators and
