@@ -440,6 +440,20 @@ def test_private_output_path_not_in_diagnostic(tmp_path, pairs, capsys, monkeypa
     assert capsys.readouterr() == ("", "ODAQ blocked: stage or result I/O failed\n")
 
 
+@pytest.mark.parametrize("too_long", ["output", "report"])
+def test_invalid_final_name_blocks_before_manifest_read(tmp_path, capsys, too_long):
+    paths = {name: tmp_path / name for name in ("output", "report")}
+    paths[too_long] = tmp_path / ("x" * 4096)
+    # There is deliberately no manifest. Its diagnostic would reveal a late check.
+    with pytest.raises(SystemExit) as exc:
+        odaq.main([
+            str(tmp_path), "0" * 64, str(paths["output"]), "--timings",
+            "--resource-report", str(paths["report"]),
+        ])
+    assert exc.value.code == 2 and not list(tmp_path.iterdir())
+    assert capsys.readouterr() == ("", "ODAQ blocked: stage or result I/O failed\n")
+
+
 def test_refuse_existing_or_aliased_report_before_scoring(tmp_path, pairs, capsys, monkeypatch):
     monkeypatch.setattr(odaq, "score", lambda *a, **kw: pytest.fail("scoring started"))
     pin = seal(tmp_path, pairs)
@@ -470,6 +484,36 @@ def test_late_score_collision_keeps_other_writer_and_rolls_back_report(tmp_path,
         odaq.run(tmp_path, seal(tmp_path, pairs), output, "cpu", resource_report=report)
     assert output.read_bytes() == b"other writer"
     assert not report.exists()
+
+
+def test_interrupted_publication_then_both_reports(tmp_path, pairs, monkeypatch, capsys):
+    output, report = tmp_path / "scores", tmp_path / "report"
+    pin = seal(tmp_path, pairs)
+    args = [str(tmp_path), pin, str(output), "--timings", "--resource-report", str(report)]
+    original = set(tmp_path.iterdir())
+    link = odaq.os.link
+
+    def interrupt_after_link(src, dst):
+        link(src, dst)
+        assert dst == report and report.is_file() and not output.exists()
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(odaq.os, "link", interrupt_after_link)
+        with pytest.raises(SystemExit) as exc:
+            odaq.main(args)
+    assert exc.value.code == 130 and set(tmp_path.iterdir()) == original
+    assert capsys.readouterr() == ("", "ODAQ interrupted\n")
+
+    odaq.main(args)
+    stdout, stderr = capsys.readouterr()
+    private = json.loads(report.read_bytes())
+    assert not stdout and json.loads(stderr) == private["timings"]
+    assert set(private["timings"]) == {"preflight_ns", "range_scan_ns", "forward_ns"}
+    batches = private["resources"]["batches"]
+    assert sum(batch["forward_ns"] for batch in batches) == private["timings"]["forward_ns"]
+    assert len(json.loads(output.read_bytes())["rows"]) == 210
+    assert set(tmp_path.iterdir()) == original | {output, report}
 
 
 def test_no_follow_is_required(tmp_path, pairs, monkeypatch):

@@ -8,7 +8,7 @@ import re
 import stat
 import sys
 from collections import Counter, defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from itertools import batched
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -281,9 +281,22 @@ def _replay(stage, manifest_sha256, device, *, timings, measure):
     return result, report, measurements
 
 
-def run(stage, manifest_sha256, output, device, *, timings=False, resources=None, resource_report=None):
-    if resources is not None and (type(resources) is not dict or resources):
-        raise ValueError("resource measurements require a fresh, empty dictionary")
+def _publish(files):
+    """Link the complete score file last, without replacing another writer."""
+    def undo(path, temp):
+        with suppress(FileNotFoundError):
+            if os.path.samestat(path.lstat(), os.fstat(temp.fileno())):
+                path.unlink()
+
+    with ExitStack() as rollback:
+        for path, temp in reversed(files.items()):
+            # An interrupt can arrive after link succeeds but before it returns.
+            rollback.callback(undo, path, temp)
+            os.link(temp.name, path)
+        rollback.pop_all()
+
+
+def run(stage, manifest_sha256, output, device, *, timings=False, resource_report=None):
     # Open private scratch files in the actual destination directories before
     # reading recordings. Keep the final names absent until the replay succeeds.
     with ExitStack() as stack:
@@ -292,14 +305,22 @@ def run(stage, manifest_sha256, output, device, *, timings=False, resources=None
             if path is None:
                 continue
             path = path.parent.resolve(strict=True) / path.name
-            if path in files or path.exists() or path.is_symlink():
+            if path in files:
+                raise FileExistsError("choose a new output file")
+            # Only ENOENT means the name is available. Path.exists() can
+            # suppress other errors, including an overlong final component.
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
                 raise FileExistsError("choose a new output file")
             files[path] = stack.enter_context(NamedTemporaryFile(mode="w", dir=path.parent))
 
         result, report, measurements = _replay(
             stage, manifest_sha256, device,
             timings=timings or resource_report is not None,
-            measure=resources is not None or resource_report is not None,
+            measure=resource_report is not None,
         )
         records = [result]
         if resource_report is not None:
@@ -308,20 +329,7 @@ def run(stage, manifest_sha256, output, device, *, timings=False, resources=None
             json.dump(record, temp, allow_nan=False)
             temp.flush()
 
-        # Publish the score file last. An exclusive link also catches a new
-        # destination that appeared during scoring. Undo only our own link.
-        published = []
-        try:
-            for path, temp in reversed(files.items()):
-                os.link(temp.name, path)
-                published.append((path, temp))
-        except OSError:
-            for path, temp in published:
-                if os.path.samestat(path.lstat(), os.fstat(temp.fileno())):
-                    path.unlink()
-            raise
-    if resources is not None:
-        resources.update(measurements)
+        _publish(files)
     return report if timings else None
 
 
@@ -341,6 +349,8 @@ def main(argv=None):
         )
     except _Blocked as exc:
         parser.exit(2, f"ODAQ blocked: {exc}\n")
+    except KeyboardInterrupt:
+        parser.exit(130, "ODAQ interrupted\n")
     except FileExistsError:
         parser.exit(2, "ODAQ blocked: choose a new output file\n")
     except OSError:

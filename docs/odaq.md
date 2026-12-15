@@ -86,12 +86,22 @@ uv run --locked --offline --no-sync python -I benchmarks/odaq.py \
   "$STAGE" "$MANIFEST_SHA256" "$OUTPUT" --resource-report "$REPORT"
 ```
 
-We check both destinations before scoring and create each complete file
-without replacing an existing entry. The command stays silent on success.
+We check both final names with `lstat` before reading the manifest. We
+reject existing entries, including dangling symbolic links, and require
+both directories to accept a private temporary file. After scoring we link
+the complete report first and the complete score file last. Neither link
+replaces an existing entry. On a caught failure or interrupt we remove
+links that still identify our temporary files. An interrupt returns exit
+130. The two links are separate operations, so after a crash we require
+both files and a successful exit before using either result.
+
+The command stays silent on success.
 We read the raw channel distances from `OUTPUT`. The separate `REPORT`
 contains the three aggregate `timings` and the `resources` object below.
-We keep both files private. We add `--timings` only when we also want the
-three durations on standard error.
+We keep both files private. We add `--timings` to the same command to
+receive an identical copy of `REPORT`’s three aggregate durations on
+standard error after both files are complete. The sum of the per-batch
+`forward_ns` values must match the aggregate exactly.
 
 We count distinct reference hashes, ordered pairs of PCM hashes and rows
 with identical reference and estimate bytes. We still score every trial,

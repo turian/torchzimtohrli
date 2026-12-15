@@ -11,7 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools.check_dist import (
-    ARCHIVES, INFO, MODULES, NAME, SCHEMA, VERSION, _stage_archive, validate_wheel, verify_manifest,
+    ARCHIVES, INFO, MODULES, NAME, SCHEMA, VERSION,
+    _stage_archive, check_retrieval, validate_wheel, verify_manifest,
 )
 
 
@@ -49,10 +50,15 @@ class DistributionChecks(unittest.TestCase):
             root = Path(directory)
             work = root / "install"
             work.mkdir()
+            (root / "archives").mkdir()
+            linked = root / "linked"
+            linked.symlink_to(root / "archives", target_is_directory=True)
             for name in ARCHIVES:
-                archive = root / name
+                archive = linked / name
                 payload = name.encode()
                 digest = hashlib.sha256(payload).hexdigest()
+                with self.assertRaises(FileNotFoundError):
+                    _stage_archive(archive, work, digest)
                 saved = root / "saved"
                 saved.write_bytes(payload)
                 archive.symlink_to(saved)
@@ -63,6 +69,11 @@ class DistributionChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "archive changed after audit"):
                     _stage_archive(archive, work, digest)
                 saved.replace(archive)
+                if os.geteuid() != 0:
+                    archive.chmod(0)
+                    with self.assertRaises(PermissionError):
+                        _stage_archive(archive, work, digest)
+                    archive.chmod(0o600)
                 staged = _stage_archive(archive, work, digest)
                 self.assertEqual(staged, work / name)
                 archive.write_bytes(b"changed again")
@@ -122,21 +133,31 @@ class DistributionChecks(unittest.TestCase):
             check(digest)
             for flag in ("O_NOFOLLOW", "O_NONBLOCK"):
                 with patch.object(os, flag, None):
-                    delattr(os, flag)
                     with self.assertRaisesRegex(RuntimeError, "require POSIX O_NOFOLLOW"):
                         verify_manifest(path, digest)
                 verify_manifest(path, digest)
 
             # A linked parent is allowed. A link or FIFO at the final name
             # must fail even if the saved file has the expected digest.
-            for file, kind in ((path, "manifest"), (stage / ARCHIVES[0], "archive")):
+            check_retrieval(linked, digest)
+            for file in (path, *(stage / name for name in ARCHIVES)):
+                kind = "manifest" if file == path else "archive"
                 for fault in ("symlink", "fifo"):
                     saved = file.rename(stage / "saved")
                     if fault == "symlink":
                         file.symlink_to(saved)
                     else:
                         os.mkfifo(file)
-                    check(digest, f"expected a regular {kind}: {file.name}")
+                    # Run the shared guard with a timeout before opening a FIFO in process.
+                    error = f"expected a regular {kind}: {file.name}"
+                    check(digest, error)
+                    with self.assertRaisesRegex(ValueError, error):
+                        check_retrieval(linked, digest)
+                    if kind == "archive" and fault == "fifo":
+                        expected = hashlib.sha256(saved.read_bytes()).hexdigest()
+                        with self.assertRaisesRegex(ValueError, error):
+                            _stage_archive(linked / file.name, root, expected)
                     file.unlink()
                     saved.rename(file)
                     check(digest)
+                    check_retrieval(linked, digest)
