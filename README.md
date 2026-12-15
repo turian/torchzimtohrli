@@ -50,6 +50,20 @@ channel mean per example. The [explicit channel helpers](docs/api.md)
 use **reference first** for application compatibility and offer
 `reduction="mean"`, `"rms"` or `"none"`.
 
+### Standard batch length
+
+We use **eight seconds at 48 kHz** for our checkpoint benchmark. That is
+384,000 samples per channel. Our primary forward workload is 14 aligned
+pairs, shaped `[14, 384000]` for mono or `[14, 2, 384000]` for stereo with
+the functional API. The reference-first `distance_batch` always takes a
+channel axis, including `[14, 1, 384000]` for mono.
+
+We group shorter pairs by their actual sample count or score them separately.
+We never append silence to reach eight seconds. Padding changes which frames
+enter the alignment. For excerpts of longer recordings we choose the same
+start sample on both sides. We report excerpt scores separately from whole
+recordings. The current gradient limit is much shorter.
+
 ## Inputs and limits
 
 We require identical shapes, dense float32 samples in [−1, 1], one device,
@@ -61,7 +75,7 @@ We limit each call to 64 independent waveform pairs of up to 384,000 samples
 each. With gradients we cap the total at 16,384 samples per input tensor.
 These provisional bounds do not guarantee a peak memory or latency.
 
-We score matched PCM16 files in prediction-first order with
+The WAV example also takes the reference first. We run
 `uv run --locked python examples/score_wav.py reference.wav prediction.wav`.
 The [decoder](examples/score_wav.py) divides signed counts by 32,768.
 We can try the [tensor example](examples/tensors.py) with `--device cuda`

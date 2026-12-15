@@ -111,3 +111,18 @@ def test_preflight_limits_even_for_expanded_views():
         distance_batch(a, b)
     with torch.no_grad():
         prepare_pair(a, b, batched=True, sample_rate=48000, reduction="mean")
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_standard_checkpoint_batch_preparation(channels):
+    # Exercise the actual gate with expanded views. Full forward timing and
+    # parity on real recordings run separately on the benchmark workers.
+    shape = (14, channels, 8 * 48_000)
+    ref = torch.tensor(0.25).expand(shape)
+    pred = torch.tensor(-0.5).expand(shape)
+    with torch.no_grad():
+        a, b = prepare_pair(
+            ref, pred, batched=True, sample_rate=48_000, reduction="none"
+        )
+    assert a.shape == b.shape == (14, channels, 384_000)
+    assert a is ref and b is pred
