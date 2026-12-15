@@ -17,7 +17,7 @@ import tarfile
 import tempfile
 import wave
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from email.parser import BytesParser
 from importlib.metadata import version as installed_version
@@ -37,6 +37,7 @@ MODULES = {
     "_perceptual", "_resonator", "functional", "metric",
 }
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
+PUBLIC_SUITES = ("test_api", "test_metric", "test_wav")
 
 
 @contextmanager
@@ -80,6 +81,20 @@ def validate_wheel(files: dict[str, bytes]) -> None:
         raise ValueError("wheel RECORD names, hashes or sizes do not match the archive")
 
 
+def _package_fields(files: dict[str, bytes], *, wheel: bool):
+    """Check the public floors independently of the development lock."""
+    from packaging.requirements import Requirement
+
+    name = f"{INFO}/METADATA" if wheel else "PKG-INFO"
+    fields = BytesParser().parsebytes(files[name])
+    requirements = fields.get_all("Requires-Dist", [])
+    if len(requirements) != 2 or set(map(Requirement, requirements)) != {
+        Requirement("torch>=2.14.1"), Requirement("torchmetrics>=1.9"),
+    }:
+        raise ValueError(f"invalid public requirements in {name}")
+    return fields
+
+
 def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
     """Require an explicit inventory, including the original adapted source bytes."""
     # Detached digest verification needs only the Python standard library.
@@ -120,7 +135,7 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
     ):
         raise ValueError("sdist build settings changed")
 
-    fields = BytesParser().parsebytes(files[metadata])
+    fields = _package_fields(files, wheel=wheel)
     # We keep one double-quoted, top-level version in CITATION.cff. Upstream
     # references can have independent, indented versions.
     versions = [line for line in citation.splitlines() if line.startswith("version:")]
@@ -138,9 +153,6 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
         or "Private :: Do Not Upload" not in fields.get_all("Classifier", [])
         or len(fields.get_all("Requires-Python", [])) != 1
         or SpecifierSet(fields["Requires-Python"]) != SpecifierSet(project["requires-python"])
-        or len(fields.get_all("Requires-Dist", [])) != 2
-        or set(map(Requirement, fields.get_all("Requires-Dist", [])))
-        != {Requirement("torch>=2.14.1"), Requirement("torchmetrics>=1.9")}
     ):
         raise ValueError(f"invalid package metadata in {metadata}")
     return {
@@ -248,8 +260,8 @@ from pathlib import Path
 if len(sys.argv) > 2:
     sys.path.insert(0, sys.argv[2])
 path = Path(importlib.util.find_spec("torchzimtohrli").origin).resolve()
-expected = Path(sysconfig.get_path("purelib")) / "torchzimtohrli" / "__init__.py"
-if path != expected.resolve():
+expected = Path(sysconfig.get_path("purelib")).resolve() / "torchzimtohrli" / "__init__.py"
+if path != expected:
     sys.exit("checkout shadow: " + str(path))
 digests = json.loads(sys.argv[1])
 found = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in path.parent.glob("*.py")}
@@ -261,6 +273,24 @@ if importlib.metadata.version("torchzimtohrli") != "0.9.0":
     sys.exit("installed version changed")
 print(path, sys.version, torch.__version__, torchmetrics.__version__)
 """
+
+
+def _check_installed_modules(work: Path, command: Sequence[str | Path], hashes: dict, env=None) -> None:
+    probe = [*command, "-c", PROBE]
+    digests = json.dumps(hashes)
+    subprocess.run([*probe, digests], cwd=work, env=env, check=True)
+    stale = hashes | {"metric.py": hashlib.sha256(b"").hexdigest()}
+    for args, reason in [
+        ((digests, ROOT / "src"), f"checkout shadow: {ROOT / 'src'}"),
+        ((json.dumps(stale),), "installed module digest mismatch: metric.py"),
+    ]:
+        try:
+            subprocess.run([*probe, *args], cwd=work, env=env, check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as exc:
+            if reason not in exc.stderr:
+                raise
+        else:
+            raise AssertionError(f"installation check missed {reason}")
 
 
 def _stage_archive(archive: Path, work: Path, expected_sha256: str) -> Path:
@@ -350,21 +380,7 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
         uv("pip", "uninstall", "--python", python, "uv-build")
     uv("pip", "check", "--python", python)
     run = ("run", "--locked", "--project", ROOT, "--no-sync", "python", "-I")
-    probe = (*run, "-c", PROBE)
-    digests = json.dumps(receipt["module_sha256"])
-    uv(*probe, digests)
-    stale = receipt["module_sha256"] | {"metric.py": hashlib.sha256(b"").hexdigest()}
-    for args, reason in [
-        ((digests, ROOT / "src"), f"checkout shadow: {ROOT / 'src'}"),
-        ((json.dumps(stale),), "installed module digest mismatch: metric.py"),
-    ]:
-        try:
-            uv(*probe, *args, capture_output=True, text=True)
-        except subprocess.CalledProcessError as exc:
-            if reason not in exc.stderr:
-                raise
-        else:
-            raise AssertionError(f"installation check missed {reason}")
+    _check_installed_modules(work, ("uv", *run), receipt["module_sha256"], env)
 
     # Both examples run before we introduce any test dependencies.
     shutil.copy(ROOT / "examples/tensors.py", work)
@@ -378,7 +394,7 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
     uv(*run, "examples/score_wav.py", "reference.wav", "prediction.wav")
 
     uv(*deps, "--inexact", "--group", "test")
-    uv(*probe, digests)
+    uv(*run, "-c", PROBE, json.dumps(receipt["module_sha256"]))
     (work / "tools").mkdir()
     shutil.copy(ROOT / "tools/installed_tie.py", work / "tools")
     shutil.copy(ROOT / "tests/test_installed_tie.py", work)
@@ -398,24 +414,36 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
     cases = ElementTree.parse(work / "tie.xml").findall(".//testcase")
     if not cases or any(case.find("skipped") is not None for case in cases):
         raise ValueError("expected all installed tie controls to execute")
-    suites = ("test_api.py", "test_metric.py", "test_wav.py")
-    for name in suites:
-        shutil.copy(ROOT / "tests" / name, work)
-    uv(*run, "-m", "pytest", "-q", "--junitxml=results.xml", *suites)
-    cases = ElementTree.parse(work / "results.xml").findall(".//testcase")
-    counts = {}
-    for name in suites:
-        suite = Path(name).stem
-        counts[suite] = sum(
-            c.get("classname", "").split(".")[0] == suite and c.find("skipped") is None
-            for c in cases
-        )
-        if not counts[suite]:
+    return _public_tests(work, ("uv", *run), env)
+
+
+def _executed_tests(report: Path) -> dict[str, int]:
+    """Count passing cases in each required suite, ignoring skipped cases."""
+    counts = dict.fromkeys(PUBLIC_SUITES, 0)
+    for case in ElementTree.parse(report).findall(".//testcase"):
+        suite = case.get("classname", "").split(".")[0]
+        if case.find("failure") is not None or case.find("error") is not None:
+            raise ValueError(f"unsuccessful installed test in {suite}")
+        if suite in counts and case.find("skipped") is None:
+            counts[suite] += 1
+    for suite, count in counts.items():
+        if not count:
             raise ValueError(f"no executed tests in {suite}")
     return counts
 
 
-def verify_manifest(path: Path, expected_sha256: str) -> None:
+def _public_tests(work: Path, command: Sequence[str | Path], env=None) -> dict[str, int]:
+    suites = [f"{suite}.py" for suite in PUBLIC_SUITES]
+    for name in suites:
+        shutil.copy(ROOT / "tests" / name, work)
+    subprocess.run(
+        [*command, "-m", "pytest", "-q", "--junitxml=results.xml", *suites],
+        cwd=work, env=env, check=True,
+    )
+    return _executed_tests(work / "results.xml")
+
+
+def verify_manifest(path: Path, expected_sha256: str) -> dict:
     """Recheck a copied pair against a separately retained manifest digest."""
     with _regular_file(path, "manifest") as stream:
         raw = stream.read()
@@ -445,6 +473,27 @@ def verify_manifest(path: Path, expected_sha256: str) -> None:
         for module, actual in _module_hashes(files, wheel=is_wheel).items():
             if row["module_sha256"][module] != actual:
                 raise ValueError(f"module SHA-256 mismatch: {name} {module}")
+    return manifest
+
+
+def check_installed_wheel(manifest: dict, digest: str) -> None:
+    """Replay the verified wheel's public tests in the caller's isolated environment."""
+    if not sys.flags.isolated or Path.cwd().is_relative_to(ROOT):
+        raise ValueError("run with python -I outside the checkout")
+    _, wheel = manifest["artifacts"]
+    command = (sys.executable, "-I")
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        _check_installed_modules(work, command, wheel["module_sha256"])
+        (work / "examples").mkdir()
+        shutil.copy(ROOT / "examples/score_wav.py", work / "examples")
+        counts = _public_tests(work, command)
+    print("INSTALLED_WHEEL", json.dumps({
+        "commit": manifest["commit"], "manifest_sha256": digest, "wheel_sha256": wheel["sha256"],
+        "module_count": len(wheel["module_sha256"]),
+        "python": platform.python_version(), "torch": installed_version("torch"),
+        "torchmetrics": installed_version("torchmetrics"), "installed_tests": counts,
+    }, sort_keys=True))
 
 
 def check_retrieval(dist: Path, digest: str) -> None:
@@ -478,11 +527,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify-manifest", type=Path)
     parser.add_argument("--expected-sha256")
+    parser.add_argument("--check-installed-wheel", action="store_true",
+                        help="also verify the current installation and run its public tests")
     args = parser.parse_args()
-    if args.verify_manifest is not None or args.expected_sha256 is not None:
+    if args.check_installed_wheel or args.verify_manifest is not None or args.expected_sha256 is not None:
         if not args.verify_manifest or not args.expected_sha256:
             parser.error("provide --verify-manifest and --expected-sha256 together")
-        verify_manifest(args.verify_manifest, args.expected_sha256)
+        manifest = verify_manifest(args.verify_manifest, args.expected_sha256)
+        if args.check_installed_wheel:
+            check_installed_wheel(manifest, args.expected_sha256)
         print("Verified wheel and sdist digests")
         return
 

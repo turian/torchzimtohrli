@@ -21,9 +21,12 @@ def read_pcm16(path: Path) -> torch.Tensor:
             raise ValueError(f"{path}: expected uncompressed mono or stereo PCM16")
         if not 1 <= frames <= 816_000:
             raise ValueError(f"{path}: expected 1 to 816000 frames")
-        samples = array("h", source.readframes(frames))
-    if len(samples) != frames * channels:
-        raise ValueError(f"{path}: truncated WAV data")
+        # getnframes() rounds down. Read one frame beyond that count to
+        # catch a partial final frame within the WAV data chunk.
+        data = source.readframes(frames + 1)
+    if len(data) != frames * channels * 2:
+        raise ValueError(f"{path}: truncated WAV data or incomplete PCM16 frame")
+    samples = array("h", data)
     if sys.byteorder != "little":
         samples.byteswap()
     return torch.tensor(samples, dtype=torch.float32).reshape(frames, channels).T / 32768

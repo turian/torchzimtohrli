@@ -53,8 +53,10 @@ bound for a reproducible incompatibility and document the affected range.
 On CPython 3.13.18 we also install the built wheel in a separate Linux
 environment with Torch 2.15.0+cpu. We verify the [CPU wheel](https://download.pytorch.org/whl/cpu/torch/)
 by SHA-256, keep the other dependencies locked, check the resolved
-requirements and run the public API, metric and WAV tests outside the
-checkout. This covers one additional combination. It leaves the primary
+requirements and check all installed module digests against the manifest
+from the earlier installation step. With networking disabled, we reject
+checkout imports and a changed module hash. We run and count the public
+API, metric and WAV tests outside the checkout. This covers one additional combination. It leaves the primary
 matrix and the provenance of previous runs unchanged.
 
 [PyTorch’s advisory](https://github.com/pytorch/pytorch/security/advisories/GHSA-v32g-mr63-3j83)

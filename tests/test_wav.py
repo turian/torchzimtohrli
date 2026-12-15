@@ -8,10 +8,10 @@ from examples.score_wav import read_pcm16, score
 from torchzimtohrli.functional import zimtohrli
 
 
-def write(path, rate, left):
+def write(path, rate, left, tail=b""):
     with wave.open(str(path), "wb") as target:
         target.setparams((2, 2, rate, 0, "NONE", "not compressed"))
-        target.writeframes(struct.pack("<hh", left, 32767) * 64)
+        target.writeframes(struct.pack("<hh", left, 32767) * 64 + tail)
 
 
 def test_stereo_pcm16_scale_layout_order_and_rate(tmp_path):
@@ -27,3 +27,13 @@ def test_stereo_pcm16_scale_layout_order_and_rate(tmp_path):
     write(pred, 44_100, 0)
     with pytest.raises(ValueError, match="48000"):
         score(ref, pred)
+
+
+def test_incomplete_stereo_frame_cannot_be_scored_as_an_equal_length_pair(tmp_path):
+    pred, ref = tmp_path / "pred.wav", tmp_path / "ref.wav"
+    write(ref, 48_000, 0)
+    write(pred, 48_000, 0, tail=struct.pack("<h", -32768))
+    with pytest.raises(ValueError, match="incomplete PCM16 frame"):
+        score(ref, pred)
+    write(pred, 48_000, 0)
+    torch.testing.assert_close(score(ref, pred), score(ref, ref))
