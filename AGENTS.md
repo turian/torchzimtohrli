@@ -24,6 +24,9 @@
   A smaller distance establishes a numerical change. It does not establish listener preference.
 - **DO: Keep the runtime independent.** Use pinned verification data in checks. Exercise the
   installed wheel outside both checkouts.
+- **DO: Check the scope of proof claims.** Link the companion verifier’s independent theorem
+  statement, allowed axioms and kernel replay. Check that a provable weakening is rejected.
+  Name the pinned implementation and exercise the public PyTorch caller separately.
 
 ## Where things run
 
