@@ -53,11 +53,14 @@ def _coefficients(device: torch.device) -> _Coefficients:
     decay = torch.pow(0.9996073584827937, bandwidth.double() * 0.73227703638356523).float()
     delta = 1.0 - decay
     gain = math.sqrt(931912404783.44507 / _BLOCK) * (delta * delta * delta) * center / bandwidth
-    angle = center * (math.tau / 48000)
+    # A one-ulp rotation difference can change the selected path after
+    # thousands of updates. Keep the original binary32 angle, then evaluate
+    # the 128 rotations in binary64 before rounding the coefficients once.
+    angle = (center * (math.tau / 48000)).double()
     position = torch.arange(_BLOCK, device=device, dtype=torch.float32) + 0.5
     exponent = 8.0246040186567118 * ((2.0 / _BLOCK) * position - 1.0)
     weight = (1.0 + exponent.exp()).reciprocal()
-    return _Coefficients(decay, gain, angle.cos(), -angle.sin(), weight, 1.0 - weight)
+    return _Coefficients(decay, gain, angle.cos().float(), -angle.sin().float(), weight, 1.0 - weight)
 
 
 class _State(NamedTuple):
