@@ -19,19 +19,37 @@ uv run --locked python tools/probe_gradients.py --device cpu
 We use a deterministic signed pair of 1,137 samples at 48 kHz. The
 [probe](../tools/probe_gradients.py) hashes each mono array in little-endian
 binary32 order and prints JSON. We use the gain direction and provisional
-thresholds of the [independent derivative protocol](https://github.com/turian/verifyzimtohrli/issues/8).
+thresholds of [directional-f32-v3](https://github.com/turian/verifyzimtohrli/blob/217f45e2ec3a92c26873258f1630d1dab09da94d/docs/gradient.md).
 For each step from 2⁻⁸ through 2⁻¹¹ we compare the distance slope with the
 gradient projected onto the actual rounded sample difference. We require the
 two smallest steps to agree within their combined budgets and each slope to
-exceed four times its own budget of 2ε/h + 0.005 |slope|, where ε = 2⁻²³.
+exceed four times its own budget b(h) = 2ε/h + 0.005 |slope|, where ε = 2⁻²³.
+We require the projected and measured slopes to agree within b(h) at both steps.
+
+A centered difference never uses the original score D(0). We also compute
+the gap between the forward and backward slopes along the gain direction,
+q(h) = (D(h) − 2D(0) + D(−h)) / h. For the finest step h we require
+|2q(h) − q(2h)| ≤ 2(2b(h) + b(2h)). This cancels the contribution from
+quadratic curvature. We report the four gaps in step order, the extrapolated
+gap and its budget under `one_sided`. Excess disagreement is `UNRESOLVED`.
+
+For example, both ½ + t + 64t² and ½ + t + 64t² + |t|/8 give a centered
+slope of one at every step. The latter has one-sided slopes of ⅞ and 9⁄8
+at zero. We require the smooth control to pass and the kink to remain
+unresolved. Changing only D(0) by 2⁻¹⁰ must also prevent agreement.
+
 We retain the decisions for both perturbations, including the terminal pair,
 maximum indices, scaling direction, variance zeros, structure floor and
-similarity clamp. We report individual gaps in their original units. A tie
+similarity clamp. We check the unpadded dimensions, maximum indices and
+path from the origin to the first edge before comparing decisions.
+We report individual gaps in their original units. A tie
 or changed decision makes the directional comparison unstable.
 
 We also report gradient norms, zero and nonfinite fractions, and changes under
-a small perturbation or reduced gain. We compare one unchanged replay with
-one projected step of size 1/512 along the negative gradient normalized by
+a small perturbation or reduced gain. We rerun the original forward and
+backward on the same device, record the gradient residual under `repeat`,
+and withhold a pass if the gradient changes. We compare that unchanged
+replay with one projected step of size 1/512 along the negative gradient normalized by
 its largest absolute sample. The decrease must exceed 8ε with the same
 decisions. We only interpret this as a numerical change in this distance.
 

@@ -34,6 +34,16 @@ def _digest(x: Tensor) -> str:
     return hashlib.sha256(struct.pack(f"<{x.numel()}f", *x.tolist())).hexdigest()
 
 
+def valid_path(path: list[list[int]], rows: int, columns: int) -> bool:
+    """Check progress and the first-edge stop even when every sweep agrees."""
+    if not path or path[0] != [0, 0] or min(rows, columns) < 1:
+        return False
+    for (i, j), (u, v) in zip(path, path[1:]):
+        if i >= rows - 1 or j >= columns - 1 or (u - i, v - j) not in ((1, 1), (1, 0), (0, 1)):
+            return False
+    return path[-1][0] == rows - 1 or path[-1][1] == columns - 1
+
+
 @torch.no_grad()
 def observe(reference: Tensor, x: Tensor, score: Tensor | None = None) -> dict:
     """Replay the exact public result with inspectable decisions on one channel."""
@@ -48,6 +58,14 @@ def observe(reference: Tensor, x: Tensor, score: Tensor | None = None) -> dict:
     similarity = nsim(a, b, trace.paths, trace.lengths, trace=stats)
     n = int(trace.lengths[0])
     path = trace.paths[0, :n]
+    coordinates = path.tolist()
+    winners = scale.indices[0].tolist()
+    if (
+        len(coordinates) != n
+        or not valid_path(coordinates, a.shape[1], b.shape[1])
+        or not (0 <= winners[0] < a[0].numel() and 0 <= winners[1] < b[0].numel())
+    ):
+        raise RuntimeError("invalid alignment path or maximum index")
     if (
         int(route.lengths[0]) != n
         or not torch.equal(path, route.paths[0, :n])
@@ -78,9 +96,11 @@ def observe(reference: Tensor, x: Tensor, score: Tensor | None = None) -> dict:
         "margins": margins,
         "strict": min(gaps) > 0 and bool((maxima > 0).all()),
         "branch": {
-            "winners": scale.indices[0].tolist(),
+            "frames": [a.shape[1], b.shape[1]],
+            "bands": a.shape[2],
+            "winners": winners,
             "scale": int(scale.branch[0]),
-            "path": path.tolist(),
+            "path": coordinates,
             "structure_floor": (base < STRUCTURE_FLOOR).nonzero().tolist(),
             "zero_variances": (variances == 0).nonzero().tolist(),
             "clamp": -1 if raw < 0 else int(raw > 1),
@@ -114,32 +134,55 @@ def conditioning(g: Tensor) -> dict:
     }
 
 
+def difference(h: float, minus: dict, plus: dict, projection: float) -> dict:
+    slope = (plus["distance"] - minus["distance"]) / (2 * h)
+    return {
+        "h": h, "minus": minus, "plus": plus,
+        "slope": slope, "projection": projection,
+        "budget": 2 * EPS / h + 0.005 * abs(slope),
+    }
+
+
 def difference_rows(reference: Tensor, x: Tensor, direction: Tensor, g: Tensor) -> list[dict]:
     """Project onto the chord actually representable in float32."""
     rows = []
     for h in STEPS:
         lo, hi = x - h * direction, x + h * direction
         minus, plus = observe(reference, lo), observe(reference, hi)
-        slope = (plus["distance"] - minus["distance"]) / (2 * h)
         projection = float(g.double().dot(hi.double() - lo.double())) / (2 * h)
-        rows.append({
-            "h": h, "minus": minus, "plus": plus,
-            "slope": slope, "projection": projection,
-            "budget": 2 * EPS / h + 0.005 * abs(slope),
-        })
+        rows.append(difference(h, minus, plus, projection))
     return rows
 
 
-def verdict(original: dict, rows: list[dict]) -> str:
+def one_sided_check(original: dict, rows: list[dict]) -> dict:
+    """Anchor both secants to the actual unperturbed public score."""
     if tuple(r["h"] for r in rows) != STEPS:
         raise ValueError("incomplete or reordered step sweep")
-    if any(not math.isfinite(row[key]) for row in rows for key in ("slope", "projection", "budget")):
+    center = original["distance"]
+    gaps = [
+        ((r["plus"]["distance"] - center) - (center - r["minus"]["distance"])) / r["h"]
+        for r in rows
+    ]
+    # Cancel the O(h) term from smooth curvature without canceling a kink.
+    return {
+        "gaps": gaps,
+        "extrapolated": 2 * gaps[-1] - gaps[-2],
+        "budget": 2 * (2 * rows[-1]["budget"] + rows[-2]["budget"]),
+    }
+
+
+def verdict(original: dict, rows: list[dict]) -> str:
+    check = one_sided_check(original, rows)
+    if not all(math.isfinite(q) for q in check["gaps"]) or any(
+        not math.isfinite(row[key]) for row in rows for key in ("slope", "projection", "budget")
+    ):
         return "NONFINITE"
     if any(not stable(original, row[side]) for row in rows for side in ("minus", "plus")):
         return "BRANCH_UNSTABLE"
     coarse, fine = rows[-2:]
     if (
         abs(coarse["slope"] - fine["slope"]) > coarse["budget"] + fine["budget"]
+        or abs(check["extrapolated"]) > check["budget"]
         or any(abs(r["slope"]) <= 4 * r["budget"] for r in rows[-2:])
     ):
         return "UNRESOLVED"
@@ -160,7 +203,8 @@ def run(device: str) -> dict:
     original, g = gradient_at(a, x)
     stats = conditioning(g)
     report = {
-        "protocol": "gain-development-v1", "device": device, "torch": torch.__version__,
+        "protocol": "directional-f32-v3", "direction": "gain", "device": device,
+        "torch": torch.__version__,
         "python": platform.python_version(), "dtype": str(x.dtype), "rate": 48000,
         "cpu_dispatch": torch.backends.cpu.get_cpu_capability(), "machine": platform.machine(),
         "reference_sha256": _digest(a), "estimate_sha256": _digest(x),
@@ -187,7 +231,8 @@ def run(device: str) -> dict:
 
     direction = x / x.abs().amax()
     rows = difference_rows(a, x, direction, g)
-    report.update(steps=rows, directional_verdict=verdict(original, rows))
+    report.update(steps=rows, one_sided=one_sided_check(original, rows),
+                  directional_verdict=verdict(original, rows))
     for name, sample in (("perturbed", x + STEPS[-1] * direction), ("quieter", x * (1 - STEPS[0]))):
         obs, other = gradient_at(a, sample)
         report[name] = {
@@ -200,7 +245,12 @@ def run(device: str) -> dict:
             "observation": cpu, "conditioning": conditioning(cpu_gradient),
             "residual": residual(original, g, cpu, cpu_gradient),
         }
-    control = observe(a, x)
+    control, repeated = gradient_at(a, x)
+    report["repeat"] = {
+        "conditioning": conditioning(repeated),
+        "residual": residual(original, g, control, repeated),
+        "identical": torch.equal(g, repeated),
+    }
     updated = (x - (g / g.abs().amax()) / 512).clamp(-1, 1)
     after = observe(a, updated)
     decrease = original["distance"] - after["distance"]
@@ -210,7 +260,7 @@ def run(device: str) -> dict:
         "step_peak": float((updated - x).abs().amax()), "updated_sha256": _digest(updated),
         "decreased": (
             stable(original, control) and stable(original, after)
-            and original["distance"] == control["distance"]
+            and struct.pack("<f", original["distance"]) == struct.pack("<f", control["distance"])
             and not torch.equal(updated, x) and decrease > 8 * EPS
         ),
     }
@@ -218,7 +268,7 @@ def run(device: str) -> dict:
 
 
 def outcome(report: dict) -> tuple[str, str]:
-    paired = [report[k] for k in ("perturbed", "quieter", "cpu") if k in report]
+    paired = [report[k] for k in ("repeat", "perturbed", "quieter", "cpu") if k in report]
     if any(row["conditioning"]["nonfinite"] for row in paired):
         return "FAIL", "nonfinite gradient on a comparison waveform"
     result = report["directional_verdict"]
@@ -230,6 +280,8 @@ def outcome(report: dict) -> tuple[str, str]:
         return "FAIL", "bounded decrease or unchanged replay failed"
     if any(row["residual"] is None for row in paired):
         return "BLOCKED", "gradient comparison crossed a branch"
+    if not report["repeat"]["identical"]:
+        return "BLOCKED", "same-device gradient changed on replay"
     if report["device"] == "cuda" and not report["cuda"]["driver_versions"]:
         return "BLOCKED", "CUDA driver version unavailable"
     return "PASS", "development gain probe only"

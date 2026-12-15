@@ -45,12 +45,34 @@ We use its expected distance of 0.000929296 and absolute tolerance of
 $10^{-7}$ for this example alone. Omitting pair scaling must fail the same
 comparison. This check leaves the choice of alignment untested.
 
-We also test where the eight-step window first drops an observation. We
-supply seven values of 16 followed by two values of $16 + 3\cdot 2^{-19}$.
-The float32 prefixes round to 128 and 144. Subtracting the first value and
-dividing by eight gives 16. A deliberately widened prefix changes this mean
-by $2^{-19}$. In a neighboring lane with only eight valid steps, the ninth
-position stays masked in both runs.
+## Which channel used the repeated frame?
+
+We supply the [V09 one-bin sequences](https://github.com/turian/verifyzimtohrli/blob/217f45e2ec3a92c26873258f1630d1dab09da94d/docs/alignment.md#which-axis-advances-on-a-tie)
+(0, 1, 0) and (0, 0, 1) in opposite orders on two stereo channels.
+From (1, 1) both axial successors have the same cost, half the diagonal
+cost. Advancing the reference gives (2, 1). The gathered estimates are
+then (0, 0, 0) and (0, 1, 1). Our direct rectangle sums predict distances
+of approximately 0.008717 and 0.008860, respectively.
+
+In the [replay](../tests/test_nsim.py) we reverse the argument order for
+alignment alone and transpose the resulting path back. The first wrong
+pair is (1, 2) at index 2. Each channel now uses the other channel's
+distance. Both the mean and RMS survive this error. We check the original
+path, moments and channel scores again after restoring the walk. We supply
+frames at the analyzer boundary, so this test makes no claim that a
+waveform produces those frames.
+
+## Where does prefix precision matter?
+
+We test where the eight-step window first drops an observation. We supply
+seven values of 16 followed by two values of $16 + 3\cdot 2^{-19}$.
+The spacing above 128 and 144 is $2^{-16}$ in binary32. Each increment
+is only three eighths of this spacing. The [sequential additions](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.h#L401-L436)
+therefore round to 128 and 144. Subtracting the first value and dividing
+by eight gives 16. Widening both additions preserves six eighths of a
+spacing, which rounds up and increases the mean by $2^{-19}$. In a
+neighboring lane with only eight valid steps, the ninth position stays
+masked in both runs.
 
 We use a zero gradient convention at a zero square-root argument, including
 zero RMS. This keeps inactive entries finite. It supplies no evidence of

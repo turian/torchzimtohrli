@@ -78,6 +78,33 @@ first accumulator then differs at output 2, the first padded window.
 
 Our float32 FIR reduction uses eight partial sums and a fixed binary tree.
 [Highway's Dot32](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L89-L101)
-can vary SIMD width and fuse multiply-adds. Agreement with
-[pristine-controlled traces](https://github.com/turian/verifyzimtohrli/issues/16)
-and the hardware-specific numerical budgets remains unmeasured.
+can vary SIMD width and fuse multiply-adds. We track broader
+[pristine-controlled comparisons](https://github.com/turian/verifyzimtohrli/issues/16)
+and hardware-specific numerical budgets separately.
+
+## Comparing a staged native run
+
+We use the [filter-drive/1 record](https://github.com/turian/verifyzimtohrli/blob/217f45e2ec3a92c26873258f1630d1dab09da94d/docs/filter.md)
+from a trusted, private SSE2 build. We keep its `smoke.json` and
+`v07-v08.json` together in `$STAGE`. From the locked Torch environment
+we run the [offline probe](../tools/probe_resonator.py).
+
+```sh
+uv run --locked --offline --no-sync python -I tools/probe_resonator.py "$STAGE"
+```
+
+We check the trace digest against the smoke receipt, pin the analyzer,
+instrumentation and C++ probe, then reconstruct all five input hashes.
+We compare the two FIRs, pre-update and post-update states and drive
+at each of 565 samples. We reconstruct the prior Torch state from the
+previous output, starting at zero. We run once with whole inputs and
+once with the [native cuts](https://github.com/turian/verifyzimtohrli/blob/217f45e2ec3a92c26873258f1630d1dab09da94d/fixtures/filter/native.cc).
+Each window has at most one nonzero term. We require exact finite
+binary32 values and accept either sign of zero.
+
+Exit 0 means these checks passed. Exit 1 identifies the first changed
+schedule, case, sample and operand. We can add `--difference FILE` to
+retain both words in a new private file. Exit 2 indicates a blocked
+comparison. We rely on the upstream build for the pristine frame
+controls. This probe leaves frame energies, dense inputs, CUDA and
+release tolerances unmeasured.
