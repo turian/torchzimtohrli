@@ -8,7 +8,10 @@ from ctypes import c_float
 import pytest
 import torch
 
+from torchzimtohrli import distance
+from torchzimtohrli._api import _diagnose
 from torchzimtohrli._alignment import align, alignment_trace
+from torchzimtohrli._nsim import nsim
 
 
 _DISCOUNT = 0.90394786214451761
@@ -230,3 +233,42 @@ def test_empty_and_mismatched_grids():
         align(x, x[:, :, :1])
     with pytest.raises(TypeError, match="float32"):
         align(x, x.double())
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_first_edge_can_leave_a_late_transient_unmatched(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    # A common impulse sets the peak. The 32-tap FIR first sees the
+    # second impulse at the start of the final 564-sample frame.
+    frames = 16
+    estimate = torch.zeros(frames * 564, device=device)
+    estimate[31] = 1
+    reference = estimate.clone()
+    reference[-564 + 31] = 0.25
+
+    trace = _diagnose(reference[None, None], estimate[None, None])
+    a, b = trace.scaled_reference, trace.scaled_estimate
+    assert trace.reference.max() == trace.estimate.max()
+    assert torch.equal(a[:, :-1], b[:, :-1])
+    assert not torch.equal(a[:, -1], b[:, -1])
+    assert torch.equal(b[:, -2], b[:, -1])
+
+    diagonal = torch.arange(frames, device=device)[None, :, None].expand(1, -1, 2)
+    assert trace.lengths.item() == frames
+    assert torch.equal(trace.paths[:, :frames - 1], diagonal[:, :-1])
+    assert trace.paths[0, frames - 1].tolist() == [frames - 2, frames - 1]
+    assert distance(reference, estimate).item() == trace.distances.item() == 0
+    assert (1 - nsim(a, b, diagonal, trace.lengths)).item() > 0
+
+
+def test_single_sample_emits_the_same_features_as_silence():
+    signals = torch.tensor([-1.0, 0.0, 0.5, 1.0]).view(-1, 1, 1)
+    trace = _diagnose(signals, torch.zeros_like(signals))
+    assert trace.reference.shape == (4, 1, 128)
+    assert torch.equal(trace.reference, trace.estimate)
+    assert trace.energy.count_nonzero() == 0
+    # One more update lets the drive reach the energy accumulator.
+    longer = torch.nn.functional.pad(signals, (0, 1))
+    trace = _diagnose(longer, torch.zeros_like(longer))
+    assert not torch.equal(trace.reference[0], trace.estimate[0])
