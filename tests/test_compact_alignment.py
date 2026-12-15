@@ -5,7 +5,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from benchmarks import compact_alignment
-from benchmarks.compact_alignment import compact, full, storage
+from benchmarks.compact_alignment import PrefixAudit, compact, full, storage
 from test_alignment import _DISCOUNT, _prefix, _walk
 from torchzimtohrli._alignment import align, alignment_trace
 
@@ -30,10 +30,10 @@ class _ScratchWatch(TorchDispatchMode):
 def _compare(local):
     before = local.clone()
     paths, lengths, grid = full(local)
-    audit = torch.empty_like(grid)
+    audit = PrefixAudit(torch.empty_like(grid))
     for result in (compact(local, audit=audit), compact(local)):
         assert torch.equal(result[0], paths) and torch.equal(result[1], lengths)
-    assert torch.equal(grid, audit)
+    assert torch.equal(grid, audit.grid)
     torch.testing.assert_close(local, before, equal_nan=True, atol=0, rtol=0)
     for lane, costs in enumerate(local.tolist()):
         expected = _prefix(costs)
@@ -62,10 +62,11 @@ def test_path_storage_matches_production(rows, cols, capacity):
     trace = alignment_trace(a, b)
     expected = align(a, b)
     local = trace.deltas
-    paths, lengths, grid = full(local)
-    audit = torch.empty_like(grid)
+    with _ScratchWatch(local) as full_scratch:
+        paths, lengths, grid = full(local)
+    audit = PrefixAudit(torch.empty_like(grid))
     actual = compact(local, audit=audit)
-    assert torch.equal(grid, trace.costs) and torch.equal(audit, grid)
+    assert torch.equal(grid, trace.costs) and torch.equal(audit.grid, grid)
     with _ScratchWatch(local) as scratch:
         unaudited = compact(local)
     for coordinates, counts in (expected, (paths, lengths), actual, unaudited):
@@ -76,7 +77,9 @@ def test_path_storage_matches_production(rows, cols, capacity):
     sizes = storage(*local.shape)
     assert sizes["path_and_length"] == 2 * (2 * capacity + 1) * 8
     expected_prefix = 0 if capacity == 1 else 2 * 2 * min(rows, cols) * 8
-    assert scratch.largest == sizes["compact_prefix"] == expected_prefix
+    # Calibrate dispatch against backing sizes read directly on both walks.
+    assert full_scratch.largest == grid.untyped_storage().nbytes() == sizes["full_prefix"]
+    assert scratch.largest == audit.prefix_bytes == sizes["compact_prefix"] == expected_prefix
     if capacity == 1:
         assert lengths.tolist() == [1, 1] and not paths.any()
 
@@ -87,13 +90,47 @@ def test_measure_rejects_short_view_of_oversized_path(monkeypatch):
     for name in ("compact", "full"):
         assert report[name]["path_and_length_bytes"] == 48
 
-    def sliced(costs):
-        paths, lengths = compact(costs)
+    def sliced(costs, *, audit=None):
+        paths, lengths = compact(costs, audit=audit)
         return paths.repeat(1, 7, 1)[:, :1], lengths
 
     monkeypatch.setattr(compact_alignment, "compact", sliced)
     with pytest.raises(RuntimeError, match="retained unexpected path storage"):
         compact_alignment.measure(local, 1)
+
+
+def test_measure_checks_off_path_prefixes_and_backing_storage(monkeypatch):
+    local = torch.zeros(2, 7, 9, dtype=torch.float64)[:, :, :3]
+
+    def corrupt(costs, *, audit=None):
+        result = compact(costs, audit=audit)
+        if audit is not None:
+            # Both walks stop at (2,2). This cell cannot change either path.
+            audit.grid[1, 6, 1] = 1
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(compact_alignment, "compact", corrupt)
+        with pytest.raises(
+            RuntimeError, match=r"prefix mismatch at \(1, 6, 1\) full=0\.0 compact=1\.0"
+        ):
+            compact_alignment.measure(local, 1)
+
+    def oversized(costs):
+        paths, counts, grid = full(costs)
+        return paths, counts, grid.repeat(1, 1, 2)[:, :, :3]
+
+    with monkeypatch.context() as fault, _ScratchWatch(local) as scratch:
+        fault.setattr(compact_alignment, "full", oversized)
+        with pytest.raises(RuntimeError, match="unexpected prefix storage full=672 compact=96"):
+            compact_alignment.measure(local, 1)
+    assert scratch.largest == 672
+
+    report = compact_alignment.measure(local, 1)
+    for name, prefix_bytes in (("full", 336), ("compact", 96)):
+        assert report[name]["verified_prefix_cells"] == 42
+        assert report[name]["prefix_storage_bytes"] == prefix_bytes
+        assert report[name]["local_storage_bytes"] == 2 * 7 * 9 * 8
 
 
 def test_near_tie_detects_narrowing_even_with_same_endpoint():
@@ -143,11 +180,11 @@ def test_discount_breaks_an_axial_tie_and_changes_only_one_stopping_edge(monkeyp
     swapped, count = compact(trace.deltas[1:2].transpose(1, 2))
     assert swapped[0, : count[0]].flip(-1).tolist() == [[0, 0], [1, 1], [1, 2]]
 
-    audit = torch.empty_like(trace.costs)
+    audit = PrefixAudit(torch.empty_like(trace.costs))
     with monkeypatch.context() as fault:
         fault.setattr(compact_alignment, "_DISCOUNT", 1.0)
         wrong, counts = compact(trace.deltas, audit=audit)
-        assert audit[0, 3, 1] == audit[0, 2, 2] == 1 < audit[0, 3, 2]
+        assert audit.grid[0, 3, 1] == audit.grid[0, 2, 2] == 1 < audit.grid[0, 3, 2]
         assert torch.equal(counts, lengths)
         assert torch.equal(wrong, paths[[1, 1, 2]])
 

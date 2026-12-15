@@ -7,11 +7,20 @@ import argparse
 import json
 import statistics
 import time
+from dataclasses import dataclass
 
 import torch
 
 _DISCOUNT = 0.90394786214451761
 _BORDER = torch.finfo(torch.float64).max
+
+
+@dataclass
+class PrefixAudit:
+    """Untimed copy of the prefix costs and size of the rolling allocation."""
+
+    grid: torch.Tensor
+    prefix_bytes: int = 0
 
 
 def _capacity(rows, cols):
@@ -62,20 +71,24 @@ def full(local):
 
 
 @torch.no_grad()
-def compact(local, *, audit=None):
-    """Recycle k-2 after reading its predecessors. Optional audit is for tests."""
+def compact(local, *, audit: PrefixAudit | None = None):
+    """Recycle k-2 after reading its predecessors."""
     lane, path, length, i, j = _start(local)
     lanes, rows, cols = local.shape
     if audit is not None:
-        audit.fill_(_BORDER)
-        audit[:, 0, 0] = 0
+        audit.grid.fill_(_BORDER)
+        audit.grid[:, 0, 0] = 0
+        audit.prefix_bytes = 0
     if path.size(1) == 1:
         return path, length
     # Either coordinate uniquely indexes a cell on a fixed anti-diagonal.
     # Keep the input and walk in their original orientation.
     by_column = cols < rows
     width = min(rows, cols)
-    recycled, previous = local.new_full((2, lanes, width), _BORDER).unbind()
+    buffers = local.new_full((2, lanes, width), _BORDER)
+    if audit is not None:
+        audit.prefix_bytes = buffers.untyped_storage().nbytes()
+    recycled, previous = buffers.unbind()
     recycled[:, 0] = 0
     for k, r, c in _diagonals(local):
         slot = c if by_column else r
@@ -85,7 +98,7 @@ def compact(local, *, audit=None):
         recycled.fill_(_BORDER)
         recycled[:, slot] = torch.minimum(diag, axial + d)
         if audit is not None:
-            audit[:, r, c] = recycled[:, slot]
+            audit.grid[:, r, c] = recycled[:, slot]
 
         # k contains the diagonal successor, k-1 both axial successors.
         active = (i + j == k - 2) & (i < rows - 1) & (j < cols - 1)
@@ -112,36 +125,64 @@ def storage(lanes, rows, cols):
     }
 
 
+def _preflight(local, sizes):
+    """Release both diagnostic grids before measuring either implementation."""
+    paths, lengths, grid = full(local)
+    audit = PrefixAudit(torch.empty_like(grid))
+    actual, counts = compact(local, audit=audit)
+    if not torch.equal(grid, audit.grid):
+        # Locate the first row-major mismatch without listing all bad cells.
+        offset = (grid != audit.grid).to(torch.uint8).argmax().item()
+        lane_row, col = divmod(offset, grid.size(2))
+        lane, row = divmod(lane_row, grid.size(1))
+        cell = lane, row, col
+        raise RuntimeError(
+            f"prefix mismatch at {cell} full={grid[cell].item()} compact={audit.grid[cell].item()}"
+        )
+    if not torch.equal(paths, actual) or not torch.equal(lengths, counts):
+        raise RuntimeError("audited compact walk changed a path or length")
+    full_bytes = grid.untyped_storage().nbytes()
+    if full_bytes != sizes["full_prefix"] or audit.prefix_bytes != sizes["compact_prefix"]:
+        raise RuntimeError(
+            f"unexpected prefix storage full={full_bytes} compact={audit.prefix_bytes}"
+        )
+    return (paths, lengths), full_bytes, audit.prefix_bytes
+
+
 def measure(local, repeats):
     gpu = local.is_cuda
-    expected = full(local)[:2]
-    expected_bytes = storage(*local.shape)["path_and_length"]
+    sizes = storage(*local.shape)
+    expected, full_bytes, compact_bytes = _preflight(local, sizes)
     report = {}
-    for fn in (full, compact):
+    for fn, prefix_bytes in ((full, full_bytes), (compact, compact_bytes)):
         samples = []
-        if gpu:
-            torch.cuda.synchronize()
-            baseline = torch.cuda.memory_allocated()
-            torch.cuda.reset_peak_memory_stats()
+        peak = None
         for _ in range(repeats + 1):
             if gpu:
-                torch.cuda.synchronize()
+                torch.cuda.synchronize(local.device)
+                baseline = torch.cuda.memory_allocated(local.device)
+                torch.cuda.reset_peak_memory_stats(local.device)
             start = time.perf_counter()
             actual = fn(local)[:2]
             if gpu:
-                torch.cuda.synchronize()
+                torch.cuda.synchronize(local.device)
             samples.append(time.perf_counter() - start)
+            if gpu:
+                peak = max(peak or 0, torch.cuda.max_memory_allocated(local.device) - baseline)
             if not all(torch.equal(x, y) for x, y in zip(actual, expected, strict=True)):
                 raise RuntimeError(f"{fn.__name__} changed a path or length")
             retained = sum(t.untyped_storage().nbytes() for t in actual)
-            if retained != expected_bytes:
+            if retained != sizes["path_and_length"]:
                 raise RuntimeError(f"{fn.__name__} retained unexpected path storage")
             del actual
         report[fn.__name__] = {
             "warmup_s": samples[0], "samples_s": samples[1:],
+            "verified_prefix_cells": local.numel(),
+            "prefix_storage_bytes": prefix_bytes,
+            "local_storage_bytes": local.untyped_storage().nbytes(),
             "path_and_length_bytes": retained,
             "median_s": statistics.median(samples[1:]),
-            "extra_peak_cuda_bytes": torch.cuda.max_memory_allocated() - baseline if gpu else None,
+            "extra_peak_cuda_bytes": peak,
         }
     return report
 
