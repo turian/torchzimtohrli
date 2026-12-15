@@ -11,11 +11,12 @@ from scripts import release
 class ReleaseReceiptTest(unittest.TestCase):
     ref = "c" * 40
     python = "3.13.18"
+    lock = hashlib.sha256(b"lock").hexdigest()
 
     def manifest(self):
         return {
             "schema": "torchzimtohrli-distributions-v1", "commit": self.ref,
-            "build": {"python": self.python},
+            "build": {"python": self.python}, "uv_lock_sha256": self.lock,
             "artifacts": [{"filename": name, "sha256": "a" * 64,
                            "installed_tests": {"test_api": 1, "test_metric": 1, "test_wav": 1}}
                           for name in sorted(release.FILES)],
@@ -29,16 +30,17 @@ class ReleaseReceiptTest(unittest.TestCase):
 
     def test_manifest(self):
         log = self.log(self.manifest())
-        result = release.check_manifest(log, self.ref, self.python)
+        result = release.check_manifest(log, self.ref, self.python, expected_lock_sha256=self.lock)
         self.assertEqual(set(result["archives"]), release.FILES)
         with self.assertRaisesRegex(ValueError, "digest differs"):
-            release.check_manifest(log.replace(b'"test_api": 1', b'"test_api": 0'), self.ref, self.python)
+            changed = log.replace(b'"test_api": 1', b'"test_api": 0')
+            release.check_manifest(changed, self.ref, self.python, expected_lock_sha256=self.lock)
         with self.assertRaisesRegex(ValueError, "commit or interpreter"):
-            release.check_manifest(log, "d" * 40, self.python)
+            release.check_manifest(log, "d" * 40, self.python, expected_lock_sha256=self.lock)
 
     def test_compatibility_receipt(self):
         log = self.log(self.manifest())
-        receipt = release.check_manifest(log, self.ref, self.python)
+        receipt = release.check_manifest(log, self.ref, self.python, expected_lock_sha256=self.lock)
         row = {"commit": self.ref, "python": self.python, "torch": "2.15.0+cpu",
                "manifest_sha256": log.split()[1].decode(), "wheel_sha256": "a" * 64,
                "installed_tests": {"test_api": 1, "test_metric": 1, "test_wav": 1}}
@@ -60,10 +62,11 @@ class ReleaseReceiptTest(unittest.TestCase):
     def test_omitted_distribution_and_skipped_tests(self):
         manifest = self.manifest()
         with self.assertRaisesRegex(ValueError, "wheel and sdist"):
-            release.check_manifest(self.log(dict(manifest, artifacts=manifest["artifacts"][:1])), self.ref, self.python)
+            log = self.log(dict(manifest, artifacts=manifest["artifacts"][:1]))
+            release.check_manifest(log, self.ref, self.python, expected_lock_sha256=self.lock)
         manifest["artifacts"][0]["installed_tests"]["test_api"] = 0
         with self.assertRaisesRegex(ValueError, "missing installed tests"):
-            release.check_manifest(self.log(manifest), self.ref, self.python)
+            release.check_manifest(self.log(manifest), self.ref, self.python, expected_lock_sha256=self.lock)
 
     def test_required_steps_match_the_checked_in_workflow(self):
         path = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"

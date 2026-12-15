@@ -78,13 +78,16 @@ def check_installed_ties(lines, manifest):
     return seen
 
 
-def requires_installed_gradient(ref):
-    # The install step kept its name when the wheel probe was added.
-    checker = subprocess.check_output(
-        ["git", "--no-lazy-fetch", "cat-file", "blob", f"{ref}:tools/check_dist.py"],
+def source_blob(ref, path):
+    return subprocess.check_output(
+        ["git", "--no-lazy-fetch", "cat-file", "blob", f"{ref}:{path}"],
         cwd=Path(__file__).resolve().parents[1],
     )
-    return b"INSTALLED_GRADIENT" in checker
+
+
+def requires_installed_gradient(ref):
+    # The install step kept its name when the wheel probe was added.
+    return b"INSTALLED_GRADIENT" in source_blob(ref, "tools/check_dist.py")
 
 
 def check_installed_gradient(lines, manifest, required):
@@ -124,7 +127,7 @@ def check_installed_gradient(lines, manifest, required):
     return row
 
 
-def check_manifest(log, ref, python, *, tie_replay=False, gradient_replay=False):
+def check_manifest(log, ref, python, *, expected_lock_sha256, tie_replay=False, gradient_replay=False):
     # The distribution checker prints a detached digest followed by indented JSON.
     lines = [line.partition(" ")[2] for line in log.decode().splitlines()]
     markers = [i for i, line in enumerate(lines) if re.fullmatch(r"[0-9a-f]{64}  manifest\.json", line)]
@@ -140,6 +143,8 @@ def check_manifest(log, ref, python, *, tie_replay=False, gradient_replay=False)
         "torchzimtohrli-distributions-v1", ref, python
     ):
         raise ValueError("manifest schema, commit or interpreter differs")
+    if manifest.get("uv_lock_sha256") != expected_lock_sha256:
+        raise ValueError(f"Python {python}: manifest uv_lock_sha256 missing or differs from {ref}:uv.lock")
     artifacts = manifest["artifacts"]
     if len(artifacts) != 2 or {item["filename"] for item in artifacts} != FILES:
         raise ValueError("wheel and sdist required")
@@ -236,6 +241,7 @@ def check_run(run, ref):
     if jobs["total_count"] != len(PYTHONS) or sorted(j["name"] for j in jobs["jobs"]) != sorted(PYTHONS):
         raise ValueError("incomplete or unexpected Python job matrix")
     receipts = {}
+    lock_sha256 = hashlib.sha256(source_blob(ref, "uv.lock")).hexdigest()
     gradient_replay = requires_installed_gradient(ref)
     # Older workflows predate the 2.15 step. In the newer matrix GitHub lists
     # it on every interpreter, with a skip expected outside the primary job.
@@ -246,14 +252,15 @@ def check_run(run, ref):
             entry = installation_log(job, torch_215=torch_215)
             receipts[name] = check_manifest(
                 step_log(logs, entry), ref, PYTHONS[name], tie_replay=entry.endswith(f"_{TIE_INSTALL}.txt"),
-                gradient_replay=gradient_replay,
+                expected_lock_sha256=lock_sha256, gradient_replay=gradient_replay,
             )
             if name == "CPU compatibility" and torch_215 and ref != TORCH_215_STEP_ONLY:
                 step, = (s for s in job["steps"] if s["name"] == TORCH_215)
                 log = step_log(logs, f"{name}/{step['number']}_{TORCH_215}.txt")
                 receipts[name]["torch_215"] = check_compatibility(log, ref, receipts[name])
     print(json.dumps({"ref": ref, "run": run["html_url"], "attempt": run["run_attempt"],
-                      "torch_215_step_checked": torch_215, "package_checks": receipts}, indent=2))
+                      "uv_lock_sha256": lock_sha256, "torch_215_step_checked": torch_215,
+                      "package_checks": receipts}, indent=2))
     print("PASS hosted package rehearsal. Candidate retention, independent qualification and publication require separate evidence.")
     return 0
 

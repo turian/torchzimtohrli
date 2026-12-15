@@ -11,6 +11,9 @@ import pytest
 from scripts import release
 
 
+LOCK = hashlib.sha256(b"reviewed lock").hexdigest()
+
+
 def installation_log(manifest, lines):
     raw = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
     digest = hashlib.sha256(raw.encode()).hexdigest()
@@ -32,8 +35,26 @@ def manifest():
     ]
     return {
         "schema": "torchzimtohrli-distributions-v1", "commit": ref, "artifacts": artifacts,
+        "uv_lock_sha256": LOCK,
         "build": {"python": python, "packages": {"torch": "2.14.1+cpu"}},
     }
+
+
+def test_manifest_rejects_missing_or_stale_lock_digest(manifest):
+    del manifest["uv_lock_sha256"]
+
+    def check(fields):
+        # Give each variant a valid detached digest, including the stale lock.
+        return release.check_manifest(
+            installation_log(manifest | fields, []), manifest["commit"], manifest["build"]["python"],
+            expected_lock_sha256=LOCK,
+        )
+
+    receipt = check({"uv_lock_sha256": LOCK})
+    assert receipt["archives"][release.WHEEL] == manifest["artifacts"][1]["sha256"]
+    for fields in ({}, {"uv_lock_sha256": hashlib.sha256(b"other lock").hexdigest()}):
+        with pytest.raises(ValueError, match="uv_lock_sha256"):
+            check(fields)
 
 
 def test_installed_gradient_binds_the_short_cpu_probe_to_the_wheel(manifest):
@@ -50,7 +71,8 @@ def test_installed_gradient_binds_the_short_cpu_probe_to_the_wheel(manifest):
 
     def check(*rows, required=True):
         log = installation_log(manifest, ["INSTALLED_GRADIENT " + json.dumps(r) for r in rows])
-        return release.check_manifest(log, ref, python, gradient_replay=required)["installed_gradient"]
+        return release.check_manifest(log, ref, python, expected_lock_sha256=LOCK,
+                                      gradient_replay=required)["installed_gradient"]
 
     assert release.requires_installed_gradient("HEAD")
     assert check(row) == row
@@ -97,7 +119,7 @@ def test_installed_replay_matches_both_archives_and_restores_the_wheel(manifest)
 
     def check(*rows):
         log = installation_log(manifest, ["INSTALLED_TIE " + json.dumps(row) for row in rows])
-        return release.check_manifest(log, ref, python, tie_replay=True)
+        return release.check_manifest(log, ref, python, expected_lock_sha256=LOCK, tie_replay=True)
 
     original = check(source, wheel, changed, restored)
     assert original["installed_tie_checked"]
