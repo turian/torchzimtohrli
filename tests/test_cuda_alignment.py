@@ -1,10 +1,14 @@
 """Device checks for two walks that diverge and then reconverge."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
+from benchmarks.cuda_walk import _expect_walks
 from test_alignment import _check_transitions, _walk
 from test_cuda import _DeviceWatch
+from torchzimtohrli import _alignment
 from torchzimtohrli._alignment import AlignmentTrace, align, alignment_trace
 
 # Extend the three-frame precision witness in test_alignment by one frame.
@@ -76,3 +80,18 @@ def test_cuda_alignment_controls():
     for host, device in zip(cpu, gpu, strict=True):
         assert torch.equal(host.paths, device.paths)
         assert torch.equal(host.lengths, device.lengths)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("lanes,frames,walks", [(29, 681, 1), (28, 682, 1), (29, 682, 0)])
+def test_walk_dispatch_at_long_input_boundary(lanes, frames, walks):
+    # All three grids fit. Above 28 lanes check_extent caps inputs at
+    # 384,000 samples (681 frames at 564 samples/frame), down from 816,000.
+    a = torch.zeros((lanes, frames, 128), device="cuda")
+    with patch.object(_alignment, "_rolling", wraps=_alignment._rolling) as rolling:
+        with _expect_walks(walks):
+            paths, lengths = align(a, a, fused=True)
+    assert rolling.call_count == 1 - walks
+    assert (lengths == frames).all()
+    diagonal = torch.arange(frames, device=a.device)
+    assert (paths[:, :frames] == diagonal[None, :, None]).all()

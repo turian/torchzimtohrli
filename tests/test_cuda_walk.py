@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from benchmarks.cuda_walk import _check
+from benchmarks.cuda_walk import _check, _time
 from test_alignment import _prefix, _walk
 from test_cuda import _DeviceWatch
 from torchzimtohrli import _alignment
@@ -40,6 +40,15 @@ def test_walk_caps_grid_before_materializing_any_broadcast_view():
     for shape in [(65, 2, 2), (64, 681, 682), (15, 1447, 1447)]:
         with pytest.raises(ValueError, match="bounded walk"):
             cuda_walk(torch.zeros(1, dtype=torch.float64).expand(shape))
+
+
+@cuda
+def test_kernel_timing_rejects_silent_fallback_after_warmup():
+    frames = torch.zeros((1, 4, 128), device="cuda")
+    expected = align(frames, frames)
+    routes = iter((True, False))
+    with pytest.raises(RuntimeError, match="expected 1 CUDA walk launches, observed 0"):
+        _time(lambda: align(frames, frames, fused=next(routes)), expected, 1, walks=1)
 
 
 @cuda
