@@ -10,6 +10,8 @@ import torch
 
 from benchmarks.measure import scorer_digest
 from test_coefficient_replay import _terms
+from test_replay_controls import stage
+from tools import replay_controls
 from tools.replay_controls import CPU_CONTROLS, INVENTORY_SHA256, cpu_settings, score_word, sha256
 from torchzimtohrli import _api, _filterbank
 from torchzimtohrli._nsim import nsim
@@ -68,10 +70,43 @@ def test_cpu_witness_locates_window_change(index):
     assert _components(original._replace(weight=weight)) == baseline
 
 
-def _observe(reference, estimate):
+def test_cpu_selection_ignores_unrelated_and_unselected_files(tmp_path, monkeypatch):
+    inventory, directory = stage(tmp_path, monkeypatch, 31)
+    selected = replay_controls.preflight(inventory, directory, cpu_diagnostic=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    extra_inventory, extra_files = stage(other, monkeypatch, 1)
+    extras = replay_controls.preflight(extra_inventory, extra_files)
+    # Interleave the two exports so neither a prefix nor a slice selects the pair.
+    first, final = json.loads(inventory.read_bytes())
+    before, between = json.loads(extra_inventory.read_bytes())
+    inventory.write_text(json.dumps([before, first, between, final]))
+    monkeypatch.setattr(replay_controls, "INVENTORY_SHA256", sha256(inventory.read_bytes()))
+    for path in extra_files.iterdir():
+        (directory / path.name).write_text("invalid JSON")
+    unrelated = directory / "unrelated.json"
+    unrelated.write_text("invalid JSON")
+
+    assert replay_controls.preflight(inventory, directory, cpu_diagnostic=True) == selected
+    with pytest.raises(ValueError, match="unexpected synthetic-v1 files"):
+        replay_controls.preflight(inventory, directory)
+    unrelated.unlink()
+    with pytest.raises(json.JSONDecodeError):
+        replay_controls.preflight(inventory, directory)
+    for path in extra_files.iterdir():
+        (directory / path.name).write_bytes(path.read_bytes())
+    assert replay_controls.preflight(inventory, directory) == [
+        extras[0], selected[0], extras[1], selected[1],
+    ]
+    assert replay_controls.preflight(inventory, directory, cpu_diagnostic=True) == selected
+
+
+def _observe(reference, estimate, *, coefficient_calls=None):
     # Use the same [channel, sample] call as the complete synthetic-v1 replay.
     score = zimtohrli(estimate, reference, fs=48_000)
     assert score.shape == (1,) and score.dtype == torch.float32 and score.device.type == "cpu"
+    if coefficient_calls is not None:
+        assert coefficient_calls == [score.device], "expected one public coefficient lookup"
     trace = _api._diagnose(reference[None], estimate[None])
     assert score_word(score.item()) == score_word(trace.distances.item())
     assert trace.drive.shape == (2, 31) and trace.energy.shape == (2, 1, 128)
@@ -100,6 +135,12 @@ def _observe(reference, estimate):
         "similarity": score_word(similarity.item()),
         "candidate_word": score_word(score.item()),
     }
+
+
+def _revision():
+    return subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1], text=True,
+    ).strip()
 
 
 @torch.inference_mode()
@@ -133,12 +174,9 @@ def test_cpu_witness(monkeypatch):
     assert cpu_settings() == settings
     assert _components(_filterbank._coefficients(cpu)) == components
     if os.environ.get("TORCHZIMTOHRLI_CPU_WITNESS") == "1":
-        revision = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1], text=True,
-        ).strip()
         terms = _terms(cpu)
         report = {
-            "revision": revision, "scorer_sha256": scorer_digest(Path(_api.__file__).parent),
+            "revision": _revision(), "scorer_sha256": scorer_digest(Path(_api.__file__).parent),
             "inventory_sha256": INVENTORY_SHA256, "settings": settings, "benchmark_pairs": 0,
             "coefficients": _digest(*coefficients), "coefficient_components": components,
             "coefficient_inputs": {

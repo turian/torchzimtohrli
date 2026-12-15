@@ -83,5 +83,6 @@ or native reference binaries. The
 requires separately retained, reviewed bytes and a retrieval check. A rebuild
 requires fresh qualification.
 
-We check [the installed module bytes](installed.md) before scoring. For the
+We check [the installed module bytes](installed.md) before scoring and
+exercise [an alignment tie at zero distance](installed-tie.md). For the
 listening benchmark we also [check the complete ODAQ stage](odaq.md).

@@ -20,9 +20,19 @@ terminal pair. The second input has a unique minimum and must keep its path.
 
 We separately call `zimtohrli(preds, target)` on [first-31](cpu-witness.md),
 a 31-sample target beginning with +0.75 and a silent prediction at 48 kHz.
-We compare the public distance with the waveform diagnostic. This call
-produces one frame. It cannot establish reachability of the three-frame
-tie from audio. These controls contribute zero listening-study pairs.
+We compare the public distance with the waveform diagnostic, enable
+gradients on both inputs and require the same distance and finite gradients
+for both. This checks connectivity through the installed public call.
+It does not establish derivative accuracy. The waveform produces one frame,
+so we cannot infer whether audio can reach the three-frame tie. These
+controls contribute zero listening-study pairs.
+
+For the ranked model we review the verifier’s
+[independent statement](https://github.com/turian/verifyzimtohrli/blob/3f38b91e1f8e0ed5849ddc1de40624afee265ac3/Challenge.lean),
+[allowed axioms](https://github.com/turian/verifyzimtohrli/blob/3f38b91e1f8e0ed5849ddc1de40624afee265ac3/comparator.json)
+and [kernel replay](https://github.com/turian/verifyzimtohrli/blob/3f38b91e1f8e0ed5849ddc1de40624afee265ac3/scripts/check_statement.sh).
+We require rejection of a provable restriction to equal axial costs.
+The installed examples test a consequence of the ranking rule in PyTorch.
 
 ## Reproduce the check
 
@@ -30,20 +40,31 @@ We follow the [offline build and installation procedure](packaging.md)
 and run `uv run --locked --offline --no-sync python -I tools/check_dist.py`
 after the build. The [installation audit](installed.md) stages the
 [observation script](../tools/installed_tie.py) and test outside the checkout.
-The source suite skips this test. Each clean installation must execute it.
-We use a fresh isolated Python process in a temporary directory containing
-a conflicting module name. We check package ownership and the installed
-alignment module’s SHA-256 before accepting the observations.
+We take the source test’s inputs from the [recorded wheel observations](https://github.com/turian/verifyzimtohrli/blob/b4f36d327fdd439e75fccfbd1a5e4853b60e168d/fixtures/installed-tie.jsonl)
+at [the source commit](https://github.com/turian/torchzimtohrli/commit/28d4adfa007c2724af8b46ee39d71267cd45f1c0).
+We check that altered observations fail, including a wrong path at zero
+distance. Each clean installation must also execute the probe.
+We run it in a fresh process with `python -I`. Isolation ignores
+`PYTHONPATH` and omits the script and working directories from the default
+import search. The conflicting module in the working directory checks
+isolation. To exercise rejection of a reachable checkout, the separate
+installation audit explicitly prepends its `src` directory to `sys.path`.
+We check package ownership and the installed alignment module’s SHA-256.
 
 On the CPython 3.13 wheel job we run the original installation, a separate
 temporary installation with the one comparison changed, then the original
-again. We check both wheel digests. An installation or digest failure fails
-the run before it can count as evidence of the wrong move. We require the
-restored observations to match the original ones.
+again in a fresh interpreter. We reuse the original installation for that
+last run. The [independent replay](https://github.com/turian/verifyzimtohrli/blob/3f38b91e1f8e0ed5849ddc1de40624afee265ac3/docs/installed-tie.md)
+calls for a separate reinstall from the original bytes. We check both wheel
+digests and require the restored observations to match the original ones.
+An installation or digest failure cannot demonstrate the wrong move.
 
 Each `INSTALLED_TIE` log line contains JSON with the run label, base commit,
-archive name and SHA-256, and an `observation` object. The object records the
-runtime versions, device, module location and digest, input hashes, paths,
+archive name and SHA-256, and an `observation` object. We record the checked-out
+source `HEAD` (the pull request head in PR jobs) for all three runs.
+We change the comparison in a copy of the wheel without creating a commit.
+The archive and module digests distinguish it from the original.
+The observation records runtime versions, device, module location and digest, input hashes, paths,
 costs and scores. We hash the feature and waveform values in order as
 little-endian float32 bytes. We keep the [independent comparison](https://github.com/turian/verifyzimtohrli/issues/90)
 separate from this [installed regression](https://github.com/turian/torchzimtohrli/issues/88).

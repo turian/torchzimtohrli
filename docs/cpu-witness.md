@@ -10,11 +10,20 @@ Each mono pair has 31 samples at 48 kHz, with zeros everywhere except
 one reference sample of +0.75 at index 0 for `first-31` or one estimate
 sample of −0.75 at index 30 for `final-31`.
 
+We also [check the two-control selector](../tests/test_cpu_witness.py)
+with a four-row inventory. We interleave the one- and 31-sample pairs,
+damage both unselected files and add an unrelated file. The diagnostic
+must return the same two pairs in order. We require the full replay to
+reject the extra file and then the damaged data. After restoration we
+require all four pairs in inventory order.
+
 On a staged worker we run the [witness](../tests/test_cpu_witness.py)
 in a fresh process with the CPU job's thread settings.
 
 ```sh
-TORCHZIMTOHRLI_CPU_WITNESS=1 uv run --locked --offline --no-sync python -m pytest -q -s tests/test_cpu_witness.py::test_cpu_witness
+TORCHZIMTOHRLI_CPU_WITNESS=1 uv run --locked --offline --no-sync python -m pytest -q -s \
+  tests/test_cpu_witness.py::test_cpu_witness \
+  tests/test_coefficient_sensitivity.py::test_one_ulp_cosine_sensitivity
 ```
 
 We compare the `CPU_WITNESS` JSON records by revision, scorer digest,
@@ -51,6 +60,26 @@ prefix and full digests to change while the sampled words stay fixed.
 At offset 119 we require the full digest and that single sampled word
 to change while the prefix stays fixed. We restore each original weight
 and require every component record to match again.
+
+## How far does a one-step cosine change propagate?
+
+For each pair the [sensitivity test](../tests/test_coefficient_sensitivity.py)
+advances the runner's own band-21 cosine by one binary32 step toward
+positive infinity. We require exactly two coefficient lookups during
+the substitution, one by the public scorer and one by the diagnostic
+replay. We check each active lane against the partial frame obtained by
+processing one sample at a time. The drive and the single-position path
+must stay fixed. After restoring the generator we require the original
+coefficients, phase history, frame energy and score trace.
+
+We match the two `COEFFICIENT_SENSITIVITY` JSON records to `CPU_WITNESS`
+by revision, settings and unmodified coefficient digest. We read
+`first_phase` in sample, real-or-imaginary component, band order and
+`first_energy` in lane, frame, band order. A null energy difference
+means the changed phase was masked before the frame output.
+`changed_stages` lists the differing fields of the waveform trace on
+that runner. We compare the original and perturbed `distance_words`
+even when several intermediate stages change.
 
 ## Can a score hide a difference?
 
