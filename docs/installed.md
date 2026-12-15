@@ -25,6 +25,13 @@ recorded Git commit before staging it. We require both `PASS` and
 budget with the wheel SHA-256 in `INSTALLED_GRADIENT`. This checks one
 96-sample direction. Both 1,137-sample cases remain unresolved.
 
+For the [hosted rehearsal](release.md) we read the requested commit’s
+`tools/check_dist.py` from local Git. A missing Git object blocks replay.
+For commits that log `INSTALLED_GRADIENT` we require exactly one receipt
+in the CPython 3.13 installation step. We check its identity, wheel digest,
+verdicts, finest step and decrease. For earlier commits and the other
+interpreters we report `installed_gradient` as `null`.
+
 We record `module_sha256` and the number of executed tests per suite in
 `installed_tests` for each archive in `dist/manifest.json`. The
 [metric tests](../tests/test_metric.py) check that a validation error with
