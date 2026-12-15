@@ -1,6 +1,7 @@
 """Audit archives, then score outside the checkout with each clean installation."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -84,9 +85,10 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> None:
 
 def audit(archive: Path) -> dict:
     files = {}
+    payload = archive.read_bytes()
     wheel = archive.suffix == ".whl"
     if wheel:
-        with zipfile.ZipFile(archive) as z:
+        with zipfile.ZipFile(io.BytesIO(payload)) as z:
             for member in z.infolist():
                 if member.is_dir():
                     continue
@@ -94,7 +96,7 @@ def audit(archive: Path) -> dict:
                     raise ValueError(f"duplicate wheel member {member.filename}")
                 files[member.filename] = z.read(member)
     else:
-        with tarfile.open(archive, "r:gz") as tar:
+        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tar:
             for member in tar:
                 if member.isdir():
                     continue
@@ -120,22 +122,32 @@ def audit(archive: Path) -> dict:
             raise
     else:
         raise AssertionError("a misplaced audio file passed the allowlist")
+    package = NAME if wheel else f"src/{NAME}"
     return {
         "filename": archive.name,
-        "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "sha256": hashlib.sha256(payload).hexdigest(),
         "files": sorted(files),
+        "module_sha256": {
+            f"{module}.py": hashlib.sha256(files[f"{package}/{module}.py"]).hexdigest()
+            for module in sorted(MODULES)
+        },
     }
 
 
 PROBE = """
-import importlib.metadata, importlib.util, sys, sysconfig
+import hashlib, importlib.metadata, importlib.util, json, sys, sysconfig
 from pathlib import Path
-if len(sys.argv) > 1:
-    sys.path.insert(0, sys.argv[1])
+if len(sys.argv) > 2:
+    sys.path.insert(0, sys.argv[2])
 path = Path(importlib.util.find_spec("torchzimtohrli").origin).resolve()
 expected = Path(sysconfig.get_path("purelib")) / "torchzimtohrli" / "__init__.py"
 if path != expected.resolve():
     sys.exit("checkout shadow: " + str(path))
+digests = json.loads(sys.argv[1])
+found = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in path.parent.glob("*.py")}
+for name in sorted(found.keys() | digests.keys()):
+    if found.get(name) != digests.get(name):
+        sys.exit("installed module digest mismatch: " + name)
 import torch, torchmetrics, torchzimtohrli
 if importlib.metadata.version("torchzimtohrli") != "0.9.0":
     sys.exit("installed version changed")
@@ -143,7 +155,9 @@ print(path, sys.version, torch.__version__, torchmetrics.__version__)
 """
 
 
-def installed(archive: Path, work: Path) -> None:
+def installed(archive: Path, work: Path, receipt: dict) -> dict[str, int]:
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != receipt["sha256"]:
+        raise ValueError(f"archive changed after audit: {archive.name}")
     env = dict(os.environ, UV_PROJECT_ENVIRONMENT=str(work / ".venv"), UV_OFFLINE="1")
     env.pop("VIRTUAL_ENV", None)
     env.pop("PYTHONPATH", None)
@@ -162,14 +176,21 @@ def installed(archive: Path, work: Path) -> None:
         uv("pip", "uninstall", "--python", python, "uv-build")
     uv("pip", "check", "--python", python)
     run = ("run", "--locked", "--project", ROOT, "--no-sync", "python", "-I")
-    uv(*run, "-c", PROBE)
-    try:
-        uv(*run, "-c", PROBE, ROOT / "src", capture_output=True, text=True)
-    except subprocess.CalledProcessError as exc:
-        if f"checkout shadow: {ROOT / 'src'}" not in exc.stderr:
-            raise
-    else:
-        raise AssertionError("a checkout import passed the installation check")
+    probe = (*run, "-c", PROBE)
+    digests = json.dumps(receipt["module_sha256"])
+    uv(*probe, digests)
+    stale = receipt["module_sha256"] | {"metric.py": hashlib.sha256(b"").hexdigest()}
+    for args, reason in [
+        ((digests, ROOT / "src"), f"checkout shadow: {ROOT / 'src'}"),
+        ((json.dumps(stale),), "installed module digest mismatch: metric.py"),
+    ]:
+        try:
+            uv(*probe, *args, capture_output=True, text=True)
+        except subprocess.CalledProcessError as exc:
+            if reason not in exc.stderr:
+                raise
+        else:
+            raise AssertionError(f"installation check missed {reason}")
 
     # Both examples run before we introduce any test dependencies.
     shutil.copy(ROOT / "examples/tensors.py", work)
@@ -183,16 +204,22 @@ def installed(archive: Path, work: Path) -> None:
     uv(*run, "examples/score_wav.py", "reference.wav", "prediction.wav")
 
     uv(*deps, "--inexact", "--group", "test")
-    uv(*run, "-c", PROBE)
+    uv(*probe, digests)
     suites = ("test_api.py", "test_metric.py", "test_wav.py")
     for name in suites:
         shutil.copy(ROOT / "tests" / name, work)
     uv(*run, "-m", "pytest", "-q", "--junitxml=results.xml", *suites)
     cases = ElementTree.parse(work / "results.xml").findall(".//testcase")
+    counts = {}
     for name in suites:
         suite = Path(name).stem
-        if not any(c.get("classname", "").split(".")[0] == suite and c.find("skipped") is None for c in cases):
+        counts[suite] = sum(
+            c.get("classname", "").split(".")[0] == suite and c.find("skipped") is None
+            for c in cases
+        )
+        if not counts[suite]:
             raise ValueError(f"no executed tests in {suite}")
+    return counts
 
 
 def main() -> None:
@@ -205,9 +232,9 @@ def main() -> None:
         "uv_lock_sha256": hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest(),
         "artifacts": [audit(path) for path in artifacts],
     }
-    for path in artifacts:
+    for path, receipt in zip(artifacts, manifest["artifacts"], strict=True):
         with tempfile.TemporaryDirectory() as directory:
-            installed(path, Path(directory))
+            receipt["installed_tests"] = installed(path, Path(directory), receipt)
     report = json.dumps(manifest, indent=2)
     (dist / "manifest.json").write_text(report + "\n")
     print(report)

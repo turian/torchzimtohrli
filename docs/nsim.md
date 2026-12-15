@@ -30,11 +30,20 @@ and approximately 0.35355.
 
 In a checkout with the locked dependencies, we run
 `uv run --locked pytest tests/test_nsim.py`. We compare tiny examples with
-direct rectangle sums and with a [supplied Google test case](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/nsim_test.cc#L47-L60).
+direct rectangle sums. We also check all 25 float32 means in
+[Google's three-by-three window example](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/nsim_test.cc#L35-L60)
+for exact equality before comparing similarity.
 Passing a dictionary as `trace=` to the internal `nsim` function captures
 aligned frames, the valid mask, reciprocal area, moments, nonlinear terms
 and unclamped lane similarity. We inspect the first differing valid position
 before comparing the final score.
+
+We replay [Google's gain test](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/nsim_test.cc#L87-L100)
+with ten frames, five bins and a doubled estimate. We supply a diagonal
+path to match the [pre-aligned entry point](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L672-L685).
+We use its expected distance of 0.000929296 and absolute tolerance of
+$10^{-7}$ for this example alone. Omitting pair scaling must fail the same
+comparison. This check leaves the choice of alignment untested.
 
 We also test where the eight-step window first drops an observation. We
 supply seven values of 16 followed by two values of $16 + 3\cdot 2^{-19}$.

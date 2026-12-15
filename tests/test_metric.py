@@ -82,11 +82,47 @@ def test_metric_device_preflight_preserves_accumulated_observations(use_forward)
     call = metric if use_forward else metric.update
     with pytest.raises(RuntimeError, match=r"metric\.to\(preds\.device\)"):
         call(elsewhere, elsewhere)
-    assert metric.total.item() == 2
+    assert metric.update_count == 1 and metric.total.item() == 2
     torch.testing.assert_close(metric.sum_distance, previous)
     call(preds[:1], target[:1])
-    assert metric.total.item() == 3
+    assert metric.update_count == 2 and metric.total.item() == 3
     torch.testing.assert_close(metric.compute(), zimtohrli(preds, target).mean())
+
+
+@pytest.mark.parametrize("use_forward", [False, True])
+def test_valid_cpu_pair_on_another_metric_device_is_not_counted(use_forward):
+    preds, target = pairs()
+    metric = Zimtohrli()
+    metric.update(preds[:1], target[:1])
+    metric.to("meta")
+    assert metric.update_count == 1
+    call = metric if use_forward else metric.update
+    with pytest.raises(RuntimeError, match=r"metric\.to\(preds\.device\)"):
+        call(preds[1:], target[1:])
+    assert metric.update_count == 1
+
+
+@pytest.mark.parametrize("use_forward", [False, True])
+def test_specialized_validation_exception_keeps_identity_and_context(use_forward):
+    class InvalidView(ValueError):
+        def __init__(self, axis, extent):
+            super().__init__(axis, extent)
+
+    failure = InvalidView("time", 96)
+
+    class RestrictedWaveform(torch.Tensor):
+        def reshape(self, *args, **kwargs):
+            raise failure
+
+    preds, target = pairs()
+    metric = Zimtohrli()
+    metric.update(preds[:1], target[:1])
+    call = metric if use_forward else metric.update
+    with pytest.raises(InvalidView) as raised:
+        call(preds.as_subclass(RestrictedWaveform), target)
+    assert raised.value is failure and failure.args == ("time", 96)
+    assert failure.__notes__ == ["target = reference, preds = estimate"]
+    assert metric.update_count == 1 and metric.total.item() == 1
 
 
 @pytest.mark.parametrize("use_forward", [False, True])

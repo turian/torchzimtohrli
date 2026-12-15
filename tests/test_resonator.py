@@ -6,12 +6,13 @@ import struct
 import pytest
 import torch
 
+from torchzimtohrli import _resonator
 from torchzimtohrli._resonator import _resonate, _run, drive, trace_drive
 
 
 def test_forward_lookahead_and_both_kernels():
     # An impulse at t=31 exposes taps 31 through 0 in that order. These
-    # digests come directly from the two upstream arrays as little-endian f32.
+    # digests come from the pinned header. See docs/resonator.md#deriving-the-tap-digests.
     signal = torch.zeros(1, 32)
     signal[0, -1] = 1
     trace = trace_drive(signal, chunk_size=7)
@@ -49,6 +50,49 @@ def test_first_impulse_and_isolated_state_replay():
     # Updating y with the old x leaves y=0 after t=0. The next x already differs.
     stale_x1 = 0.97018703367139569 * supplied[:, 0]
     assert not torch.equal(stale_x1, expected_x[:, 1])
+
+
+def _predict_delayed_impulse(gain, length):
+    """Predict the five trace fields from the header alone for an impulse at t=1."""
+    def f32(value):
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+
+    a, b = f32(0.97018703367139569), f32(-0.02209312182872265)
+    # The first two windows see taps 1 then 0. Later windows see silence.
+    r = (0.0039104155534537069, -0.0076247065632976318)
+    linear = (0.020092596724127186, -0.19947158175459692)
+    gain = f32(gain)
+    x = y = 0.0
+    rows = []
+    for t in range(length):
+        u = f32(gain * f32(r[t])) if t < 2 else 0.0
+        v = f32(gain * f32(linear[t])) if t < 2 else 0.0
+        x = f32(f32(f32(a * x) + f32(b * y)) + u)
+        y = f32(y + x)
+        rows.append((u, v, x, y, f32(x + v)))
+    return rows
+
+
+def test_gain_sweep_detects_reset_in_streaming_replay(monkeypatch):
+    gains = (0.0, -1.0, 0.125, 0.3, 1.0)
+    signal = torch.zeros(len(gains), 64)
+    signal[:, 1] = torch.tensor(gains)
+    expected = torch.tensor([_predict_delayed_impulse(g, 64) for g in gains])
+
+    def replay():
+        return torch.stack(trace_drive(signal, chunk_size=32), dim=-1)
+
+    def reset(excitation, x, y):
+        return _resonate(excitation, torch.zeros_like(x), torch.zeros_like(y))
+
+    assert torch.equal(replay(), expected)
+    with monkeypatch.context() as fault:
+        fault.setattr(_resonator, "_resonate", reset)
+        broken = replay()
+    assert torch.equal(broken[..., :2], expected[..., :2])  # both FIRs survive
+    # First mismatch in [sample, lane, field] order is acc0 after one update.
+    assert (broken != expected).transpose(0, 1).nonzero()[0].tolist() == [1, 1, 2]
+    assert torch.equal(replay(), expected)
 
 
 @pytest.mark.parametrize("length", [1, 31, 32, 33, 67])

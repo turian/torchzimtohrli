@@ -151,6 +151,34 @@ def test_boundary_preserves_phase_direction_for_opposite_impulses():
     assert tail_energy(boundary) == baseline
 
 
+def test_second_renormalization_occurs_after_the_last_injection():
+    # A separate impulse on each side exposes both an early and a late
+    # correction. Magnify radial drift without changing the phase angle.
+    drive = torch.zeros(2, 1130)
+    drive[0, 1127] = 1
+    drive[1, 1128] = 1
+    coeff = _coefficients(drive.device)
+    frames, state = _process(drive[:, :1126], _initial_state(drive, coeff), coeff)
+    assert len(frames) == 1 and state.offset == 562
+    drifted = state._replace(phase=2 * state.phase)
+    frames, before = _process(drive[:, 1126:1127], drifted, coeff)
+    assert not frames and before.offset == 563
+    frames, after = _process(drive[:, 1127:1128], before, coeff)
+    assert len(frames) == 1 and after.offset == 0 and not torch.count_nonzero(frames[0])
+
+    # Band 63 uses the doubled magnitude for the last injection and the
+    # corrected magnitude for the next. Existing accumulators retain scale.
+    gain, w = 10.62498474, 0.9784405231
+    assert before.phase[:, 0, 63].norm().item() == pytest.approx(2 * gain, rel=5e-5)
+    assert after.first[:, 0, 63].norm().item() == pytest.approx(2 * gain, rel=5e-5)
+    assert after.phase[:, 0, 63].norm().item() == pytest.approx(gain, rel=1e-6)
+    _, tail = _process(drive[:, 1128:], after, coeff)
+    # The first two nonzero third-accumulator magnitudes are g*w and 3*g*w².
+    earlier, later = _flush(tail)[0][:, 63].tolist()
+    assert earlier == pytest.approx((2 * gain * w) ** 2 * (1 + 9 * w**2), rel=1e-4)
+    assert later == pytest.approx((gain * w) ** 2, rel=3e-6)
+
+
 def test_chunks_and_lane_independence():
     # Off-center tone, silence, deterministic noise, and an isolated transient.
     generator = torch.Generator().manual_seed(43)
