@@ -1,4 +1,4 @@
-# Releasing torchzimtohrli 0.9.0
+# Releasing torchzimtohrli
 
 ## Scope
 
@@ -7,18 +7,27 @@ We rehearse privately. CI discards its archives. Public release needs a retained
 ## Coordinate the pair
 
 We follow the [shared release procedure](https://github.com/turian/verifyzimtohrli/blob/main/docs/release.md#coordinate-the-pair)
-for matching `v0.9.0` tags, worker timing, evidence and approvals.
+for matching version tags, worker timing, evidence and approvals.
 The [publisher](../.github/workflows/publish.yml) requires the staged commit,
 the product tag and Torch main to agree. We land all changes before freezing
 the archives and keep main at that revision through the download check.
 
 ## Prepare
 
+We start in a clean checkout of the reviewed main commit with authenticated
+`gh`, jq, GNU sha256sum, Python 3.11 or later and uv. We set the variables
+once and keep them in the same shell throughout the checks.
+
 ```sh
-TAG=v0.9.0
-SHA=$(git rev-parse HEAD)  # clean reviewed main checkout
+set -eu
+VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+TAG="v$VERSION"
+SDIST="torchzimtohrli-$VERSION.tar.gz"
+WHEEL="torchzimtohrli-$VERSION-py3-none-any.whl"
+SHA=$(git rev-parse HEAD)
+test "$SHA" = "$(gh api repos/turian/torchzimtohrli/git/ref/heads/main --jq .object.sha)"
 python3 scripts/release.py --ref "$SHA"
-python3 scripts/release.py --ref "$SHA" --run "$RUN_ID"      # resume a specific CI run
+# To resume instead, run python3 scripts/release.py --ref "$SHA" --run "$RUN_ID"
 ```
 
 We require one successful installation step and one successful 31-sample
@@ -42,9 +51,9 @@ with independent private destinations. We check each digest from the freeze
 record on the restored copies. We stop on the first failure.
 
 ```sh
-printf '%s  %s\n' "$MANIFEST_SHA256" "$RESTORED/manifest.json" | sha256sum --check
-printf '%s  %s\n' "$SDIST_SHA256" "$RESTORED/torchzimtohrli-0.9.0.tar.gz" | sha256sum --check
-printf '%s  %s\n' "$WHEEL_SHA256" "$RESTORED/torchzimtohrli-0.9.0-py3-none-any.whl" | sha256sum --check
+printf '%s  %s\n' "$MANIFEST_SHA256" "$RESTORED/manifest.json" | sha256sum --check --strict
+printf '%s  %s\n' "$SDIST_SHA256" "$RESTORED/$SDIST" | sha256sum --check --strict
+printf '%s  %s\n' "$WHEEL_SHA256" "$RESTORED/$WHEEL" | sha256sum --check --strict
 ```
 
 ## Qualify the exact artifacts
@@ -100,11 +109,10 @@ for `turian/torchzimtohrli`, workflow `publish.yml`, environment `pypi`.
    We keep the [private copy](retain.md) separate. A future successful push
    or manual workflow on `main` at the frozen commit must stage a single
    immutable Actions artifact containing exactly `manifest.json`,
-   `torchzimtohrli-0.9.0.tar.gz` and `torchzimtohrli-0.9.0-py3-none-any.whl`
+   `$SDIST` and `$WHEEL`
    at its root. We copy the original files unchanged and record the run,
    attempt and artifact ID on T22. We exclude private evidence.
-2. **Review the dispatch.** We verify the tag and main still match the frozen
-   commit, supply `artifact_id` and take `manifest_sha256` independently from
+2. **Review the dispatch.** After the tag check below, we supply `artifact_id` and take `manifest_sha256` independently from
    T22. We compare the run summary with the authorized commit and all three
    hashes before approving the `pypi` deployment. We review the producer and
    V20 receipt ourselves. The workflow checks provenance and bytes but
@@ -119,7 +127,17 @@ for `turian/torchzimtohrli`, workflow `publish.yml`, environment `pypi`.
    We can [yank](https://docs.pypi.org/project-management/yanking/)
    a withdrawn release.
 
-We also download both files into a fresh directory with the reviewed
+Before dispatch we fetch the public tag and set `FROZEN_SHA` from the
+independent freeze record. In the product checkout we run
+
+```sh
+test "$SHA" = "$FROZEN_SHA"
+test "$(git cat-file -t "refs/tags/$TAG")" = tag
+test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$FROZEN_SHA"
+test "$(gh api repos/turian/torchzimtohrli/git/ref/heads/main --jq .object.sha)" = "$FROZEN_SHA"
+```
+
+After upload we download both files into a fresh directory with the reviewed
 manifest and repeat the manifest command above with `RESTORED` set to
 that directory. We finish outside both checkouts in an empty environment.
 We set `WHEEL_SHA256` from T22. We use copies of the [tensor](../examples/tensors.py) and
@@ -128,9 +146,9 @@ We set `WHEEL_SHA256` from T22. We use copies of the [tensor](../examples/tensor
 
 ```sh
 uv venv --python 3.13.18
-printf 'torchzimtohrli==0.9.0 --hash=sha256:%s\n' "$WHEEL_SHA256" > wheel.txt
+printf 'torchzimtohrli==%s --hash=sha256:%s\n' "$VERSION" "$WHEEL_SHA256" > wheel.txt
 uv --no-config --no-cache pip install --no-deps --only-binary :all: --require-hashes -r wheel.txt
-uv --no-config pip install torchzimtohrli==0.9.0
+uv --no-config pip install "torchzimtohrli==$VERSION"
 uv pip check
 .venv/bin/python -I tensors.py
 .venv/bin/python -I score_wav.py reference.wav prediction.wav
@@ -138,14 +156,11 @@ uv pip check
 
 We record the registry links, hashes, resolved versions and example results on T23.
 
-We check the public annotated tag and the GitHub Release against the
-reviewed product commit from a checkout with the public tags fetched.
+We check that the published GitHub Release names the reviewed tag.
 
 ```sh
-test "$(git cat-file -t "refs/tags/$TAG")" = tag
-test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$SHA"
-gh release view "$TAG" --repo turian/torchzimtohrli --json url,tagName,isDraft
+gh release view "$TAG" --repo turian/torchzimtohrli --json url,tagName,isDraft |
+  jq -er --arg tag "$TAG" 'select(.tagName == $tag and .isDraft == false) | .url'
 ```
 
-We require a public release at the selected tag. We check both links and
-the published hashes against the freeze record before closing T23.
+We check both links and the published hashes against the freeze record before closing T23.
