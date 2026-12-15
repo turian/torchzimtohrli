@@ -22,10 +22,12 @@ def summarize(seconds, batch, samples):
     return dict(pairs_per_second=rate, audio_seconds_per_second=rate * samples / 48_000)
 
 
-def measure(batch, samples, training, device="cuda"):
+def measure(batch, samples, training, device="cuda", backend="torch"):
     import torch
 
     cuda = device == "cuda"
+    if backend == "cuda_fused" and (training or not cuda):
+        raise ValueError("cuda_fused requires CUDA forward scoring")
     if cuda and not torch.cuda.is_available():
         raise Unavailable("CUDA unavailable")
     if training and (torch.is_inference_mode_enabled() or not torch.is_grad_enabled()):
@@ -59,7 +61,7 @@ def measure(batch, samples, training, device="cuda"):
             for p, t in zip(preds[rows].split(group), target[rows].split(group), strict=True):
                 before = time.perf_counter()
                 x = (p.cuda() if cuda else p).requires_grad_(training)
-                score = zimtohrli(x, t.cuda() if cuda else t, fs=48_000)
+                score = zimtohrli(x, t.cuda() if cuda else t, fs=48_000, backend=backend)
                 scores.append(score.detach().cpu())
                 if cuda:
                     torch.cuda.synchronize()
@@ -104,7 +106,7 @@ def measure(batch, samples, training, device="cuda"):
     if len({row["inputs_sha256"] for row in [warm, *trials]}) != 4:
         raise ValueError("reused batch")
     return dict(
-        status="MEASURED", device=device,
+        status="MEASURED", device=device, backend=backend,
         batch=batch, channels=2, samples=samples, training=training, group=group,
         torch=torch.__version__, cuda=torch.version.cuda if cuda else None,
         gpu=torch.cuda.get_device_name() if cuda else None,
@@ -118,6 +120,7 @@ def main(argv=None):
     parser.add_argument("--batch", type=int, required=True, choices=(16, 32))
     parser.add_argument("--samples", type=int, required=True, choices=(256, 1137, 384000))
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--backend", choices=("torch", "cuda_fused"), default="torch")
     args = parser.parse_args(argv)
     request = dict(vars(args), training=args.samples != 384000)
     try:

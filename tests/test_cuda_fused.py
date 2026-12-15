@@ -1,0 +1,92 @@
+"""Exercise the opt-in forward path against independent lanes and the eager stages."""
+
+import pytest
+import torch
+
+from torchzimtohrli._api import _score
+from torchzimtohrli.functional import zimtohrli
+
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+
+
+def _pair(samples):
+    # Distinct lanes and a strided time axis, including the final FIR lookahead.
+    data = torch.rand((2, 2, samples, 2), generator=torch.Generator().manual_seed(93))
+    data = data - 0.5
+    data[0, 1, -1] = torch.tensor([1.0, -1.0])
+    return data[..., 0], data[..., 1]
+
+
+def _close(actual, expected):
+    assert torch.isfinite(actual).all() and torch.isfinite(expected).all()
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+
+def test_backend_requires_explicit_supported_execution():
+    preds, target = _pair(33)
+    with pytest.raises(TypeError, match="backend"):
+        zimtohrli(preds, target, backend=True)
+    with pytest.raises(ValueError, match="backend"):
+        zimtohrli(preds, target, backend="auto")
+    with pytest.raises(ValueError, match="CUDA waveforms"):
+        zimtohrli(preds, target, backend="cuda_fused")
+    with pytest.raises(ValueError, match="complete waveforms"):
+        _score(target, preds, backend="cuda_fused", chunk_size=1)
+    values = zimtohrli(preds.requires_grad_(), target)
+    _close(values, zimtohrli(preds, target, backend="torch"))
+    gradient, = torch.autograd.grad(values.sum(), preds)
+    assert torch.isfinite(gradient).all() and gradient.ne(0).any()
+
+
+@cuda
+def test_no_silent_gradient_loss_or_long_clip_fallback():
+    preds, target = (x.cuda() for x in _pair(33))
+    with pytest.raises(RuntimeError, match="no_grad"):
+        zimtohrli(preds.requires_grad_(), target, backend="cuda_fused")
+    with torch.no_grad(), torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(target, torch.ones_like(target))
+        with pytest.raises(RuntimeError, match="tangent"):
+            zimtohrli(preds, dual, backend="cuda_fused")
+        long = torch.zeros(384_001, device="cuda")
+        with pytest.raises(ValueError, match="384000"):
+            zimtohrli(long, long, backend="cuda_fused")
+
+
+@cuda
+@torch.no_grad()
+@pytest.mark.parametrize("samples", [1, 31, 32, 563, 564, 565, 1128, 1137, 4096])
+def test_frontend_boundaries_and_selected_paths(samples):
+    preds, target = (x.cuda() for x in _pair(samples))
+    expected, eager = _score(target, preds, diagnostics=True)
+    actual, fused = _score(target, preds, backend="cuda_fused", diagnostics=True)
+    _close(fused.drive, eager.drive)
+    _close(fused.energy, eager.energy)
+    _close(fused.scaled_reference, eager.scaled_reference)
+    _close(fused.scaled_estimate, eager.scaled_estimate)
+    assert torch.equal(fused.lengths, eager.lengths)
+    for lane, length in enumerate(eager.lengths.tolist()):
+        assert torch.equal(fused.paths[lane, :length], eager.paths[lane, :length])
+    _close(actual, expected)
+
+
+@cuda
+@torch.no_grad()
+def test_public_stream_permutation_duplicates_and_scalar_cpu():
+    preds, target = _pair(1137)
+    expected = torch.stack([zimtohrli(p, t) for p, t in zip(preds, target, strict=True)])
+    order = [1, 0, 1]
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        packed = torch.stack((preds, target), -1)[order].cuda()
+        p, t = packed[..., 0], packed[..., 1]
+        assert not p.is_contiguous()
+        batch = zimtohrli(p, t, backend="cuda_fused")
+        assert batch.is_cuda and batch.shape == (3, 2)
+        _close(batch.cpu(), expected[order])
+        for i in range(len(order)):
+            _close(zimtohrli(p[i], t[i], backend="cuda_fused"), batch[i])
+        # A gain change in one lane must be observable and confined to it.
+        p[0, 0].zero_()
+        changed = zimtohrli(p, t, backend="cuda_fused")
+        assert (changed[0, 0] - batch[0, 0]).abs() > 1e-4
+        _close(changed.flatten()[1:], batch.flatten()[1:])

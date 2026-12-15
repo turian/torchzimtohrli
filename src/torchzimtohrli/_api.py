@@ -38,6 +38,7 @@ def _score(
     estimate: Tensor,
     *,
     diagnostics: bool = False,
+    backend: str = "torch",
     chunk_size: int | None = None,
 ) -> tuple[Tensor, _Diagnostics | None]:
     """Run the same stages for a single pair, a batch and diagnostic replay."""
@@ -45,9 +46,19 @@ def _score(
     # A caller's mixed-precision context must not silently alter the profile.
     with torch.autocast(device_type=reference.device.type, enabled=False):
         combined = torch.cat((reference.flatten(0, 1), estimate.flatten(0, 1)))
-        signal = drive(combined, chunk_size=chunk_size)
-        del combined
-        energy = frame_energy(signal, chunk_size=chunk_size)
+        if backend == "cuda_fused":
+            from ._cuda_fused import frontend
+
+            if chunk_size is not None:
+                raise ValueError("cuda_fused requires complete waveforms")
+            signal, energy = frontend(combined)
+            del combined
+        elif backend == "torch":
+            signal = drive(combined, chunk_size=chunk_size)
+            del combined
+            energy = frame_energy(signal, chunk_size=chunk_size)
+        else:
+            raise ValueError("backend must be 'torch' or 'cuda_fused'")
         a, b = perceptual(energy, samples).chunk(2)
         scaled_a, scaled_b = scale_pair(a, b)
         # Only the discrete route is held fixed. NSIM gathers the connected

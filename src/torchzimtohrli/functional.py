@@ -14,7 +14,9 @@ def _check_fs(fs: int) -> None:
         raise ValueError("fs must be 48000 Hz")
 
 
-def zimtohrli(preds: Tensor, target: Tensor, fs: int = 48_000) -> Tensor:
+def zimtohrli(
+    preds: Tensor, target: Tensor, fs: int = 48_000, *, backend: str = "torch"
+) -> Tensor:
     """Return raw distances between predictions and references, lower is closer.
 
     Both inputs must have the same shape (..., time), device and float32
@@ -22,9 +24,15 @@ def zimtohrli(preds: Tensor, target: Tensor, fs: int = 48_000) -> Tensor:
     independent waveform. The result preserves all leading dimensions.
     For shape (batch, channels, time), use .mean(-1) on the result for one
     arithmetic channel mean per example.
+
+    The default "torch" backend supports autograd. Experimental "cuda_fused"
+    requires CUDA, torch.no_grad() and at most 384000 samples per waveform.
+    It compiles the forward front end on first use and has no backward pass.
     """
+    if not isinstance(backend, str):
+        raise TypeError("backend must be a string")
     reference, estimate = _prepare_waveforms(preds, target, fs)
-    values, _ = _score(reference, estimate)
+    values, _ = _score(reference, estimate, backend=backend)
     return values.reshape(preds.shape[:-1])
 
 

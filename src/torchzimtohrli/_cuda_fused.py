@@ -1,0 +1,159 @@
+# Copyright 2025 The Zimtohrli Authors. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from google/zimtohrli bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94,
+# cpp/zimt/zimtohrli.{h,cc}. We fuse the forward recurrences within each
+# independent lane and reuse the PyTorch parameter tables.
+"""Experimental complete-waveform CUDA front end. No autograd registration."""
+
+from functools import cache
+
+import torch
+from torch import Tensor
+
+from . import _filterbank, _resonator
+
+# One thread per output sample. Preserve the four groups of eight products,
+# including the right-hand zero padding within each individual waveform.
+_FIR = r"""
+extern "C" __global__ void fir(
+    const float* pcm, const float* taps, float* filtered, int samples, int lanes
+) {
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= lanes * samples) return;
+    int t = index % samples;
+    float window[32];
+    #pragma unroll
+    for (int j = 0; j < 32; ++j)
+        window[j] = t + j < samples ? pcm[index + j] : 0.0f;
+
+    #pragma unroll
+    for (int channel = 0; channel < 2; ++channel) {
+        const float* h = taps + channel * 32;
+        float a[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            a[j] = window[j] * h[j] + window[j+8] * h[j+8];
+            a[j] += window[j+16] * h[j+16];
+            a[j] += window[j+24] * h[j+24];
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) a[j] += a[j+4];
+        filtered[channel * lanes * samples + index] = (a[0]+a[2]) + (a[1]+a[3]);
+    }
+}
+"""
+
+# One thread per waveform, with adjacent lanes reading adjacent addresses.
+# The PyTorch launcher passes Python floats as doubles. Round once to float32.
+_RESONATE = r"""
+extern "C" __global__ void resonate(
+    const float* filtered, float* drive, int samples, int lanes, double m0, double m1
+) {
+    int lane = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lane >= lanes) return;
+    float x = 0, y = 0;
+    #pragma unroll 16
+    for (int t = 0; t < samples; ++t) {
+        int index = t * lanes + lane;
+        x = float(m0) * x + float(m1) * y + filtered[index];
+        y += x;
+        drive[index] = x + filtered[lanes * samples + index];
+    }
+}
+"""
+
+# One block per waveform, one thread per frequency. Advance the three complex
+# stages in dependency order. Only the partial final block folds its own
+# complementary energy into the output. A full block carries it forward.
+_BANK = r"""
+extern "C" __global__ void bank(
+    const float* drive, float* output, const float* decay, const float* gain,
+    const float* cosine, const float* negative_sine,
+    const float* weight, const float* complement, int samples, int lanes
+) {
+    int lane = blockIdx.x, k = threadIdx.x;
+    float a = decay[k], co = cosine[k], ns = negative_sine[k];
+    float re = gain[k], im = 0;
+    float r1 = 0, i1 = 0, r2 = 0, i2 = 0, r3 = 0, i3 = 0;
+    float current = 0, pending = 0;
+    int frames = (samples + 563) / 564;
+    for (int f = 0; f < frames; ++f) {
+        int count = min(564, samples - f * 564);
+        #pragma unroll 4
+        for (int t = 0; t < count; ++t) {
+            float sample = drive[(f * 564 + t) * lanes + lane];
+            float dr = r1 * a, di = i1 * a;
+            r2 = __fmaf_rn(r2, a, dr);
+            i2 = __fmaf_rn(i2, a, di);
+            r3 = __fmaf_rn(r3, a, r2);
+            i3 = __fmaf_rn(i3, a, i2);
+            r1 = __fmaf_rn(re, sample, dr);
+            i1 = __fmaf_rn(im, sample, di);
+            float next_re = __fmaf_rn(co, re, -ns * im);
+            im = __fmaf_rn(co, im, ns * re);
+            re = next_re;
+            float power = __fmaf_rn(r3, r3, i3 * i3);
+            current = __fmaf_rn(weight[t], power, current);
+            pending = __fmaf_rn(complement[t], power, pending);
+        }
+        output[(lane * frames + f) * 128 + k] =
+            count == 564 ? current : current + pending;
+        current = pending;
+        pending = 0;
+        float scale = gain[k] / sqrtf(__fmaf_rn(re, re, im * im));
+        re *= scale;
+        im *= scale;
+    }
+}
+"""
+
+
+@cache
+def _kernels(device: torch.device):
+    compile_kernel = getattr(torch.cuda, "_compile_kernel", None)
+    if compile_kernel is None or torch.version.cuda is None:
+        raise RuntimeError("cuda_fused requires the PyTorch CUDA kernel compiler and NVRTC")
+    with torch.cuda.device(device):
+        # Contraction is explicit above. Keep the FIR and resonator unfused.
+        return tuple(
+            compile_kernel(source, name, nvcc_options=["--fmad=false"])
+            for source, name in ((_FIR, "fir"), (_RESONATE, "resonate"), (_BANK, "bank"))
+        )
+
+
+def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
+    """Return [lanes, samples] drive and [lanes, frames, 128] energy."""
+    if not pcm.is_cuda:
+        raise ValueError("cuda_fused requires CUDA waveforms")
+    if torch.is_grad_enabled() or torch.autograd.forward_ad.unpack_dual(pcm).tangent is not None:
+        raise RuntimeError("cuda_fused requires torch.no_grad() and no forward-mode tangents")
+    if pcm.ndim != 2 or pcm.dtype != torch.float32 or not pcm.is_contiguous():
+        raise ValueError("cuda_fused requires contiguous float32 lanes")
+    lanes, samples = pcm.shape
+    # Both sides are packed together. Bound every kernel offset to signed int32.
+    if not (1 <= lanes <= 128 and 1 <= samples <= 384_000):
+        raise ValueError("cuda_fused supports up to 64 pairs of 384000 samples each")
+    with torch.cuda.device(pcm.device):
+        taps = pcm.new_tensor((_resonator._RESONATOR, _resonator._LINEAR))
+        coeff = _filterbank._coefficients(pcm.device)
+        if taps.shape != (2, 32) or _filterbank._BLOCK != 564:
+            raise RuntimeError("cuda_fused requires the 32-tap, 564-sample profile")
+        for value, length in zip(coeff, (128, 128, 128, 128, 564, 564), strict=True):
+            if (value.shape != (length,) or not value.is_contiguous()
+                    or value.dtype != pcm.dtype or value.device != pcm.device):
+                raise RuntimeError("unexpected cuda_fused coefficient layout")
+
+        fir, resonate, bank = _kernels(pcm.device)
+        filtered = pcm.new_empty(2, lanes, samples)
+        fir(grid=((pcm.numel() + 127) // 128, 1, 1), block=(128, 1, 1),
+            args=[pcm, taps, filtered, samples, lanes])
+        packed = filtered.transpose(1, 2).contiguous()
+        del filtered
+        drive = pcm.new_empty(samples, lanes)
+        resonate(grid=((lanes + 31) // 32, 1, 1), block=(32, 1, 1),
+                 args=[packed, drive, samples, lanes, _resonator._MUL0, _resonator._MUL1])
+        del packed
+        energy = pcm.new_empty(lanes, (samples + 563) // 564, 128)
+        bank(grid=(lanes, 1, 1), block=(128, 1, 1),
+             args=[drive, energy, *coeff, samples, lanes])
+        return drive.T, energy
