@@ -208,13 +208,15 @@ def _module_hashes(files: dict[str, bytes], *, wheel: bool) -> dict[str, str]:
     return hashes
 
 
+def _reviewed_blob(commit: str, path: str) -> bytes:
+    return subprocess.check_output(["git", "cat-file", "blob", f"{commit}:{path}"], cwd=ROOT)
+
+
 def _check_reviewed_modules(commit: str, artifacts: list[dict]) -> None:
     """Anchor both declarations to the recorded Git objects before installing."""
     for module in sorted(MODULES):
         name = f"{module}.py"
-        blob = subprocess.check_output(
-            ["git", "cat-file", "blob", f"{commit}:src/{NAME}/{name}"], cwd=ROOT,
-        )
+        blob = _reviewed_blob(commit, f"src/{NAME}/{name}")
         expected = hashlib.sha256(blob).hexdigest()
         for row in artifacts:
             if row["module_sha256"].get(name) != expected:
@@ -360,6 +362,24 @@ def _mutant_install(archive: Path, env: dict, deps: tuple, run: tuple) -> dict[s
     }
 
 
+def _stage_installed_tests(work: Path, commit: str, *, standalone: bool) -> None:
+    """Check every input before writing any of the standalone scripts."""
+    paths = ["examples/score_wav.py", *(f"tests/{suite}.py" for suite in PUBLIC_SUITES)]
+    if not standalone:
+        paths.extend(("examples/tensors.py", "tools/installed_tie.py", "tests/test_installed_tie.py"))
+
+    checked = {}
+    for path in paths:
+        with _regular_file(ROOT / path, "script") as stream:
+            data = stream.read()
+        if data != _reviewed_blob(commit, path):
+            raise ValueError(f"{path} differs from reviewed source")
+        checked[work / path.removeprefix("tests/")] = data
+    for target, data in checked.items():
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(data)
+
+
 def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str, int]:
     archive = _stage_archive(archive, work, receipt["sha256"])
     env = dict(os.environ, UV_PROJECT_ENVIRONMENT=str(work / ".venv"), UV_OFFLINE="1")
@@ -383,10 +403,8 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
     _check_installed_modules(work, ("uv", *run), receipt["module_sha256"], env)
 
     # Both examples run before we introduce any test dependencies.
-    shutil.copy(ROOT / "examples/tensors.py", work)
-    uv(*run, "tensors.py")
-    (work / "examples").mkdir()
-    shutil.copy(ROOT / "examples/score_wav.py", work / "examples")
+    _stage_installed_tests(work, commit, standalone=False)
+    uv(*run, "examples/tensors.py")
     for filename, value in (("prediction.wav", 0), ("reference.wav", -16384)):
         with wave.open(str(work / filename), "wb") as wav:
             wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
@@ -395,9 +413,6 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
 
     uv(*deps, "--inexact", "--group", "test")
     uv(*run, "-c", PROBE, json.dumps(receipt["module_sha256"]))
-    (work / "tools").mkdir()
-    shutil.copy(ROOT / "tools/installed_tie.py", work / "tools")
-    shutil.copy(ROOT / "tests/test_installed_tie.py", work)
     mode = "sdist" if archive.suffix != ".whl" else "pristine"
     if mode == "pristine" and sys.version_info[:2] == (3, 13):
         mode = "wheel"
@@ -434,8 +449,6 @@ def _executed_tests(report: Path) -> dict[str, int]:
 
 def _public_tests(work: Path, command: Sequence[str | Path], env=None) -> dict[str, int]:
     suites = [f"{suite}.py" for suite in PUBLIC_SUITES]
-    for name in suites:
-        shutil.copy(ROOT / "tests" / name, work)
     subprocess.run(
         [*command, "-m", "pytest", "-q", "--junitxml=results.xml", *suites],
         cwd=work, env=env, check=True,
@@ -485,8 +498,7 @@ def check_installed_wheel(manifest: dict, digest: str) -> None:
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
         _check_installed_modules(work, command, wheel["module_sha256"])
-        (work / "examples").mkdir()
-        shutil.copy(ROOT / "examples/score_wav.py", work / "examples")
+        _stage_installed_tests(work, manifest["commit"], standalone=True)
         counts = _public_tests(work, command)
     print("INSTALLED_WHEEL", json.dumps({
         "commit": manifest["commit"], "manifest_sha256": digest, "wheel_sha256": wheel["sha256"],

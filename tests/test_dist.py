@@ -17,7 +17,7 @@ from unittest.mock import patch
 from tools.check_dist import (
     ARCHIVES, INFO, MODULES, NAME, PREFIX, SCHEMA, VERSION,
     _change_tie, _check_reviewed_modules, _executed_tests, _package_fields, _stage_archive,
-    _wheel_files, check_retrieval, validate_wheel, verify_manifest,
+    _stage_installed_tests, _wheel_files, check_retrieval, validate_wheel, verify_manifest,
 )
 
 
@@ -124,6 +124,36 @@ class DistributionChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sdist and wheel differ"):
                     verify_manifest(path, hashlib.sha256(data).hexdigest())
                 rows[1][field].clear()
+
+    def test_installed_scripts_match_producer_before_staging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            work.mkdir()
+            public = ("examples/score_wav.py", "tests/test_api.py", "tests/test_metric.py", "tests/test_wav.py")
+            scripts = (*public, "examples/tensors.py", "tools/installed_tie.py", "tests/test_installed_tie.py")
+            for path in scripts:
+                (root / path).parent.mkdir(exist_ok=True)
+                (root / path).write_text(path)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "add", *scripts], cwd=root, check=True)
+            tree = subprocess.check_output(["git", "write-tree"], cwd=root, text=True).strip()
+            with patch("tools.check_dist.ROOT", root):
+                for path in scripts:
+                    with self.subTest(path=path):
+                        (root / path).write_text("changed")
+                        with self.assertRaisesRegex(ValueError, path):
+                            _stage_installed_tests(work, tree, standalone=path in public)
+                        self.assertEqual(list(work.iterdir()), [])
+                        (root / path).write_text(path)
+                for standalone, expected in ((True, public), (False, scripts)):
+                    target = work / ("public" if standalone else "full")
+                    target.mkdir()
+                    _stage_installed_tests(target, tree, standalone=standalone)
+                    self.assertEqual(
+                        {p.relative_to(target).as_posix(): p.read_text() for p in target.rglob("*.py")},
+                        {path.removeprefix("tests/"): path for path in expected},
+                    )
 
     def test_install_stages_only_the_rechecked_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
