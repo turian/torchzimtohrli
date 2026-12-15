@@ -37,6 +37,21 @@ def test_frequency_table_and_derived_parameters():
         assert c.negative_sine[band].item() == pytest.approx(neg_sine, abs=1e-7)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_rotation_words_from_binary32_angles(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+
+    def f32(x):
+        return struct.unpack("<f", struct.pack("<f", x))[0]
+
+    step = f32(math.tau / 48000)
+    angles = [f32(f32(hz) * step) for hz in FREQUENCIES_HZ[1:-1]]
+    rotations = _coefficients(torch.device(device))
+    assert rotations.cosine.tolist() == [f32(math.cos(x)) for x in angles]
+    assert rotations.negative_sine.tolist() == [f32(-math.sin(x)) for x in angles]
+
+
 def test_changed_center_frequency_is_local_to_three_bands(monkeypatch):
     drive = torch.tensor([[1.0, 0.0]])
     expected = frame_energy(drive)
