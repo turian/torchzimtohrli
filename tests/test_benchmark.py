@@ -114,5 +114,8 @@ def test_functional_benchmark_preserves_estimate_role():
     args = SimpleNamespace(profile="functional", scope="host", device="cpu")
     with ExitStack() as stack:
         score = measure.torch_call(args, reference, estimate, stack, {})
-        with pytest.raises(ValueError, match="estimate"):
+        with pytest.raises(ValueError, match=r"^estimate must contain only finite samples"):
             score()
+        swapped = measure.torch_call(args, estimate, reference, stack, {})
+        with pytest.raises(ValueError, match=r"^reference must contain only finite samples"):
+            swapped()
