@@ -240,6 +240,9 @@ def score(stage, pairs, device, *, timings=None, resources=None):
             preds = waveforms(batch, "estimate")
             target = waveforms(batch, "reference")
             if resources is not None:
+                if index == 0:
+                    resources["device"] = str(preds.device)
+                    resources["torch_version"] = torch.__version__
                 item = resources["batches"][index]
                 frames = spectrogram_steps(preds.shape[-1])
                 item["frames"] = frames
@@ -248,6 +251,9 @@ def score(stage, pairs, device, *, timings=None, resources=None):
             if timings is not None or resources is not None:
                 if preds.is_cuda:
                     torch.cuda.synchronize(preds.device)
+                    if resources is not None:
+                        # Absolute allocator peak includes the resident input tensors.
+                        torch.cuda.reset_peak_memory_stats(preds.device)
                 start = perf_counter_ns()
             values = zimtohrli(preds, target, fs=RATE)
             if timings is not None or resources is not None:
@@ -259,6 +265,9 @@ def score(stage, pairs, device, *, timings=None, resources=None):
                 if resources is not None:
                     item["forward_ns"] = elapsed
                     item["process_peak_after_bytes"] = _peak_rss_bytes()
+                    item["cuda_peak_allocated_bytes"] = (
+                        torch.cuda.max_memory_allocated(preds.device) if preds.is_cuda else None
+                    )
             if values.device != preds.device or values.shape != (len(batch), 2):
                 raise _Blocked("unexpected channel output shape or device")
             if not torch.isfinite(values).all():
@@ -283,6 +292,9 @@ def _replay(stage, manifest_sha256, device, *, timings, measure):
         }
     measurements = workload(pairs) if measure else None
     rows = score(stage, pairs, device, timings=report, resources=measurements)
+    if measurements is not None:
+        measurements["scored_rows"] = len(rows)
+        measurements["scored_channels"] = sum(len(row["distances"]) for row in rows)
     result = {
         "version": VERSION,
         "manifest_sha256": manifest_sha256,

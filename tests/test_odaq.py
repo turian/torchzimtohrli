@@ -204,7 +204,13 @@ def test_documented_resource_examples_use_allocated_frames(seconds):
     assert "| " + " | ".join(f"{v:,}" for v in row) + " |" in doc.read_text()
 
 
-def test_private_measurements_follow_scored_batches(tmp_path, pairs):
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_private_measurements_follow_scored_batches(tmp_path, pairs, device):
+    import torch
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+
     # One trial crosses the first 564-sample block boundary. Its two frames
     # require one interior alignment cell on each of the 14 channel lanes.
     for role, value in (("reference", 0.25), ("estimate", -0.25)):
@@ -228,6 +234,8 @@ def test_private_measurements_follow_scored_batches(tmp_path, pairs):
     ]
     args = {"$STAGE": tmp_path, "$MANIFEST_SHA256": pin, "$OUTPUT": output, "$REPORT": report}
     invocation = [args.get(arg, arg) for arg in command[command.index("python") + 1:]]
+    if device == "cuda":
+        invocation.extend(["--device", "cuda"])
     proc = subprocess.run([sys.executable, *invocation], cwd=root, capture_output=True)
     assert (proc.returncode, proc.stdout, proc.stderr) == (0, b"", b"")
     assert all(path.stat().st_mode & 0o077 == 0 for path in (output, report))
@@ -238,7 +246,10 @@ def test_private_measurements_follow_scored_batches(tmp_path, pairs):
     assert set(resources) == {
         "trial_rows", "channel_comparisons", "distinct_references",
         "distinct_ordered_pairs", "identity_rows", "batches",
+        "device", "torch_version", "scored_rows", "scored_channels",
     }
+    assert resources["device"] == ("cuda:0" if device == "cuda" else "cpu")
+    assert resources["torch_version"] == torch.__version__
     assert resources["trial_rows"] == 210
     assert resources["channel_comparisons"] == 420
     assert resources["distinct_references"] == 3
@@ -253,9 +264,16 @@ def test_private_measurements_follow_scored_batches(tmp_path, pairs):
         assert set(item) == {
             "pairs", "samples_per_channel", "input_bytes", "frames", "alignment_cells",
             "forward_ns", "process_peak_before_bytes", "process_peak_after_bytes",
+            "cuda_peak_allocated_bytes",
         }
+        if device == "cuda":
+            assert item["cuda_peak_allocated_bytes"] >= item["input_bytes"]
+        else:
+            assert item["cuda_peak_allocated_bytes"] is None
         assert item["process_peak_after_bytes"] >= item["process_peak_before_bytes"] > 0
     scores = json.loads(output.read_bytes())
+    assert resources["scored_rows"] == len(scores["rows"]) == 210
+    assert resources["scored_channels"] == sum(len(r["distances"]) for r in scores["rows"]) == 420
     assert set(scores) == {"version", "manifest_sha256", "profile", "rows"}
     assert [r["id"] for r in scores["rows"]] == [p["id"] for p in pairs]
     assert all(len(r["distances"]) == 2 for r in scores["rows"])
@@ -406,9 +424,10 @@ def test_last_batch_defect_blocks_every_forward_call(tmp_path, pairs, fault, rea
 
     monkeypatch.setattr(odaq, "score", unexpected_score)
     output = tmp_path / "result.json"
+    report = tmp_path / "report.json"
     with pytest.raises(ValueError, match=reason):
-        odaq.run(tmp_path, seal(tmp_path, pairs), output, "cpu")
-    assert not output.exists()
+        odaq.run(tmp_path, seal(tmp_path, pairs), output, "cpu", resource_report=report)
+    assert not output.exists() and not report.exists()
 
 
 def test_estimate_identical_to_reference_keeps_its_trial_key(tmp_path, pairs, capsys):
