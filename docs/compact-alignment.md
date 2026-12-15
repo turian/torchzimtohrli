@@ -9,8 +9,9 @@ advance every lane at $i+j=k-2$ using diagonals $k-1$ and $k$. When both
 axes have at least two frames, this saves one prefix buffer relative to
 the [waveform scorer](alignment.md).
 
-For $L$ lanes on an $M$ by $N$ grid we retain $8LMN$ input bytes in both
-runs. The full prefix grid costs $8LMN$ bytes. When both axes have at least
+For $L$ lanes on an $M$ by $N$ grid we use $8LMN$ logical input bytes in
+both runs. A view can retain a larger allocation, which we report as
+`local_storage_bytes`. The full prefix grid costs $8LMN$ bytes. When both axes have at least
 two frames we allocate $16L\min(M,N)$ bytes for both compact diagonals and reserve
 $M+N-1$ coordinate pairs per lane in either implementation. If either axis
 has one frame, the origin already lies on the stopping edge. We reserve
@@ -25,10 +26,12 @@ the estimate priority on an axial tie.
 
 We store both diagonals in one allocation. For two lanes on a $31$ by
 $2$ grid this takes 64 bytes, compared with 992 bytes for row indexing.
-We check the largest binary64 backing allocation visible to Torch on CPU
-outside the input storage, with the audit grid disabled. In a separate
-run we compare every prefix with the production trace. The largest
-individual allocation does not measure total peak memory.
+In the CPU tests we use Torch's internal dispatch API to observe the
+largest binary64 allocation outside the input storage, with the audit
+grid disabled. We [check this observer](https://github.com/turian/torchzimtohrli/issues/83)
+against the storage sizes read directly from each implementation and
+against a deliberately oversized allocation. The largest individual
+allocation does not measure total peak memory.
 
 With $P$ reserved pairs per lane, the coordinates and lengths together
 take $8L(2P+1)$ bytes. We compare the backing storage of each returned
@@ -50,12 +53,22 @@ uv run --locked --offline --no-sync python -m benchmarks.compact_alignment --dev
 
 We bound the [prototype](https://github.com/turian/torchzimtohrli/issues/17)
 to these two layouts. We can repeat with one lane, 64 frames per axis or
-an authorized CUDA worker using `--device cuda`. We time resident inputs
-through path extraction, synchronize CUDA before and after each call, and
-check every result outside timing. The CUDA peak measures extra allocated
-bytes above the resident baseline, including warmup. We require exact
-agreement with a scalar replay on the small test grids. We leave the
-scoring code and performance claims unchanged.
+an authorized CUDA worker using `--device cuda`.
+
+Before timing we compare every prefix on the supplied input, including
+the borders and cells outside the selected path. We report the count as
+`verified_prefix_cells` and the backing size of the full grid or rolling
+buffers as `prefix_storage_bytes`. On disagreement we report the first
+row-major cell by lane, row and column, with both costs. This check holds
+two full grids alongside the input. We release both grids before timing.
+The small CPU tests also compare with a scalar replay and production traces.
+
+We time the resident inputs through path extraction, synchronize the
+input's CUDA device before and after each call, and check every returned
+path and length outside timing. We reset the CUDA peak per call and
+report the largest increase above the resident baseline, including
+warmup. This excludes the prefix check and subsequent result checks.
+These controls supply no waveform timing or speedup claim.
 
 ## A change of edge with the same path length
 

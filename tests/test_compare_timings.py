@@ -1,0 +1,212 @@
+"""Pure Python controls for the two-report diagnostic, without native libraries."""
+
+import hashlib
+import json
+import subprocess
+import sys
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from benchmarks import compare_timings as timing
+
+
+def reports():
+    common = dict(
+        schema=1,
+        status="MEASURED",
+        repeated_distances="EXACT",
+        speedup="BLOCKED",
+        numerical_parity="UNMEASURED",
+        scope="host",
+        timer="time.perf_counter",
+        harness_sha256=timing.HARNESS,
+        recipe="zim-bench-v1",
+        case="latency",
+        sample_rate=48_000,
+        dtype="<f4",
+        shape=[2, 2, 512],
+        pair_sha256_order=["reference", "estimate"],
+        pair_sha256=[
+            [
+                "3477721f5ca84990ad539e41f7d403c919667c1812d9846c0fa6fc0dabc6235d",
+                "cb0138d349d06589701dea1e40c298911dd78d374ae50ae16a673754968868b1",
+            ],
+            [
+                "b48958eaa4b0b68f1b914af4e94d63bc3d46d7ed37e07ad3692575526bc16b5d",
+                "43a2f89019447ad23a6694bd76aeb5905ea9f865e9bac9964339147cd118e619",
+            ],
+        ],
+        warmup=1,
+        repeats=2,
+        staging_seconds=0.1,
+        setup_seconds=1.0,
+        first_call_seconds=8.0,
+        channel_distances=[[0.0, 0.25], [0.75, 1.0]],
+    )
+    google = dict(
+        common,
+        profile="google",
+        device="cpu",
+        mode="portable",
+        workers=2,
+        sha256="a" * 64,
+        wrapper_sha256=timing.WRAPPER,
+        output_dtype="<f8",
+        synchronization="synchronous CPU return",
+        seconds=[2.0, 6.0],
+        median_seconds=4.0,
+        p95_seconds=6.0,
+        audio_seconds_per_second=1024 / 48000 / 4,
+    )
+    functional = dict(
+        deepcopy(common),
+        profile="functional",
+        device="cuda",
+        mode="cuda",
+        workers=1,
+        call_shape=[2, 2, 512],
+        output_dtype="<f4",
+        scorer_sha256="b" * 64,
+        torch_build_sha256="c" * 64,
+        api="torchzimtohrli.functional.zimtohrli",
+        operand_order=["estimate", "reference"],
+        inference_mode=True,
+        ambient_autocast=False,
+        synchronization="torch.cuda.synchronize before and after each call",
+        seconds=[3.0, 1.0],
+        median_seconds=2.0,
+        p95_seconds=3.0,
+        audio_seconds_per_second=1024 / 48000 / 2,
+    )
+    return google, functional
+
+
+class CompareTimings(unittest.TestCase):
+    def test_mono_rank_and_hash_vector_from_the_measurement_harness(self):
+        google, functional = reports()
+        for row in (google, functional):
+            del row["mode"]
+            row.update(
+                workers=1,
+                shape=[1, 1, 512],
+                repeats=20,
+                warmup=0,
+                seconds=[float(n) for n in range(20, 0, -1)],
+                p95_seconds=19.0,
+                median_seconds=10.5,
+                audio_seconds_per_second=512 / 48000 / 10.5,
+                channel_distances=[[0.25]],
+                pair_sha256=[
+                    [
+                        "9c7263c1081c48ace758dc08c74832d19957de1b547a070508665d4ee8597d6f",
+                        "24552782a8a8328867ee2e1957bb5f5683c387cfc0ddca8a45d70d8d5dc30326",
+                    ]
+                ],
+            )
+        functional["call_shape"] = [1, 512]
+        self.assertEqual(timing.compare(google, functional)["channel_count"], 1)
+        functional["p95_seconds"] = 20.0
+        with self.assertRaisesRegex(ValueError, "p95"):
+            timing.compare(google, functional)
+
+    def test_descriptive_only_even_on_exact_agreement(self):
+        google, functional = reports()
+        harness = Path(timing.__file__).with_name("measure.py").read_bytes()
+        self.assertEqual(hashlib.sha256(harness).hexdigest(), timing.HARNESS)
+        result = timing.compare(google, functional)
+        self.assertEqual(result["status"], "DESCRIPTIVE")
+        self.assertEqual(result["numerical_parity"], "UNMEASURED")
+        self.assertEqual(result["speedup"], "BLOCKED")
+        self.assertEqual(result["channel_count"], 4)
+        self.assertEqual(result["unequal_channels"], 0)
+        self.assertEqual(result["google_over_functional_median_seconds"], 2.0)
+        # Swapping two lanes leaves their mean unchanged.
+        functional["channel_distances"][1].reverse()
+        changed = timing.compare(google, functional)
+        self.assertEqual(changed["unequal_channels"], 2)
+        self.assertEqual(changed["max_abs_difference"], 0.25)
+        self.assertEqual(changed["mean_abs_difference"], 0.125)
+        functional["channel_distances"][1].reverse()
+        self.assertEqual(timing.compare(google, functional), result)
+
+    def test_reject_corruption_in_either_record(self):
+        for side, mutations in enumerate(
+            (
+                dict(
+                    profile="challenge",
+                    workers=3,
+                    schema=True,
+                    status="BLOCKED",
+                    harness_sha256="f" * 64,
+                    sha256=timing.CHALLENGE,
+                    wrapper_sha256="a" * 64,
+                    shape=[True, 2, 512],
+                    warmup=0,
+                    sample_rate=44_100,
+                    dtype="<f8",
+                    seconds=[0.0, 8.0],
+                    p95_seconds=4.0,
+                    channel_distances=[[0.0, 0.25]],
+                    pair_sha256_order=["estimate", "reference"],
+                ),
+                dict(
+                    device="cpu",
+                    mode="portable",
+                    scope="resident",
+                    workers=True,
+                    case="checkpoint",
+                    call_shape=[2, 512],
+                    operand_order=["reference", "estimate"],
+                    scorer_sha256="A" * 64,
+                    synchronization="unsynchronized",
+                    repeated_distances="CHANGED",
+                    repeats=3,
+                    median_seconds=1.0,
+                    audio_seconds_per_second=1.0,
+                    first_call_seconds=float("inf"),
+                    channel_distances=[[0.0, True], [0.75, 1.0]],
+                    pair_sha256=[],
+                ),
+            )
+        ):
+            for key, value in mutations.items():
+                with self.subTest(side=side, field=key), self.assertRaises(ValueError):
+                    pair = reports()
+                    pair[side][key] = value
+                    timing.compare(*pair)
+
+    def test_matching_wrong_hashes_are_not_enough(self):
+        pair = reports()
+        for row in pair:
+            row["pair_sha256"].reverse()
+        with self.assertRaisesRegex(ValueError, "PCM"):
+            timing.compare(*pair)
+
+    def test_cli_does_not_echo_private_reports_or_paths(self):
+        with TemporaryDirectory() as folder:
+            paths = [Path(folder) / name for name in ("private-a", "private-b")]
+
+            def run():
+                return subprocess.run(
+                    [sys.executable, "-I", timing.__file__, *paths],
+                    text=True,
+                    capture_output=True,
+                )
+
+            for path, row in zip(paths, reports(), strict=True):
+                row["processor"] = "private-metadata"
+                path.write_text(json.dumps(row))
+            baseline = run()
+            self.assertEqual(baseline.returncode, 0)
+            self.assertEqual(json.loads(baseline.stdout), timing.compare(*reports()))
+            self.assertNotIn("private", baseline.stdout + baseline.stderr)
+            original = paths[0].read_text()
+            for extra in ('"schema":1', '"ignored":NaN', '"ignored":1e9999'):
+                paths[0].write_text("{" + extra + "," + original[1:])
+                invalid = run()
+                self.assertEqual((invalid.returncode, invalid.stdout), (2, ""))
+                self.assertNotIn("private", invalid.stderr)
+            paths[0].write_text(original)
+            self.assertEqual(run().stdout, baseline.stdout)

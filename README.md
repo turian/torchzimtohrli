@@ -9,8 +9,8 @@ We pass predictions first and keep time on the last axis.
 **Development preview.** We target
 [0.9.0](https://github.com/turian/torchzimtohrli/milestone/1).
 We have yet to qualify a wheel against the independent reference suite.
-We report measured workloads below. Independent CPU/CUDA qualification and
-a production speed comparison are still open.
+Our timings describe specific runs. CUDA parity, production throughput
+and listening quality remain open.
 
 ## Score a batch
 
@@ -73,6 +73,39 @@ We never append silence to reach eight seconds. Padding changes which frames
 enter the alignment. For excerpts of longer recordings we choose the same
 start sample on both sides. We report excerpt scores separately from whole
 recordings. The current gradient limit is much shorter.
+
+## How fast is scoring?
+
+For **14 eight-second stereo pairs**, the current PyTorch forward call on
+an NVIDIA L4 took **85.28 s**. Google’s optimized C++ code through Python
+took **3.645 s** with one CPU worker and **1.10 s** with four on the same
+machine. In this batch CUDA took 23.4 and 77.7 times as long, respectively.
+
+| 48 kHz workload | Google CPU, one worker | Google CPU, four workers | PyTorch L4 |
+| --- | ---: | ---: | ---: |
+| One 10 s mono pair | 0.166 s | — | 104.571 s |
+| One 10 s stereo pair | 0.336 s | — | 106.778 s |
+| 14 × 8 s stereo | 3.645 s | 1.098 s | 85.279 s |
+| Batch audio seconds per wall second | 30.7 | 102.0 | 1.31 |
+
+We use three warm wall-time measurements per cell, including transfers.
+We check identical input bytes and count each stereo pair once. On the
+batch, 26 of 28 channel distances matched exactly and the largest absolute
+difference was 5.96 × 10⁻⁸. These [diagnostic timings](docs/benchmark.md#measured-forward-times)
+use deterministic inputs. We still need a qualified wheel and real recordings
+for a production comparison. An [earlier stage profile](https://github.com/turian/torchzimtohrli/issues/23#issuecomment-7728642972)
+identified the auditory filterbank and its drive as the largest GPU costs.
+
+**How this compares with published numbers.**
+[Google’s README](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/README.md#L87)
+reports about **70× real time** on one 2.5 GHz core. We measured **71.9×**
+on one Xeon vCPU reporting 2.60 GHz and **108.1×** on one AMD EPYC 9V45
+vCPU ([hosted run](https://github.com/turian/verifyzimtohrli/actions/runs/49516954797/job/152446001687))
+with the portable build of [Google’s two-second C++ workload](https://github.com/turian/verifyzimtohrli/issues/92#issuecomment-7731459305).
+[Table 2](https://arxiv.org/pdf/2509.26133#page=4) reports **1.01 s**
+for ten seconds via Python on an Intel Core i9-9900K. Channel count,
+compiler flags and timing boundaries are incomplete, so these published
+figures provide context for our measurements.
 
 ## Inputs and limits
 
