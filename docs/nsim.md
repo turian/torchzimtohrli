@@ -1,0 +1,43 @@
+# Similarity along an alignment
+
+We compare the scaled perceptual frames on the ordered path chosen by
+[alignment](https://github.com/turian/torchzimtohrli/issues/5). One lane is
+one waveform pair and channel. We gather a frame again each time its index
+appears. The padded suffix contributes no observations, weight or gradient.
+
+## Local statistics
+
+We follow Google's [WindowMean](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.h#L387-L481)
+and [NSIMImpl](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L223-L392).
+For a path with $P$ valid pairs and $D$ frequency bins, we set
+$h=\min(8,P)$ and $w=\min(5,D)$. At position $(t,k)$, we sum
+the rectangle ending there with at most $h$ rows and $w$ bins. We divide
+by $hw$ even at the leading edge. The first bin of the first step on a
+three-step path with 128 bins therefore contributes its value divided by 15.
+
+We compute the trailing mean $M$ with sequential float32 prefix sums along
+time and then frequency. For aligned input $x$, the variance term is
+$M((x-M(x))^2)$. Each cell uses its own mean before we apply the window
+again. Covariance uses the product of the two corresponding residuals.
+We apply the native structure floor, widen the two nonlinear factors to
+float64 before multiplying, average over valid cells and apply Google's
+final float32 similarity clamp. Each channel distance is one minus this
+similarity. We expose the individual distances, their arithmetic mean or
+their root mean square. For distances 0.3 and 0.4 the latter two are 0.35
+and approximately 0.35355.
+
+## Checking the operands
+
+In a checkout with the locked dependencies, we run
+`uv run --locked pytest tests/test_nsim.py`. We compare tiny examples with
+direct rectangle sums and with a [supplied Google test case](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/nsim_test.cc#L47-L60).
+Passing a dictionary as `trace=` to the internal `nsim` function captures
+aligned frames, the valid mask, reciprocal area, moments, nonlinear terms
+and unclamped lane similarity. We inspect the first differing valid position
+before comparing the final score.
+
+We use a zero gradient convention at a zero square-root argument, including
+zero RMS. This keeps inactive entries finite. It supplies no evidence of
+differentiability at a branch boundary. SIMD fused operations, powers and
+reduction order can change rounding. We still require native traces and
+frozen tolerances for [numerical qualification](https://github.com/turian/torchzimtohrli/issues/21).

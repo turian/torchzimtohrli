@@ -30,9 +30,16 @@ can reuse the numerical fixtures after the release.
 
 ## Working in this checkout
 
-Run `make help` to see which operations are available. The PyTorch package, uv-managed
-Python environment and CI are part of [T01 · project setup](https://github.com/turian/torchzimtohrli/issues/2). Until those
-land, unavailable targets return an error so they cannot be mistaken for
-passing tests.
+We run `make help` for the available checks and use the
+[installation guide](packaging.md) for the locked environment and the
+two independent distribution installs. We follow TorchMetrics Audio
+for the main [functional and stateful interfaces](../README.md).
+We retain [reference-first helpers](api.md) for explicit channel folds.
+
+We can trace a waveform through [FIR and resonance](resonator.md),
+[rotators](filterbank.md), [perceptual mapping](perceptual.md),
+[alignment](alignment.md) and [similarity](nsim.md). We separate the
+[derivative probes](backward.md), [staged application](adapter.md) and
+[benchmark harness](benchmark.md) from release qualification.
 
 [Back to the project](../README.md)

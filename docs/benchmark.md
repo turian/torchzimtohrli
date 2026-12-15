@@ -1,0 +1,90 @@
+# Replaying a timing measurement
+
+We time one implementation per process on a deterministic synthetic workload.
+We use these timings only to diagnose execution costs. We reserve release
+comparisons for the [frozen real recordings](https://github.com/turian/verifyzimtohrli/issues/6).
+Each run writes one JSON record. We can examine the cost of a particular
+forward call before the [native baselines](https://github.com/turian/torchzimtohrli/issues/15)
+and [production trial](https://github.com/turian/torchzimtohrli/issues/11) are complete.
+We have no measured speedup or recommended batch size.
+
+## Match the inputs
+
+We use 48 kHz audio with one or two channels and 1, 2, 8, 14 or 32 pairs.
+The default latency case has 512 samples. The checkpoint case has 384,000
+samples per channel (eight seconds). The ten-second stress case probes the
+current Torch length guard. We preserve a rejected call as a blocked result.
+
+For recipe `zim-bench-v1`, we hash the ASCII string
+`zim-bench-v1/{pair}/{channel}` with SHAKE256 using zero-based indices.
+We decode the first 4T bytes as two consecutive arrays of T signed little-endian
+16-bit words, *a* and *b*. The reference is *a* / 32768 and the estimate is
+(6*a* + *b*) / 262144. Each pair has two SHA-256 digests over contiguous
+little-endian binary32 arrays in channel-major order. Increasing the batch
+size preserves earlier pairs. We compare shape, rate, order and both digests
+before comparing observations.
+
+On a prepared worker we run the locked project with the desired CPU thread
+budget. The two calls below measure the same eight-second stereo workload.
+
+```sh
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+uv run --locked --offline python -I benchmarks/measure.py sequential --case checkpoint --batch 14 --channels 2
+uv run --locked --offline python -I benchmarks/measure.py batch --case checkpoint --batch 14 --channels 2
+```
+
+The locked Linux build uses CPU Torch. An authorized CUDA environment needs
+its own pinned GPU build. With `--device cuda` we synchronize before and after
+each timed call. The default `--scope host` includes input transfers and the
+return to host memory. With `--scope resident` we transfer inputs during setup
+and retrieve outputs after the timer. Both use inference mode, retain channel
+order and request `reduction="none"`.
+
+## Measure one native build
+
+We stage the [reference environments](https://github.com/turian/verifyzimtohrli/issues/2)
+separately. We use the wrapper digest from the [Google pin](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/pyohrli.py)
+and the extension digest from the independent build receipt. For the
+[challenge wheel](https://pypi.org/project/zimtohrli/0.2.1.post1/) we pin its
+Linux CPython 3.13 x86-64 extension separately. We skip the unsafe native
+call for challenge inputs shorter than eight allocated frames. The command
+exits 2 and describes the missing observation.
+
+We point `STAGE` at the verified directories and set `GOOGLE_SHA256` from the
+sealed build receipt. Each directory contains a wrapper and its own
+`_pyohrli` extension. We run one profile per fresh interpreter and use
+`Pyohrli.distance` separately for each channel.
+
+```sh
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+uv run --locked --offline python -I benchmarks/measure.py google --case checkpoint --batch 14 --channels 2 \
+    --native-dir "$STAGE/google_latest" --google-sha256 "$GOOGLE_SHA256" --workers 4
+uv run --locked --offline python -I benchmarks/measure.py challenge --case checkpoint --batch 14 --channels 2 \
+    --native-dir "$STAGE/challenge_era" --workers 1
+```
+
+We also run Google with one worker. Parallel samples include process-pool
+data transfer. The first parallel call includes worker startup. The staging
+timer covers input generation and hashing. Setup covers the scorer import
+and preparation in the parent. We report the first call separately, discard
+`--warmup` further calls and keep `--repeats` samples. Defaults are one and
+five. We report the median, nearest-rank p95 and the duration of all reference
+clips divided by median time. Stereo counts once per pair.
+
+## Interpret the record
+
+We reject nonfinite, incorrectly shaped or changed channel values, including
+a swap hidden by a channel mean. An exact repeat tests consistency only. We
+report failed observations with exit 1, missing implementations or unsupported
+configurations with exit 2 and completed measurements with exit 0. Parent
+peak RSS excludes parallel workers. When available, the cgroup peak covers
+its lifetime, including cache and any other processes in that group. CUDA
+allocator peaks cover the call series, including input transfers.
+
+We leave cross-implementation agreement, the application worker, file
+staging, compilation, backward and stage profiles unmeasured. We need the
+independent numerical checks, hardware and memory limits, matched thread
+budgets, a repeat policy and application replay before a production comparison.
+The proposed 14-pair target is twice sequential Torch throughput on the same
+device and a gain over matched parallel Google. Every individual record
+keeps the speedup verdict blocked.

@@ -1,0 +1,67 @@
+# What does the gradient measure?
+
+We differentiate the raw channel distance with respect to the estimate
+samples. Autograd follows the selected ordered frame pairs, including
+repeats. We retain the continuous path through the filter state, both
+channel maxima and the two scaling factors. A changed alignment or maximum
+winner can change the derivative. We make no inference about listener
+preferences or training performance.
+
+## Reproduce a development probe
+
+On an approved build worker with the locked CPU environment we run
+
+```sh
+uv run --locked python -m pytest -q tests/test_backward.py
+uv run --locked python tools/probe_gradients.py --device cpu
+```
+
+We use a deterministic signed pair of 1,137 samples at 48 kHz. The
+[probe](../tools/probe_gradients.py) hashes each mono array in little-endian
+binary32 order and prints JSON. We use the gain direction and provisional
+thresholds of the [independent derivative protocol](https://github.com/turian/verifyzimtohrli/issues/8).
+For each step from 2⁻⁸ through 2⁻¹¹ we compare the distance slope with the
+gradient projected onto the actual rounded sample difference. We require the
+two smallest steps to agree within their combined budgets and each slope to
+exceed four times its own budget of 2ε/h + 0.005 |slope|, where ε = 2⁻²³.
+We retain the decisions for both perturbations, including the terminal pair,
+maximum indices, scaling direction, variance zeros, structure floor and
+similarity clamp. We report individual gaps in their original units. A tie
+or changed decision makes the directional comparison unstable.
+
+We also report gradient norms, zero and nonfinite fractions, and changes under
+a small perturbation or reduced gain. We compare one unchanged replay with
+one projected step of size 1/512 along the negative gradient normalized by
+its largest absolute sample. The decrease must exceed 8ε with the same
+decisions. We only interpret this as a numerical change in this distance.
+
+The `directional_verdict` covers the sweep alone. The `verdict` covers the full probe. The command exits 0 when
+the development checks also have a stable decrease and comparable gradients,
+1 on failure, or 2 for unavailable or unresolved evidence. The
+[CPU tests](../tests/test_backward.py) also cover a 96-sample sweep with the
+estimate divided by eight, a permuted stereo batch with a silent neighbor, and an isolated drive at
+sample 511. In that last control we detach the state at 564. The second
+frame keeps its value but loses its derivative with respect to the impulse.
+
+## CUDA requires a separate run
+
+Our Linux development lock selects CPU Torch. On a separately authorized
+GPU worker with the project and matching CUDA Torch already installed in
+the project environment, we preserve that environment with `--no-sync`.
+
+```sh
+uv run --locked --no-sync python tools/probe_gradients.py --device cuda
+uv run --locked --no-sync python -m pytest -q -rs tests/test_cuda.py
+```
+
+The probe records device, capability, runtime, driver information when
+available, precision settings and same-input CPU gradient residuals.
+It returns `BLOCKED` without CUDA. The [GPU smoke test](../tests/test_cuda.py)
+checks public calls, path equality, device placement and the number of
+scalar reads. Its absolute tolerance of 10⁻⁴ for a small distance comparison
+is a development check only. CPU-only CI reports this test as skipped.
+
+We still need calibrated error and noise budgets, independent replay of
+the exact installed wheel on the full corpus, and measurements on a named
+GPU for [CUDA agreement](https://github.com/turian/torchzimtohrli/issues/22)
+and [waveform gradients](https://github.com/turian/torchzimtohrli/issues/8).

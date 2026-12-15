@@ -1,0 +1,201 @@
+"""Opt-in staged-pair worker for the proposed Google profile. See docs/adapter.md."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import math
+import re
+import sys
+import warnings
+from collections import defaultdict
+from dataclasses import dataclass
+from importlib.metadata import version
+from itertools import batched
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
+
+GOOGLE_PIN = "bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94"
+CANDIDATE = "0.9.0"
+METRIC = f"torchzimtohrli_{CANDIDATE.replace('.', '_')}_{GOOGLE_PIN}"
+FIELDS = {
+    "pair_key", "item_key", "role",
+    "reference_path", "reference_sha256", "output_path", "output_sha256",
+}
+
+
+@dataclass(frozen=True)
+class Pair:
+    key: str
+    reference: Path
+    reference_hash: str
+    estimate: Path
+    estimate_hash: str
+
+
+def _unique(entries: list[tuple[str, object]]) -> dict:
+    obj = dict(entries)
+    if len(obj) != len(entries):
+        raise ValueError("duplicate JSON field")
+    return obj
+
+
+def read_manifest(path: Path, scores: Path) -> list[Pair]:
+    """Keys are opaque. Reject ambiguous input before writing any results."""
+    destination = scores.resolve()
+    if destination == path.resolve():
+        raise ValueError("scores would overwrite the manifest")
+    pairs = []
+    seen = set()
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        row = json.loads(line, object_pairs_hook=_unique)
+        if not isinstance(row, dict) or row.keys() != FIELDS:
+            raise ValueError(f"line {number}: invalid pair fields")
+        for field, value in row.items():
+            if field in ("item_key", "role") and value is None:
+                continue
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"line {number}: invalid {field}")
+            if field.endswith("_sha256") and not re.fullmatch("[0-9a-f]{64}", value):
+                raise ValueError(f"line {number}: invalid {field}")
+        key = row["pair_key"]
+        if key in seen:
+            raise ValueError(f"line {number}: duplicate pair_key")
+        seen.add(key)
+        ref, est = Path(row["reference_path"]), Path(row["output_path"])
+        if destination in (ref.resolve(), est.resolve()):
+            raise ValueError(f"line {number}: scores would overwrite audio")
+        pairs.append(Pair(key, ref, row["reference_sha256"], est, row["output_sha256"]))
+    if not pairs:
+        raise ValueError("empty pair manifest")
+    return pairs
+
+
+def _verified_bytes(path: Path, digest: str) -> bytes:
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(f"{path}: staged SHA-256 mismatch")
+    return data
+
+
+def _channels(path: Path, digest: str) -> torch.Tensor:
+    import numpy as np
+    import torch
+    from scipy.io import wavfile
+
+    # Hash and decode the same snapshot, even if the path later changes.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", wavfile.WavFileWarning)
+        rate, data = wavfile.read(io.BytesIO(_verified_bytes(path, digest)))
+    if rate != 48_000 or data.dtype != np.float32:
+        raise ValueError(f"{path}: expected 48 kHz float32 WAV")
+    if data.ndim == 1:
+        data = data[:, None]
+    if data.ndim != 2 or not data.size or data.shape[1] not in (1, 2):
+        raise ValueError(f"{path}: expected nonempty mono or stereo WAV")
+    if not np.isfinite(data).all():
+        raise ValueError(f"{path}: nonfinite sample")
+    return torch.from_numpy(data.T.copy())
+
+
+def _measured(value: float) -> dict:
+    if math.isfinite(value):
+        return {"value": value, "status": "scored", "reason": None}
+    reason = "positive_infinity" if value > 0 else "negative_infinity"
+    return {
+        "value": None, "status": "upstream_undefined",
+        "reason": "not_a_number" if math.isnan(value) else reason,
+    }
+
+
+def _missing(channels: int, status: str, reason: str) -> list[dict]:
+    return [{"value": None, "status": status, "reason": reason} for _ in range(channels)]
+
+
+def _score(group, device: str) -> list[list[dict]]:
+    """Isolate a failed call by retrying its members individually on the same device."""
+    import torch
+    from torchzimtohrli import distance_batch
+
+    channels = group[0][1].shape[0]
+    try:
+        with torch.inference_mode():
+            ref = torch.stack([a for _, a, _ in group]).to(device)
+            est = torch.stack([b for _, _, b in group]).to(device)
+            values = distance_batch(ref, est, sample_rate=48_000, reduction="none").cpu()
+    except (ValueError, RuntimeError, FloatingPointError) as error:
+        print(f"scoring failed for {[key for key, _, _ in group]!r}: {error}", file=sys.stderr)
+        if len(group) == 1:
+            return [_missing(channels, "failed", "candidate_scoring_error")]
+    else:
+        if values.shape != (len(group), channels):
+            raise ValueError("unexpected candidate result shape")
+        return [[_measured(value) for value in row] for row in values.tolist()]
+    return [_score([item], device)[0] for item in group]
+
+
+def _result(key: str, channels: list[dict]) -> dict:
+    return {
+        "pair_key": key,
+        "metric_name": METRIC,
+        "outputs": {"channel_distances": channels},
+    }
+
+
+def _results(block: tuple[Pair, ...], device: str):
+    groups = defaultdict(list)
+    outcomes = {}
+    for pair in block:
+        ref = _channels(pair.reference, pair.reference_hash)
+        est = _channels(pair.estimate, pair.estimate_hash)
+        if ref.shape != est.shape:
+            raise ValueError(f"{pair.key}: mismatched WAV shapes")
+        for side, samples in (("reference", ref), ("estimate", est)):
+            if samples.abs().max() > 1:
+                outcomes[pair.key] = _missing(
+                    len(ref), "ineligible", f"{side}_samples_outside_unit_range"
+                )
+                break
+        else:
+            groups[ref.shape].append((pair.key, ref, est))
+
+    for group in groups.values():
+        for (key, _, _), scores in zip(group, _score(group, device), strict=True):
+            outcomes[key] = scores
+    for pair in block:
+        yield _result(pair.key, outcomes[pair.key])
+
+
+def score_pairs(pairs: Path, scores: Path, *, device: str = "cpu", batch_size: int = 14) -> None:
+    import torch
+
+    if version("torchzimtohrli") != CANDIDATE:
+        raise ValueError(f"this worker requires torchzimtohrli {CANDIDATE}")
+    if device not in ("cpu", "cuda") or (device == "cuda" and not torch.cuda.is_available()):
+        raise ValueError(f"unavailable device: {device}")
+    if not 1 <= batch_size <= 32:
+        raise ValueError("batch size must be in [1, 32]")
+    manifest = read_manifest(pairs, scores)
+    with TemporaryDirectory(dir=scores.parent) as temporary:
+        result_path = Path(temporary) / "candidate.jsonl"
+        with result_path.open("w", encoding="utf-8") as stream:
+            for block in batched(manifest, batch_size):
+                for result in _results(block, device):
+                    stream.write(json.dumps(result, allow_nan=False) + "\n")
+        result_path.replace(scores)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pairs", type=Path, required=True)
+    parser.add_argument("--scores", type=Path, required=True)
+    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--batch-size", type=int, default=14)
+    args = parser.parse_args()
+    score_pairs(args.pairs, args.scores, device=args.device, batch_size=args.batch_size)

@@ -1,0 +1,252 @@
+"""Development-only directional and descent probe on a fixed mono waveform."""
+
+import argparse
+import hashlib
+import json
+import math
+import platform
+import struct
+import subprocess
+
+import torch
+from torch import Tensor
+
+from torchzimtohrli import distance
+from torchzimtohrli._alignment import alignment_trace
+from torchzimtohrli._api import _diagnose
+from torchzimtohrli._nsim import STRUCTURE_FLOOR, nsim
+from torchzimtohrli._perceptual import scale_fingerprint
+
+EPS = torch.finfo(torch.float32).eps
+STEPS = (2**-8, 2**-9, 2**-10, 2**-11)
+
+
+def waveform_pair(samples: int) -> tuple[Tensor, Tensor]:
+    # Integer arithmetic fixes both signed waveforms before device transfer.
+    t = torch.arange(samples)
+    reference = ((t * 7) % 31 - 15).float() / 32
+    estimate = ((t * 5) % 23 - 11).float() / 64
+    estimate[samples // 3] = 0.5
+    return reference, estimate
+
+
+def _digest(x: Tensor) -> str:
+    return hashlib.sha256(struct.pack(f"<{x.numel()}f", *x.tolist())).hexdigest()
+
+
+@torch.no_grad()
+def observe(reference: Tensor, x: Tensor, score: Tensor | None = None) -> dict:
+    """Replay the exact public result with inspectable decisions on one channel."""
+    if score is None:
+        score = distance(reference, x)
+    score = score.detach()
+    trace = _diagnose(reference[None, None], x[None, None])
+    scale = scale_fingerprint(trace.reference, trace.estimate)
+    a, b = trace.scaled_reference, trace.scaled_estimate
+    route = alignment_trace(a, b)
+    stats = {}
+    similarity = nsim(a, b, trace.paths, trace.lengths, trace=stats)
+    n = int(trace.lengths[0])
+    path = trace.paths[0, :n]
+    if (
+        int(route.lengths[0]) != n
+        or not torch.equal(path, route.paths[0, :n])
+        or not torch.equal(score, 1 - similarity[0])
+        or not torch.isfinite(score)
+    ):
+        raise RuntimeError("public score or path differs from diagnostic replay")
+
+    # Padded rows and the terminal node do not make branch decisions.
+    base = stats["structure_base"][0, :n]
+    variances = torch.stack([stats[k][0, :n] for k in ("var_a", "var_b")])
+    raw = float(stats["pre_clamp"][0])
+    maxima = scale.maxima[0]
+    margins = {
+        "maxima": scale.margins[0].tolist(),
+        "scale": float((maxima[0] - maxima[1]).abs()),
+        "walk": route.margins[0, : n - 1].tolist(),
+        "structure": float((base - STRUCTURE_FLOOR).abs().amin()),
+        "variance": float(variances.amin()),
+        "clamp": min(abs(raw), abs(1 - raw)),
+    }
+    gaps = [v for vs in margins.values() for v in (vs if isinstance(vs, list) else [vs])]
+    if not all(math.isfinite(v) and v >= 0 for v in gaps):
+        raise RuntimeError("invalid or nonfinite decision margin")
+    return {
+        "distance": float(score),
+        "maxima": maxima.tolist(),
+        "margins": margins,
+        "strict": min(gaps) > 0 and bool((maxima > 0).all()),
+        "branch": {
+            "winners": scale.indices[0].tolist(),
+            "scale": int(scale.branch[0]),
+            "path": path.tolist(),
+            "structure_floor": (base < STRUCTURE_FLOOR).nonzero().tolist(),
+            "zero_variances": (variances == 0).nonzero().tolist(),
+            "clamp": -1 if raw < 0 else int(raw > 1),
+        },
+    }
+
+
+def stable(a: dict, b: dict) -> bool:
+    return a["strict"] and b["strict"] and a["branch"] == b["branch"]
+
+
+def gradient_at(reference: Tensor, x: Tensor) -> tuple[dict, Tensor]:
+    estimate = x.detach().requires_grad_()
+    score = distance(reference, estimate)
+    (g,) = torch.autograd.grad(score, estimate)
+    return observe(reference, estimate, score), g
+
+
+def conditioning(g: Tensor) -> dict:
+    finite = torch.isfinite(g)
+    zeros = int((g == 0).sum())
+    nonfinite = int((~finite).sum())
+    return {
+        "samples": g.numel(),
+        "zeros": zeros, "nonfinite": nonfinite,
+        "zero_fraction": zeros / g.numel(),
+        "nonfinite_fraction": nonfinite / g.numel(),
+        "first_nonfinite": None if finite.all() else int((~finite).nonzero()[0, 0]),
+        "l2": float(g.double().norm()) if finite.all() else None,
+        "linf": float(g.abs().amax()) if finite.all() else None,
+    }
+
+
+def difference_rows(reference: Tensor, x: Tensor, direction: Tensor, g: Tensor) -> list[dict]:
+    """Project onto the chord actually representable in float32."""
+    rows = []
+    for h in STEPS:
+        lo, hi = x - h * direction, x + h * direction
+        minus, plus = observe(reference, lo), observe(reference, hi)
+        slope = (plus["distance"] - minus["distance"]) / (2 * h)
+        projection = float(g.double().dot(hi.double() - lo.double())) / (2 * h)
+        rows.append({
+            "h": h, "minus": minus, "plus": plus,
+            "slope": slope, "projection": projection,
+            "budget": 2 * EPS / h + 0.005 * abs(slope),
+        })
+    return rows
+
+
+def verdict(original: dict, rows: list[dict]) -> str:
+    if tuple(r["h"] for r in rows) != STEPS:
+        raise ValueError("incomplete or reordered step sweep")
+    if any(not math.isfinite(row[key]) for row in rows for key in ("slope", "projection", "budget")):
+        return "NONFINITE"
+    if any(not stable(original, row[side]) for row in rows for side in ("minus", "plus")):
+        return "BRANCH_UNSTABLE"
+    coarse, fine = rows[-2:]
+    if (
+        abs(coarse["slope"] - fine["slope"]) > coarse["budget"] + fine["budget"]
+        or any(abs(r["slope"]) <= 4 * r["budget"] for r in rows[-2:])
+    ):
+        return "UNRESOLVED"
+    if any(abs(r["projection"] - r["slope"]) > r["budget"] for r in rows[-2:]):
+        return "MISMATCH"
+    return "AGREEMENT"
+
+
+def residual(a: dict, g: Tensor, b: dict, other: Tensor) -> dict | None:
+    if not stable(a, b) or not torch.isfinite(other).all() or not torch.isfinite(g).all():
+        return None
+    delta = (g.cpu().double() - other.cpu().double()).abs()
+    return {"l2": float(delta.norm()), "linf": float(delta.amax()), "first_worst": int(delta.argmax())}
+
+
+def run(device: str) -> dict:
+    a, x = (v.to(device) for v in waveform_pair(1137))
+    original, g = gradient_at(a, x)
+    stats = conditioning(g)
+    report = {
+        "protocol": "gain-development-v1", "device": device, "torch": torch.__version__,
+        "python": platform.python_version(), "dtype": str(x.dtype), "rate": 48000,
+        "cpu_dispatch": torch.backends.cpu.get_cpu_capability(), "machine": platform.machine(),
+        "reference_sha256": _digest(a), "estimate_sha256": _digest(x),
+        "deterministic": torch.are_deterministic_algorithms_enabled(),
+        "original": original, "conditioning": stats,
+    }
+    if device == "cuda":
+        torch.cuda.synchronize()
+        try:
+            driver = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                text=True, timeout=5,
+            ).splitlines()
+        except (OSError, subprocess.SubprocessError):
+            driver = None
+        report["cuda"] = {
+            "gpu": torch.cuda.get_device_name(), "capability": torch.cuda.get_device_capability(),
+            "runtime": torch.version.cuda, "driver_versions": driver,
+            "matmul_precision": torch.get_float32_matmul_precision(),
+        }
+    if not stats["linf"]:
+        report["directional_verdict"] = "NONFINITE" if stats["nonfinite_fraction"] else "STATIONARY"
+        return report
+
+    direction = x / x.abs().amax()
+    rows = difference_rows(a, x, direction, g)
+    report.update(steps=rows, directional_verdict=verdict(original, rows))
+    for name, sample in (("perturbed", x + STEPS[-1] * direction), ("quieter", x * (1 - STEPS[0]))):
+        obs, other = gradient_at(a, sample)
+        report[name] = {
+            "observation": obs, "conditioning": conditioning(other),
+            "residual": residual(original, g, obs, other),
+        }
+    if device == "cuda":
+        cpu, cpu_gradient = gradient_at(a.cpu(), x.cpu())
+        report["cpu"] = {
+            "observation": cpu, "conditioning": conditioning(cpu_gradient),
+            "residual": residual(original, g, cpu, cpu_gradient),
+        }
+    control = observe(a, x)
+    updated = (x - (g / g.abs().amax()) / 512).clamp(-1, 1)
+    after = observe(a, updated)
+    decrease = original["distance"] - after["distance"]
+    report["descent"] = {
+        "no_update": control, "updated": after, "decrease": decrease,
+        "start_peak": float(x.abs().amax()), "end_peak": float(updated.abs().amax()),
+        "step_peak": float((updated - x).abs().amax()), "updated_sha256": _digest(updated),
+        "decreased": (
+            stable(original, control) and stable(original, after)
+            and original["distance"] == control["distance"]
+            and not torch.equal(updated, x) and decrease > 8 * EPS
+        ),
+    }
+    return report
+
+
+def outcome(report: dict) -> tuple[str, str]:
+    paired = [report[k] for k in ("perturbed", "quieter", "cpu") if k in report]
+    if any(row["conditioning"]["nonfinite"] for row in paired):
+        return "FAIL", "nonfinite gradient on a comparison waveform"
+    result = report["directional_verdict"]
+    if result in ("BRANCH_UNSTABLE", "UNRESOLVED"):
+        return "BLOCKED", result
+    if result != "AGREEMENT":
+        return "FAIL", result
+    if not report["descent"]["decreased"]:
+        return "FAIL", "bounded decrease or unchanged replay failed"
+    if any(row["residual"] is None for row in paired):
+        return "BLOCKED", "gradient comparison crossed a branch"
+    if report["device"] == "cuda" and not report["cuda"]["driver_versions"]:
+        return "BLOCKED", "CUDA driver version unavailable"
+    return "PASS", "development gain probe only"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
+    args = parser.parse_args()
+    if args.device == "cuda" and not torch.cuda.is_available():
+        print(json.dumps({"device": "cuda", "verdict": "BLOCKED", "reason": "CUDA unavailable"}))
+        return 2
+    report = run(args.device)
+    report["verdict"], report["reason"] = outcome(report)
+    print(json.dumps(report, allow_nan=False))
+    return {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[report["verdict"]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,84 @@
+"""Validate waveforms before any scoring allocation or change of shape."""
+
+import torch
+from torch import Tensor
+
+# Development limits for the eager recurrence. See docs/api.md for the estimates.
+_MAX_LANES = 64
+_MAX_SAMPLES = 384_000
+_MAX_GRAD_LANE_SAMPLES = 16_384
+
+
+def _layout(name: str, signal: Tensor, batched: bool) -> None:
+    if not isinstance(signal, Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor")
+    if signal.is_nested or signal.layout != torch.strided:
+        raise TypeError(f"{name} must be a dense strided tensor")
+    if signal.dtype != torch.float32:
+        raise TypeError(f"{name} must have dtype torch.float32")
+    if batched:
+        if signal.ndim != 3:
+            raise ValueError(f"{name} must have shape [B, C, T] for distance_batch")
+    elif signal.ndim not in (1, 2):
+        raise ValueError(f"{name} must have shape [T] or [C, T] for distance")
+    if signal.numel() == 0:
+        raise ValueError(f"{name} must have nonempty axes")
+    if signal.ndim > 1 and signal.shape[-2] not in (1, 2):
+        raise ValueError(f"{name} must have 1 or 2 channels")
+
+
+def _check_samples(name: str, signal: Tensor) -> None:
+    # aminmax propagates NaNs. Read two extrema per waveform tensor, even on
+    # strided views. This validation is separate from the differentiable path.
+    lo, hi = torch.aminmax(signal.detach())
+    if not (torch.isfinite(lo) & torch.isfinite(hi)):
+        raise ValueError(f"{name} must contain only finite samples")
+    if not ((lo >= -1) & (hi <= 1)):
+        raise ValueError(f"{name} samples must lie in [-1, 1]")
+
+
+def prepare_pair(
+    reference: Tensor,
+    estimate: Tensor,
+    *,
+    batched: bool,
+    sample_rate: int,
+    reduction: str,
+) -> tuple[Tensor, Tensor]:
+    """Return matching [B,C,T] views, preserving values and gradient ownership."""
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int):
+        raise TypeError("sample_rate must be an integer")
+    if sample_rate != 48_000:
+        raise ValueError("sample_rate must be 48000 Hz")
+    if not isinstance(reduction, str):
+        raise TypeError("reduction must be a string")
+    if reduction not in ("mean", "rms", "none"):
+        raise ValueError("reduction must be 'mean', 'rms' or 'none'")
+
+    _layout("reference", reference, batched)
+    _layout("estimate", estimate, batched)
+    if reference.shape != estimate.shape:
+        raise ValueError("reference and estimate must have identical shapes")
+    if reference.device != estimate.device:
+        raise ValueError("reference and estimate must be on the same device")
+    if reference.device.type not in ("cpu", "cuda"):
+        raise ValueError("waveforms must be on CPU or CUDA")
+
+    samples = reference.shape[-1]
+    lanes = reference.numel() // samples
+    if samples > _MAX_SAMPLES:
+        raise ValueError(f"at most {_MAX_SAMPLES} samples per channel are supported")
+    if lanes > _MAX_LANES:
+        raise ValueError(f"at most {_MAX_LANES} channel pairs are supported")
+    if (
+        torch.is_grad_enabled()
+        and (reference.requires_grad or estimate.requires_grad)
+        and reference.numel() > _MAX_GRAD_LANE_SAMPLES
+    ):
+        raise ValueError(f"autograd requires B*C*T <= {_MAX_GRAD_LANE_SAMPLES}")
+
+    _check_samples("reference", reference)
+    _check_samples("estimate", estimate)
+    if batched:
+        return reference, estimate
+    return reference.view(1, lanes, samples), estimate.view(1, lanes, samples)

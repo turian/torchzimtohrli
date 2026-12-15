@@ -1,0 +1,129 @@
+"""Independent operand checks for the FIRs and carried two-state recurrence."""
+
+import hashlib
+import struct
+
+import pytest
+import torch
+
+from torchzimtohrli._resonator import _resonate, _run, drive, trace_drive
+
+
+def test_forward_lookahead_and_both_kernels():
+    # An impulse at t=31 exposes taps 31 through 0 in that order. These
+    # digests come directly from the two upstream arrays as little-endian f32.
+    signal = torch.zeros(1, 32)
+    signal[0, -1] = 1
+    trace = trace_drive(signal, chunk_size=7)
+    expected = (
+        "d195a8464bb8e0ed2d4a6a69ad4506ca869ddda0ce6479cabf6b95d81cd21f4d",
+        "4fcbf95db61ea7e0d053e86e0844e97546eee0ab7b516480122e1d6c91f7bed6",
+    )
+    for fir, digest in zip((trace.resonator_fir, trace.linear_fir), expected, strict=True):
+        words = struct.pack("<32f", *fir[0].flip(0).tolist())
+        assert hashlib.sha256(words).hexdigest() == digest
+
+
+def test_first_impulse_and_isolated_state_replay():
+    # Apply the published source coefficients to [1, 0, ...], rounding each
+    # product and sum to binary32 separately. Only t=0 sees the linear FIR.
+    signal = torch.tensor([[1.0, 0, 0, 0, 0, 0]])
+    trace = trace_drive(signal, chunk_size=2)
+    expected_x = torch.tensor([[
+        -0.007624706719070673, -0.007228937931358814, -0.006685257889330387,
+        -0.006010088603943586, -0.005222267005592585, -0.004342555999755859,
+    ]])
+    expected_y = torch.tensor([[
+        -0.007624706719070673, -0.014853645116090775, -0.021538902074098587,
+        -0.02754899114370346, -0.03277125954627991, -0.03711381554603577,
+    ]])
+    assert torch.equal(trace.acc0, expected_x)
+    assert torch.equal(trace.acc1, expected_y)
+    assert trace.drive[0, 0].item() == -0.20709627866744995
+    assert torch.equal(trace.drive[:, 1:], expected_x[:, 1:])
+
+    supplied = torch.tensor([[-0.007624706719070673, 0, 0, 0, 0, 0]])
+    zero = torch.zeros(1)
+    replay = list(_resonate(supplied, zero, zero))
+    assert torch.equal(torch.stack([x for x, _ in replay], dim=1), expected_x)
+    # Updating y with the old x leaves y=0 after t=0. The next x already differs.
+    stale_x1 = 0.97018703367139569 * supplied[:, 0]
+    assert not torch.equal(stale_x1, expected_x[:, 1])
+
+
+@pytest.mark.parametrize("length", [1, 31, 32, 33, 67])
+def test_one_final_flush_and_independent_lanes(length):
+    base = torch.linspace(-0.75, 0.25, length)
+    waveforms = torch.stack((base, -base, base * 0.25, base * 0))
+    before = waveforms.clone()
+    expected = trace_drive(waveforms, chunk_size=length + 1)
+    for field in expected:
+        assert field.shape == waveforms.shape
+        assert torch.equal(field[1], -field[0])
+        assert torch.equal(field[2], field[0] * 0.25)
+        assert torch.count_nonzero(field[3]) == 0
+    for size in (1, 2, 7, 16, 31, 64):
+        actual = trace_drive(waveforms, chunk_size=size)
+        for field, target in zip(actual, expected, strict=True):
+            assert torch.equal(field, target)
+    assert torch.equal(drive(waveforms[[2, 0]]), expected.drive[[2, 0]])
+    assert torch.equal(drive(base[None]), expected.drive[:1])
+    assert torch.equal(waveforms, before)
+
+
+def test_irregular_carry_and_reset_control():
+    signal = torch.zeros(1, 80)
+    signal[0, 0] = -1
+    reference = drive(signal)
+    parts = signal.split([3, 28, 1, 16, 31, 1], dim=1)
+    assert torch.equal(_run(parts, signal, None), reference)
+    # All lookahead samples at the cut are zero, so this isolates a state reset.
+    reset = torch.cat((drive(signal[:, :40]), drive(signal[:, 40:])), dim=1)
+    assert (reference != reset).nonzero()[0].tolist() == [0, 40]
+
+
+def test_sustained_input_changes_windows_only_at_the_right_edge():
+    signal = torch.full((1, 65), 0.5)
+    trace = trace_drive(signal, chunk_size=16)
+    for fir in (trace.resonator_fir, trace.linear_fir):
+        # The 34 windows starting at t=0 through t=33 are fully occupied.
+        assert torch.equal(fir[:, :34], fir[:, :1].expand(-1, 34))
+        assert fir[0, 34] != fir[0, 33]
+    assert trace.acc0[0, 1] != trace.acc0[0, 0]
+
+
+def test_backward_reaches_earlier_chunk_and_stays_in_one_lane():
+    signal = torch.zeros(2, 80, requires_grad=True)
+    final = drive(signal, chunk_size=7)[0, -1]
+    (grad,) = torch.autograd.grad(final, signal)
+    assert torch.isfinite(grad).all()
+    assert grad[0, 0] != 0
+    assert torch.count_nonzero(grad[1]) == 0
+    # A linear map's first column is its response to a unit first sample.
+    impulse = torch.zeros_like(signal)
+    impulse[0, 0] = 1
+    torch.testing.assert_close(grad[0, 0], drive(impulse)[0, -1], atol=1e-8, rtol=1e-4)
+
+
+def test_detached_state_preserves_output_but_removes_early_derivative():
+    signal = torch.tensor([[1.0, 0, 0]], requires_grad=True)
+    zero = torch.zeros(1)
+    x, y = next(_resonate(signal[:, :1], zero, zero))
+    carried = list(_resonate(signal[:, 1:], x, y))[-1][0]
+    broken = list(_resonate(signal[:, 1:], x.detach(), y.detach()))[-1][0]
+    assert torch.equal(carried, broken)
+    assert torch.autograd.grad(carried.sum(), signal)[0][0, 0] != 0
+    assert torch.autograd.grad(broken.sum(), signal)[0][0, 0] == 0
+
+
+def test_trace_reports_first_nonfinite_window():
+    samples = torch.zeros(2, 60)
+    samples[1, 35] = torch.nan
+    with pytest.raises(FloatingPointError, match="resonator_fir at sample 4, lane 1"):
+        trace_drive(samples, chunk_size=7)
+
+
+@pytest.mark.parametrize("size", [True, -1, 0, 2.5])
+def test_invalid_chunk_size(size):
+    with pytest.raises(ValueError, match="chunk_size"):
+        drive(torch.ones(1, 4), chunk_size=size)
