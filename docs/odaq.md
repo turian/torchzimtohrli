@@ -22,8 +22,9 @@ Before the first forward call, we check the entire study.
    We check these fields before scoring and exclude them from the tensors.
    We match the verifier's identifier rules. Any repeated PCM digest
    must declare the same length across trials and operand roles.
-   Before opening any recording we check the requested device and
-   every planned batch against the installed scorer's input limits.
+   The CLI and direct Python calls to `run` and `score` accept only the
+   strings `"cpu"` and `"cuda"`. Before reading PCM we check the requested
+   device and every planned batch against the installed scorer's input limits.
    We group complete 48 kHz stereo signals by exact sample count up to
    816,000 samples per channel. Each call has at most 14 pairs, or
    28 channels. We keep the final smaller batch at each length.
@@ -39,6 +40,10 @@ Before the first forward call, we check the entire study.
    We wrap those buffers directly as CPU tensors. A changed file aborts
    the run. We write a fresh private result only after scoring all 210
    pairs, in manifest order, with two raw distances per row.
+   If a batch returns scores on a different device from its inputs, we
+   withhold both the scores and the optional resource report.
+   The [comparison reader](https://github.com/turian/verifyzimtohrli/blob/01b214a57528dfe9cf2ae656e87743118d86e9ce/src/bin/odaq.rs#L143-L159)
+   checks the recorded device against the selected budget.
 
 Our [offline controls](../tests/test_odaq.py) include a corrupt estimate
 unique to the final batch and a check that scoring never starts. We

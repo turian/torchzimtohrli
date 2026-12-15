@@ -148,6 +148,36 @@ def test_unavailable_cuda_blocks_before_pcm(tmp_path, pairs, monkeypatch, capsys
         odaq.run(tmp_path, pin, output, "cpu")
 
 
+def test_unsupported_api_device_blocks_before_pcm(tmp_path, pairs, monkeypatch):
+    monkeypatch.setattr(odaq, "_pcm", lambda *args: pytest.fail("read PCM before device check"))
+    with pytest.raises(ValueError, match="expected device cpu or cuda"):
+        odaq.run(tmp_path, seal(tmp_path, pairs), tmp_path / "scores", "cpu:0")
+    with pytest.raises(ValueError, match="expected device cpu or cuda"):
+        odaq.score(tmp_path, pairs, "cpu:0")
+
+
+def test_wrong_result_device_blocks_both_files_then_cpu_recovers(tmp_path, pairs, monkeypatch):
+    from torchzimtohrli import functional
+
+    pin = seal(tmp_path, pairs)
+    output, report = tmp_path / "scores", tmp_path / "report"
+    original = set(tmp_path.iterdir())
+    score = functional.zimtohrli
+
+    def misplaced(*args, **kwargs):
+        return score(*args, **kwargs).to("meta")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(functional, "zimtohrli", misplaced)
+        with pytest.raises(ValueError, match="unexpected channel output shape or device"):
+            odaq.run(tmp_path, pin, output, "cpu", resource_report=report)
+    assert set(tmp_path.iterdir()) == original
+
+    odaq.run(tmp_path, pin, output, "cpu", resource_report=report)
+    assert len(json.loads(output.read_bytes())["rows"]) == 210
+    assert json.loads(report.read_bytes())["resources"]["device"] == "cpu"
+
+
 def test_packed_batches_preserve_role_channel_and_row_bytes(tmp_path, pairs):
     records = odaq.inventory(tmp_path, seal(tmp_path, pairs))
     numbers = {row["id"]: i for i, row in enumerate(records, 1)}
