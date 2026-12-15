@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   cpu:
-    name: ${{ matrix.python == '3.13.18' && 'CPU compatibility' || format('CPU on Python {0}', matrix.python) }}
+    name: ${{ startsWith(matrix.python, '3.13.') && 'CPU compatibility' || format('CPU on Python {0}', matrix.python) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:

@@ -15,7 +15,8 @@ We make no speed, CUDA parity or listening-quality claim.
 
 From the checkout we use uv 0.13.8 and the committed lock. Our
 [Python compatibility checks](docs/packaging.md) cover CPython 3.12–3.15
-with Torch 2.14.1. For 3.15 the lock selects the PyTorch CPU index.
+with Torch 2.14.1. We use the PyTorch CPU index on Linux for all four
+versions and on macOS arm64 for CPython 3.15.
 We run `uv sync --locked`, then `uv run --locked python examples/tensors.py`.
 The example uses two short, signed 48 kHz waveforms. We can also install
 the checkout with `uv pip install .` in a compatible environment.

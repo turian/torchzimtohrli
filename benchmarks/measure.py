@@ -191,6 +191,11 @@ def scorer_digest(directory):
     return digest.hexdigest()
 
 
+def fp32_precision(backend):
+    """A separately staged Torch build may predate the precision setting."""
+    return getattr(backend, "fp32_precision", None)
+
+
 def torch_call(args, x, y, stack, report):
     from importlib.metadata import version
 
@@ -210,7 +215,7 @@ def torch_call(args, x, y, stack, report):
         scorer_sha256=scorer_digest(Path(torchzimtohrli.__file__).parent),
         deterministic_algorithms=torch.are_deterministic_algorithms_enabled(),
         deterministic_warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
-        fp32_precision=torch.backends.fp32_precision,
+        fp32_precision=fp32_precision(torch.backends),
         default_dtype=str(torch.get_default_dtype()),
     )
     if device.type == "cuda":
@@ -220,8 +225,8 @@ def torch_call(args, x, y, stack, report):
             gpu=torch.cuda.get_device_name(device),
             gpu_capability=torch.cuda.get_device_capability(device),
             cuda=torch.version.cuda,
-            cuda_matmul_fp32_precision=torch.backends.cuda.matmul.fp32_precision,
-            cudnn_fp32_precision=torch.backends.cudnn.fp32_precision,
+            cuda_matmul_fp32_precision=fp32_precision(torch.backends.cuda.matmul),
+            cudnn_fp32_precision=fp32_precision(torch.backends.cudnn),
             cudnn_deterministic=torch.backends.cudnn.deterministic,
             cudnn_benchmark=torch.backends.cudnn.benchmark,
             baseline_allocated_bytes=torch.cuda.memory_allocated(device),
