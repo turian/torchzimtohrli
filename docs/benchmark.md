@@ -22,8 +22,8 @@ matched the other workers.
 
 | Input | Google portable | Google host | Torch CUDA | Largest absolute difference, host vs CUDA |
 | --- | ---: | ---: | ---: | ---: |
-| One 10 s mono pair | 0.305 s | 0.166 s | 104.571 s | 5.96e-08 |
-| One 10 s stereo pair | 0.603 s | 0.336 s | 106.778 s | 5.96e-08 |
+| One 10 s mono pair | 0.305 s | 0.166 s | 104.571 s | 5.96 × 10⁻⁸ |
+| One 10 s stereo pair | 0.603 s | 0.336 s | 106.778 s | 5.96 × 10⁻⁸ |
 | 14 × 8 s stereo, one CPU worker | 6.097 s | 3.645 s | 85.279 s | 5.96 × 10⁻⁸ |
 | Same batch, four CPU workers | 1.887 s | 1.098 s | same run | 5.96 × 10⁻⁸ |
 
@@ -43,7 +43,7 @@ We check the [CPU workload and hardware measurements](https://github.com/turian/
 The C++ loop times two analyses and distance on two-second mono tones,
 with construction outside the timer. The [published README](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/README.md#L87)
 does not identify the input behind its approximate 70× claim. We observed
-71.9× on an Intel Xeon vCPU (family 6 model 106) and [108.1× on an AMD
+71.9× on an Intel Xeon vCPU (family 6 model 106, 2.60 GHz snapshot) and [108.1× on an AMD
 EPYC 9V45 vCPU](https://github.com/turian/verifyzimtohrli/actions/runs/49516954797/job/152446001687)
 for the portable target. Each used a single logical CPU and 31 wall times.
 The same two-second workload with host tuning on the two single-pair

@@ -32,7 +32,8 @@ can reuse the numerical fixtures after the release.
 
 We run `make help` for the available checks and use the
 [installation guide](packaging.md) for the locked environment and the
-two independent distribution installs. We follow TorchMetrics Audio
+two independent distribution installs. We follow the [release procedure](release.md)
+to retain the candidate, qualify it and verify the published bytes. We follow TorchMetrics Audio
 for the main [functional and stateful interfaces](../README.md).
 We retain [reference-first helpers](api.md) for explicit channel folds.
 
