@@ -62,7 +62,7 @@ each. With gradients we cap the total at 16,384 samples per input tensor.
 These provisional bounds do not guarantee a peak memory or latency.
 
 We score matched PCM16 files in prediction-first order with
-`uv run --locked python examples/score_wav.py prediction.wav reference.wav`.
+`uv run --locked python examples/score_wav.py reference.wav prediction.wav`.
 The [decoder](examples/score_wav.py) divides signed counts by 32,768.
 We can try the [tensor example](examples/tensors.py) with `--device cuda`
 in a CUDA-enabled installation. The locked Linux environment uses CPU Torch.

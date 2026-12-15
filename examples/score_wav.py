@@ -29,15 +29,15 @@ def read_pcm16(path: Path) -> torch.Tensor:
     return torch.tensor(samples, dtype=torch.float32).reshape(frames, channels).T / 32768
 
 
-def score(prediction: Path, reference: Path) -> torch.Tensor:
+def score(reference: Path, prediction: Path) -> torch.Tensor:
     return zimtohrli(preds=read_pcm16(prediction), target=read_pcm16(reference), fs=48_000)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("prediction", type=Path)
     parser.add_argument("reference", type=Path)
+    parser.add_argument("prediction", type=Path)
     args = parser.parse_args()
-    distances = score(args.prediction, args.reference)
+    distances = score(args.reference, args.prediction)
     print("Channel distances", distances.tolist())
     print("Channel mean", distances.mean().item())

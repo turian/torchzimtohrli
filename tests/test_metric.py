@@ -67,3 +67,37 @@ def test_no_implicit_broadcast_or_resampling():
     for x in (torch.tensor(0.0), torch.zeros(0, 1), torch.zeros(1, 0)):
         with pytest.raises(ValueError, match="nonempty"):
             zimtohrli(x, x)
+
+
+def test_argument_roles_reach_pcm_validation():
+    # Numeric distances often agree in both directions. A nonfinite sample
+    # must instead identify the correct operand in every public interface.
+    valid = torch.zeros(1, 1, 96)
+    bad = valid.clone()
+    bad[..., 10] = float("nan")
+    for role, preds, target in (("reference", valid, bad), ("estimate", bad, valid)):
+        message = f"{role} must contain only finite samples"
+        with pytest.raises(ValueError, match=message):
+            zimtohrli(preds, target)
+        with pytest.raises(ValueError, match=message):
+            Zimtohrli().update(preds, target)
+        with pytest.raises(ValueError, match=message):
+            distance(target[0], preds[0])
+        with pytest.raises(ValueError, match=message):
+            distance_batch(target, preds)
+
+
+def test_reference_priority_can_change_the_distance_on_a_tie():
+    from torchzimtohrli._alignment import align
+    from torchzimtohrli._nsim import nsim
+
+    # After (1, 1), both axial moves have zero local cost. The reference
+    # advances first, pairing silence in one order and a peak in the other.
+    a = torch.tensor([0.0, 10.0, 0.0]).reshape(1, 3, 1)
+    b = torch.tensor([0.0, 0.0, 10.0]).reshape(1, 3, 1)
+    refs, estimates = torch.cat([a, b]), torch.cat([b, a])
+    paths, lengths = align(refs, estimates)
+    assert lengths.tolist() == [3, 3]
+    assert paths[:, :3].tolist() == [[[0, 0], [1, 1], [2, 1]]] * 2
+    scores = 1 - nsim(refs, estimates, paths, lengths)
+    assert abs(scores[0] - scores[1]) > 1e-4

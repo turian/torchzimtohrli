@@ -23,7 +23,7 @@ def test_stereo_pcm16_scale_layout_order_and_rate(tmp_path):
     assert decoded[:, 0].tolist() == [-1.0, 32767 / 32768]
     expected = zimtohrli(read_pcm16(pred), decoded)
     assert expected[0] > expected[1]
-    torch.testing.assert_close(score(pred, ref), expected)
+    torch.testing.assert_close(score(ref, pred), expected)
     write(pred, 44_100, 0)
     with pytest.raises(ValueError, match="48000"):
-        score(pred, ref)
+        score(ref, pred)

@@ -33,10 +33,18 @@ network namespace with no external interfaces.
 ```sh
 uv sync --locked
 uv run --locked --offline python -m pytest -q
-uv build --offline --sdist
-uv build --offline --wheel dist/*.tar.gz --out-dir dist
+build_env="$(mktemp -d)/package-build"
+UV_PROJECT_ENVIRONMENT="$build_env" uv sync --locked --offline --only-group build
+uv build --offline --no-build-isolation --python "$build_env/bin/python" --sdist
+uv build --offline --no-build-isolation --python "$build_env/bin/python" \
+  --wheel dist/*.tar.gz --out-dir dist
 uv run --locked --offline --no-sync python -I tools/check_dist.py
 ```
+
+We use a separate environment containing only the locked build backend.
+Installing it directly from the lock lets us build offline without a cached
+package index. We compare the original project file and the backend’s
+TOML 1.0 transcription in the source archive.
 
 We audit both archives against an explicit list of modules, notices, licenses
 and metadata. We check that an added recording would fail. We install each
@@ -44,9 +52,10 @@ archive in its own temporary environment outside the checkout. We remove
 the sdist build backend before exercising the installed code. The
 [installation probe](../tools/check_dist.py) checks the import location,
 injects the checkout to confirm rejection and runs the
-[tensor example](../examples/tensors.py) with only runtime dependencies.
-We then add the locked test group and require executed public API and
-TorchMetrics tests in each environment.
+[tensor](../examples/tensors.py) and [PCM16 WAV](../examples/score_wav.py)
+examples with only runtime dependencies. We then add the locked test group
+and require executed public API, TorchMetrics and WAV decoding tests in each
+environment.
 
 The workflow prints `dist/manifest.json` to the job log. CI discards the
 development archives with the worker. We upload no package, source audio

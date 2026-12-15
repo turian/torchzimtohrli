@@ -8,6 +8,7 @@ import subprocess
 import tarfile
 import tempfile
 import tomllib
+import wave
 import zipfile
 from email.parser import BytesParser
 from pathlib import Path
@@ -153,16 +154,26 @@ def installed(archive: Path, work: Path) -> None:
     else:
         raise AssertionError("a checkout import passed the installation check")
 
-    # The example runs before we introduce any test dependencies.
+    # Both examples run before we introduce any test dependencies.
     shutil.copy(ROOT / "examples/tensors.py", work)
     uv(*run, "tensors.py")
+    (work / "examples").mkdir()
+    shutil.copy(ROOT / "examples/score_wav.py", work / "examples")
+    for filename, value in (("prediction.wav", 0), ("reference.wav", -16384)):
+        with wave.open(str(work / filename), "wb") as wav:
+            wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+            wav.writeframes(value.to_bytes(2, "little", signed=True) * 64)
+    uv(*run, "examples/score_wav.py", "reference.wav", "prediction.wav")
+
     uv(*deps, "--inexact", "--group", "test")
     uv(*run, "-c", PROBE)
-    for name in ("test_api.py", "test_metric.py"):
+    suites = ("test_api.py", "test_metric.py", "test_wav.py")
+    for name in suites:
         shutil.copy(ROOT / "tests" / name, work)
-    uv(*run, "-m", "pytest", "-q", "--junitxml=results.xml", "test_api.py", "test_metric.py")
+    uv(*run, "-m", "pytest", "-q", "--junitxml=results.xml", *suites)
     cases = ElementTree.parse(work / "results.xml").findall(".//testcase")
-    for suite in ("test_api", "test_metric"):
+    for name in suites:
+        suite = Path(name).stem
         if not any(c.get("classname", "").split(".")[0] == suite and c.find("skipped") is None for c in cases):
             raise ValueError(f"no executed tests in {suite}")
 

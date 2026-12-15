@@ -40,8 +40,11 @@ jobs:
       - name: Build source archive, then wheel from that archive
         run: |
           test -z "$(git status --porcelain)"
-          uv build --offline --sdist
-          uv build --offline --wheel dist/*.tar.gz --out-dir dist
+          build_env="$RUNNER_TEMP/package-build"
+          UV_PROJECT_ENVIRONMENT="$build_env" uv sync --locked --offline --only-group build
+          uv build --offline --no-build-isolation --python "$build_env/bin/python" --sdist
+          uv build --offline --no-build-isolation --python "$build_env/bin/python" \
+            --wheel dist/*.tar.gz --out-dir dist
       - name: Check both clean installations without networking
         run: |
           python_path="$(uv run --locked --offline python -Ic 'import sys; print(sys._base_executable)')"
