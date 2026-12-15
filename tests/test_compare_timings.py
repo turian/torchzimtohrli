@@ -66,6 +66,8 @@ def reports():
         profile="functional",
         device="cuda",
         mode="cuda",
+        backend="auto",
+        resolved_backend="torch",
         workers=1,
         call_shape=[2, 2, 512],
         output_dtype="<f4",
@@ -86,15 +88,39 @@ def reports():
 
 class CompareTimings(unittest.TestCase):
     def test_previous_reports_replay_but_versions_cannot_mix(self):
+        for previous in (
+            "ae3ab4acc7eb61809061b7d4f26480455af39dcc25bdea0276b06cea8aa6a404",
+            "cd14f90454d55f84526ab4c70ef9e27982f33e4de8d113221456accc28068c0a",
+        ):
+            google, functional = reports()
+            google["harness_sha256"] = previous
+            with self.assertRaisesRegex(ValueError, "harness_sha256"):
+                timing.compare(google, functional)
+            functional["harness_sha256"] = previous
+            with self.assertRaisesRegex(ValueError, "backend metadata"):
+                timing.compare(google, functional)
+            del functional["backend"], functional["resolved_backend"]
+            result = timing.compare(google, functional)
+            self.assertEqual(result["harness_sha256"], previous)
+            self.assertNotIn("resolved_backend", result)
+
+    def test_only_a_supported_long_call_can_report_automatic_fusion(self):
         google, functional = reports()
-        # Published measurements from revision 5fd588f.
-        previous = "ae3ab4acc7eb61809061b7d4f26480455af39dcc25bdea0276b06cea8aa6a404"
-        google["harness_sha256"] = previous
-        with self.assertRaisesRegex(ValueError, "harness_sha256"):
+        self.assertEqual(timing.compare(google, functional)["resolved_backend"], "torch")
+        del functional["resolved_backend"]
+        with self.assertRaisesRegex(ValueError, "resolved_backend"):
             timing.compare(google, functional)
-        functional["harness_sha256"] = previous
-        result = timing.compare(google, functional)
-        self.assertEqual(result["harness_sha256"], previous)
+        functional["resolved_backend"] = "cuda_fused"
+        with self.assertRaisesRegex(ValueError, "resolved_backend"):
+            timing.compare(google, functional)
+        # Check the long-call metadata without generating eight seconds of PCM.
+        functional.update(
+            case="checkpoint",
+            shape=[2, 2, 384_000],
+            call_shape=[2, 2, 384_000],
+            audio_seconds_per_second=8.0,
+        )
+        timing._validate(functional, google=False)
 
     def test_batch_16_pcm_matches_the_harness_and_requires_its_revision(self):
         self.assertEqual(timing.BATCHES_BY_HARNESS[timing.HARNESS], measure.BATCHES)
@@ -192,6 +218,8 @@ class CompareTimings(unittest.TestCase):
                 dict(
                     device="cpu",
                     mode="portable",
+                    backend="torch",
+                    resolved_backend="unknown",
                     scope="resident",
                     workers=True,
                     case="checkpoint",

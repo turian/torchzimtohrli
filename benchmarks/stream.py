@@ -120,6 +120,9 @@ def measure(batch, samples, training, device="cuda", backend="auto"):
         torch=torch.__version__, cuda=torch.version.cuda if cuda else None,
         gpu=torch.cuda.get_device_name() if cuda else None,
         first=first, warm=warm, trials=trials,
+        # Score bytes can differ even when the numerical replay check passes.
+        score_replay_exact=first["scores_sha256"] == warm["scores_sha256"],
+        score_replay_max_abs=(initial.double() - replay.double()).abs().max().item(),
         **summarize([row["seconds"] for row in trials], batch, samples),
     )
 

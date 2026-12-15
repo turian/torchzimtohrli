@@ -284,6 +284,26 @@ def synchronize(device):
         torch.cuda.synchronize()
 
 
+def observe_dispatch(stack):
+    """Observe actual auto selections in this single-scorer process, including warmup."""
+    from torchzimtohrli import _api
+
+    select = getattr(_api, "_forward_backend", None)
+    if not callable(select):
+        raise RuntimeError("installed scorer does not expose forward dispatch")
+    decisions = []
+
+    def record(pcm, chunk_size):
+        backend = select(pcm, chunk_size)
+        decisions.append(backend)
+        return backend
+
+    # Restore the installed selector even if scoring or validation fails.
+    stack.callback(setattr, _api, "_forward_backend", select)
+    _api._forward_backend = record
+    return decisions
+
+
 def workload(args, report):
     """Check the requested calls before allocating PCM. Count stereo time once."""
     shape = args.batch, args.channels, SAMPLES[args.case]
@@ -318,6 +338,9 @@ def measure(args, report):
         prepare = native_call if args.profile in NATIVE else torch_call
         start = time.perf_counter()
         call = prepare(args, x, y, stack, report)
+        if args.profile not in NATIVE:
+            decisions = observe_dispatch(stack)
+            calls = args.batch if args.profile == "sequential" else 1
         synchronize(args.device)
         report["setup_seconds"] = time.perf_counter() - start
         samples = []
@@ -329,6 +352,13 @@ def measure(args, report):
             synchronize(args.device)
             elapsed = time.perf_counter() - start
             if args.profile not in NATIVE:
+                if len(decisions) != calls:
+                    raise InvalidMeasurement("missing or extra forward dispatch")
+                if i == 0:
+                    resolved = decisions[0]
+                if resolved not in ("torch", "cuda_fused") or decisions != [resolved] * calls:
+                    raise InvalidMeasurement("unknown or changed forward backend")
+                decisions.clear()
                 result = result.cpu().numpy()
                 if args.profile == "functional" and args.channels == 1:
                     # Restore [B,C] for cross-profile comparisons outside the timer.
@@ -344,6 +374,8 @@ def measure(args, report):
             elif i > args.warmup:
                 samples.append(elapsed)
         report.update(stats(samples, audio_seconds))
+        if args.profile not in NATIVE:
+            report.update(backend="auto", resolved_backend=resolved)
         if args.device == "cuda":
             import torch
 
