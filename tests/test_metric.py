@@ -101,3 +101,15 @@ def test_reference_priority_can_change_the_distance_on_a_tie():
     assert paths[:, :3].tolist() == [[[0, 0], [1, 1], [2, 1]]] * 2
     scores = 1 - nsim(refs, estimates, paths, lengths)
     assert abs(scores[0] - scores[1]) > 1e-4
+
+
+def test_full_trial_limit_before_functional_reshape():
+    # Reject oversized views before any materialization or sample processing.
+    for lanes, samples, bound in ((28, 816_001, 816_000), (29, 384_001, 384_000)):
+        signal = torch.tensor(0.0).expand(lanes, samples)
+        with pytest.raises(ValueError, match=f"{bound} samples"):
+            zimtohrli(signal, signal)
+    # The old cap would reject this view before validating the samples.
+    bad = torch.tensor(float("nan")).expand(14, 2, 816_000)
+    with pytest.raises(ValueError, match="reference must contain only finite"):
+        zimtohrli(bad, bad)

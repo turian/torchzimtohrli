@@ -5,8 +5,17 @@ from torch import Tensor
 
 # Development limits for the eager recurrence. See docs/api.md for the estimates.
 _MAX_LANES = 64
-_MAX_SAMPLES = 384_000
 _MAX_GRAD_LANE_SAMPLES = 16_384
+
+
+def check_extent(lanes: int, samples: int) -> None:
+    # A full ODAQ trial can span 782,947 samples. Keep the maximum input
+    # allocation below the existing 64 x 384,000 bound for long calls.
+    if lanes > _MAX_LANES:
+        raise ValueError(f"at most {_MAX_LANES} channel pairs are supported")
+    limit = 816_000 if lanes <= 28 else 384_000
+    if samples > limit:
+        raise ValueError(f"at most {limit} samples per channel for {lanes} channel pairs")
 
 
 def _layout(name: str, signal: Tensor, batched: bool) -> None:
@@ -66,10 +75,7 @@ def prepare_pair(
 
     samples = reference.shape[-1]
     lanes = reference.numel() // samples
-    if samples > _MAX_SAMPLES:
-        raise ValueError(f"at most {_MAX_SAMPLES} samples per channel are supported")
-    if lanes > _MAX_LANES:
-        raise ValueError(f"at most {_MAX_LANES} channel pairs are supported")
+    check_extent(lanes, samples)
     if (
         torch.is_grad_enabled()
         and (reference.requires_grad or estimate.requires_grad)

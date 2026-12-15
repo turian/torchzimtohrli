@@ -101,8 +101,10 @@ def test_strided_alias_sample_words_and_gradient_ownership():
 
 def test_preflight_limits_even_for_expanded_views():
     x = torch.tensor(0.0)
+    with pytest.raises(ValueError, match="816000 samples"):
+        distance(x.expand(816_001), x.expand(816_001))
     with pytest.raises(ValueError, match="384000 samples"):
-        distance(x.expand(384001), x.expand(384001))
+        distance_batch(x.expand(29, 1, 384_001), x.expand(29, 1, 384_001))
     with pytest.raises(ValueError, match="64 channel pairs"):
         distance_batch(x.expand(33, 2, 1), x.expand(33, 2, 1))
     a = x.expand(2, 2, 4097)
@@ -126,3 +128,9 @@ def test_standard_checkpoint_batch_preparation(channels):
         )
     assert a.shape == b.shape == (14, channels, 384_000)
     assert a is ref and b is pred
+
+
+def test_whole_odaq_stereo_batch_preparation():
+    x = torch.tensor(0.25).expand(14, 2, 782_947)
+    a, b = prepare_pair(x, x, batched=True, sample_rate=48_000, reduction="none")
+    assert a is x and b is x

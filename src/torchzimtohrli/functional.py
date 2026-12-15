@@ -4,7 +4,7 @@ import torch
 from torch import Tensor
 
 from ._api import distance_batch
-from ._inputs import _MAX_LANES, _MAX_SAMPLES
+from ._inputs import check_extent
 
 
 def _check_fs(fs: int) -> None:
@@ -33,8 +33,7 @@ def zimtohrli(preds: Tensor, target: Tensor, fs: int = 48_000) -> Tensor:
         raise RuntimeError("preds and target must have the same shape")
     samples = preds.shape[-1]
     # Bound possible materialization of noncontiguous inputs before reshape.
-    if samples > _MAX_SAMPLES or preds.numel() // samples > _MAX_LANES:
-        raise ValueError(f"at most {_MAX_LANES} waveforms of {_MAX_SAMPLES} samples per call")
+    check_extent(preds.numel() // samples, samples)
     values = distance_batch(
         reference=target.reshape(-1, 1, samples),
         estimate=preds.reshape(-1, 1, samples),

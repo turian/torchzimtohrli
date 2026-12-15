@@ -12,8 +12,9 @@ We have no measured speedup or recommended batch size.
 
 We use 48 kHz audio with one or two channels and 1, 2, 8, 14 or 32 pairs.
 The default latency case has 512 samples. The checkpoint case has 384,000
-samples per channel (eight seconds). The ten-second stress case probes the
-current Torch length guard. We preserve a rejected call as a blocked result.
+samples per channel (eight seconds). The ten-second stress case exercises the
+longer forward path for up to 28 channel pairs. We preserve a rejected call
+as a blocked result.
 
 For recipe `zim-bench-v1`, we hash the ASCII string
 `zim-bench-v1/{pair}/{channel}` with SHAKE256 using zero-based indices.
@@ -88,3 +89,34 @@ budgets, a repeat policy and application replay before a production comparison.
 The proposed 14-pair target is twice sequential Torch throughput on the same
 device and a gain over matched parallel Google. Every individual record
 keeps the speedup verdict blocked.
+
+## Replay Google’s ODAQ listening-test pairs
+
+We follow [Google’s ODAQ trial selection](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/go/bin/odaq/odaq.go)
+using the [verifier’s private `odaq-v1-bsu` stage](https://github.com/turian/verifyzimtohrli/issues/6).
+The full study includes noncommercial material. We use it only where all
+source terms allow the intended use. We keep audio, ratings and private
+outputs outside distributions and public logs. We supply the SHA-256 of
+the frozen manifest independently and choose a new private output filename.
+In the prepared environment we run the installed functional API offline.
+
+```sh
+uv run --locked --offline --no-sync python -I benchmarks/odaq.py \
+    "$STAGE" "$MANIFEST_SHA256" "$OUTPUT" --device cpu
+```
+
+We verify 30 trials with seven distinct estimate IDs each, check the byte
+length and SHA-256 of both channel-major float32 recordings, and pass each
+complete 48 kHz estimate as `preds` and its reference as `target`. We group
+only identical sample counts and score up to 14 stereo pairs per call.
+We keep every full recording, including repeated references. The [forward
+limit](api.md) for these 28 or fewer channel pairs is 816,000 samples per
+channel (17 seconds). An unsupported duration, corrupt input or missing
+device blocks the run without publishing a partial result. We reserve
+aligned eight-second excerpts for timing and never assign them the
+full-recording listener scores.
+
+We restore manifest order and write two raw distances per pair. The verifier
+computes the channel RMS in binary64 and the absolute Spearman correlation
+against the listening scores. We keep that statistic separate from timing
+and numerical agreement with Google.
