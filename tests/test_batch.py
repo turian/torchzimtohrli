@@ -7,7 +7,7 @@ import sys
 import pytest
 import torch
 
-from torchzimtohrli import distance, distance_batch
+from torchzimtohrli import _filterbank, distance, distance_batch
 from torchzimtohrli._alignment import align
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import nsim
@@ -98,25 +98,89 @@ def _chunk_observations(trace):
     }
 
 
+@pytest.fixture
+def chunk_report(replay_device):
+    report = {
+        "device": str(replay_device), "torch": torch.__version__,
+        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+        "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
+        "threads": torch.get_num_threads(),
+        "same_device_repeat": "UNMEASURED", "cross_device_error": "UNMEASURED",
+        "verdict": "FAIL",
+    }
+    if replay_device.type == "cuda":
+        report.update(
+            gpu=torch.cuda.get_device_name(replay_device), cuda=torch.version.cuda,
+            cudnn_deterministic=torch.backends.cudnn.deterministic,
+            cudnn_benchmark=torch.backends.cudnn.benchmark,
+        )
+    yield report
+    print("\nCHUNK_REPLAY " + json.dumps(report, sort_keys=True), flush=True)
+
+
+def _check_overlap_reset(x, y, monkeypatch, report):
+    # At the first frame boundary, pending has just become current. Preserve
+    # the phase and all three accumulators while losing only that overlap.
+    process = _filterbank._process
+    reset = False
+
+    def drop_once(chunk, state, coeff):
+        nonlocal reset
+        frames, carry = process(chunk, state, coeff)
+        if not reset:
+            assert len(frames) == 1 and carry.offset == 0
+            carry = carry._replace(current=torch.zeros_like(carry.current))
+            reset = True
+        return frames, carry
+
+    size = 564
+    report["repeat_chunk_size"] = size
+    baseline = _chunk_observations(_diagnose(x, y, chunk_size=size))
+    with monkeypatch.context() as fault:
+        fault.setattr(_filterbank, "_process", drop_once)
+        broken = _diagnose(x, y, chunk_size=size)
+    assert reset and torch.equal(broken.drive, baseline["drive"])
+    changed = broken.energy != baseline["energy"]
+    # Only the active reference and estimate lose energy in the second
+    # frame. Both silent lanes and the single-sample flush must be intact.
+    assert changed.any(dim=-1).nonzero().tolist() == [[0, 1], [2, 1]]
+    first = tuple(changed.nonzero()[0].tolist())
+    before, after = baseline["energy"][first].item(), broken.energy[first].item()
+    report["reset"] = {"lane_frame_band": first, "intact": before, "dropped": after}
+    assert 0 <= after < before
+
+    report["same_device_repeat"] = "FAIL"
+    restored = _chunk_observations(_diagnose(x, y, chunk_size=size))
+    torch.testing.assert_close(restored, baseline, rtol=0, atol=0)
+    report["same_device_repeat"] = "PASS"
+    return baseline
+
+
 @torch.no_grad()
-def test_chunk_sizes_preserve_decisions_and_windows(replay_device):
+def test_chunk_sizes_preserve_decisions_and_windows(replay_device, monkeypatch, chunk_report):
     # Two complete frames and one final sample. The silent neighbor has an
     # exact three-way successor tie at (1, 1), unlike a two-frame grid.
     x = torch.zeros(2, 1, 1129, device=replay_device)
     x[0, 0, [31, 549, 564, 1128]] = x.new_tensor([0.5, -0.75, 1.0, -0.5])
     y = x.roll(13, -1) * 0.5
-    whole = _diagnose(x, y, chunk_size=1130)
+    capacity = x.size(-1) + 1
+    sizes = (1, 2, 7, 16, 31, 64)
+    chunk_report.update(shape=list(x.shape), single_chunk_capacity=capacity, split_sizes=sizes)
+    whole = _diagnose(x, y, chunk_size=capacity)
     assert whole.drive.shape == (4, 1129)
     assert whole.energy.shape == (4, 3, 128)
     assert whole.lengths[1] == 3
     assert whole.paths[1, :3].tolist() == [[0, 0], [1, 1], [2, 2]]
     assert torch.equal(whole.distances, distance_batch(x, y, reduction="none"))
     expected = _chunk_observations(whole)
-    for size in (1, 2, 7, 16, 31, 64):
+    baseline = _check_overlap_reset(x, y, monkeypatch, chunk_report)
+    torch.testing.assert_close(baseline, expected, rtol=0, atol=0)
+    for size in sizes:
         actual = _chunk_observations(_diagnose(x, y, chunk_size=size))
         torch.testing.assert_close(
             actual, expected, rtol=0, atol=0, msg=lambda error: f"chunk_size={size}\n{error}"
         )
+    chunk_report["verdict"] = "PASS"
 
 
 def test_two_equal_duration_paths_can_have_different_lengths():

@@ -48,9 +48,9 @@ or changed decision makes the directional comparison unstable.
 We also report gradient norms, zero and nonfinite fractions, and changes under
 a small perturbation or reduced gain. We rerun the original forward and
 backward on the same device, record the gradient residual under `repeat`,
-and withhold a pass if the gradient changes. We compare that unchanged
-replay with one projected step of size 1/512 along the negative gradient normalized by
-its largest absolute sample. The decrease must exceed 8ε with the same
+and withhold a pass if the gradient or execution settings change. We compare
+that unchanged replay with one projected step of size 1/512 along the negative
+gradient normalized by its largest absolute sample. The decrease must exceed 8ε with the same
 decisions. We only interpret this as a numerical change in this distance.
 
 The `directional_verdict` covers the sweep alone. The `verdict` covers the
@@ -60,7 +60,7 @@ or unresolved evidence.
 
 ## Which failures can we detect?
 
-We run three [short public waveform tests](../tests/test_backward.py) on
+We run four [short public waveform tests](../tests/test_backward.py) on
 CPU and, when available, CUDA. We use the same steps and derivative budgets
 on both devices.
 
@@ -68,6 +68,12 @@ on both devices.
   Detaching the two pair scaling factors keeps the score and path unchanged
   and leaves a nonzero gradient. We require the slope check to reject that
   gradient, then restore the factors and reproduce the original gradient.
+- We set the midpoint of that quiet estimate to zero and perturb only
+  sample 48 with a unit impulse. We check both signs at all four steps.
+  Disconnecting just that sample in `zimtohrli(preds, target)` leaves
+  the score, decisions and every term of a gain projection unchanged.
+  The impulse isolates the missing derivative. We require agreement for
+  the connected waveform and `MISMATCH` after disconnection.
 - We permute a stereo batch with a silent neighbor and differentiate one
   output channel. For `zimtohrli(preds, target)` we pass every other sample
   of a larger tensor. We require agreement with the isolated waveform and
@@ -103,9 +109,20 @@ uv run --locked --no-sync python -m pytest -q -rs tests/test_backward.py -k cuda
 uv run --locked --no-sync python -m pytest -q -rs tests/test_cuda.py
 ```
 
-The probe records device, capability, runtime, driver information when
-available, precision settings and same-input CPU gradient residuals.
-It returns `BLOCKED` without CUDA. The [GPU smoke test](../tests/test_cuda.py)
+The probe records device, capability, CUDA build version and driver
+information when available. In `settings` we record the deterministic
+algorithm and warning flags, autocast, float32 precision and thread counts.
+For CUDA we also record matrix multiplication and cuDNN precision and the
+cuDNN deterministic and benchmark flags. We read these settings again
+before each unchanged replay. We leave the process settings intact.
+
+We compare the original gradient with `repeat` on the same device and
+require exact equality. In a CUDA run, `cpu` reports a separate gradient
+on the same input bytes with its own settings. We report its residual
+only on matching stable branches. A development pass gives no bound
+on that cross-device error.
+
+The CUDA probe returns `BLOCKED` without CUDA. The [GPU smoke test](../tests/test_cuda.py)
 checks public calls, path equality, device placement and the number of
 scalar reads. Its absolute tolerance of 10⁻⁴ for a small distance comparison
 is a development check only. CPU-only CI reports the CUDA cases as skipped.

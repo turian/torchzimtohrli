@@ -198,8 +198,30 @@ def residual(a: dict, g: Tensor, b: dict, other: Tensor) -> dict | None:
     return {"l2": float(delta.norm()), "linf": float(delta.amax()), "first_worst": int(delta.argmax())}
 
 
+def replay_settings(device: str) -> dict:
+    """Observe the active settings without changing the process or its kernels."""
+    settings = {
+        "device": device,
+        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+        "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
+        "autocast_enabled": torch.is_autocast_enabled(device),
+        "fp32_precision": torch.backends.fp32_precision,
+        "intraop_threads": torch.get_num_threads(),
+        "interop_threads": torch.get_num_interop_threads(),
+    }
+    if device == "cuda":
+        settings.update(
+            cuda_matmul_fp32_precision=torch.backends.cuda.matmul.fp32_precision,
+            cudnn_fp32_precision=torch.backends.cudnn.fp32_precision,
+            cudnn_deterministic=torch.backends.cudnn.deterministic,
+            cudnn_benchmark=torch.backends.cudnn.benchmark,
+        )
+    return settings
+
+
 def run(device: str) -> dict:
     a, x = (v.to(device) for v in waveform_pair(1137))
+    settings = replay_settings(device)
     original, g = gradient_at(a, x)
     stats = conditioning(g)
     report = {
@@ -208,7 +230,7 @@ def run(device: str) -> dict:
         "python": platform.python_version(), "dtype": str(x.dtype), "rate": 48000,
         "cpu_dispatch": torch.backends.cpu.get_cpu_capability(), "machine": platform.machine(),
         "reference_sha256": _digest(a), "estimate_sha256": _digest(x),
-        "deterministic": torch.are_deterministic_algorithms_enabled(),
+        "deterministic": settings["deterministic_algorithms"], "settings": settings,
         "original": original, "conditioning": stats,
     }
     if device == "cuda":
@@ -240,13 +262,17 @@ def run(device: str) -> dict:
             "residual": residual(original, g, obs, other),
         }
     if device == "cuda":
+        cpu_settings = replay_settings("cpu")
         cpu, cpu_gradient = gradient_at(a.cpu(), x.cpu())
         report["cpu"] = {
+            "settings": cpu_settings,
             "observation": cpu, "conditioning": conditioning(cpu_gradient),
             "residual": residual(original, g, cpu, cpu_gradient),
         }
+    repeat_settings = replay_settings(device)
     control, repeated = gradient_at(a, x)
     report["repeat"] = {
+        "settings": repeat_settings,
         "conditioning": conditioning(repeated),
         "residual": residual(original, g, control, repeated),
         "identical": torch.equal(g, repeated),
@@ -280,6 +306,8 @@ def outcome(report: dict) -> tuple[str, str]:
         return "FAIL", "bounded decrease or unchanged replay failed"
     if any(row["residual"] is None for row in paired):
         return "BLOCKED", "gradient comparison crossed a branch"
+    if report["repeat"]["settings"] != report["settings"]:
+        return "BLOCKED", "same-device settings changed on replay"
     if not report["repeat"]["identical"]:
         return "BLOCKED", "same-device gradient changed on replay"
     if report["device"] == "cuda" and not report["cuda"]["driver_versions"]:
