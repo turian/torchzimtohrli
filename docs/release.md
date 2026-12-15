@@ -62,4 +62,51 @@ Reinstall the retained wheel and replay a reference pair. Stop on missing eviden
 
 ## Publish and verify
 
-`make deploy` currently exits 2. Once T23 authorizes a PyPI path, publish the retained files, download both from PyPI into a fresh directory with the reviewed manifest and repeat the manifest command above with `RESTORED` set to that directory. Install by version outside both checkouts, rerun the [tensor](../examples/tensors.py) and [WAV](../examples/score_wav.py) examples, and record both hashes, their registry links and example results on T23. PyPI reserves uploaded filenames. A withdrawn version can be [yanked](https://docs.pypi.org/project-management/yanking/).
+We keep `make deploy` blocked. The [manual workflow](../.github/workflows/publish.yml)
+can publish **only 0.9.0**. We have no staging producer yet. Before dispatch we need
+the [classifier change](https://github.com/turian/torchzimtohrli/pull/145),
+a frozen pair, the independent pass, T23 authorization and a
+[PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+for `turian/torchzimtohrli`, workflow `publish.yml`, environment `pypi`.
+
+1. **Stage only after permission to share.** This repository is public.
+   We keep the [private copy](retain.md) separate. A future successful push
+   or manual workflow on `main` at the frozen commit must stage a single
+   immutable Actions artifact containing exactly `manifest.json`,
+   `torchzimtohrli-0.9.0.tar.gz` and `torchzimtohrli-0.9.0-py3-none-any.whl`
+   at its root. We copy the original files unchanged and record the run,
+   attempt and artifact ID on T22. We exclude private evidence.
+2. **Review the dispatch.** We select tag `v0.9.0` at the current tip of
+   `main`, supply `artifact_id` and take `manifest_sha256` independently from
+   T22. We compare the run summary with the authorized commit and all three
+   hashes before approving the `pypi` deployment. We review the producer and
+   V20 receipt ourselves. The workflow checks provenance and bytes but
+   cannot decide qualification or sharing rights.
+3. **Check the result.** Only the protected job can request OIDC. It requires
+   recorded approval from `turian`, rechecks both files and refs and requires
+   a PyPI version lookup to return 404. We inspect the separate download
+   check even after upload failure. It requires exactly two unyanked files
+   with matching registry and downloaded SHA-256 values. On partial upload
+   or uncertainty we stop and reconcile on T23. We require a new dispatch
+   and approval for any retry. We cannot reuse uploaded filenames.
+   We can [yank](https://docs.pypi.org/project-management/yanking/)
+   a withdrawn release.
+
+We also download both files into a fresh directory with the reviewed
+manifest and repeat the manifest command above with `RESTORED` set to
+that directory. We finish outside both checkouts in an empty environment.
+We set `WHEEL_SHA256` from T22. We use copies of the [tensor](../examples/tensors.py) and
+[WAV](../examples/score_wav.py) examples from the tag and an aligned
+48 kHz PCM16 pair.
+
+```sh
+uv venv --python 3.13.18
+printf 'torchzimtohrli==0.9.0 --hash=sha256:%s\n' "$WHEEL_SHA256" > wheel.txt
+uv --no-config --no-cache pip install --no-deps --only-binary :all: --require-hashes -r wheel.txt
+uv --no-config pip install torchzimtohrli==0.9.0
+uv pip check
+.venv/bin/python -I tensors.py
+.venv/bin/python -I score_wav.py reference.wav prediction.wav
+```
+
+We record the registry links, hashes, resolved versions and example results on T23.
