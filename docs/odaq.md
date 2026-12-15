@@ -6,7 +6,8 @@ We use [the verifier’s stage](https://github.com/turian/verifyzimtohrli/blob/4
 and the [offline command](benchmark.md#replay-googles-odaq-listening-test-pairs).
 We supply the frozen manifest SHA-256 independently. We keep recordings,
 ratings and per-pair results outside the checkout and public logs. We
-run the study only for a use permitted by the source terms.
+run the study only with explicit authorization for a use permitted by
+all source terms, including the noncommercial restrictions.
 
 Before the first forward call, we check the entire study.
 
@@ -19,27 +20,34 @@ Before the first forward call, we check the entire study.
    one consistent reference digest and length. Each row must have a mean
    rating in [0, 100] and the [full 42 responses](https://github.com/turian/verifyzimtohrli/issues/6#issuecomment-7726921328).
    We check these fields before scoring and exclude them from the tensors.
-   We match the verifier's
-   identifier rules. We group complete 48 kHz stereo signals by exact
-   sample count. We check the 816,000-sample limit before reading the
-   recordings. Each call has at most 14 pairs, or 28 channels.
+   We match the verifier's identifier rules. Any repeated PCM digest
+   must declare the same length across trials and operand roles.
+   Before opening any recording we check the requested device and
+   every planned batch against the installed scorer's input limits.
+   We group complete 48 kHz stereo signals by exact sample count up to
+   816,000 samples per channel. Each call has at most 14 pairs, or
+   28 channels. We keep the final smaller batch at each length.
 3. We check the length, SHA-256 and finite normalized samples of every
-   distinct channel-major binary32 payload. A repeated digest must have
-   the same length. We retain all 210 rows even if a provider-supplied
-   estimate has the same decoded bytes as its reference. Google’s
+   distinct channel-major binary32 payload. We retain all 210 rows even
+   if a supplied estimate has the same decoded bytes as its reference. Google’s
    [selection rule](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/go/bin/odaq/odaq.go#L153-L273)
    excludes the hidden reference by filename. We make no claim about
    how many supplied estimates are byte-identical without a private run.
-4. We check every planned batch against the installed scorer's extent
-   limits before loading the first batch. We recheck each file as we fill
+4. We recheck the batch limits at the scoring entry point so direct
+   calls have the same guard. We recheck each file as we fill
    a contiguous buffer for each operand in batch, channel and sample order.
    We wrap those buffers directly as CPU tensors. A changed file aborts
    the run. We write a fresh private result only after scoring all 210
    pairs, in manifest order, with two raw distances per row.
 
 Our [offline controls](../tests/test_odaq.py) include a corrupt estimate
-unique to the final batch and a check that scoring never starts. These
-controls test input handling. They contribute no listening-study evidence.
+unique to the final batch and a check that scoring never starts. We
+also interleave 35 declarations per length, including 815,999 and
+816,000 samples. Both allocate 1,447 frames. Each length still needs
+separate calls of 14, 14 and seven whole pairs. We exercise this plan
+without long recordings and require a rejected final call to block
+before the first PCM read. These controls contribute no listening-study
+evidence.
 
 ## Diagnose a private run
 
@@ -63,7 +71,7 @@ error. All three durations are wall-clock nanoseconds.
 
 | Field | Work measured |
 | --- | --- |
-| `preflight_ns` | Manifest checks, input reads, hashes and sample validation before scoring |
+| `preflight_ns` | Manifest checks, scorer import, device and batch checks, input reads, hashes and sample validation |
 | `range_scan_ns` | The part of preflight spent checking finite samples and range, once per distinct payload |
 | `forward_ns` | The sum of calls to the functional API including input validation, synchronized on CUDA |
 

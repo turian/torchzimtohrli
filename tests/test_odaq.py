@@ -73,6 +73,81 @@ def test_exact_length_buckets(tmp_path, pairs):
     assert all(len({p["samples_per_channel"] for p in group}) == 1 for group in groups)
 
 
+def test_long_plan_rejects_last_extent_before_reading_any_pcm(tmp_path, pairs, monkeypatch, capsys):
+    from torchzimtohrli import _inputs
+    from torchzimtohrli._perceptual import spectrogram_steps
+
+    # Five interleaved trials of seven rows per length. Adjacent lengths
+    # share frame counts but cannot share a waveform tensor. No long PCM.
+    sizes = (384_000, 384_001, 782_946, 782_947, 815_999, 816_000)
+    for left, right in zip(sizes[::2], sizes[1::2], strict=True):
+        assert spectrogram_steps(left) == spectrogram_steps(right)
+    for i, pair in enumerate(pairs):
+        n = sizes[(i // 7) % len(sizes)]
+        pair.update(
+            samples_per_channel=n,
+            reference_sha256=f"{2 * n:064x}",
+            estimate_sha256=f"{2 * n + 1:064x}",
+        )
+    pin = seal(tmp_path, pairs)
+    output, report = tmp_path / "scores", tmp_path / "report"
+    args = [str(tmp_path), pin, str(output), "--resource-report", str(report)]
+    check = _inputs.check_extent
+    calls = []
+
+    def stricter_scorer(lanes, samples):
+        check(lanes, samples)
+        calls.append((lanes, samples))
+        if (lanes, samples) == (14, 816_000):
+            raise ValueError("private scorer detail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_inputs, "check_extent", stricter_scorer)
+        with pytest.raises(SystemExit) as exc:
+            odaq.main(args)
+    assert exc.value.code == 2 and not output.exists() and not report.exists()
+    assert capsys.readouterr() == ("", "ODAQ blocked: unsupported forward extent at batch 18\n")
+    assert calls == [(lanes, n) for n in sizes for lanes in (28, 28, 14)]
+
+    restored = odaq._checked_batches(odaq.inventory(tmp_path, pin), "cpu")
+    assert [row for batch in restored for row in batch] == [
+        row for n in sizes for row in pairs if row["samples_per_channel"] == n
+    ]
+    # Only after restoring the installed limits can the missing first file matter.
+    with pytest.raises(ValueError, match="preflight: reference PCM at row 1:"):
+        odaq.run(tmp_path, pin, output, "cpu")
+
+
+def test_shared_digest_length_conflict_precedes_pcm_and_preserves_role(tmp_path, pairs):
+    # The final estimate borrows a digest from a shorter reference.
+    digest = pairs[0]["reference_sha256"]
+    (tmp_path / f"{digest}.f32le").unlink()
+    original = pairs[-1]["estimate_sha256"]
+    pairs[-1]["estimate_sha256"] = digest
+    output = tmp_path / "scores"
+    with pytest.raises(ValueError, match="inconsistent PCM length at row 210"):
+        odaq.run(tmp_path, seal(tmp_path, pairs), output, "cpu")
+    pairs[-1]["estimate_sha256"] = original
+    with pytest.raises(ValueError, match="preflight: reference PCM at row 1:"):
+        odaq.run(tmp_path, seal(tmp_path, pairs), output, "cpu")
+    assert not output.exists()
+
+
+def test_unavailable_cuda_blocks_before_pcm(tmp_path, pairs, monkeypatch, capsys):
+    import torch
+
+    pin = seal(tmp_path, pairs)
+    (tmp_path / (pairs[0]["reference_sha256"] + ".f32le")).unlink()
+    output = tmp_path / "scores"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(SystemExit) as exc:
+        odaq.main([str(tmp_path), pin, str(output), "--device", "cuda"])
+    assert exc.value.code == 2 and not output.exists()
+    assert capsys.readouterr() == ("", "ODAQ blocked: CUDA unavailable\n")
+    with pytest.raises(ValueError, match="preflight: reference PCM at row 1:"):
+        odaq.run(tmp_path, pin, output, "cpu")
+
+
 def test_packed_batches_preserve_role_channel_and_row_bytes(tmp_path, pairs):
     records = odaq.inventory(tmp_path, seal(tmp_path, pairs))
     numbers = {row["id"]: i for i, row in enumerate(records, 1)}

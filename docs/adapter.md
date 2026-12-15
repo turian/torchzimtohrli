@@ -14,12 +14,13 @@ We have yet to establish numerical compatibility.
 ## Replay
 
 From the development checkout, we run the following commands after staging
-the locked development environment. The test generates WAVs with the
-application's SciPy encoder, invokes the worker and checks the public
-single-pair calls. The second command accepts a separately staged manifest.
+the locked development environment. We exercise the worker on SciPy WAVs,
+check the public single-pair calls and reproduce 256 scheduling combinations
+without loading long recordings. The second command accepts a separately
+staged manifest.
 
 ```sh
-uv run --locked --offline python -m pytest -q tests/test_adapter.py
+uv run --locked --offline python -m pytest -q tests/test_adapter.py tests/test_adapter_batches.py
 uv run --locked --offline python integrations/audio_factors/score_pairs.py \
   --pairs pairs.jsonl --scores candidate.jsonl --device cpu --batch-size 14
 ```
@@ -36,14 +37,17 @@ if absent), and four fields that identify the inputs. The fields
 `reference_path` and `output_path` name the reference and estimate relative
 to the working directory or as absolute paths. The fields `reference_sha256`
 and `output_sha256` hold lower-case hexadecimal digests of the WAV files.
-We decode the same bytes that we hash. We neither parse identifiers nor
-use them as filenames.
+Before decoding the first pair we stream each distinct path through SHA-256
+and check every row's digest, including repeated paths. We then verify the
+bytes we decode again so a file changed after that first pass cannot supply
+different samples. We neither parse identifiers nor use them as filenames.
 
 We group up to 32 pairs by matched length and channel count. Beyond eight
 seconds we split the group before device allocation to stay within 28
 channel pairs per call. For example, 32 stereo pairs become groups of
-14, 14 and 4. We return results in input order, even when mono and stereo
-inputs alternate.
+14, 14 and 4. We check every block size from 1 to 32 for mono and stereo
+at 1, 384,000, 384,001 and 816,000 samples. We return results in input
+order, even when mono and stereo inputs alternate.
 Each result contains `pair_key`, `metric_name` and
 `outputs.channel_distances`, an ordered list of `value`, `status` and
 `reason` records. The host computes `distance` as the arithmetic mean and
