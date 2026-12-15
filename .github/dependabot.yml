@@ -1,5 +1,5 @@
-# Routine updates wait 14 days. Security proposals remain eligible immediately.
-# We review every change before merging, including updates to research tools.
+# Routine updates wait 14 days. The bot delay excludes security proposals.
+# The uv cutoff includes security fixes. See docs/omnibus.md for reviewed exceptions.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
@@ -28,3 +28,4 @@ updates:
       uv-updates:
         applies-to: version-updates
         patterns: ["*"]
+        exclude-patterns: ["torch", "torchmetrics", "numpy", "scipy"]

@@ -50,6 +50,21 @@ We use [forward stage timings](stages.md) to locate expensive operations,
 and the [compact alignment prototype](compact-alignment.md) to compare
 storage for the same path decisions.
 
+## Dependency updates
+
+[Dependabot](../.github/dependabot.yml) waits 14 days for routine updates.
+The bot's delay excludes security proposals. Our [uv cutoff](../pyproject.toml)
+also covers transitive packages and **does apply to security fixes**. A recent
+fix may need a manual PR before the bot can resolve it.
+
+For an urgent fix we record the advisory, exact package and version, reason and
+expiry in the PR. In `[tool.uv]` we constrain that package to the reviewed
+`name==version` in `constraint-dependencies` and set
+`exclude-newer-package = { name = false }` using its actual name. We keep the
+global cutoff, run `uv lock` and `uv lock --check`, review the diff and run
+the installed-wheel tests. Once the version reaches 14 days we remove the
+temporary exception and constraint, then regenerate and recheck the lock.
+
 ## Software citation
 
 We read the software version from `pyproject.toml`.
