@@ -9,8 +9,10 @@ import math
 import multiprocessing
 import os
 import platform
+import re
 import resource
 import statistics
+import subprocess
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -135,18 +137,96 @@ def native_call(args, x, y, stack, report):
     return lambda: list(pool.map(native_pair, zip(x, y, strict=True)))
 
 
+def driver_release(output):
+    # The driver is system-wide. Accept one version even on a multi-GPU host.
+    versions = {line.strip() for line in output.splitlines() if line.strip()}
+    if len(versions) == 1:
+        version = versions.pop()
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version):
+            return version
+    return None
+
+
+def nvidia_driver():
+    try:
+        raw = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    return driver_release(raw)
+
+
+def cuda_runtime_version(torch):
+    """Query the runtime linked to the already loaded Torch extension on Linux."""
+    import ctypes
+
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        library = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
+        query = library.cudaRuntimeGetVersion
+        query.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        query.restype = ctypes.c_int
+        value = ctypes.c_int()
+        if query(ctypes.byref(value)) == 0 and value.value > 0:
+            return value.value
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def scorer_digest(directory):
+    """Bind the record to the actual installed Python sources, without their local paths."""
+    digest = hashlib.sha256()
+    sources = sorted(directory.glob("*.py"))
+    if not sources:
+        raise ValueError("could not identify the installed scorer sources")
+    for source in sources:
+        digest.update(source.name.encode() + b"\0")
+        digest.update(hashlib.sha256(source.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 def torch_call(args, x, y, stack, report):
     from importlib.metadata import version
 
     import torch
+    import torchzimtohrli
     from torchzimtohrli import distance, distance_batch
     from torchzimtohrli.functional import zimtohrli
 
     device = torch.device(args.device)
+    # Keep the build fingerprint even when this installation cannot run on CUDA.
+    report.update(
+        torch=torch.__version__,
+        torch_git_version=torch.version.git_version,
+        torch_build_sha256=hashlib.sha256(torch.__config__.show().encode()).hexdigest(),
+        torch_cuda_build=torch.version.cuda,
+        torchzimtohrli=version("torchzimtohrli"),
+        scorer_sha256=scorer_digest(Path(torchzimtohrli.__file__).parent),
+        deterministic_algorithms=torch.are_deterministic_algorithms_enabled(),
+        deterministic_warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+        fp32_precision=torch.backends.fp32_precision,
+        default_dtype=str(torch.get_default_dtype()),
+    )
     if device.type == "cuda":
-        if not torch.cuda.is_available():
+        if torch.version.cuda is None or not torch.cuda.is_available():
             raise RuntimeError("CUDA unavailable")
-        report.update(gpu=torch.cuda.get_device_name(device), cuda=torch.version.cuda)
+        report.update(
+            gpu=torch.cuda.get_device_name(device),
+            gpu_capability=torch.cuda.get_device_capability(device),
+            cuda=torch.version.cuda,
+            cuda_matmul_fp32_precision=torch.backends.cuda.matmul.fp32_precision,
+            cudnn_fp32_precision=torch.backends.cudnn.fp32_precision,
+            cudnn_deterministic=torch.backends.cudnn.deterministic,
+            cudnn_benchmark=torch.backends.cudnn.benchmark,
+            baseline_allocated_bytes=torch.cuda.memory_allocated(device),
+            baseline_reserved_bytes=torch.cuda.memory_reserved(device),
+        )
         torch.cuda.reset_peak_memory_stats(device)
     # Stage the same reference-first PCM bytes for every profile. The
     # functional API uses [B,T] mono and preserves a stereo channel axis.
@@ -164,6 +244,11 @@ def torch_call(args, x, y, stack, report):
         interop=torch.get_num_interop_threads(),
     )
     stack.enter_context(torch.inference_mode())
+    report.update(
+        inference_mode=torch.is_inference_mode_enabled(),
+        ambient_autocast=torch.is_autocast_enabled(device.type),
+        autocast_dtype=str(torch.get_autocast_dtype(device.type)),
+    )
     resident = tuple(t.to(device) for t in host) if args.scope == "resident" else None
 
     def score():
@@ -236,7 +321,11 @@ def measure(args, report):
             checked = check_output(result, shape[:2], first)
             if i == 0:
                 first = checked
-                report.update(first_call_seconds=elapsed, channel_distances=first.tolist())
+                report.update(
+                    first_call_seconds=elapsed,
+                    channel_distances=first.tolist(),
+                    output_dtype=first.dtype.str,
+                )
             elif i > args.warmup:
                 samples.append(elapsed)
         report.update(stats(samples, args.batch * shape[-1] / RATE))
@@ -245,8 +334,20 @@ def measure(args, report):
 
             report["peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
             report["peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
+            # Keep driver/runtime probing outside the setup and scoring timers.
+            report["gpu_free_after_bytes"], report["gpu_total_bytes"] = (
+                torch.cuda.mem_get_info()
+            )
+            report["cuda_runtime_version"] = cuda_runtime_version(torch)
+            report["nvidia_driver"] = nvidia_driver()
+            report["cudnn_version"] = torch.backends.cudnn.version()
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     report["parent_peak_rss_bytes"] = rss if sys.platform == "darwin" else 1024 * rss
+    if args.profile in NATIVE and args.workers > 1 and sys.platform.startswith("linux"):
+        # On Linux this is the largest single terminated child, never the sum.
+        report["largest_child_peak_rss_bytes"] = (
+            1024 * resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        )
     # Only record the root mount's total when our own cgroup is the namespace root.
     report["cgroup_peak_bytes"] = None
     try:
@@ -291,6 +392,13 @@ def main():
         "workers": args.workers,
         "warmup": args.warmup,
         "repeats": args.repeats,
+        "timer": "time.perf_counter",
+        "synchronization": (
+            "torch.cuda.synchronize before and after each call"
+            if args.device == "cuda"
+            else "synchronous CPU return"
+        ),
+        "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "python": platform.python_version(),
         "platform": platform.platform(),
         "processor": cpu_name(),

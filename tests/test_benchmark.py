@@ -1,8 +1,10 @@
 """Small controls for the timing harness and installed CPU scoring calls."""
 
+import hashlib
 import json
 import sys
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -56,6 +58,8 @@ def test_missing_native_baseline_and_unsafe_short_call(monkeypatch, capsys):
 
 
 def test_small_public_cpu_replay(monkeypatch, capsys):
+    import torch
+
     monkeypatch.setattr(sys, "argv", ["measure", "batch", "--warmup", "0", "--repeats", "1"])
     assert measure.main() == 0
     report = json.loads(capsys.readouterr().out)
@@ -65,6 +69,71 @@ def test_small_public_cpu_replay(monkeypatch, capsys):
     assert report["numerical_parity"] == "UNMEASURED"
     assert "google" in report["unmeasured_profiles"]
     assert report["speedup"] == "BLOCKED"
+    assert report["torch"] == torch.__version__
+    assert report["torch_git_version"] == torch.version.git_version
+    assert report["torch_cuda_build"] == torch.version.cuda
+    assert (
+        report["torch_build_sha256"]
+        == hashlib.sha256(torch.__config__.show().encode()).hexdigest()
+    )
+    assert (
+        report["harness_sha256"]
+        == hashlib.sha256(Path(measure.__file__).read_bytes()).hexdigest()
+    )
+    assert report["fp32_precision"] == torch.backends.fp32_precision
+    assert report["deterministic_algorithms"] == torch.are_deterministic_algorithms_enabled()
+    assert (
+        report["deterministic_warn_only"]
+        == torch.is_deterministic_algorithms_warn_only_enabled()
+    )
+    assert report["inference_mode"] is True
+    assert report["ambient_autocast"] == torch.is_autocast_enabled("cpu")
+    assert report["output_dtype"] == "<f4"
+    assert report["parent_peak_rss_bytes"] > 0
+    assert report["synchronization"] == "synchronous CPU return"
+    assert "gpu" not in report and "nvidia_driver" not in report
+
+
+def test_driver_version_requires_one_consistent_numeric_release():
+    assert measure.driver_release("550.54.15\n550.54.15\n") == "550.54.15"
+    for bad in ("", "N/A", "550.54.15\n555.10", "GPU 0, 550.54.15"):
+        assert measure.driver_release(bad) is None
+
+
+def test_scorer_digest_binds_installed_source_bytes(tmp_path):
+    for folder in ("one", "two"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "__init__.py").write_text("value = 1\n")
+    first = measure.scorer_digest(tmp_path / "one")
+    assert measure.scorer_digest(tmp_path / "two") == first
+    (tmp_path / "two" / "__init__.py").write_text("value = 2\n")
+    assert measure.scorer_digest(tmp_path / "two") != first
+
+
+def test_cuda_evidence_or_explicit_block(monkeypatch, capsys):
+    import torch
+
+    args = ["measure", "functional", "--device", "cuda", "--warmup", "0", "--repeats", "1"]
+    monkeypatch.setattr(sys, "argv", args)
+    status = measure.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["torch_cuda_build"] == torch.version.cuda
+    if not torch.version.cuda or not torch.cuda.is_available():
+        assert status == 2 and report["status"] == "BLOCKED"
+        assert report["reason"] == "CUDA unavailable" and "seconds" not in report
+        return
+    assert status == 0 and report["status"] == "MEASURED"
+    assert report["gpu"] == torch.cuda.get_device_name()
+    assert tuple(report["gpu_capability"]) == torch.cuda.get_device_capability()
+    assert report["cuda_matmul_fp32_precision"] == torch.backends.cuda.matmul.fp32_precision
+    assert report["cudnn_deterministic"] == torch.backends.cudnn.deterministic
+    assert report["synchronization"].startswith("torch.cuda.synchronize")
+    assert report["peak_allocated_bytes"] > report["baseline_allocated_bytes"]
+    assert report["peak_reserved_bytes"] >= report["baseline_reserved_bytes"]
+    assert 0 <= report["gpu_free_after_bytes"] <= report["gpu_total_bytes"]
+    assert report["cuda_runtime_version"] is None or report["cuda_runtime_version"] > 0
+    if report["nvidia_driver"] is not None:
+        assert measure.driver_release(report["nvidia_driver"]) == report["nvidia_driver"]
 
 
 @pytest.mark.parametrize(("channels", "scope"), [(1, "host"), (2, "resident")])

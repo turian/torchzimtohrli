@@ -1,5 +1,9 @@
 """Check that the public waveform scorer preserves example and channel identity."""
 
+import json
+import os
+import sys
+
 import pytest
 import torch
 
@@ -7,6 +11,7 @@ from torchzimtohrli import distance, distance_batch
 from torchzimtohrli._alignment import align
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import nsim
+from torchzimtohrli.functional import zimtohrli
 
 
 @pytest.mark.parametrize("batch", [1, 2, 8, 14])
@@ -84,3 +89,111 @@ def test_two_equal_duration_paths_can_have_different_lengths():
         lane = slice(i, i + 1)
         alone = nsim(a[lane], b[lane], paths[lane, :n], lengths[lane])
         torch.testing.assert_close(similarity[lane], alone, rtol=0, atol=1e-7)
+
+
+def _checkpoint_inputs(channels, device, samples):
+    # Interleave the inputs in storage so neither waveform view is contiguous.
+    storage = torch.empty(14, channels, samples, 2, device=device, dtype=torch.float32)
+    reference, estimate = storage.unbind(-1)
+    t = torch.arange(samples, device=device)
+    wave = ((2 * t) % 15 - 7).float() / 16
+    reference.copy_(wave)
+    if channels == 2:
+        reference[:, 1].copy_(wave.roll(13))
+    reference[0, 0].zero_()
+    reference[-1, 0].zero_()
+    gains = torch.arange(14, device=device, dtype=torch.float32) / 8
+    estimate.copy_(reference * gains[:, None, None])
+    # The last partial block has 480 samples. Leave 32 quiet samples so the
+    # 31-sample lookahead cannot expose the burst to an earlier block.
+    estimate[-1, 0, -448:] = 2 * wave[-448:]
+    return storage
+
+
+_BATCH_ATOL = 3e-7
+
+
+@torch.no_grad()
+def _check_checkpoint_batch(channels, device, samples, report):
+    report["stage"] = "batch"
+    storage = _checkpoint_inputs(channels, device, samples)
+    before = storage.clone()
+    reference, estimate = storage.unbind(-1)
+    assert not reference.is_contiguous() and not estimate.is_contiguous()
+    scores = distance_batch(reference, estimate, reduction="none")
+    assert scores.shape == (14, channels) and scores.device == device
+    assert scores.dtype == torch.float32 and torch.isfinite(scores).all()
+    report["channel_distances"] = scores.tolist()
+    assert 0 <= scores[0, 0] <= 1e-6
+    assert scores[13, 0] > scores[0, 0], "last partial block lost"
+    if channels == 2:
+        assert scores[0, 1] > scores[0, 0], "asymmetric channels collapsed"
+
+    report["stage"] = "permutation"
+    # The functional API takes the prediction first. Undo the rotation
+    # before comparing so a failure index names the original pair.
+    rotated = zimtohrli(estimate.roll(1, 0), reference.roll(1, 0)).roll(-1, 0)
+    assert rotated.shape == scores.shape and rotated.device == device
+    assert torch.isfinite(rotated).all()
+    report["permutation_max_abs"] = (rotated - scores).abs().amax().item()
+    torch.testing.assert_close(rotated, scores, rtol=0, atol=_BATCH_ATOL)
+
+    report["stage"] = "isolated-pair-13"
+    isolated = distance(reference[13], estimate[13], reduction="none")
+    assert isolated.device == device and isolated.shape == (channels,)
+    assert torch.isfinite(isolated).all()
+    report["isolated_max_abs"] = (isolated - scores[13]).abs().amax().item()
+    torch.testing.assert_close(isolated, scores[13], rtol=0, atol=_BATCH_ATOL)
+    assert torch.equal(storage.view(torch.int32), before.view(torch.int32))
+
+
+def test_short_checkpoint_controls():
+    # Exercise the regression checks on one complete block and the same tail.
+    _check_checkpoint_batch(2, torch.device("cpu"), 564 + 480, {})
+
+
+@pytest.mark.parametrize("channels", [1, 2], ids=["mono", "stereo"])
+def test_checkpoint_batch(channels):
+    """Opt in on a build worker. See docs/batch.md for the device selector."""
+    requested = os.environ.get("TORCHZIMTOHRLI_FULL_BATCH")
+    if requested is None:
+        pytest.skip("full 14-pair regression requires TORCHZIMTOHRLI_FULL_BATCH=cpu or cuda")
+    if requested not in ("cpu", "cuda"):
+        pytest.fail("TORCHZIMTOHRLI_FULL_BATCH must be cpu or cuda")
+
+    import resource
+
+    report = {
+        "check": "checkpoint-batch-v1", "device": requested, "torch": torch.__version__,
+        "shape": [14, channels, 384_000], "sample_rate": 48_000,
+        "cpu_dispatch": torch.backends.cpu.get_cpu_capability(),
+        "threads": torch.get_num_threads(), "verdict": "FAIL", "stage": "device",
+        "deterministic": torch.are_deterministic_algorithms_enabled(),
+        "comparison_atol": _BATCH_ATOL, "isolated_pair": 13,
+    }
+    cuda = requested == "cuda"
+    try:
+        device = torch.device("cpu")
+        if cuda:
+            if not torch.cuda.is_available():
+                report.update(verdict="BLOCKED", reason="CUDA unavailable")
+                pytest.fail("BLOCKED because CUDA is unavailable for the requested full batch")
+            device = torch.device("cuda", torch.cuda.current_device())
+            report.update(
+                device=str(device), gpu=torch.cuda.get_device_name(device),
+                capability=torch.cuda.get_device_capability(device), cuda=torch.version.cuda,
+            )
+            torch.cuda.synchronize(device)
+            torch.cuda.reset_peak_memory_stats(device)
+
+        _check_checkpoint_batch(channels, device, 384_000, report)
+        if cuda:
+            torch.cuda.synchronize(device)
+        report.update(verdict="PASS", stage="complete")
+    finally:
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        report["process_peak_rss_bytes"] = rss if sys.platform == "darwin" else rss * 1024
+        if "gpu" in report:
+            report["peak_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
+            report["peak_reserved_bytes"] = torch.cuda.max_memory_reserved(device)
+        print("\nCHECKPOINT_BATCH " + json.dumps(report, sort_keys=True), flush=True)

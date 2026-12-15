@@ -35,13 +35,32 @@ one projected step of size 1/512 along the negative gradient normalized by
 its largest absolute sample. The decrease must exceed 8ε with the same
 decisions. We only interpret this as a numerical change in this distance.
 
-The `directional_verdict` covers the sweep alone. The `verdict` covers the full probe. The command exits 0 when
-the development checks also have a stable decrease and comparable gradients,
-1 on failure, or 2 for unavailable or unresolved evidence. The
-[CPU tests](../tests/test_backward.py) also cover a 96-sample sweep with the
-estimate divided by eight, a permuted stereo batch with a silent neighbor, and an isolated drive at
-sample 511. In that last control we detach the state at 564. The second
-frame keeps its value but loses its derivative with respect to the impulse.
+The `directional_verdict` covers the sweep alone. The `verdict` covers the
+full probe. The command exits 0 when the development checks also have a
+stable decrease and comparable gradients, 1 on failure, or 2 for unavailable
+or unresolved evidence.
+
+## Which failures can we detect?
+
+We run three [short public waveform tests](../tests/test_backward.py) on
+CPU and, when available, CUDA. We use the same steps and derivative budgets
+on both devices.
+
+- We divide the 96-sample estimate by eight and check its gain direction.
+  Detaching the two pair scaling factors keeps the score and path unchanged
+  and leaves a nonzero gradient. We require the slope check to reject that
+  gradient, then restore the factors and reproduce the original gradient.
+- We permute a stereo batch with a silent neighbor and differentiate one
+  output channel. For `zimtohrli(preds, target)` we pass every other sample
+  of a larger tensor. We require agreement with the isolated waveform and
+  exactly zero derivatives for unused samples, other channels and other
+  batch entries.
+- We require a finite zero gradient on silence. The equal maxima put this
+  case on a scaling boundary, so we record the sweep as `BRANCH_UNSTABLE`.
+
+On CPU we also isolate the drive at sample 511 and detach the carried
+state at 564. The second frame keeps its value but loses its derivative
+with respect to the impulse.
 
 We also send a 565-sample waveform through the FIRs, resonator and filterbank.
 We set sample 511 to ½ and all others to zero. We read band 63 of the
@@ -62,6 +81,7 @@ the project environment, we preserve that environment with `--no-sync`.
 
 ```sh
 uv run --locked --no-sync python tools/probe_gradients.py --device cuda
+uv run --locked --no-sync python -m pytest -q -rs tests/test_backward.py -k cuda
 uv run --locked --no-sync python -m pytest -q -rs tests/test_cuda.py
 ```
 
@@ -70,7 +90,7 @@ available, precision settings and same-input CPU gradient residuals.
 It returns `BLOCKED` without CUDA. The [GPU smoke test](../tests/test_cuda.py)
 checks public calls, path equality, device placement and the number of
 scalar reads. Its absolute tolerance of 10⁻⁴ for a small distance comparison
-is a development check only. CPU-only CI reports this test as skipped.
+is a development check only. CPU-only CI reports the CUDA cases as skipped.
 
 We still need calibrated error and noise budgets, independent replay of
 the exact installed wheel on the full corpus, and measurements on a named
