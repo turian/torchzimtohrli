@@ -4,9 +4,13 @@ import pytest
 import torch
 
 from tools.probe_gradients import (
+    STEPS,
+    difference,
     difference_rows,
     gradient_at,
     observe,
+    one_sided_check,
+    valid_path,
     verdict,
     waveform_pair,
 )
@@ -21,6 +25,35 @@ def gradient_device(request):
     if request.param == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA unavailable, T16 device checks remain unmeasured")
     return request.param
+
+
+def test_centered_slope_hides_a_kink_or_a_wrong_unperturbed_score():
+    # The exact dyadic analytic control from directional-f32-v3. Every
+    # recorded branch agrees, including at the undisclosed absolute value.
+    def point(t, kink):
+        return {"distance": 0.5 + t + 64 * t**2 + kink * abs(t), "branch": 0, "strict": True}
+
+    original = point(0, 0)
+    for kink in (0, 0.125, 0):
+        rows = [difference(h, point(-h, kink), point(h, kink), 1.0) for h in STEPS]
+        assert all(r["slope"] == r["projection"] == 1 for r in rows)
+        check = one_sided_check(original, rows)
+        assert check["extrapolated"] == 2 * kink
+        assert verdict(original, rows) == ("UNRESOLVED" if kink else "AGREEMENT")
+
+    # Keep all perturbations fixed and corrupt only the original observation.
+    stale = dict(original, distance=original["distance"] + 2**-10)
+    assert verdict(stale, rows) == "UNRESOLVED"
+    assert verdict(dict(original, distance=float("nan")), rows) == "NONFINITE"
+    assert verdict(original, rows) == "AGREEMENT"
+
+
+def test_matching_truncated_or_extended_paths_are_invalid():
+    route = [[0, 0], [1, 1], [2, 1]]
+    assert valid_path(route, 3, 4) and valid_path([[0, 0]], 1, 4)
+    assert not valid_path(route[:-1], 3, 4)
+    assert not valid_path(route + [[2, 2]], 3, 4)
+    assert not valid_path([[0, 0], [2, 1]], 3, 4)
 
 
 def test_directional_sweep_detects_a_missing_gradient_and_a_changed_branch(
@@ -54,7 +87,7 @@ def test_directional_sweep_detects_a_missing_gradient_and_a_changed_branch(
     assert verdict(original, difference_rows(a, x, direction, broken)) == "MISMATCH"
     restored, replay = gradient_at(a, x)
     assert restored == original
-    torch.testing.assert_close(replay, gradient)
+    assert torch.equal(replay, gradient)
 
 
 def test_public_vjp_stays_in_one_channel_across_batch_permutation_and_chunking(gradient_device):

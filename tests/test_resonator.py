@@ -198,3 +198,44 @@ def test_trace_reports_first_nonfinite_window():
 def test_invalid_chunk_size(size):
     with pytest.raises(ValueError, match="chunk_size"):
         drive(torch.ones(1, 4), chunk_size=size)
+
+
+def test_filter_drive_reader_and_first_divergence():
+    from tools.probe_resonator import CASES, compare, decode_case
+
+    # A synthetic reader control. Native evidence must come from the private stage.
+    case = {
+        "id": "silence",
+        "impulse": [0, 0],
+        "input_sha256": hashlib.sha256(bytes(565 * 4)).hexdigest(),
+        "rows": [[i, *(["00000000"] * 9), "3f000000"] for i in range(565)],
+    }
+    case["rows"][0][9] = "80000000"  # sign of a silent drive
+    assert compare([decode_case(case, CASES[0])]) is None
+    case["rows"][564][7] = "00800000"  # smallest positive normal x_after
+    assert compare([decode_case(case, CASES[0])]) == {
+        "case": "silence", "schedule": "whole", "sample": 564, "field": "x_after",
+        "expected": "00800000", "observed": "00000000",
+    }
+    case["rows"][564][7] = "7fc00000"
+    with pytest.raises(ValueError, match="nonfinite"):
+        decode_case(case, CASES[0])
+    case["rows"][564][0] = 563
+    with pytest.raises(ValueError, match="order"):
+        decode_case(case, CASES[0])
+
+
+def test_filter_drive_rejects_a_trace_from_a_different_stage(tmp_path):
+    import json
+
+    from tools.probe_resonator import load_stage
+
+    smoke = {
+        "schema": "native-smoke-v1",
+        "build": {"google_dispatch": "Highway static SSE2"},
+        "filter_sha256": hashlib.sha256(b"{}").hexdigest(),
+    }
+    (tmp_path / "smoke.json").write_text(json.dumps(smoke))
+    (tmp_path / "v07-v08.json").write_bytes(b"{}\n")
+    with pytest.raises(ValueError, match="stage provenance"):
+        load_stage(tmp_path)

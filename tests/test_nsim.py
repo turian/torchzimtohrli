@@ -5,7 +5,7 @@ import math
 import pytest
 import torch
 
-from torchzimtohrli import _nsim
+from torchzimtohrli import _api, _nsim, distance
 from torchzimtohrli._nsim import nsim, reduce_channels
 from torchzimtohrli._perceptual import scale_pair
 
@@ -62,6 +62,75 @@ def test_window_boundaries_and_repeated_frames(rows, bins):
         wanted = torch.tensor(list(values.values())).reshape(rows, bins)
         torch.testing.assert_close(actual, wanted, atol=2e-5, rtol=2e-6)
     assert result.item() == pytest.approx(expected, abs=5e-7)
+
+
+def test_axial_tie_swaps_channel_distances_without_changing_either_fold(monkeypatch):
+    # V09 one-bin inputs in both argument orders. At (1,1) the two axial
+    # costs are d and the diagonal costs 2d. The estimate index repeats.
+    early, late = [[0.0], [1.0], [0.0]], [[0.0], [0.0], [1.0]]
+    path = [[0, 0], [1, 1], [2, 1]]
+    predictions = [_scalar(early, late, path), _scalar(late, early, path)]
+    frames = torch.tensor([early, late, late, early], dtype=torch.float32)
+    # Supply frames at the analyzer boundary. The waveform is only a carrier
+    # for the stereo layout. Scaling, alignment, NSIM and pooling run normally.
+    monkeypatch.setattr(_api, "perceptual", lambda energy, samples: frames)
+    carrier = torch.zeros(2, 1)
+
+    def replay():
+        trace = {}
+
+        def observe(a, b, paths, lengths):
+            trace.update(paths=paths, lengths=lengths)
+            return nsim(a, b, paths, lengths, trace=trace)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_api, "nsim", observe)
+            scores = distance(carrier, carrier, reduction="none")
+        return scores, trace
+
+    def check(scores, trace):
+        assert trace["lengths"].tolist() == [3, 3]
+        for lane, (similarity, fields) in enumerate(predictions):
+            for step, pair in enumerate(path):
+                got = trace["paths"][lane, step].tolist()
+                assert got == pair, f"lane {lane}, step {step}: expected {pair}, got {got}"
+            for name, cells in fields.items():
+                torch.testing.assert_close(
+                    trace[name][lane, :3, 0], torch.tensor(list(cells.values())),
+                    atol=2e-5, rtol=2e-6,
+                )
+            assert scores[lane].item() == pytest.approx(1 - similarity, abs=5e-7)
+
+    baseline, original = replay()
+    check(baseline, original)
+    assert original["aligned_b"][:, :3, 0].tolist() == [[0, 0, 0], [0, 1, 1]]
+    assert baseline[0] != baseline[1]
+    left, right = baseline
+    folds = {"mean": (left + right) / 2, "rms": ((left**2 + right**2) / 2).sqrt()}
+    for fold, expected in folds.items():
+        assert distance(carrier, carrier, reduction=fold) == expected
+    align = _api.align
+
+    def estimate_first(a, b):
+        # Transposing the walk back keeps coordinates in bounds but reverses
+        # the priority of the two equal-cost axial successors.
+        paths, lengths = align(b, a)
+        return paths.flip(-1), lengths
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_api, "align", estimate_first)
+        swapped, altered = replay()
+        with pytest.raises(AssertionError, match="lane 0, step 2"):
+            check(swapped, altered)
+        assert altered["paths"][:, 2].tolist() == [[1, 2], [1, 2]]
+        changes = (altered["aligned_b"] != original["aligned_b"]).nonzero()
+        assert changes.tolist() == [[0, 2, 0], [1, 2, 0]]
+        assert torch.equal(swapped, baseline.flip(0))
+        for fold, expected in folds.items():
+            assert distance(carrier, carrier, reduction=fold) == expected
+    restored, trace = replay()
+    check(restored, trace)
+    assert torch.equal(restored, baseline)
 
 
 def test_first_window_shift_distinguishes_widened_prefixes(monkeypatch):

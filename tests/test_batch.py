@@ -11,7 +11,17 @@ from torchzimtohrli import distance, distance_batch
 from torchzimtohrli._alignment import align
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import nsim
+from torchzimtohrli._perceptual import scale_fingerprint
 from torchzimtohrli.functional import zimtohrli
+
+
+@pytest.fixture(params=["cpu", "cuda"])
+def replay_device(request):
+    if request.param == "cpu":
+        return torch.device("cpu")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable for the short batch and chunk controls")
+    return torch.device("cuda", torch.cuda.current_device())
 
 
 @pytest.mark.parametrize("batch", [1, 2, 8, 14])
@@ -71,6 +81,44 @@ def test_chunked_full_path_keeps_lookahead_and_pending_energy():
     torch.testing.assert_close(whole.distances, distance_batch(x, y, reduction="none"))
 
 
+def _chunk_observations(trace):
+    windows = {}
+    replay = nsim(
+        trace.scaled_reference, trace.scaled_estimate, trace.paths, trace.lengths,
+        trace=windows,
+    )
+    assert torch.equal(replay, trace.similarity)
+    return {
+        "drive": trace.drive, "energy": trace.energy,
+        "reference": trace.reference, "estimate": trace.estimate,
+        "scaling": scale_fingerprint(trace.reference, trace.estimate)._asdict(),
+        "scaled_reference": trace.scaled_reference, "scaled_estimate": trace.scaled_estimate,
+        "paths": trace.paths, "lengths": trace.lengths, "windows": windows,
+        "similarity": trace.similarity, "distances": trace.distances,
+    }
+
+
+@torch.no_grad()
+def test_chunk_sizes_preserve_decisions_and_windows(replay_device):
+    # Two complete frames and one final sample. The silent neighbor has an
+    # exact three-way successor tie at (1, 1), unlike a two-frame grid.
+    x = torch.zeros(2, 1, 1129, device=replay_device)
+    x[0, 0, [31, 549, 564, 1128]] = x.new_tensor([0.5, -0.75, 1.0, -0.5])
+    y = x.roll(13, -1) * 0.5
+    whole = _diagnose(x, y, chunk_size=1130)
+    assert whole.drive.shape == (4, 1129)
+    assert whole.energy.shape == (4, 3, 128)
+    assert whole.lengths[1] == 3
+    assert whole.paths[1, :3].tolist() == [[0, 0], [1, 1], [2, 2]]
+    assert torch.equal(whole.distances, distance_batch(x, y, reduction="none"))
+    expected = _chunk_observations(whole)
+    for size in (1, 2, 7, 16, 31, 64):
+        actual = _chunk_observations(_diagnose(x, y, chunk_size=size))
+        torch.testing.assert_close(
+            actual, expected, rtol=0, atol=0, msg=lambda error: f"chunk_size={size}\n{error}"
+        )
+
+
 def test_two_equal_duration_paths_can_have_different_lengths():
     # Supplied frames isolate the alignment-to-NSIM boundary. The second
     # example repeats an index on each axis before reaching the final corner.
@@ -113,19 +161,24 @@ def _checkpoint_inputs(channels, device, samples):
 _BATCH_ATOL = 3e-7
 
 
+def _require_visible_tail(scores):
+    assert 0 <= scores[0, 0] <= 1e-6
+    assert scores[13, 0] > scores[0, 0], "last partial block lost"
+
+
 @torch.no_grad()
 def _check_checkpoint_batch(channels, device, samples, report):
     report["stage"] = "batch"
     storage = _checkpoint_inputs(channels, device, samples)
     before = storage.clone()
     reference, estimate = storage.unbind(-1)
+    assert reference.shape == estimate.shape == (14, channels, samples)
     assert not reference.is_contiguous() and not estimate.is_contiguous()
     scores = distance_batch(reference, estimate, reduction="none")
     assert scores.shape == (14, channels) and scores.device == device
     assert scores.dtype == torch.float32 and torch.isfinite(scores).all()
     report["channel_distances"] = scores.tolist()
-    assert 0 <= scores[0, 0] <= 1e-6
-    assert scores[13, 0] > scores[0, 0], "last partial block lost"
+    _require_visible_tail(scores)
     if channels == 2:
         assert scores[0, 1] > scores[0, 0], "asymmetric channels collapsed"
 
@@ -145,11 +198,32 @@ def _check_checkpoint_batch(channels, device, samples, report):
     report["isolated_max_abs"] = (isolated - scores[13]).abs().amax().item()
     torch.testing.assert_close(isolated, scores[13], rtol=0, atol=_BATCH_ATOL)
     assert torch.equal(storage.view(torch.int32), before.view(torch.int32))
+    return storage, scores
 
 
-def test_short_checkpoint_controls():
-    # Exercise the regression checks on one complete block and the same tail.
-    _check_checkpoint_batch(2, torch.device("cpu"), 564 + 480, {})
+@pytest.mark.parametrize("channels", [1, 2], ids=["mono", "stereo"])
+@torch.no_grad()
+def test_short_checkpoint_controls(channels, replay_device):
+    storage, scores = _check_checkpoint_batch(channels, replay_device, 564 + 480, {})
+    reference, estimate = storage.unbind(-1)
+    lane = 13 * channels
+    cut = _diagnose(reference[..., :-480], estimate[..., :-480], chunk_size=31)
+    assert cut.drive.shape == (28 * channels, 564)
+    assert cut.energy.shape == (28 * channels, 1, 128)
+    assert cut.lengths[lane] == 1
+    assert torch.equal(cut.estimate[lane], cut.reference[lane])
+    assert cut.distances[13, 0] == cut.distances[0, 0]
+    with pytest.raises(AssertionError, match="last partial block lost"):
+        _require_visible_tail(cut.distances)
+
+    restored = _diagnose(reference, estimate, chunk_size=31)
+    assert restored.drive.shape == (28 * channels, 1044)
+    assert restored.energy.shape == (28 * channels, 2, 128)
+    assert torch.equal(restored.estimate[lane, :1], cut.estimate[lane])
+    assert not torch.equal(restored.estimate[lane, 1], restored.reference[lane, 1])
+    assert restored.lengths[lane] == 2
+    _require_visible_tail(restored.distances)
+    assert torch.equal(restored.distances, scores)
 
 
 @pytest.mark.parametrize("channels", [1, 2], ids=["mono", "stereo"])
