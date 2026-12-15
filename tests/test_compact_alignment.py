@@ -6,7 +6,7 @@ import torch
 from benchmarks import compact_alignment
 from benchmarks.compact_alignment import compact, full, storage
 from test_alignment import _prefix, _walk
-from torchzimtohrli._alignment import alignment_trace
+from torchzimtohrli._alignment import align, alignment_trace
 
 
 def _compare(local):
@@ -32,6 +32,46 @@ def test_two_diagonals_match_all_prefixes_and_steps(rows, cols):
     paths, lengths = _compare(local)
     assert lengths[0] == min(rows, cols)
     assert paths[0, : lengths[0]].tolist() == [[i, i] for i in range(min(rows, cols))]
+
+
+@pytest.mark.parametrize(
+    "rows,cols,capacity", [(1, 1, 1), (1, 681, 1), (681, 1, 1), (4, 7, 10), (7, 4, 10)]
+)
+def test_path_storage_matches_production(rows, cols, capacity):
+    a = torch.arange(2 * rows, dtype=torch.float32).reshape(2, rows, 1) % 3
+    b = torch.arange(2 * cols, dtype=torch.float32).reshape(2, cols, 1) % 2
+    trace = alignment_trace(a, b)
+    expected = align(a, b)
+    local = trace.deltas
+    paths, lengths, grid = full(local)
+    audit = torch.empty_like(grid)
+    actual = compact(local, audit=audit)
+    assert torch.equal(grid, trace.costs) and torch.equal(audit, grid)
+    for coordinates, counts in (expected, (paths, lengths), actual, compact(local)):
+        assert coordinates.shape == (2, capacity, 2)
+        assert torch.equal(coordinates, expected[0]) and torch.equal(counts, expected[1])
+        assert coordinates.untyped_storage().nbytes() == 2 * capacity * 2 * 8
+        assert counts.untyped_storage().nbytes() == 2 * 8
+    sizes = storage(*local.shape)
+    assert sizes["path_and_length"] == 2 * (2 * capacity + 1) * 8
+    if capacity == 1:
+        assert sizes["compact_prefix"] == 0
+        assert lengths.tolist() == [1, 1] and not paths.any()
+
+
+def test_measure_rejects_short_view_of_oversized_path(monkeypatch):
+    local = torch.zeros(2, 1, 7, dtype=torch.float64)
+    report = compact_alignment.measure(local, 1)
+    for name in ("compact", "full"):
+        assert report[name]["path_and_length_bytes"] == 48
+
+    def sliced(costs):
+        paths, lengths = compact(costs)
+        return paths.repeat(1, 7, 1)[:, :1], lengths
+
+    monkeypatch.setattr(compact_alignment, "compact", sliced)
+    with pytest.raises(RuntimeError, match="retained unexpected path storage"):
+        compact_alignment.measure(local, 1)
 
 
 def test_near_tie_detects_narrowing_even_with_same_endpoint():

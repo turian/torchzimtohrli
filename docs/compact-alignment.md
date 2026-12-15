@@ -5,12 +5,24 @@ We compare two development implementations of the
 Both receive the same binary64 local costs. We fill one complete prefix
 grid and walk it from the origin. In the second implementation we reuse
 diagonal $k-2$ as soon as we have read its predecessors. We can then
-advance every lane at $i+j=k-2$ using diagonals $k-1$ and $k$. This saves
-one prefix buffer relative to the [waveform scorer](alignment.md).
+advance every lane at $i+j=k-2$ using diagonals $k-1$ and $k$. When both
+axes have at least two frames, this saves one prefix buffer relative to
+the [waveform scorer](alignment.md).
 
 For $L$ lanes on an $M$ by $N$ grid we retain $8LMN$ input bytes in both
-runs. Prefix storage costs $8LMN$ bytes for the full grid and $16LM$ for
-the two buffers. Coordinates and lengths add $8L(2(M+N-1)+1)$ bytes.
+runs. The full prefix grid costs $8LMN$ bytes. When both axes have at least
+two frames we allocate $16LM$ bytes for the two compact buffers and reserve
+$M+N-1$ coordinate pairs per lane in either implementation. If either axis
+has one frame, the origin already lies on the stopping edge. We reserve
+just one pair and skip both compact buffers.
+
+With $P$ reserved pairs per lane, the coordinates and lengths together
+take $8L(2P+1)$ bytes. We compare the backing storage of each returned
+tensor with the [production walk](../src/torchzimtohrli/_alignment.py)
+in both orientations. For example, a single lane on a $1$ by $681$ grid
+needs 24 bytes. A one-pair view into a longer allocation still retains
+the entire buffer, so we check its bytes as well as its shape and values.
+We report the observed total as `path_and_length_bytes` outside timing.
 These counts exclude temporary vectors and allocator overhead. We disable
 autograd for the discrete walk. We measure no backward graph or waveform
 processing here.

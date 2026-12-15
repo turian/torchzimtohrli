@@ -1,6 +1,7 @@
 """Exercise the installed scorer and each timed boundary on tiny inputs."""
 
 import json
+from time import perf_counter
 
 import pytest
 import torch
@@ -48,3 +49,31 @@ def test_replay_rejects_nonfinite_intermediate_before_timing_is_reported():
     bad = torch.tensor([[float("inf")]])
     with pytest.raises(measure.InvalidMeasurement, match="nonfinite input_copy"):
         stages.replay((bad, bad), "cpu")
+
+
+def test_invalid_stage_timer_fails_and_restores_public_replay(monkeypatch, capsys):
+    inference = torch.is_inference_mode_enabled()
+    for stop in (1.0, 0.5, float("nan"), float("inf")):
+        # A valid input copy followed by an invalid validation interval.
+        ticks = iter((0.0, 1.0, 1.0, stop))
+        with monkeypatch.context() as patch:
+            patch.setattr(stages, "perf_counter", ticks.__next__)
+            assert stages.main([]) == 1
+        failed = json.loads(capsys.readouterr().out)
+        assert failed["status"] == "FAIL"
+        assert failed["reason"] == "validation elapsed time must be positive and finite"
+        assert "stages" not in failed and "slowest_stage_by_median" not in failed
+        assert torch.is_inference_mode_enabled() is inference
+
+    assert stages.perf_counter is perf_counter
+    assert stages.main(["--progress", "--warmup", "1"]) == 0
+    output = capsys.readouterr()
+    record = json.loads(output.out)
+    assert record["status"] == "MEASURED" and record["public_channel_agreement"] == "EXACT"
+    assert record["channel_distances"] == failed["channel_distances"]
+    assert "warmup 1" in output.err and "repeat 1" in output.err
+    medians = {k: row["median_seconds"] for k, row in record["stages"].items()}
+    assert record["slowest_stage_by_median"] == max(medians, key=medians.get)
+    for name, row in record["stages"].items():
+        assert len(row["seconds"]) == 1
+        assert f"{name} provisional seconds={row['seconds'][0]}" in output.err

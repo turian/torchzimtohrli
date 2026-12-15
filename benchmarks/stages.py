@@ -3,11 +3,12 @@
 import argparse
 import hashlib
 import json
+import math
 import platform
 import sys
-import time
 from contextlib import ExitStack
 from pathlib import Path
+from time import perf_counter
 
 if __package__:
     from . import measure
@@ -19,7 +20,7 @@ else:
     sys.path.pop(0)
 
 
-def replay(host, device):
+def replay(host, device, *, progress=False):
     """Use the installed operations in functional order, preserving every lane."""
     import torch
     from torchzimtohrli import _api, functional
@@ -31,14 +32,21 @@ def replay(host, device):
     )
 
     def timed(label, operation, *args):
+        if progress:
+            print(f"{label} started", file=sys.stderr, flush=True)
         measure.synchronize(device)
         if cuda:
             baseline = torch.cuda.memory_allocated()
             torch.cuda.reset_peak_memory_stats()
-        start = time.perf_counter()
+        start = perf_counter()
         result = operation(*args)
         measure.synchronize(device)
-        timings[label] = time.perf_counter() - start
+        elapsed = perf_counter() - start
+        if elapsed <= 0 or not math.isfinite(elapsed):
+            raise measure.InvalidMeasurement(
+                f"{label} elapsed time must be positive and finite"
+            )
+        timings[label] = elapsed
         if cuda:
             peaks[label] = torch.cuda.max_memory_allocated() - baseline
         # Keep these extra checks out of all stage timers.
@@ -49,6 +57,8 @@ def replay(host, device):
                 raise measure.InvalidMeasurement(f"{label} changed device or dtype")
             if value.is_floating_point() and not torch.isfinite(value).all():
                 raise measure.InvalidMeasurement(f"nonfinite {label} result")
+        if progress:
+            print(f"{label} provisional seconds={elapsed}", file=sys.stderr, flush=True)
         return result
 
     reference, estimate = timed("input_copy", lambda: tuple(t.to(device) for t in host))
@@ -98,11 +108,17 @@ def profile(args, report):
 
     with ExitStack() as stack:
         public = measure.torch_call(args, x, y, stack, report)
+        if args.progress:
+            print("public control started", file=sys.stderr, flush=True)
         expected = check(public())
         report["channel_distances"] = expected.tolist()
         seconds, peak_bytes = {}, {}
         for i in range(args.warmup + args.repeats):
-            result, durations, peaks = replay(host, args.device)
+            if args.progress:
+                phase = "warmup" if i < args.warmup else "repeat"
+                index = i + 1 if i < args.warmup else i + 1 - args.warmup
+                print(f"{phase} {index}", file=sys.stderr, flush=True)
+            result, durations, peaks = replay(host, args.device, progress=args.progress)
             check(result, expected)
             if i >= args.warmup:
                 for name, elapsed in durations.items():
@@ -119,7 +135,13 @@ def profile(args, report):
                 nvidia_driver=measure.nvidia_driver(),
                 cuda_runtime_version=measure.cuda_runtime_version(torch),
             )
-        report.update(stages=stages, public_channel_agreement="EXACT")
+        report.update(
+            stages=stages,
+            slowest_stage_by_median=max(
+                stages, key=lambda name: stages[name]["median_seconds"]
+            ),
+            public_channel_agreement="EXACT",
+        )
 
 
 def main(argv=None):
@@ -130,6 +152,9 @@ def main(argv=None):
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--warmup", type=int, default=0)
     parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument(
+        "--progress", action="store_true", help="show provisional stages on stderr"
+    )
     parser.set_defaults(profile="functional", scope="host")
     args = parser.parse_args(argv)
     if args.warmup < 0 or args.repeats < 1:
