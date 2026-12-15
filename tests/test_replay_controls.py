@@ -97,10 +97,26 @@ def test_invalid_last_control_prevents_output(export, damage):
     assert not output.exists()
 
 
+def test_verifier_digest_vector():
+    # Sentinel distances from score_digest("google_latest", rows) at
+    # https://github.com/turian/verifyzimtohrli/blob/48eb2a1404e3ed3bf165b50dcc2f2b8c257cacb7/adapters/reference/repeat.py
+    rows = [
+        {"id": "first-1", "channel": 0, "distance": 0.0},
+        {"id": "final-1", "channel": 0, "distance": -0.0},
+    ]
+    expected = "1448669172ffaacd900084da78b6e9ac751af5e8ce09d7dfb2fbc66be166e1a5"
+    assert replay.score_digest(rows) == expected
+    assert replay.score_digest(rows[::-1]) != expected
+    rows[1]["distance"] = 0.0
+    positive = "330604bd5387d8577ca6f731599853c139fdf02ee53c751eaf09ac6e86d3b7f3"
+    assert replay.score_digest(rows) == positive
+    rows[1]["distance"] = -0.0
+    assert replay.score_digest(rows) == expected
+
+
 def test_native_join_and_one_ulp_change(export, monkeypatch):
     pairs = replay.preflight(*export)
-    # Sentinel values exercise the independent digest encoding, without claiming
-    # a measurement of either native distance.
+    # This miniature inventory has its own digest and sentinel distances.
     wire = (
         f'["synthetic-scores-v1","{replay.INVENTORY_SHA256}","google_latest",'
         '[["first-1",0,"scored","00000000"],["final-1",0,"scored","3f800000"]]]'
@@ -117,6 +133,9 @@ def test_native_join_and_one_ulp_change(export, monkeypatch):
     with pytest.raises(ValueError, match="candidate channel"):
         replay.compare(rows[::-1], native)
     changed = [rows[0], {**rows[1], "distance": 1.0 + 2**-23}]
+    unlocalized = replay.compare(changed, None)
+    assert not unlocalized["exact_digest_match"]
+    assert unlocalized["channel_differences"] is None
     comparison = replay.compare(changed, native)
     assert not comparison["exact_digest_match"]
     assert comparison["channel_differences"] == [{
@@ -137,6 +156,47 @@ def test_native_join_and_one_ulp_change(export, monkeypatch):
 def test_invalid_score(value):
     with pytest.raises(ValueError):
         replay.score_word(value)
+
+
+def test_output_preflight_precedes_scoring(export, tmp_path, monkeypatch):
+    def unexpected_score(pairs):
+        pytest.fail("scoring started with an unavailable destination")
+
+    monkeypatch.setattr(replay, "measure", unexpected_score)
+    output = tmp_path / "candidate.json"
+    output.write_bytes(b"existing")
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(tmp_path / "absent")
+    for path, error in (
+        (output, FileExistsError),
+        (dangling, FileExistsError),
+        (tmp_path / "missing" / output.name, FileNotFoundError),
+        (output / "child", NotADirectoryError),
+    ):
+        with pytest.raises(error):
+            replay.main([*map(str, export), str(path)])
+    assert output.read_bytes() == b"existing"
+    assert dangling.is_symlink() and not dangling.exists()
+
+
+def test_exclusive_publication_after_failure_and_race(tmp_path):
+    output = tmp_path / "candidate.json"
+    with pytest.raises(ValueError):
+        with replay.private_output(output) as stream:
+            json.dump([1.0, float("nan")], stream, allow_nan=False)
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(FileExistsError):
+        with replay.private_output(output) as stream:
+            stream.write("in progress")
+            assert not output.exists()
+            output.write_bytes(b"winner")
+    assert list(tmp_path.iterdir()) == [output]
+    assert output.read_bytes() == b"winner"
+    output.unlink()
+    with replay.private_output(output) as stream:
+        stream.write("complete")
+    assert output.read_bytes() == b"complete"
+    assert output.stat().st_mode & 0o077 == 0
 
 
 def test_public_cpu_replay(export, capsys):

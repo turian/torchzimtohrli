@@ -16,7 +16,10 @@ Before the first forward call, we check the entire study.
    every depth. Only validated lowercase SHA-256 digests determine PCM
    filenames. We use trial and file names solely as identifiers.
 2. We require 30 trials, each with seven distinct non-reference IDs and
-   one consistent reference digest and length. We match the verifier's
+   one consistent reference digest and length. Each row must have a mean
+   rating in [0, 100] and the [full 42 responses](https://github.com/turian/verifyzimtohrli/issues/6#issuecomment-7726921328).
+   We check these fields before scoring and exclude them from the tensors.
+   We match the verifier's
    identifier rules. We group complete 48 kHz stereo signals by exact
    sample count. We check the 816,000-sample limit before reading the
    recordings. Each call has at most 14 pairs, or 28 channels.
@@ -74,23 +77,21 @@ exercise acceptance of 384,000 samples at the input gate only.
 
 We can inspect `workload(inventory(stage, pin))` before reading the PCM.
 This counts manifest declarations. For measurements we use the following
-private CPU replay in a fresh process. We choose new output and report
-paths outside the checkout. We keep the report separate from the score file.
+private CPU replay in a fresh process. We choose two different, unused
+filenames in existing private directories outside the checkout.
 
 ```sh
 umask 077
-uv run --locked --offline --no-sync python -I - "$STAGE" "$MANIFEST_SHA256" "$OUTPUT" "$REPORT" <<'PY'
-import json, runpy, sys
-from pathlib import Path
-
-stage, pin, output, report = sys.argv[1:]
-study = runpy.run_path("benchmarks/odaq.py")
-resources = {}
-times = study["run"](Path(stage), pin, Path(output), "cpu", timings=True, resources=resources)
-with Path(report).open("x") as stream:
-    json.dump({"timings": times, "resources": resources}, stream)
-PY
+uv run --locked --offline --no-sync python -I benchmarks/odaq.py \
+  "$STAGE" "$MANIFEST_SHA256" "$OUTPUT" --resource-report "$REPORT"
 ```
+
+We check both destinations before scoring and create each complete file
+without replacing an existing entry. The command stays silent on success.
+We read the raw channel distances from `OUTPUT`. The separate `REPORT`
+contains the three aggregate `timings` and the `resources` object below.
+We keep both files private. We add `--timings` only when we also want the
+three durations on standard error.
 
 We count distinct reference hashes, ordered pairs of PCM hashes and rows
 with identical reference and estimate bytes. We still score every trial,

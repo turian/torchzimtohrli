@@ -2,7 +2,11 @@
 
 import hashlib
 import json
+import shlex
 import struct
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -38,6 +42,8 @@ def pairs(tmp_path):
                     "estimate_sha256": estimates[condition % 2],
                     "samples_per_channel": n,
                     "channels": 2,
+                    "ratings": 42,
+                    "mos": 50.0,
                 }
             )
     return cases
@@ -109,7 +115,21 @@ def test_installed_extent_checked_before_loading_first_batch(tmp_path, pairs):
         odaq.score(tmp_path, [pairs[0], last], "cpu")
 
 
-def test_private_measurements_follow_scored_batches(tmp_path, pairs, capsys):
+@pytest.mark.parametrize("seconds", [8, 17])
+def test_documented_resource_examples_use_allocated_frames(seconds):
+    from torchzimtohrli._perceptual import spectrogram_steps
+
+    n = seconds * 48_000
+    pair = {"reference_sha256": "a", "estimate_sha256": "b", "samples_per_channel": n}
+    batch, = odaq.workload([pair] * 14)["batches"]
+    frames = spectrogram_steps(n)
+    cells = 28 * (frames - 1) ** 2
+    row = (seconds, n, batch["input_bytes"], frames, cells)
+    doc = Path(odaq.__file__).resolve().parents[1] / "docs/odaq.md"
+    assert "| " + " | ".join(f"{v:,}" for v in row) + " |" in doc.read_text()
+
+
+def test_private_measurements_follow_scored_batches(tmp_path, pairs):
     # One trial crosses the first 564-sample block boundary. Its two frames
     # require one interior alignment cell on each of the 14 channel lanes.
     for role, value in (("reference", 0.25), ("estimate", -0.25)):
@@ -121,9 +141,29 @@ def test_private_measurements_follow_scored_batches(tmp_path, pairs, capsys):
             row["samples_per_channel"] = 565
     pin = seal(tmp_path, pairs)
     output = tmp_path / "private.json"
-    resources = {}
-    times = odaq.run(tmp_path, pin, output, "cpu", timings=True, resources=resources)
-    assert capsys.readouterr() == ("", "")
+    report = tmp_path / "report.json"
+    # Exercise the documented invocation with this environment's interpreter.
+    root = Path(odaq.__file__).resolve().parents[1]
+    doc = (root / "docs/odaq.md").read_text().replace("\\\n", " ")
+    example = next(line for line in doc.splitlines() if "--resource-report" in line)
+    command = shlex.split(example)
+    assert command[command.index("python") + 1:] == [
+        "-I", "benchmarks/odaq.py", "$STAGE", "$MANIFEST_SHA256", "$OUTPUT",
+        "--resource-report", "$REPORT",
+    ]
+    args = {"$STAGE": tmp_path, "$MANIFEST_SHA256": pin, "$OUTPUT": output, "$REPORT": report}
+    invocation = [args.get(arg, arg) for arg in command[command.index("python") + 1:]]
+    proc = subprocess.run([sys.executable, *invocation], cwd=root, capture_output=True)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, b"", b"")
+    assert all(path.stat().st_mode & 0o077 == 0 for path in (output, report))
+    data = json.loads(report.read_bytes())
+    assert set(data) == {"timings", "resources"}
+    times, resources = data["timings"], data["resources"]
+    assert set(times) == {"forward_ns", "preflight_ns", "range_scan_ns"}
+    assert set(resources) == {
+        "trial_rows", "channel_comparisons", "distinct_references",
+        "distinct_ordered_pairs", "identity_rows", "batches",
+    }
     assert resources["trial_rows"] == 210
     assert resources["channel_comparisons"] == 420
     assert resources["distinct_references"] == 3
@@ -135,10 +175,15 @@ def test_private_measurements_follow_scored_batches(tmp_path, pairs, capsys):
     assert batches[-1]["frames"] == 2 and batches[-1]["alignment_cells"] == 14
     assert all(item["frames"] == 1 and item["alignment_cells"] == 0 for item in batches[:-1])
     for item in batches:
+        assert set(item) == {
+            "pairs", "samples_per_channel", "input_bytes", "frames", "alignment_cells",
+            "forward_ns", "process_peak_before_bytes", "process_peak_after_bytes",
+        }
         assert item["process_peak_after_bytes"] >= item["process_peak_before_bytes"] > 0
-    assert set(json.loads(output.read_bytes())) == {
-        "version", "manifest_sha256", "profile", "rows",
-    }
+    scores = json.loads(output.read_bytes())
+    assert set(scores) == {"version", "manifest_sha256", "profile", "rows"}
+    assert [r["id"] for r in scores["rows"]] == [p["id"] for p in pairs]
+    assert all(len(r["distances"]) == 2 for r in scores["rows"])
 
 
 @pytest.mark.parametrize(
@@ -358,13 +403,73 @@ def test_batch_recheck_identifies_original_row_without_private_values(tmp_path, 
     )
 
 
-def test_private_output_path_not_in_diagnostic(tmp_path, pairs, capsys):
+@pytest.mark.parametrize("fault", ["short", "extra", "unbalanced", "votes", "mean"])
+def test_bad_counts_and_ratings_block_both_files(tmp_path, pairs, fault, monkeypatch, capsys):
+    if fault == "short":
+        pairs.pop()
+    elif fault == "extra":
+        pairs.append(dict(pairs[-1], id="trial29/extra.wav"))
+    elif fault == "unbalanced":
+        pairs[-1]["id"] = "trial1/extra.wav"  # Same reference, still 210 rows.
+    elif fault == "votes":
+        pairs[-1]["ratings"] = 26
+    else:
+        pairs[-1]["mos"] = 101
+    monkeypatch.setattr(odaq, "score", lambda *a, **kw: pytest.fail("scoring started"))
+    output, report = tmp_path / "output", tmp_path / "report"
+    pin = seal(tmp_path, pairs)
+    original = set(tmp_path.iterdir())
+    with pytest.raises(SystemExit) as exc:
+        odaq.main([str(tmp_path), pin, str(output), "--resource-report", str(report)])
+    assert exc.value.code == 2 and set(tmp_path.iterdir()) == original
+    reason = {
+        "short": "expected 210 ODAQ pairs", "extra": "expected 210 ODAQ pairs",
+        "unbalanced": "expected 30 trials with seven estimates each",
+        "votes": "expected 42 ratings at row 210", "mean": "invalid mean rating at row 210",
+    }[fault]
+    assert capsys.readouterr() == ("", f"ODAQ blocked: {reason}\n")
+
+
+def test_private_output_path_not_in_diagnostic(tmp_path, pairs, capsys, monkeypatch):
     # The missing parent directory triggers a path-bearing filesystem error.
+    monkeypatch.setattr(odaq, "score", lambda *a, **kw: pytest.fail("scoring started"))
     output = tmp_path / "private-name" / "result.json"
     with pytest.raises(SystemExit) as exc:
         odaq.main([str(tmp_path), seal(tmp_path, pairs), str(output), "--timings"])
     assert exc.value.code == 2
     assert capsys.readouterr() == ("", "ODAQ blocked: stage or result I/O failed\n")
+
+
+def test_refuse_existing_or_aliased_report_before_scoring(tmp_path, pairs, capsys, monkeypatch):
+    monkeypatch.setattr(odaq, "score", lambda *a, **kw: pytest.fail("scoring started"))
+    pin = seal(tmp_path, pairs)
+    output, existing = tmp_path / "private-output", tmp_path / "private-report"
+    existing.write_bytes(b"keep")
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(output)
+    for report in (output, existing, dangling):
+        with pytest.raises(SystemExit) as exc:
+            odaq.main([str(tmp_path), pin, str(output), "--resource-report", str(report)])
+        assert exc.value.code == 2 and not output.exists()
+        assert capsys.readouterr() == ("", "ODAQ blocked: choose a new output file\n")
+        assert existing.read_bytes() == b"keep" and dangling.is_symlink()
+
+
+def test_late_score_collision_keeps_other_writer_and_rolls_back_report(tmp_path, pairs, monkeypatch):
+    output, report = tmp_path / "scores", tmp_path / "report"
+    link = odaq.os.link
+
+    def competing_writer(src, dst):
+        if dst == output:
+            assert report.is_file()
+            output.write_bytes(b"other writer")
+        link(src, dst)
+
+    monkeypatch.setattr(odaq.os, "link", competing_writer)
+    with pytest.raises(FileExistsError):
+        odaq.run(tmp_path, seal(tmp_path, pairs), output, "cpu", resource_report=report)
+    assert output.read_bytes() == b"other writer"
+    assert not report.exists()
 
 
 def test_no_follow_is_required(tmp_path, pairs, monkeypatch):

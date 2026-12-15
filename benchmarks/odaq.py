@@ -8,6 +8,7 @@ import re
 import stat
 import sys
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from itertools import batched
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -92,6 +93,12 @@ def inventory(stage, manifest_sha256):
         trial = match[1]
         seen.add(key)
         trials[trial] += 1
+        # The shared v1 + BSU stage pools 26 + 16 responses for every row.
+        votes, mos = pair.get("ratings"), pair.get("mos")
+        if type(votes) is not int or votes != 42:
+            raise _Blocked(f"expected 42 ratings at row {index}")
+        if type(mos) not in (int, float) or not 0 <= mos <= 100:
+            raise _Blocked(f"invalid mean rating at row {index}")
         n, channels = pair.get("samples_per_channel"), pair.get("channels")
         if type(channels) is not int or channels != 2 or type(n) is not int or n <= 0:
             raise _Blocked(f"expected nonempty stereo PCM at row {index}")
@@ -252,11 +259,7 @@ def score(stage, pairs, device, *, timings=None, resources=None):
     return [{"id": p["id"], "distances": results[p["id"]]} for p in pairs]
 
 
-def run(stage, manifest_sha256, output, device, *, timings=False, resources=None):
-    if resources is not None and (type(resources) is not dict or resources):
-        raise ValueError("resource measurements require a fresh, empty dictionary")
-    if output.exists() or output.is_symlink():
-        raise FileExistsError("choose a new output file")
+def _replay(stage, manifest_sha256, device, *, timings, measure):
     start = perf_counter_ns()
     pairs = inventory(stage, manifest_sha256)
     scan_ns = preflight(stage, pairs)
@@ -267,7 +270,7 @@ def run(stage, manifest_sha256, output, device, *, timings=False, resources=None
             "range_scan_ns": scan_ns,
             "forward_ns": 0,
         }
-    measurements = workload(pairs) if resources is not None else None
+    measurements = workload(pairs) if measure else None
     rows = score(stage, pairs, device, timings=report, resources=measurements)
     result = {
         "version": VERSION,
@@ -275,14 +278,51 @@ def run(stage, manifest_sha256, output, device, *, timings=False, resources=None
         "profile": "torch",
         "rows": rows,
     }
-    # Publish the completed file atomically, without replacing an existing receipt.
-    with NamedTemporaryFile(mode="w", dir=output.parent) as temp:
-        json.dump(result, temp, allow_nan=False)
-        temp.flush()
-        os.link(temp.name, output)
+    return result, report, measurements
+
+
+def run(stage, manifest_sha256, output, device, *, timings=False, resources=None, resource_report=None):
+    if resources is not None and (type(resources) is not dict or resources):
+        raise ValueError("resource measurements require a fresh, empty dictionary")
+    # Open private scratch files in the actual destination directories before
+    # reading recordings. Keep the final names absent until the replay succeeds.
+    with ExitStack() as stack:
+        files = {}
+        for path in (output, resource_report):
+            if path is None:
+                continue
+            path = path.parent.resolve(strict=True) / path.name
+            if path in files or path.exists() or path.is_symlink():
+                raise FileExistsError("choose a new output file")
+            files[path] = stack.enter_context(NamedTemporaryFile(mode="w", dir=path.parent))
+
+        result, report, measurements = _replay(
+            stage, manifest_sha256, device,
+            timings=timings or resource_report is not None,
+            measure=resources is not None or resource_report is not None,
+        )
+        records = [result]
+        if resource_report is not None:
+            records.append({"timings": report, "resources": measurements})
+        for temp, record in zip(files.values(), records, strict=True):
+            json.dump(record, temp, allow_nan=False)
+            temp.flush()
+
+        # Publish the score file last. An exclusive link also catches a new
+        # destination that appeared during scoring. Undo only our own link.
+        published = []
+        try:
+            for path, temp in reversed(files.items()):
+                os.link(temp.name, path)
+                published.append((path, temp))
+        except OSError:
+            for path, temp in published:
+                if os.path.samestat(path.lstat(), os.fstat(temp.fileno())):
+                    path.unlink()
+            raise
     if resources is not None:
         resources.update(measurements)
-    return report
+    return report if timings else None
 
 
 def main(argv=None):
@@ -292,10 +332,12 @@ def main(argv=None):
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--timings", action="store_true", help="emit aggregate timings on stderr")
+    parser.add_argument("--resource-report", type=Path, help="new private timing and workload file")
     args = parser.parse_args(argv)
     try:
         report = run(
-            args.stage, args.manifest_sha256, args.output, args.device, timings=args.timings
+            args.stage, args.manifest_sha256, args.output, args.device, timings=args.timings,
+            resource_report=args.resource_report,
         )
     except _Blocked as exc:
         parser.exit(2, f"ODAQ blocked: {exc}\n")

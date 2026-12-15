@@ -2,6 +2,7 @@
 
 import math
 from ctypes import c_float
+from struct import pack
 
 import pytest
 import torch
@@ -154,8 +155,14 @@ def _predict_factors(ratio, grow=_GROW, shrink=_SHRINK):
     )
 
 
-def test_scaling_precision_distinguishes_both_rounding_sites():
+def _words(values):
+    return [pack(">f", x).hex() for x in values]
+
+
+def test_scaling_precision_distinguishes_both_rounding_sites(monkeypatch):
     up, down = _predict_factors(7)
+    # Independent high-precision derivation in docs/perceptual.md.
+    assert _words((up, down)) == ["405a80b8", "3ea4b609"]
     # Leaving the grow exponent wide and narrowing the shrink ratio early
     # each change one factor by one binary32 step on these operands.
     assert c_float(math.pow(7, _GROW)).value == up + 2**-22
@@ -171,6 +178,27 @@ def test_scaling_precision_distinguishes_both_rounding_sites():
     a, b = scale_pair(reference, estimate)
     applied = torch.stack((a[:, 0, 0], b[:, 0, 0]), dim=1)
     torch.testing.assert_close(applied, expected, rtol=0, atol=0)
+
+    # Narrow only the base at the power call, leaving the exponent and
+    # evaluation precision unchanged. Only the reciprocal is inexact.
+    power = torch.pow
+
+    def round_before_power(ratio, exponent):
+        assert ratio.tolist() == [[7, 1 / 7], [1 / 7, 7]]
+        rounded = ratio.float().double()
+        assert rounded.tolist() == [[7, narrow_ratio], [narrow_ratio, 7]]
+        return power(rounded, exponent)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "pow", round_before_power)
+        changed_a, changed_b = scale_pair(reference, estimate)
+    assert (changed_a != a).nonzero().tolist() == [[1, 0, 0], [1, 0, 1]]
+    assert (changed_b != b).nonzero().tolist() == [[0, 0, 0], [0, 0, 1]]
+    assert _words(b[0, 0].tolist()) == ["3ea4b609", "40101f48"]
+    assert _words(changed_b[0, 0].tolist()) == ["3ea4b60a", "40101f49"]
+    assert torch.equal(changed_a, changed_b.flip(0))
+    restored_a, restored_b = scale_pair(reference, estimate)
+    assert torch.equal(restored_a, a) and torch.equal(restored_b, b)
 
 
 @pytest.mark.parametrize("fault", ["swapped_powers", "equal_levels"])

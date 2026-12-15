@@ -9,7 +9,9 @@ import platform
 import re
 import struct
 import sys
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import NamedTuple
 
 # The inventory and native observations are independent of the candidate.
@@ -187,6 +189,22 @@ def measure(pairs):
     }
 
 
+@contextmanager
+def private_output(destination):
+    """Check availability before scoring and publish exclusively after success."""
+    try:
+        destination.lstat()  # Includes dangling symlinks and preserves other I/O errors.
+    except FileNotFoundError:
+        pass
+    else:
+        raise FileExistsError("choose a new output file")
+    with NamedTemporaryFile(mode="w", dir=destination.parent) as stream:
+        yield stream
+        stream.flush()
+        # Another process may have claimed the name since the initial check.
+        os.link(stream.name, destination)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inventory", type=Path)
@@ -196,17 +214,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
     pairs = preflight(args.inventory, args.directory)
     native = native_rows(read_json(args.native), pairs) if args.native else None
-    rows, environment = measure(pairs)
-    comparison = compare(rows, native)
-    report = {
-        "schema": "torch-cpu-controls-v1", "inventory_sha256": INVENTORY_SHA256,
-        "sample_rate": 48000, "dtype": "f32le", "environment": environment,
-        "pairs": len(pairs), "channels": len(rows), "benchmark_pairs": 0,
-        "rows": rows, "comparison": comparison,
-    }
-    data = json.dumps(report, allow_nan=False)
-    with open(args.output, "x", opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
-        stream.write(data)
+    with private_output(args.output) as stream:
+        rows, environment = measure(pairs)
+        comparison = compare(rows, native)
+        report = {
+            "schema": "torch-cpu-controls-v1", "inventory_sha256": INVENTORY_SHA256,
+            "sample_rate": 48000, "dtype": "f32le", "environment": environment,
+            "pairs": len(pairs), "channels": len(rows), "benchmark_pairs": 0,
+            "rows": rows, "comparison": comparison,
+        }
+        json.dump(report, stream, allow_nan=False)
     print(f"CPU controls {len(pairs)} pairs, {len(rows)} channels, 0 benchmark pairs")
     print("Candidate score SHA-256", comparison["candidate_score_sha256"])
     print("Exact Google digest match", comparison["exact_digest_match"])
