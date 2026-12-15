@@ -3,9 +3,12 @@
 import hashlib
 import json
 import os
+import platform
 import struct
+import subprocess
 from functools import partial
 from itertools import pairwise
+from pathlib import Path
 
 import pytest
 import torch
@@ -53,8 +56,18 @@ def test_window_index_after_each_cut_including_overlap_rollover():
     for start, stop in pairwise((1, 2, 7, 16, 31, 64, 560, 561, 563, 564, 565, 568)):
         chunk = signal[:, start:stop]
         expected, direct = bank._process(chunk, direct, coeff)
-        _, wrong = blocked(chunk, state, shifted)
-        assert not torch.equal(wrong.current, direct.current), start
+        wrong_frames, wrong = blocked(chunk, state, shifted)
+        # The shift telescopes to the difference between the endpoint weights.
+        # At rollover current is emitted and pending becomes the new current.
+        delta = (stop % 564 - start % 564) / 1024
+        assert delta != 0
+        if stop == 564:
+            assert (wrong_frames[0] - expected[0] == delta).all()
+            assert (wrong.current - direct.current == -delta).all()
+            assert not wrong.pending.count_nonzero()
+        else:
+            assert (wrong.current - direct.current == delta).all()
+            assert (wrong.pending - direct.pending == -delta).all()
         frames, state = blocked(chunk, state, coeff)
         # Count units of 1/1024 independently, before the flush can hide a shift.
         weight = sum(j % 564 + 1 for j in range(start, stop))
@@ -98,12 +111,20 @@ def test_supplied_drive_records_drift_without_a_release_tolerance():
     assert torch.all(candidate[0].sum((0, 2)) > 0)
     assert torch.equal(direct[0].transpose(0, 1), bank.frame_energy(signal))
     if os.environ.get("TORCHZIMTOHRLI_RECURRENCE") == "1":
+        root = Path(__file__).resolve().parents[1]
+        assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=root)
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
         report.update(
+            commit=commit, python=platform.python_version(),
             torch=torch.__version__, cpu_dispatch=torch.backends.cpu.get_cpu_capability(),
             threads=torch.get_num_threads(), cuts=cuts, drive_sha256=recurrence._hash(signal),
             coefficient_sha256=recurrence._hash(torch.cat(coeff)),
         )
-        print("\nRECURRENCE_CONTROLS", json.dumps(report, allow_nan=False, separators=(",", ":")))
+        record = json.dumps(report, allow_nan=False, separators=(",", ":"))
+        print("\nRECURRENCE_CONTROLS", record)
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(summary, "a", encoding="utf-8") as stream:
+                print(f"### CPU recurrence drift at `{commit}`\n\n```json\n{record}\n```", file=stream)
 
 
 def test_reject_invalid_cuts_and_nonfinite_drift():

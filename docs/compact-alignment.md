@@ -11,10 +11,24 @@ the [waveform scorer](alignment.md).
 
 For $L$ lanes on an $M$ by $N$ grid we retain $8LMN$ input bytes in both
 runs. The full prefix grid costs $8LMN$ bytes. When both axes have at least
-two frames we allocate $16LM$ bytes for the two compact buffers and reserve
+two frames we allocate $16L\min(M,N)$ bytes for both compact diagonals and reserve
 $M+N-1$ coordinate pairs per lane in either implementation. If either axis
 has one frame, the origin already lies on the stopping edge. We reserve
 just one pair and skip both compact buffers.
+
+On each anti-diagonal $i+j=k$, either coordinate uniquely identifies a
+cell. We index by column when the grid is taller than it is wide. In this
+case advancing the reference keeps the same slot and advancing the
+estimate increments it. We retain the original tie priority. Simply
+transposing the inputs and reversing the output coordinates would give
+the estimate priority on an axial tie.
+
+We store both diagonals in one allocation. For two lanes on a $31$ by
+$2$ grid this takes 64 bytes, compared with 992 bytes for row indexing.
+We check the largest binary64 backing allocation visible to Torch on CPU
+outside the input storage, with the audit grid disabled. In a separate
+run we compare every prefix with the production trace. The largest
+individual allocation does not measure total peak memory.
 
 With $P$ reserved pairs per lane, the coordinates and lengths together
 take $8L(2P+1)$ bytes. We compare the backing storage of each returned
