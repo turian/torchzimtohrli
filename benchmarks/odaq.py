@@ -8,11 +8,12 @@ import re
 import stat
 import sys
 from collections import Counter, defaultdict
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from itertools import batched
+from math import ceil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from time import perf_counter_ns
+from time import monotonic, perf_counter_ns
 
 VERSION = "odaq-v1-bsu"
 RATE = 48_000
@@ -222,7 +223,39 @@ def _checked_batches(pairs, device):
     return groups
 
 
-def score(stage, pairs, device, *, timings=None, resources=None):
+@contextmanager
+def _progress(pairs):
+    """Estimate remaining scoring time from completed waveform samples."""
+    total = sum(pair["samples_per_channel"] for pair in pairs)
+    done = samples = 0
+    tty = sys.stderr.isatty()
+    start = monotonic()
+
+    def duration(seconds):
+        minutes, seconds = divmod(seconds, 60)
+        return f"{minutes:02}:{seconds:02}"
+
+    def advance(count, length):
+        nonlocal done, samples
+        done += count
+        samples += count * length
+        elapsed = monotonic() - start
+        eta = duration(ceil(elapsed * (total - samples) / samples)) if samples else "--:--"
+        line = f"ODAQ {done}/{len(pairs)} [elapsed {duration(int(elapsed))}, ETA {eta}]"
+        if tty:
+            print(f"\r{line:<48}", end="", file=sys.stderr, flush=True)
+        else:
+            print(line, file=sys.stderr, flush=True)
+
+    advance(0, 0)
+    try:
+        yield advance
+    finally:
+        if tty:
+            print(file=sys.stderr)
+
+
+def score(stage, pairs, device, *, timings=None, resources=None, advance=None):
     import torch
     from torchzimtohrli._perceptual import spectrogram_steps
     from torchzimtohrli.functional import zimtohrli
@@ -277,10 +310,12 @@ def score(stage, pairs, device, *, timings=None, resources=None):
             for pair, channels in zip(batch, values.tolist(), strict=True):
                 results[pair["id"]] = channels
             del preds, target, values
+            if advance is not None:
+                advance(len(batch), batch[0]["samples_per_channel"])
     return [{"id": p["id"], "distances": results[p["id"]]} for p in pairs]
 
 
-def _replay(stage, manifest_sha256, device, *, timings, measure):
+def _replay(stage, manifest_sha256, device, *, timings, measure, progress):
     start = perf_counter_ns()
     pairs = inventory(stage, manifest_sha256)
     _checked_batches(pairs, device)
@@ -293,7 +328,8 @@ def _replay(stage, manifest_sha256, device, *, timings, measure):
             "forward_ns": 0,
         }
     measurements = workload(pairs) if measure else None
-    rows = score(stage, pairs, device, timings=report, resources=measurements)
+    with _progress(pairs) if progress else nullcontext() as advance:
+        rows = score(stage, pairs, device, timings=report, resources=measurements, advance=advance)
     if measurements is not None:
         measurements["scored_rows"] = len(rows)
         measurements["scored_channels"] = sum(len(row["distances"]) for row in rows)
@@ -322,7 +358,7 @@ def _publish(files):
         rollback.pop_all()
 
 
-def run(stage, manifest_sha256, output, device, *, timings=False, resource_report=None):
+def run(stage, manifest_sha256, output, device, *, timings=False, resource_report=None, progress=False):
     # Open private scratch files in the actual destination directories before
     # reading recordings. Keep the final names absent until the replay succeeds.
     with ExitStack() as stack:
@@ -347,6 +383,7 @@ def run(stage, manifest_sha256, output, device, *, timings=False, resource_repor
             stage, manifest_sha256, device,
             timings=timings or resource_report is not None,
             measure=resource_report is not None,
+            progress=progress and not timings and resource_report is None,
         )
         records = [result]
         if resource_report is not None:
@@ -365,6 +402,10 @@ def main(argv=None):
     parser.add_argument("manifest_sha256")
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument(
+        "--progress", action="store_true",
+        help="show scoring progress even on redirected stderr (disabled during measurements)",
+    )
     parser.add_argument("--timings", action="store_true", help="emit aggregate timings on stderr")
     parser.add_argument("--resource-report", type=Path, help="new private timing and workload file")
     args = parser.parse_args(argv)
@@ -372,6 +413,7 @@ def main(argv=None):
         report = run(
             args.stage, args.manifest_sha256, args.output, args.device, timings=args.timings,
             resource_report=args.resource_report,
+            progress=args.progress or sys.stderr.isatty(),
         )
     except _Blocked as exc:
         parser.exit(2, f"ODAQ blocked: {exc}\n")
