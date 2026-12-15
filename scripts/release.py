@@ -21,6 +21,10 @@ INSTALL = {
     "Check both clean installations without networking",
     "Check both clean installations and replay the alignment tie offline",
 }
+CPU_CONTROLS = {
+    "Record the two public 31-sample CPU controls",
+    "Record the two public 31-sample CPU controls and cosine sensitivity",
+}
 FILES = {"torchzimtohrli-0.9.0.tar.gz", "torchzimtohrli-0.9.0-py3-none-any.whl"}
 
 
@@ -56,6 +60,33 @@ def check_manifest(log, ref, python):
     return {"manifest_sha256": digest, "archives": {i["filename"]: i["sha256"] for i in artifacts}}
 
 
+def installation_log(job):
+    """Require one successful step per check, including historical step names."""
+    name = job["name"]
+    if job["conclusion"] != "success":
+        raise ValueError(f"{name}: completed installation job required")
+
+    def passed(choices):
+        matches = [step for step in job["steps"] if step["name"] in choices]
+        if len(matches) != 1:
+            raise ValueError(f"{name}: expected exactly one step from {sorted(choices)}")
+        step = matches[0]
+        if step["conclusion"] != "success":
+            raise ValueError(f"{name}: {step['name']} did not pass")
+        return step
+
+    required = ["Stage pinned Python and dependencies", "Test the source tree", BUILD]
+    if name == "CPU compatibility":
+        required += ["Record the short and full directional checks",
+                     "Check the software citation and update policy",
+                     "Record CPU recurrence drift on the pinned diagnostic inputs"]
+    for label in required:
+        passed({label})
+    passed(CPU_CONTROLS)
+    install = passed(INSTALL)
+    return f"{name}/{install['number']}_{install['name']}.txt"
+
+
 def check_run(run, ref):
     if (run["head_sha"], run["head_branch"], run["event"], run["path"],
         run["repository"]["full_name"], run["head_repository"]["full_name"]) != (
@@ -75,21 +106,7 @@ def check_run(run, ref):
     with zipfile.ZipFile(io.BytesIO(github(attempt + "/logs"))) as logs:
         for job in jobs["jobs"]:
             name = job["name"]
-            steps = {s["name"]: s for s in job["steps"]}
-            installed = INSTALL.intersection(steps)
-            if len(installed) != 1 or job["conclusion"] != "success":
-                raise ValueError(f"{name}: completed installation job required")
-            install = installed.pop()
-            required_steps = ["Stage pinned Python and dependencies", "Test the source tree", BUILD, install,
-                              "Record the two public 31-sample CPU controls"]
-            if name == "CPU compatibility":
-                required_steps += ["Record the short and full directional checks",
-                                   "Check the software citation and update policy",
-                                   "Record CPU recurrence drift on the pinned diagnostic inputs"]
-            for required in required_steps:
-                if steps[required]["conclusion"] != "success":
-                    raise ValueError(f"{name}: {required} did not pass")
-            entry = f"{name}/{steps[install]['number']}_{install}.txt"
+            entry = installation_log(job)
             receipts[name] = check_manifest(logs.read(entry), ref, PYTHONS[name])
     print(json.dumps({"ref": ref, "run": run["html_url"], "attempt": run["run_attempt"],
                       "package_checks": receipts}, indent=2))

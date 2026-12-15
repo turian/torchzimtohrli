@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import platform
+import re
 import struct
 import subprocess
 
@@ -304,6 +305,21 @@ def replay_gradient(reference: Tensor, x: Tensor) -> tuple[dict, Tensor, dict]:
     return observation, gradient, {"settings": before, "settings_after": replay_settings(device)}
 
 
+def _cuda_driver_versions() -> list[str] | None:
+    """Only record a single consistent numeric release across the reported GPUs."""
+    try:
+        raw = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            text=True, timeout=5, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    versions = [line.strip() for line in raw.splitlines()]
+    if len(set(versions)) != 1 or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", versions[0]):
+        return None
+    return versions
+
+
 def run(device: str, case: str = "gain-1137") -> dict:
     name, samples = CASES[case]
     a, x = (v.to(device) for v in waveform_pair(samples))
@@ -325,16 +341,9 @@ def run(device: str, case: str = "gain-1137") -> dict:
         report["seed"] = 0
     if device == "cuda":
         torch.cuda.synchronize()
-        try:
-            driver = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
-                text=True, timeout=5,
-            ).splitlines()
-        except (OSError, subprocess.SubprocessError):
-            driver = None
         report["cuda"] = {
             "gpu": torch.cuda.get_device_name(), "capability": torch.cuda.get_device_capability(),
-            "runtime": torch.version.cuda, "driver_versions": driver,
+            "runtime": torch.version.cuda, "driver_versions": _cuda_driver_versions(),
             "matmul_precision": torch.get_float32_matmul_precision(),
         }
     if not stats["linf"]:
@@ -404,11 +413,11 @@ def outcome(report: dict) -> tuple[str, str]:
     return "PASS", f"development {report['direction']} probe only"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     parser.add_argument("--case", choices=CASES, default="gain-1137")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.device == "cuda" and not torch.cuda.is_available():
         print(json.dumps({
             "device": "cuda", "case": args.case, "verdict": "BLOCKED", "reason": "CUDA unavailable"

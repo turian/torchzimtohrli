@@ -11,6 +11,12 @@ python3 scripts/release.py --ref "$SHA"                      # full main commit
 python3 scripts/release.py --ref "$SHA" --run "$RUN_ID"      # resume a specific CI run
 ```
 
+We require one successful installation step and one successful 31-sample
+CPU control step per job. We recognize the recorded names before and after
+the [cosine sensitivity check](cpu-witness.md) was added. An earlier run
+provides evidence only for the controls it executed. Missing, duplicate
+or skipped required steps fail the check.
+
 The read-only check prints the run, attempt and digests per interpreter. Exit 0 means the hosted package rehearsal passed, 1 means a check failed, 2 means blocked and 3 means pending. For a publishable candidate, change the [private classifier](../pyproject.toml) and its [audit](../tools/check_dist.py) before building. Follow the [sdist → wheel build and offline examples](packaging.md). Privately retain the reviewed bytes, manifest, trusted manifest digest and suite/policy pins on [T22](https://github.com/turian/torchzimtohrli/issues/25).
 
 ## Qualify the exact artifacts
