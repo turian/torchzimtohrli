@@ -2,11 +2,21 @@
 
 We compare the [sample loop](../src/torchzimtohrli/_filterbank.py) and a
 [16-sample prototype](../benchmarks/recurrence.py) with the same six
-coefficient tensors. We limit the trial to this one alternative, one
-warmup and three measured calls per method. We keep the sample loop
+coefficient tensors. We also time the [original sample loop](https://github.com/turian/torchzimtohrli/blob/28d4adfa007c2724af8b46ee39d71267cd45f1c0/src/torchzimtohrli/_filterbank.py#L83-L115).
+We limit each method to one warmup and three measured calls. We keep the sample loop
 in the development package while [reference replay](https://github.com/turian/verifyzimtohrli/issues/5)
 and [accuracy and performance evidence](https://github.com/turian/torchzimtohrli/issues/16)
 remain open.
+
+We negate the sine vector and add the drive's singleton dimension
+once per chunk. For 384,000 samples split at 564, each operation runs
+681 times. We preserve the order of every arithmetic update. We compare
+the original and current loop word for word, including the phase, all
+three complex accumulators, both overlaps and the emitted frames.
+We compare whole and chunked resonator drives before replaying a strided
+input. Reversing rotation preserves energy but fails the phase check.
+After restoring the rotation we compare drive gradients across a split.
+The operation counts alone give no wall-time estimate.
 
 For sample $j$ within a block, starting at one, we divide the three
 complex accumulators by $w^j$ where $w$ is the band decay. If $p_j$ is
@@ -62,6 +72,10 @@ a delayed impulse, seeded noise, a tone and a transient. We also force
 premature injection to change the first energy. We exclude controls from timing.
 
 ## Measured CPU drift
+
+We check the table against a [saved aggregate](../tests/test_recurrence_history.py).
+It describes the two runs below. We measure current drift independently
+and impose no historical target on the blocked prototype.
 
 We observed the same aggregate differences in the [AVX2 run](https://github.com/turian/torchzimtohrli/actions/runs/49501372225)
 at [ab37559](https://github.com/turian/torchzimtohrli/commit/ab3755906e4971e6c6fec28470697a00dbed2986)

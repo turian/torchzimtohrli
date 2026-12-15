@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from google/zimtohrli bca3c9c, cpp/zimt/zimtohrli.cc.
 # We reformulate the three accumulator updates as bounded prefix sums.
-"""Compare two time recurrences on an aligned excerpt of a staged ODAQ pair."""
+"""Compare filterbank loops on an aligned excerpt of a staged ODAQ pair."""
 
 import argparse
 import hashlib
@@ -16,6 +16,39 @@ import torch
 from benchmarks import measure, odaq
 from torchzimtohrli import _filterbank as bank
 from torchzimtohrli._resonator import drive
+
+
+def original(chunk, state, coeff):
+    """Frozen _process from 28d4adf, before moving work out of the sample loop."""
+    phase, first, second, third, current, pending, offset = state
+    decay, gain, cosine, negative_sine, weight, complement = coeff
+    frames = []
+    for sample in chunk.unbind(dim=1):
+        # Only the *decayed* old first accumulator feeds the second. Inject
+        # the current drive after both downstream accumulators have advanced.
+        decayed = first * decay
+        second = torch.addcmul(decayed, second, decay)
+        third = torch.addcmul(second, third, decay)
+        first = torch.addcmul(decayed, phase, sample[:, None])
+
+        real, imag = phase.unbind()
+        new_real = torch.addcmul(-negative_sine * imag, cosine, real)
+        new_imag = torch.addcmul(negative_sine * real, cosine, imag)
+        phase = torch.stack((new_real, new_imag))
+
+        x, y = third.unbind()
+        energy = torch.addcmul(y * y, x, x)
+        current = torch.addcmul(current, weight[offset], energy)
+        pending = torch.addcmul(pending, complement[offset], energy)
+        offset += 1
+        if offset == 564:
+            frames.append(current)
+            current, pending = pending, torch.zeros_like(pending)
+            offset = 0
+            norm = torch.addcmul(new_imag * new_imag, new_real, new_real).sqrt()
+            phase = phase * (gain / norm)
+
+    return frames, bank._State(phase, first, second, third, current, pending, offset)
 
 
 def blocked(samples, state, coeff, *, inject_early=False):
@@ -100,12 +133,22 @@ def _hash(tensor):
     return hashlib.sha256(tensor.cpu().numpy().astype("<f4", copy=False).tobytes()).hexdigest()
 
 
+def check_direct(baseline, current):
+    """Require every binary32 output and carry word to survive the loop change."""
+    exact = compare(baseline, current)
+    for field, drift in exact.items():
+        if drift["changed"]:
+            raise measure.InvalidMeasurement(f"direct recurrence changed {field}: {drift['first']}")
+    return exact
+
+
 @torch.inference_mode()
 def trial(samples, coeff):
     """One warmup and three resident forward calls per implementation."""
-    timings, outputs = {}, []
+    timings, outputs = {}, {}
     device = samples.device.type
-    for name, process in (("direct", bank._process), ("blocked", blocked)):
+    chunks = tuple(range(564, samples.size(1), 564))
+    for name, process in (("direct", bank._process), ("original", original), ("blocked", blocked)):
         elapsed = []
         for _ in range(4):
             measure.synchronize(device)
@@ -113,7 +156,7 @@ def trial(samples, coeff):
                 baseline = torch.cuda.memory_allocated()
                 torch.cuda.reset_peak_memory_stats()
             start = time.perf_counter()
-            result = replay(process, samples, coeff)
+            result = replay(process, samples, coeff, chunks)
             measure.synchronize(device)
             elapsed.append(time.perf_counter() - start)
             if len(elapsed) == 1:
@@ -124,12 +167,14 @@ def trial(samples, coeff):
         timings[name] = {"warmup_s": elapsed[0], "samples_s": elapsed[1:]}
         if samples.is_cuda:
             timings[name]["last_extra_peak_bytes"] = torch.cuda.max_memory_allocated() - baseline
-        outputs.append(initial)
+        outputs[name] = initial
+    exact = check_direct(outputs["original"], outputs["direct"])
     cuts = (1, 31, 563, 565, 1127)
     split = replay(blocked, samples, coeff, cuts)
     return {
-        "timings": timings, "cuts": cuts, "direct_vs_blocked": compare(*outputs),
-        "blocked_vs_split": compare(outputs[1], split), "drive_sha256": _hash(samples),
+        "timings": timings, "cuts": cuts, "timed_cuts": chunks, "original_vs_direct": exact,
+        "direct_vs_blocked": compare(outputs["direct"], outputs["blocked"]),
+        "blocked_vs_split": compare(outputs["blocked"], split), "drive_sha256": _hash(samples),
         "coefficient_sha256": {name: _hash(t) for name, t in coeff._asdict().items()},
     }
 
