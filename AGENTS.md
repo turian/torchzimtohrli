@@ -16,6 +16,7 @@
 
 ## Development and review
 
+- **DO: Match release versions within each pair.** Use the same release version for the PyTorch package and its companion verifier.
 - **DO: Compare the first differing operation.** Replay the same operands. Check frame
   coordinates, state, scaling, alignment and per-channel distances before the final reduction.
   For example, two equal-length clips can follow different alignment paths.
