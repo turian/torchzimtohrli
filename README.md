@@ -6,7 +6,7 @@ estimate, we want to compute the raw distance for each channel and score a
 batch of clips in one call. A smaller distance means the metric considers the
 signals more similar.
 
-**Private development preview.** We have a [0.9.0 roadmap](https://github.com/turian/torchzimtohrli/issues/1)
+**Development preview.** We have a [0.9.0 roadmap](https://github.com/turian/torchzimtohrli/issues/1)
 and a [release checklist](https://github.com/turian/torchzimtohrli/milestone/1).
 There is no installable scorer or measured speedup yet.
 
