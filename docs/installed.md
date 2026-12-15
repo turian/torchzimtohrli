@@ -18,6 +18,13 @@ we substitute the expected hash of an empty file for the hash of `metric.py`.
 A failure must identify the checkout or the affected module, respectively.
 We repeat the original probe after adding the locked test dependencies.
 
+On CPython 3.13 we also run the [`signs-96` probe](backward.md) offline
+on CPU against the installed wheel. We check the script against the
+recorded Git commit before staging it. We require both `PASS` and
+`AGREEMENT` and log the finest projected gradient, finite difference and
+budget with the wheel SHA-256 in `INSTALLED_GRADIENT`. This checks one
+96-sample direction. Both 1,137-sample cases remain unresolved.
+
 We record `module_sha256` and the number of executed tests per suite in
 `installed_tests` for each archive in `dist/manifest.json`. The
 [metric tests](../tests/test_metric.py) check that a validation error with

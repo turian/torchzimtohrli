@@ -366,7 +366,10 @@ def _stage_installed_tests(work: Path, commit: str, *, standalone: bool) -> None
     """Check every input before writing any of the standalone scripts."""
     paths = ["examples/score_wav.py", *(f"tests/{suite}.py" for suite in PUBLIC_SUITES)]
     if not standalone:
-        paths.extend(("examples/tensors.py", "tools/installed_tie.py", "tests/test_installed_tie.py"))
+        paths.extend((
+            "examples/tensors.py", "tools/installed_tie.py", "tests/test_installed_tie.py",
+            "tools/probe_gradients.py",
+        ))
 
     checked = {}
     for path in paths:
@@ -378,6 +381,25 @@ def _stage_installed_tests(work: Path, commit: str, *, standalone: bool) -> None
     for target, data in checked.items():
         target.parent.mkdir(exist_ok=True)
         target.write_bytes(data)
+
+
+def _direction_receipt(report: dict, commit: str, wheel_sha256: str) -> dict:
+    """Require the short CPU result and keep its evidence separate from suite counts."""
+    expected = {
+        "protocol": "directional-f32-v3", "case": "signs-96", "device": "cpu",
+        "verdict": "PASS", "directional_verdict": "AGREEMENT",
+    }
+    for key, value in expected.items():
+        if report.get(key) != value:
+            raise ValueError(f"installed gradient {key}: expected {value}, got {report.get(key)!r}")
+    fine = report["steps"][-1]
+    return {
+        **expected, "commit": commit, "wheel_sha256": wheel_sha256,
+        "python": report["python"], "torch": report["torch"],
+        "direction_sha256": report["direction_sha256"],
+        "finest": {key: fine[key] for key in ("h", "projection", "slope", "budget")},
+        "decrease": report["descent"]["decrease"],
+    }
 
 
 def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str, int]:
@@ -416,6 +438,10 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
     mode = "sdist" if archive.suffix != ".whl" else "pristine"
     if mode == "pristine" and sys.version_info[:2] == (3, 13):
         mode = "wheel"
+        probe = uv(*run, "tools/probe_gradients.py", "--device", "cpu", "--case", "signs-96",
+                   stdout=subprocess.PIPE)
+        direction = _direction_receipt(json.loads(probe.stdout), commit, receipt["sha256"])
+        print("INSTALLED_GRADIENT", json.dumps(direction, allow_nan=False, sort_keys=True), flush=True)
         env.update(_mutant_install(archive, env, deps, run))
     env.update(
         TORCHZIMTOHRLI_INSTALLED_TIE=mode,
