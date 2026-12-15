@@ -7,6 +7,7 @@ import math
 import platform
 import sys
 from contextlib import ExitStack
+from itertools import zip_longest
 from pathlib import Path
 from time import perf_counter
 
@@ -18,6 +19,31 @@ else:
     import measure
 
     sys.path.pop(0)
+
+
+_STAGES = (
+    "input_copy", "validation", "combine", "drive", "filterbank", "perceptual",
+    "scaling", "alignment", "nsim", "fold", "output_copy",
+)
+
+
+def _record_timing(timings, label, elapsed):
+    # A second write to a dict would silently discard the first observation.
+    if label in timings:
+        raise measure.InvalidMeasurement(f"duplicate stage timing for {label}")
+    if elapsed <= 0 or not math.isfinite(elapsed):
+        raise measure.InvalidMeasurement(f"{label} elapsed time must be positive and finite")
+    timings[label] = elapsed
+
+
+def _check_stages(durations, peaks, device, replay_index):
+    for required, observed in zip_longest(_STAGES, durations):
+        if required is None or observed != required:
+            raise measure.InvalidMeasurement(
+                f"replay {replay_index} expected {required} timing, got {observed}"
+            )
+    if tuple(peaks) != (_STAGES if device == "cuda" else ()):
+        raise measure.InvalidMeasurement(f"unexpected stage peaks on replay {replay_index}")
 
 
 def replay(host, device, *, progress=False):
@@ -42,11 +68,7 @@ def replay(host, device, *, progress=False):
         result = operation(*args)
         measure.synchronize(device)
         elapsed = perf_counter() - start
-        if elapsed <= 0 or not math.isfinite(elapsed):
-            raise measure.InvalidMeasurement(
-                f"{label} elapsed time must be positive and finite"
-            )
-        timings[label] = elapsed
+        _record_timing(timings, label, elapsed)
         if cuda:
             peaks[label] = torch.cuda.max_memory_allocated() - baseline
         # Keep these extra checks out of all stage timers.
@@ -139,6 +161,8 @@ def profile(args, report):
                 print(f"{phase} {index}", file=sys.stderr, flush=True)
             result, durations, peaks = replay(host, args.device, progress=args.progress)
             check(result, expected)
+            # Check each replay before discarding warmups or pooling samples.
+            _check_stages(durations, peaks, args.device, i + 1)
             if i >= args.warmup:
                 for name, elapsed in durations.items():
                     seconds.setdefault(name, []).append(elapsed)

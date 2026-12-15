@@ -6,7 +6,66 @@ comparisons for the [frozen real recordings](https://github.com/turian/verifyzim
 Each run writes one JSON record. We can examine the cost of a particular
 forward call before the [native baselines](https://github.com/turian/torchzimtohrli/issues/15)
 and [production trial](https://github.com/turian/torchzimtohrli/issues/11) are complete.
-We have no measured speedup or recommended batch size.
+We have no qualified production speedup or recommended batch size.
+
+## Measured forward times
+
+We ran [the package and harness at this revision](https://github.com/turian/torchzimtohrli/tree/5fd588f44533256b16a28928c00f890d60b30374)
+with CPython 3.13.18, NumPy 2.5.5, Torch 2.14.1+cu130, TorchMetrics 1.9.0
+and an NVIDIA L4. Each shape used its own Linux worker with four x86-64
+virtual CPUs and 16 GiB of RAM. We measured Google and Torch on the same
+worker for each row. The single-pair workers reported Intel family 6 model
+85. GCC 14.2.0 selected `cascadelake`. The exposed clock snapshot was 2.20
+GHz. We could not establish the physical model or sustained frequency.
+The batch worker exposed no model name. We make no assumption that it
+matched the other workers.
+
+| Input | Google portable | Google host | Torch CUDA | Largest absolute difference, host vs CUDA |
+| --- | ---: | ---: | ---: | ---: |
+| One 10 s mono pair | 0.305 s | 0.166 s | 104.571 s | 5.96e-08 |
+| One 10 s stereo pair | 0.603 s | 0.336 s | 106.778 s | 5.96e-08 |
+| 14 × 8 s stereo, one CPU worker | 6.097 s | 3.645 s | 85.279 s | 5.96 × 10⁻⁸ |
+| Same batch, four CPU workers | 1.887 s | 1.098 s | same run | 5.96 × 10⁻⁸ |
+
+For each shape we use `--scope host --warmup 1 --repeats 3`. We report
+medians. We use `--case stress --batch 1` with `--channels 1` or
+`--channels 2` and `--case checkpoint --batch 14 --channels 2` for the
+batch. We use `google --workers 1` or `google --workers 4` with the matching
+extension pin, and `functional --device cuda`. OMP, MKL and OpenBLAS each
+use one thread per CPU worker and two in the GPU process. We compile
+[Google’s binding](https://github.com/google/zimtohrli/tree/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94)
+with `-O3 -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC` and either
+`-march=x86-64` or `-march=native`. We retain the [batch observations](https://github.com/turian/torchzimtohrli/issues/89#issuecomment-7731459786)
+and [single-pair observations](https://github.com/turian/torchzimtohrli/issues/89#issuecomment-7731569124). We exclude an earlier CUDA timeout
+that produced no complete median.
+
+We check the [CPU workload and hardware measurements](https://github.com/turian/verifyzimtohrli/issues/92#issuecomment-7731459305) separately.
+The C++ loop times two analyses and distance on two-second mono tones,
+with construction outside the timer. The [published README](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/README.md#L87)
+does not identify the input behind its approximate 70× claim. We observed
+71.9× on an Intel Xeon vCPU (family 6 model 106) and [108.1× on an AMD
+EPYC 9V45 vCPU](https://github.com/turian/verifyzimtohrli/actions/runs/49516954797/job/152446001687)
+for the portable target. Each used a single logical CPU and 31 wall times.
+The same two-second workload with host tuning on the two single-pair
+workers above yielded 80.6× and 80.2× with one thread. The [paper](https://arxiv.org/pdf/2509.26133#page=4)
+reports 1.01 s ± 11.1 ms for 10 s via Python on an i9-9900K. Its build,
+channel count and recording are unknown. We do not normalize by GHz.
+
+### Check a pair of reports
+
+We run the following from the staged environment after saving each JSON
+record from the same workload. We run once per CPU build and worker count.
+
+```sh
+uv run --locked --offline --no-sync python -I benchmarks/compare_timings.py google.json functional.json
+```
+
+We regenerate the input hashes and recompute medians, throughput and
+per-channel differences. The output ratio divides Google’s median by
+Torch’s median. A value below one means Google took less time. We reject
+unequal inputs, mismatched timing boundaries, malformed samples and
+inconsistent summaries. A matching report cannot authenticate the binaries
+that generated it. We require the independent release checks separately.
 
 ## Match the inputs
 
@@ -87,8 +146,8 @@ peak RSS excludes parallel workers. When available, the cgroup peak covers
 its lifetime, including cache and any other processes in that group. CUDA
 allocator peaks cover the call series, including input transfers.
 
-We leave cross-implementation agreement, the application worker, file
-staging, compilation, backward and stage profiles unmeasured. We need the
+We leave release agreement, application timing, file staging, compilation
+and backward unmeasured. We time [forward stages](stages.md) separately. We need the
 independent numerical checks, hardware and memory limits, matched thread
 budgets, a repeat policy and application replay before a production comparison.
 The proposed 14-pair target is twice sequential Torch throughput on the same
