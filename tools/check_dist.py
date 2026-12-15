@@ -239,7 +239,7 @@ def audit(archive: Path) -> dict:
             raise
     else:
         raise AssertionError("a stale software citation passed the metadata check")
-    for extra in ("restricted.wav", "tools/installed_tie.py"):
+    for extra in ("restricted.wav", "tools/installed_tie.py", "tools/verification/observe_walk.py"):
         try:
             validate(files | {extra: b""}, wheel=wheel, citation=citation)
         except ValueError as exc:
@@ -402,8 +402,31 @@ def _direction_receipt(report: dict, commit: str, wheel_sha256: str) -> dict:
     }
 
 
+def _exercise_observers(work: Path, commit: str, wheel_sha256: str, env: dict) -> None:
+    """Run the CPU observers on synthetic inputs before imports create bytecode."""
+    for name in ("verify_wheel", "observe_walk", "odaq_device", "test_odaq_device", "observe_ranks"):
+        (work / f"{name}.py").write_bytes(_reviewed_blob(commit, f"tools/verification/{name}.py"))
+    venv = work / ".venv"
+    python = venv / "bin/python"
+    (work / "walk.json").write_text(json.dumps([[[[0], [1]], [[1], [0]]]]))
+    walk = subprocess.check_output(
+        [python, "-IB", "verify_wheel.py", "observe_walk.py", "walk.json", "--device", "cpu"],
+        cwd=work, env=dict(env, VIRTUAL_ENV=str(venv), ZIMT_WHEEL_SHA256=wheel_sha256),
+    )
+    # The separate launcher integration requires the verifier's /odaq.py mount.
+    subprocess.run(
+        [python, "-IB", "test_odaq_device.py", "DeviceTest.test_coverage",
+         "DeviceTest.test_devices", "DeviceTest.test_nsim_coverage"],
+        cwd=work, check=True, env=env,
+    )
+    # SciPy belongs to the locked development environment only.
+    ranks = subprocess.check_output([sys.executable, "-IB", "observe_ranks.py"], cwd=work,
+                                    input=b"[[1,2,3],[3,1,2]]")
+    if not json.loads(walk) or not json.loads(ranks):
+        raise ValueError("missing walk or rank observations")
+
+
 def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str, int]:
-    archive = _stage_archive(archive, work, receipt["sha256"])
     env = dict(os.environ, UV_PROJECT_ENVIRONMENT=str(work / ".venv"), UV_OFFLINE="1")
     env.pop("VIRTUAL_ENV", None)
     env.pop("PYTHONPATH", None)
@@ -415,8 +438,13 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
     deps = ("sync", "--locked", "--project", ROOT, "--no-install-project", "--no-dev")
     if archive.suffix == ".whl":
         uv(*deps)
+        # The observer launcher verifies the direct URL against the wheel in the environment.
+        archive = _stage_archive(archive, work / ".venv", receipt["sha256"])
         uv("pip", "install", "--python", python, "--no-deps", archive)
+        if sys.version_info[:2] == (3, 13):
+            _exercise_observers(work, commit, receipt["sha256"], env)
     else:
+        archive = _stage_archive(archive, work, receipt["sha256"])
         uv(*deps, "--group", "build")
         uv("pip", "install", "--python", python, "--no-deps", "--no-build-isolation", archive)
         uv("pip", "uninstall", "--python", python, "uv-build")
