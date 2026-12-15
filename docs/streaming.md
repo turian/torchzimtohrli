@@ -64,6 +64,10 @@ for inputs, target in batches:
     optimizer.step()
 ```
 
+For an offline example we save `preds` and `target` as two named arrays
+in each NumPy archive and process one file at a time. From the development
+checkout we run `uv run --locked python examples/batched_backward.py first.npz second.npz`.
+
 ## Reproduce the timings
 
 We use a staged CUDA environment with the scorer installed. We run each

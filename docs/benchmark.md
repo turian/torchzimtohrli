@@ -75,7 +75,7 @@ samples per channel (eight seconds). With `--case checkpoint --channels 2`
 we can use `--batch 16` or `--batch 32` for 32 or 64 channel pairs. One
 complete batch covers 128 or 256 seconds of stereo programme. We time
 repeated calls on the same inputs here and treat sustained throughput
-on a stream of different batches as a separate measurement.
+on a stream of different batches as a [separate measurement](streaming.md).
 
 The ten-second stress case exceeds the [forward limit](api.md) for more
 than 28 channel pairs in one Torch call. We report those `functional` and

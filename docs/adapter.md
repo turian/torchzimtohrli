@@ -39,8 +39,11 @@ and `output_sha256` hold lower-case hexadecimal digests of the WAV files.
 We decode the same bytes that we hash. We neither parse identifiers nor
 use them as filenames.
 
-We group up to 32 pairs at a time by matched length and channel count. We
-return results in input order, even when mono and stereo inputs alternate.
+We group up to 32 pairs by matched length and channel count. Beyond eight
+seconds we split the group before device allocation to stay within 28
+channel pairs per call. For example, 32 stereo pairs become groups of
+14, 14 and 4. We return results in input order, even when mono and stereo
+inputs alternate.
 Each result contains `pair_key`, `metric_name` and
 `outputs.channel_distances`, an ordered list of `value`, `status` and
 `reason` records. The host computes `distance` as the arithmetic mean and
