@@ -6,23 +6,11 @@ We rehearse privately. CI discards its archives. Public release needs a retained
 
 ## Coordinate the pair
 
-We use `v0.9.0` in both repositories. We link the two GitHub Releases in
-both directions and identify the tested bytes by SHA-256. We keep one
-[freeze record](https://github.com/turian/torchzimtohrli/issues/25) for the
-product commit, manifest, sdist and wheel hashes. The
-[qualification record](https://github.com/turian/verifyzimtohrli/issues/9)
-names the exact verifier and observer commits used, the reference builds,
-the policy and the run IDs. We report later checks separately, including
-any changed verdicts and known failures.
-
-The coordinating agent waits for the retained files to pass a clean restore.
-It then starts independent CPU and CUDA runs on approved workers using
-the same wheel and frozen inputs. Each agent records the device, environment,
-start and finish times, elapsed time, verdict and first discrepancy. We
-release workers after collecting the permitted evidence, including on failure.
-We keep timing runs on the agreed dedicated hardware free of competing jobs.
-A missing worker leaves its result unmeasured. We schedule publication only
-after both results, the rights review and owner approval of the exact hashes.
+We follow the [shared release procedure](https://github.com/turian/verifyzimtohrli/blob/main/docs/release.md#coordinate-the-pair)
+for matching `v0.9.0` tags, worker timing, evidence and approvals.
+The [publisher](../.github/workflows/publish.yml) requires the staged commit,
+the product tag and Torch main to agree. We land all changes before freezing
+the archives and keep main at that revision through the download check.
 
 ## Prepare
 
@@ -78,7 +66,8 @@ and record run IDs, devices, verdicts and any missing evidence on T22.
   covering 194 distinct ordered PCM pairs and 22 references. We keep
   anchors and repeated trials, omit hidden references and compare all
   420 raw channel distances before stereo RMS. We report signed and
-  absolute Spearman correlations for the original and BSU ratings.
+  absolute Spearman correlations against the [pooled mean](https://github.com/turian/verifyzimtohrli/blob/main/docs/odaq.md#what-we-measure)
+  of 26 original and 16 BSU ratings per trial–file pair.
 * We run at least 64 separate diagnostic controls. We check stages and
   paths, demonstrate failures and restored passes, and repeat the
   short-window gradient checks and [downstream application replay](https://github.com/turian/verifyzimtohrli/issues/21).
@@ -100,7 +89,8 @@ for the Lake and Cargo consumer checks. Only the Torch package goes to PyPI.
 ## Publish and verify
 
 We keep `make deploy` blocked. The [manual workflow](../.github/workflows/publish.yml)
-can publish **only 0.9.0**. We have no staging producer yet. Before dispatch we need
+can publish **only 0.9.0**. We still need the
+[approved archive handoff](https://github.com/turian/torchzimtohrli/issues/171). Before dispatch we need
 the [classifier change](https://github.com/turian/torchzimtohrli/pull/145),
 a frozen pair, the independent pass, T23 authorization and a
 [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
@@ -113,8 +103,8 @@ for `turian/torchzimtohrli`, workflow `publish.yml`, environment `pypi`.
    `torchzimtohrli-0.9.0.tar.gz` and `torchzimtohrli-0.9.0-py3-none-any.whl`
    at its root. We copy the original files unchanged and record the run,
    attempt and artifact ID on T22. We exclude private evidence.
-2. **Review the dispatch.** We select tag `v0.9.0` at the current tip of
-   `main`, supply `artifact_id` and take `manifest_sha256` independently from
+2. **Review the dispatch.** We verify the tag and main still match the frozen
+   commit, supply `artifact_id` and take `manifest_sha256` independently from
    T22. We compare the run summary with the authorized commit and all three
    hashes before approving the `pypi` deployment. We review the producer and
    V20 receipt ourselves. The workflow checks provenance and bytes but
