@@ -73,7 +73,22 @@ def read_manifest(path: Path, scores: Path) -> list[Pair]:
         pairs.append(Pair(key, ref, row["reference_sha256"], est, row["output_sha256"]))
     if not pairs:
         raise ValueError("empty pair manifest")
+    _verify_inventory(pairs)
     return pairs
+
+
+def _verify_inventory(pairs: list[Pair]) -> None:
+    """Authenticate every row before scoring, streaming each distinct file once."""
+    digests = {}
+    for pair in pairs:
+        for path, expected in (
+            (pair.reference, pair.reference_hash), (pair.estimate, pair.estimate_hash),
+        ):
+            if path not in digests:
+                with path.open("rb") as stream:
+                    digests[path] = hashlib.file_digest(stream, "sha256").hexdigest()
+            if digests[path] != expected:
+                raise ValueError(f"{path}: staged SHA-256 mismatch")
 
 
 def _verified_bytes(path: Path, digest: str) -> bytes:

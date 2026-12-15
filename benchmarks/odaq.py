@@ -84,7 +84,7 @@ def inventory(stage, manifest_sha256):
     pairs = manifest.get("pairs")
     if not isinstance(pairs, list) or len(pairs) != 210:
         raise _Blocked("expected 210 ODAQ pairs")
-    seen, trials, references = set(), Counter(), {}
+    seen, trials, references, lengths = set(), Counter(), {}, {}
     for index, pair in enumerate(pairs, 1):
         key = pair.get("id") if isinstance(pair, dict) else None
         match = PAIR_ID.fullmatch(key) if isinstance(key, str) else None
@@ -107,6 +107,9 @@ def inventory(stage, manifest_sha256):
         for value in (pair.get("reference_sha256"), pair.get("estimate_sha256")):
             if not isinstance(value, str) or not DIGEST.fullmatch(value):
                 raise _Blocked(f"invalid PCM digest at row {index}")
+            # A shared payload has one length, even across trials and roles.
+            if lengths.setdefault(value, n) != n:
+                raise _Blocked(f"inconsistent PCM length at row {index}")
         reference = (pair["reference_sha256"], n)
         if references.setdefault(trial, reference) != reference:
             raise _Blocked(f"inconsistent trial reference at row {index}")
@@ -198,26 +201,33 @@ def _packed(stage, batch, role, row_numbers):
     return packed
 
 
-def score(stage, pairs, device, *, timings=None, resources=None):
+def _checked_batches(pairs, device):
+    """Check every requested shape against the installed scorer without reading PCM."""
     import torch
     from torchzimtohrli._inputs import check_extent
-    from torchzimtohrli._perceptual import spectrogram_steps
-    from torchzimtohrli.functional import zimtohrli
 
     if sys.byteorder != "little":
         raise _Blocked("this reader requires a little-endian host")
     if device == "cuda" and not torch.cuda.is_available():
         raise _Blocked("CUDA unavailable")
 
-    row_numbers = {pair["id"]: i for i, pair in enumerate(pairs, 1)}
     groups = list(batches(pairs))
-    # The installed scorer may enforce a stricter tier than the study reader.
-    # Check even the final length bucket before allocating the first batch.
     for index, batch in enumerate(groups, 1):
         try:
             check_extent(2 * len(batch), batch[0]["samples_per_channel"])
         except ValueError:
             raise _Blocked(f"unsupported forward extent at batch {index}") from None
+    return groups
+
+
+def score(stage, pairs, device, *, timings=None, resources=None):
+    import torch
+    from torchzimtohrli._perceptual import spectrogram_steps
+    from torchzimtohrli.functional import zimtohrli
+
+    # Direct callers can bypass the study preflight. Recheck the actual plan.
+    groups = _checked_batches(pairs, device)
+    row_numbers = {pair["id"]: i for i, pair in enumerate(pairs, 1)}
 
     def waveforms(batch, role):
         n = batch[0]["samples_per_channel"]
@@ -262,6 +272,7 @@ def score(stage, pairs, device, *, timings=None, resources=None):
 def _replay(stage, manifest_sha256, device, *, timings, measure):
     start = perf_counter_ns()
     pairs = inventory(stage, manifest_sha256)
+    _checked_batches(pairs, device)
     scan_ns = preflight(stage, pairs)
     report = None
     if timings:

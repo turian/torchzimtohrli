@@ -152,6 +152,42 @@ def test_bad_manifest_or_hash_never_replaces_previous_results(tmp_path):
         worker.score_pairs(pairs, scores)
 
 
+def test_entire_inventory_precedes_decoding_and_each_snapshot_is_rechecked(tmp_path, monkeypatch):
+    x = np.zeros(33, dtype=np.float32)
+    first = _stage(tmp_path, "first", x, x)
+    # Reusing both files does not excuse a stale digest on the second row.
+    last = dict(first, pair_key="last", output_sha256="0" * 64)
+    scores = tmp_path / "scores"
+    scores.write_text("previous")
+    decoded = []
+    read = worker._channels
+    replace_after_preflight = False
+
+    def observe(path, digest):
+        decoded.append(path)
+        if replace_after_preflight:
+            path.write_bytes(b"changed after preflight")
+        return read(path, digest)
+
+    monkeypatch.setattr(worker, "_channels", observe)
+    with pytest.raises(ValueError, match="SHA-256"):
+        worker.score_pairs(_manifest(tmp_path, first, last), scores, batch_size=1)
+    assert not decoded and scores.read_text() == "previous"
+
+    last["output_sha256"] = first["output_sha256"]
+    pairs = _manifest(tmp_path, first, last)
+    worker.score_pairs(pairs, scores, batch_size=1)
+    result = _read(scores)
+    assert [row["pair_key"] for row in result] == ["first", "last"]
+    assert all(row["outputs"]["channel_distances"][0]["status"] == "scored" for row in result)
+
+    # A successful inventory check cannot authorize different bytes at decode.
+    replace_after_preflight = True
+    with pytest.raises(ValueError, match="SHA-256"):
+        worker.score_pairs(pairs, scores, batch_size=1)
+    assert _read(scores) == result
+
+
 @pytest.mark.parametrize(
     "reference,estimate,rate,reason",
     [
