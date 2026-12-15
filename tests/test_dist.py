@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from tools.check_dist import (
     ARCHIVES, INFO, MODULES, NAME, PREFIX, SCHEMA, VERSION,
-    _change_tie, _check_reviewed_modules, _executed_tests, _package_fields, _stage_archive,
+    _change_tie, _check_reviewed_modules, _direction_receipt, _executed_tests, _package_fields, _stage_archive,
     _stage_installed_tests, _wheel_files, check_retrieval, validate_wheel, verify_manifest,
 )
 
@@ -125,13 +125,33 @@ class DistributionChecks(unittest.TestCase):
                     verify_manifest(path, hashlib.sha256(data).hexdigest())
                 rows[1][field].clear()
 
+    def test_installed_direction_requires_both_verdicts_for_the_short_cpu_case(self):
+        report = {
+            "protocol": "directional-f32-v3", "case": "signs-96", "device": "cpu",
+            "verdict": "PASS", "directional_verdict": "AGREEMENT",
+            "python": "3.13.18", "torch": "2.14.1+cpu", "direction_sha256": "a" * 64,
+            "steps": [{"h": 2**-11, "projection": 0.00386, "slope": 0.00390625, "budget": 0.00051}],
+            "descent": {"decrease": 0.000069},
+        }
+        commit, wheel = "b" * 40, "c" * 64
+        for key, wrong in (("directional_verdict", "UNRESOLVED"), ("verdict", "BLOCKED"),
+                           ("case", "signs-1137"), ("device", "cuda")):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"installed gradient {key}"):
+                _direction_receipt(report | {key: wrong}, commit, wheel)
+        receipt = _direction_receipt(report, commit, wheel)
+        self.assertEqual((receipt["commit"], receipt["wheel_sha256"]), (commit, wheel))
+        self.assertEqual(receipt["finest"], report["steps"][-1])
+
     def test_installed_scripts_match_producer_before_staging(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             work = root / "work"
             work.mkdir()
             public = ("examples/score_wav.py", "tests/test_api.py", "tests/test_metric.py", "tests/test_wav.py")
-            scripts = (*public, "examples/tensors.py", "tools/installed_tie.py", "tests/test_installed_tie.py")
+            scripts = (
+                *public, "examples/tensors.py", "tools/installed_tie.py", "tests/test_installed_tie.py",
+                "tools/probe_gradients.py",
+            )
             for path in scripts:
                 (root / path).parent.mkdir(exist_ok=True)
                 (root / path).write_text(path)
