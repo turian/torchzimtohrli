@@ -31,19 +31,28 @@ For zero-based window offset $i$ we use $(i+1)/1024$ and its complement.
 We can therefore predict both overlap sums by counting integer units of
 $1/1024$. The final flush adds the two sums and can hide a wrong offset.
 We [check each cut](../tests/test_recurrence.py) before flushing, including
-both sides of the 564-sample boundary. We advance both weight indices by
-one modulo 564, require a changed carry, then restore the indices and
-check every carry tensor against the sample loop.
+both sides of the 564-sample boundary. Advancing the indices one step
+adds the difference between the endpoint weights to the current sum and
+subtracts it from the pending sum. At rollover we check the emitted frame,
+the pending sum promoted to current and the reset pending buffer. We then
+restore the indices and check every carry tensor against the sample loop.
 
-On a prepared worker we run the [drift diagnostic](https://github.com/turian/torchzimtohrli/issues/61)
-with the following command.
+## Recording the drift
+
+We run all recurrence tests in the regular suite. On a prepared worker
+with a clean checkout, we repeat only the reporting test.
 
 ```sh
 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 TORCHZIMTOHRLI_RECURRENCE=1 \
-  uv run --locked --offline --no-sync python -m pytest -q -s tests/test_recurrence.py
+  uv run --locked --offline --no-sync python -m pytest -q -s \
+  tests/test_recurrence.py::test_supplied_drive_records_drift_without_a_release_tolerance
 ```
 
-We retain the `RECURRENCE_CONTROLS` JSON line with the tested revision.
+The `RECURRENCE_CONTROLS` JSON line includes the checked-out commit from
+`git rev-parse HEAD`. CI copies the same record to its job summary.
+We preserve the aggregate with its revision and run link in the
+[measurement issue](https://github.com/turian/torchzimtohrli/issues/73)
+so we can consult it after the logs expire.
 It compares the direct and blocked loops, then the blocked loop with its
 split replay. We record the first changed words, counts and maximum
 absolute differences for frames and each final carry, together with CPU
@@ -51,6 +60,33 @@ dispatch, threads, Torch version, cuts and SHA-256 hashes of the drive
 and concatenated coefficients. The five lanes use an immediate impulse,
 a delayed impulse, seeded noise, a tone and a transient. We also force
 premature injection to change the first energy. We exclude controls from timing.
+
+## Measured CPU drift
+
+We observed the same aggregate differences in the [AVX2 run](https://github.com/turian/torchzimtohrli/actions/runs/49501372225)
+at [ab37559](https://github.com/turian/torchzimtohrli/commit/ab3755906e4971e6c6fec28470697a00dbed2986)
+and the [AVX512 run](https://github.com/turian/torchzimtohrli/actions/runs/49502704428)
+at [0d1596c](https://github.com/turian/torchzimtohrli/commit/0d1596ce92027f5f965d31a19c570d7572e5ba66).
+Both used Python 3.13.18, Torch 2.14.1+cpu and two threads. We split at
+samples 1, 31, 563, 565 and 1,127. We give changed binary32 word counts
+and maximum absolute differences for the two comparisons.
+
+| Field | Words | Direct vs blocked | Max absolute | Blocked vs split | Max absolute |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Frames | 1,920 | 1,728 | 73,400,320 | 1,594 | 8,388,608 |
+| Phase | 256 | 223 | 0.00555419921875 | 193 | 0.000732421875 |
+| First | 1,280 | 1,099 | 0.0045166015625 | 1,014 | 0.001220703125 |
+| Second | 1,280 | 1,110 | 0.025390625 | 1,038 | 0.0048828125 |
+| Third | 1,280 | 1,131 | 0.375 | 1,055 | 0.078125 |
+| Current | 640 | 605 | 73,400,320 | 571 | 5,242,880 |
+| Pending | 640 | 554 | 84 | 526 | 11 |
+
+The first changed frame words were `4793a600` and `4793a5fb` at
+(frame 0, lane 0, band 0). Splitting the blocked loop first changed
+band 1 of that lane from `486047c8` to `486047c7`. In both runs the
+drive SHA-256 was `73a381c85384143a01911f8cc58bf5120e4883a5b057dde49f94c1b8d4378899`
+and the coefficient SHA-256 was `7d46e98f126d99063aed0ba9b491cf5371ca71669b646abcf24f2ce1a3366d71`.
+These two observations leave other inputs and dispatch modes untested.
 
 ## Timing an excerpt
 

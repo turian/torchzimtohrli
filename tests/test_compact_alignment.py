@@ -2,11 +2,29 @@
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from benchmarks import compact_alignment
 from benchmarks.compact_alignment import compact, full, storage
 from test_alignment import _DISCOUNT, _prefix, _walk
 from torchzimtohrli._alignment import align, alignment_trace
+
+
+class _ScratchWatch(TorchDispatchMode):
+    """Largest binary64 allocation visible to the unaudited CPU walk."""
+
+    def __init__(self, local):
+        super().__init__()
+        self.input_ptr = local.untyped_storage().data_ptr()
+        self.largest = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        result = func(*args, **(kwargs or {}))
+        if isinstance(result, torch.Tensor) and result.dtype == torch.float64:
+            backing = result.untyped_storage()
+            if backing.data_ptr() != self.input_ptr:
+                self.largest = max(self.largest, backing.nbytes())
+        return result
 
 
 def _compare(local):
@@ -35,7 +53,8 @@ def test_two_diagonals_match_all_prefixes_and_steps(rows, cols):
 
 
 @pytest.mark.parametrize(
-    "rows,cols,capacity", [(1, 1, 1), (1, 681, 1), (681, 1, 1), (4, 7, 10), (7, 4, 10)]
+    "rows,cols,capacity",
+    [(1, 1, 1), (1, 681, 1), (681, 1, 1), (4, 7, 10), (7, 4, 10), (31, 2, 32)],
 )
 def test_path_storage_matches_production(rows, cols, capacity):
     a = torch.arange(2 * rows, dtype=torch.float32).reshape(2, rows, 1) % 3
@@ -47,15 +66,18 @@ def test_path_storage_matches_production(rows, cols, capacity):
     audit = torch.empty_like(grid)
     actual = compact(local, audit=audit)
     assert torch.equal(grid, trace.costs) and torch.equal(audit, grid)
-    for coordinates, counts in (expected, (paths, lengths), actual, compact(local)):
+    with _ScratchWatch(local) as scratch:
+        unaudited = compact(local)
+    for coordinates, counts in (expected, (paths, lengths), actual, unaudited):
         assert coordinates.shape == (2, capacity, 2)
         assert torch.equal(coordinates, expected[0]) and torch.equal(counts, expected[1])
         assert coordinates.untyped_storage().nbytes() == 2 * capacity * 2 * 8
         assert counts.untyped_storage().nbytes() == 2 * 8
     sizes = storage(*local.shape)
     assert sizes["path_and_length"] == 2 * (2 * capacity + 1) * 8
+    expected_prefix = 0 if capacity == 1 else 2 * 2 * min(rows, cols) * 8
+    assert scratch.largest == sizes["compact_prefix"] == expected_prefix
     if capacity == 1:
-        assert sizes["compact_prefix"] == 0
         assert lengths.tolist() == [1, 1] and not paths.any()
 
 
@@ -116,6 +138,10 @@ def test_discount_breaks_an_axial_tie_and_changes_only_one_stopping_edge(monkeyp
     assert trace.margins[0, 2] == 1 - _DISCOUNT
     assert trace.successors[1, 1].tolist() == [2 * _DISCOUNT, _DISCOUNT, _DISCOUNT]
     assert trace.successors[2, 1].tolist() == [0, 0, 0]
+
+    # Simply transposing a tall grid reverses the priority of the tied axes.
+    swapped, count = compact(trace.deltas[1:2].transpose(1, 2))
+    assert swapped[0, : count[0]].flip(-1).tolist() == [[0, 0], [1, 1], [1, 2]]
 
     audit = torch.empty_like(trace.costs)
     with monkeypatch.context() as fault:

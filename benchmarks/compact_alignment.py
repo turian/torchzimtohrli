@@ -71,22 +71,29 @@ def compact(local, *, audit=None):
         audit[:, 0, 0] = 0
     if path.size(1) == 1:
         return path, length
-    recycled = local.new_full((lanes, rows), _BORDER)
-    previous = torch.full_like(recycled, _BORDER)
+    # Either coordinate uniquely indexes a cell on a fixed anti-diagonal.
+    # Keep the input and walk in their original orientation.
+    by_column = cols < rows
+    width = min(rows, cols)
+    recycled, previous = local.new_full((2, lanes, width), _BORDER).unbind()
     recycled[:, 0] = 0
     for k, r, c in _diagonals(local):
+        slot = c if by_column else r
         d = local[:, r, c]
-        diag = recycled[:, r - 1] + _DISCOUNT * d
-        axial = torch.minimum(previous[:, r - 1], previous[:, r])
+        diag = recycled[:, slot - 1] + _DISCOUNT * d
+        axial = torch.minimum(previous[:, slot - 1], previous[:, slot])
         recycled.fill_(_BORDER)
-        recycled[:, r] = torch.minimum(diag, axial + d)
+        recycled[:, slot] = torch.minimum(diag, axial + d)
         if audit is not None:
-            audit[:, r, c] = recycled[:, r]
+            audit[:, r, c] = recycled[:, slot]
 
         # k contains the diagonal successor, k-1 both axial successors.
         active = (i + j == k - 2) & (i < rows - 1) & (j < cols - 1)
-        u = (i + 1).clamp_max(rows - 1)
-        both, down, right = recycled[lane, u], previous[lane, u], previous[lane, i]
+        index = j if by_column else i
+        u = (index + 1).clamp_max(width - 1)
+        both, down, right = recycled[lane, u], previous[lane, u], previous[lane, index]
+        if by_column:
+            down, right = right, down
         i += active & ((both <= right) | (down <= right))
         j += active & ((both <= down) | (right < down))
         length += active
@@ -100,7 +107,7 @@ def storage(lanes, rows, cols):
     return {
         "local": 8 * lanes * rows * cols,
         "full_prefix": 8 * lanes * rows * cols,
-        "compact_prefix": 0 if capacity == 1 else 16 * lanes * rows,
+        "compact_prefix": 0 if capacity == 1 else 16 * lanes * min(rows, cols),
         "path_and_length": 8 * lanes * (2 * capacity + 1),
     }
 
