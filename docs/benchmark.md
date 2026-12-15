@@ -10,6 +10,12 @@ We have no qualified production speedup or recommended batch size.
 
 ## Measured forward times
 
+The PyTorch measurements below cover the earlier eager implementation. We report
+[later fused CUDA timings](../README.md#how-fast-is-scoring) separately.
+Another [eager run](https://github.com/turian/torchzimtohrli/issues/11#issuecomment-7727561933)
+took 53.778 s for 14 eight-second stereo pairs on an L4. Both the revision
+and the worker changed, so we cannot isolate the effect of the code change.
+
 We ran [the package and harness at this revision](https://github.com/turian/torchzimtohrli/tree/5fd588f44533256b16a28928c00f890d60b30374)
 with CPython 3.13.18, NumPy 2.5.5, Torch 2.14.1+cu130, TorchMetrics 1.9.0
 and an NVIDIA L4. Each shape used its own Linux worker with four x86-64
