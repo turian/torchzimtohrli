@@ -199,24 +199,74 @@ def one_sided_check(original: dict, rows: list[dict]) -> dict:
     }
 
 
-def verdict(original: dict, rows: list[dict]) -> str:
+def assess_sweep(original: dict, rows: list[dict]) -> dict:
+    """Retain each failed comparison without treating unstable slopes as derivatives."""
     check = one_sided_check(original, rows)
-    if not all(math.isfinite(q) for q in check["gaps"]) or any(
-        not math.isfinite(row[key]) for row in rows for key in ("slope", "projection", "budget")
-    ):
-        return "NONFINITE"
-    if any(not stable(original, row[side]) for row in rows for side in ("minus", "plus")):
-        return "BRANCH_UNSTABLE"
+    reasons = []
+
+    def result(status: str) -> dict:
+        return {"directional_verdict": status, "directional_reasons": reasons, "one_sided": check}
+
+    for row, gap in zip(rows, check["gaps"]):
+        fields = [key for key in ("slope", "projection", "budget") if not math.isfinite(row[key])]
+        if not math.isfinite(gap):
+            fields.append("one_sided_gap")
+        if fields:
+            reasons.append({"gate": "nonfinite", "h": row["h"], "fields": fields})
+    if reasons:
+        return result("NONFINITE")
+
+    if not original["strict"]:
+        reasons.append({
+            "gate": "branch", "h": 0.0, "side": "original",
+            "strict": False, "branch_changed": False, "distance_delta": 0.0,
+        })
+    for row in rows:
+        for side in ("minus", "plus"):
+            sample = row[side]
+            changed = sample["branch"] != original["branch"]
+            if changed or not sample["strict"]:
+                reasons.append({
+                    "gate": "branch", "h": row["h"], "side": side,
+                    "strict": sample["strict"], "branch_changed": changed,
+                    "distance_delta": sample["distance"] - original["distance"],
+                })
+    if reasons:
+        return result("BRANCH_UNSTABLE")
+
     coarse, fine = rows[-2:]
-    if (
-        abs(coarse["slope"] - fine["slope"]) > coarse["budget"] + fine["budget"]
-        or abs(check["extrapolated"]) > check["budget"]
-        or any(abs(r["slope"]) <= 4 * r["budget"] for r in rows[-2:])
-    ):
-        return "UNRESOLVED"
-    if any(abs(r["projection"] - r["slope"]) > r["budget"] for r in rows[-2:]):
-        return "MISMATCH"
-    return "AGREEMENT"
+    delta = fine["slope"] - coarse["slope"]
+    budget = coarse["budget"] + fine["budget"]
+    if abs(delta) > budget:
+        reasons.append({
+            "gate": "convergence", "h": fine["h"], "coarse_h": coarse["h"],
+            "residual": delta, "budget": budget,
+        })
+    if abs(check["extrapolated"]) > check["budget"]:
+        reasons.append({
+            "gate": "one_sided", "h": fine["h"],
+            "residual": check["extrapolated"], "budget": check["budget"],
+        })
+    for row in (coarse, fine):
+        floor = 4 * row["budget"]
+        if abs(row["slope"]) <= floor:
+            reasons.append({
+                "gate": "resolution_floor", "h": row["h"], "slope": row["slope"], "floor": floor,
+            })
+    unresolved = bool(reasons)
+    for row in (coarse, fine):
+        error = row["projection"] - row["slope"]
+        if abs(error) > row["budget"]:
+            reasons.append({
+                "gate": "projection", "h": row["h"], "residual": error, "budget": row["budget"],
+            })
+    if unresolved:
+        return result("UNRESOLVED")
+    return result("MISMATCH" if reasons else "AGREEMENT")
+
+
+def verdict(original: dict, rows: list[dict]) -> str:
+    return assess_sweep(original, rows)["directional_verdict"]
 
 
 def residual(a: dict, g: Tensor, b: dict, other: Tensor) -> dict | None:
@@ -292,8 +342,7 @@ def run(device: str, case: str = "gain-1137") -> dict:
         return report
 
     rows = difference_rows(a, x, direction, g)
-    report.update(steps=rows, one_sided=one_sided_check(original, rows),
-                  directional_verdict=verdict(original, rows))
+    report.update(steps=rows, **assess_sweep(original, rows))
     for key, sample in (("perturbed", x + STEPS[-1] * direction), ("quieter", x * (1 - STEPS[0]))):
         obs, other = gradient_at(a, sample)
         report[key] = {
@@ -344,14 +393,14 @@ def outcome(report: dict) -> tuple[str, str]:
         return "BLOCKED", "same-device settings changed on replay"
     if "cpu" in report and report["cpu"]["settings"] != report["cpu"]["settings_after"]:
         return "BLOCKED", "CPU settings changed on cross-device replay"
+    if not repeat["identical"]:
+        return "BLOCKED", "same-device gradient changed on replay"
+    if report["device"] == "cuda" and not report["cuda"]["driver_versions"]:
+        return "BLOCKED", "CUDA driver version unavailable"
     if result != "AGREEMENT":
         return "BLOCKED", result
     if any(row["residual"] is None for row in paired):
         return "BLOCKED", "gradient comparison crossed a branch"
-    if not report["repeat"]["identical"]:
-        return "BLOCKED", "same-device gradient changed on replay"
-    if report["device"] == "cuda" and not report["cuda"]["driver_versions"]:
-        return "BLOCKED", "CUDA driver version unavailable"
     return "PASS", f"development {report['direction']} probe only"
 
 
