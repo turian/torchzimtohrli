@@ -19,8 +19,8 @@ def read_pcm16(path: Path) -> torch.Tensor:
             raise ValueError(f"{path}: expected 48000 Hz")
         if channels not in (1, 2) or source.getsampwidth() != 2 or source.getcomptype() != "NONE":
             raise ValueError(f"{path}: expected uncompressed mono or stereo PCM16")
-        if not 1 <= frames <= 384_000:
-            raise ValueError(f"{path}: expected 1 to 384000 frames")
+        if not 1 <= frames <= 816_000:
+            raise ValueError(f"{path}: expected 1 to 816000 frames")
         samples = array("h", source.readframes(frames))
     if len(samples) != frames * channels:
         raise ValueError(f"{path}: truncated WAV data")

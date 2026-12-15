@@ -71,8 +71,10 @@ We require identical shapes, dense float32 samples in [−1, 1], one device,
 resampling, amplitude correction, padding to match lengths or downmixing.
 We treat silence and short clips through the same filters. A single sample
 cannot affect the final accumulator in time to be distinguished from silence.
-We limit each call to 64 independent waveform pairs of up to 384,000 samples
-each. With gradients we cap the total at 16,384 samples per input tensor.
+We allow up to 64 waveform pairs for eight seconds each. With up to 28
+waveform pairs we allow 17 seconds (816,000 samples) so we can score
+[whole ODAQ trials](docs/benchmark.md) in batches of up to 14 stereo pairs.
+With gradients we cap the total at 16,384 samples per input tensor.
 These provisional bounds do not guarantee a peak memory or latency.
 
 The WAV example also takes the reference first. We run

@@ -127,7 +127,7 @@ def test_invalid_staging(tmp_path, reference, estimate, rate, reason):
 
 def test_out_of_scope_duration_is_a_failed_row(tmp_path):
     # The public guard rejects this length before starting the sample recurrence.
-    long = np.zeros(384_001, np.float32)
+    long = np.zeros(816_001, np.float32)
     short = np.zeros(22, np.float32)
     a = _stage(tmp_path, "long", long, long)
     b = _stage(tmp_path, "short", short, short)

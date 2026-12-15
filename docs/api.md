@@ -67,7 +67,11 @@ clip the inputs nor substitute a score for invalid data.
 
 We use provisional limits for this eager implementation. We allow up to
 384,000 samples per channel (eight seconds) and 64 channel pairs per call
-(`B*C`, counting a single pair as `B=1`). With gradients enabled and either
+(`B*C`, counting a single pair as `B=1`). For up to 28 channel pairs we
+accept up to 816,000 samples each (17 seconds). This accommodates the
+full [ODAQ trials](benchmark.md) without increasing the maximum number
+of input samples. Longer clips increase the cost of alignment. We
+retain eight seconds for throughput measurements. With gradients enabled and either
 input requiring a gradient, we additionally require `B*C*T <= 16,384`.
 For evaluation we can use `torch.no_grad()` when gradients are unnecessary.
 We reject a larger request before combining the signals. Averaging independent
