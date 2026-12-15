@@ -28,6 +28,7 @@
 - **DO: Check the scope of proof claims.** Link the companion verifier’s independent theorem
   statement, allowed axioms and kernel replay. Check that a provable weakening is rejected.
   Name the pinned implementation and exercise the public PyTorch caller separately.
+- **DO: Distinguish observed execution from inference.** Label planned reads and recomputed decisions explicitly. Claim that an operation executed only when we observed it in the actual caller.
 
 ## Where things run
 
