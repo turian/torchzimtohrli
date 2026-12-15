@@ -1,0 +1,48 @@
+# Time Google CPU and default CUDA scoring together
+
+We use [paired.py](../benchmarks/paired.py) to repeat the
+[installed-wheel comparison](https://github.com/turian/torchzimtohrli/issues/11#issuecomment-7734305783)
+on one host. We stage the [Google binding](benchmark.md#measure-one-native-build)
+and its independently recorded extension digest, then install the wheel under
+test in a prepared CUDA environment. We keep the wheel digest, source revision,
+native compiler flags and hardware description with the results. The installed
+package must resolve to the distribution's package directory.
+
+We set `NATIVE_DIR` to the staged Google directory and `GOOGLE_SHA256` to the
+receipt digest. We run each width in a fresh interpreter. We use `--no-sync`
+to keep the staged CUDA installation.
+
+```sh
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+for batch in 1 14 16 32
+do
+  uv run --locked --offline --no-sync python -I benchmarks/paired.py \
+    --native-dir "$NATIVE_DIR" --google-sha256 "$GOOGLE_SHA256" \
+    --batch "$batch" || exit $?
+done
+```
+
+We generate four disjoint stereo batches at each width with
+[`measure.inputs`](../benchmarks/measure.py). Each channel has 384,000 float32
+samples at 48 kHz. Widths share prefixes. We copy into the same host buffers
+and check the hashes before timing. We run Google first with one worker for
+one pair and four workers otherwise. Its interval includes pool dispatch,
+collection and conversion to binary64. The first pool call includes startup.
+We synchronize CUDA, start the clock, transfer both inputs, call
+`zimtohrli(preds, target)` without gradients, return the channel scores to
+the host and synchronize again. We observe actual automatic dispatch and
+require fused CUDA for this comparison. First use includes compilation.
+
+Each JSON record separates the first call, its warm replay and three new
+batches. We average only the last three wall times. For stereo audio seconds
+per second we divide `8 × batch` by the mean seconds. We retain input and
+score digests, per-call peak CUDA allocation and the largest channel gap.
+On the first new batch we check the reference-first batch API and, at width
+14, time the same pairs sequentially on CUDA. These controls sit outside
+the means.
+
+Every channel must be finite and within `1e-6 + 1e-5 × abs(Google)` of the
+unrounded Google result. We check the extra CUDA calls against the functional
+call using the same tolerances. A failed check exits 1. A missing prerequisite
+exits 2. Only a complete run emits timings. These generated inputs measure
+forward execution. They provide no production speed or release qualification.
