@@ -4,10 +4,32 @@
 
 We rehearse privately. CI discards its archives. Public release needs a retained wheel and sdist, independent [V20 qualification](https://github.com/turian/verifyzimtohrli/issues/9) and owner approval on [T23](https://github.com/turian/torchzimtohrli/issues/12).
 
+## Coordinate the pair
+
+We use `v0.9.0` in both repositories. We link the two GitHub Releases in
+both directions and identify the tested bytes by SHA-256. We keep one
+[freeze record](https://github.com/turian/torchzimtohrli/issues/25) for the
+product commit, manifest, sdist and wheel hashes. The
+[qualification record](https://github.com/turian/verifyzimtohrli/issues/9)
+names the exact verifier and observer commits used, the reference builds,
+the policy and the run IDs. We report later checks separately, including
+any changed verdicts and known failures.
+
+The coordinating agent waits for the retained files to pass a clean restore.
+It then starts independent CPU and CUDA runs on approved workers using
+the same wheel and frozen inputs. Each agent records the device, environment,
+start and finish times, elapsed time, verdict and first discrepancy. We
+release workers after collecting the permitted evidence, including on failure.
+We keep timing runs on the agreed dedicated hardware free of competing jobs.
+A missing worker leaves its result unmeasured. We schedule publication only
+after both results, the rights review and owner approval of the exact hashes.
+
 ## Prepare
 
 ```sh
-python3 scripts/release.py --ref "$SHA"                      # full main commit
+TAG=v0.9.0
+SHA=$(git rev-parse HEAD)  # clean reviewed main checkout
+python3 scripts/release.py --ref "$SHA"
 python3 scripts/release.py --ref "$SHA" --run "$RUN_ID"      # resume a specific CI run
 ```
 
@@ -26,6 +48,16 @@ primary manifest. It cannot recover any discarded package bytes.
 The read-only check prints the run, attempt and digests per interpreter. Exit 0 means the hosted package rehearsal passed, 1 means a check failed, 2 means blocked and 3 means pending. For a publishable candidate, change the [private classifier](../pyproject.toml) and its [audit](../tools/check_dist.py) before building. Follow the [sdist → wheel build and offline examples](packaging.md). We [retain and restore](retain.md) one reviewed manifest, sdist and wheel.
 We record the three digests and suite and policy pins on
 [T22](https://github.com/turian/torchzimtohrli/issues/25).
+
+On the approved build worker we follow the [retention procedure](retain.md)
+with independent private destinations. We check each digest from the freeze
+record on the restored copies. We stop on the first failure.
+
+```sh
+printf '%s  %s\n' "$MANIFEST_SHA256" "$RESTORED/manifest.json" | sha256sum --check
+printf '%s  %s\n' "$SDIST_SHA256" "$RESTORED/torchzimtohrli-0.9.0.tar.gz" | sha256sum --check
+printf '%s  %s\n' "$WHEEL_SHA256" "$RESTORED/torchzimtohrli-0.9.0-py3-none-any.whl" | sha256sum --check
+```
 
 ## Qualify the exact artifacts
 
@@ -58,7 +90,12 @@ We keep restricted inputs, predictions and private worker details out of public 
 
 ## Decide
 
-Reinstall the retained wheel and replay a reference pair. Stop on missing evidence. Record owner approval for these hashes on T23. Changed bytes or required policy restart qualification.
+We reinstall the retained wheel and replay a reference pair. We stop on
+missing evidence. We record owner approval for these hashes on
+[T23](https://github.com/turian/torchzimtohrli/issues/12). Changed bytes
+or required policy restart qualification. We link the
+[verifier runbook](https://github.com/turian/verifyzimtohrli/blob/main/docs/release.md)
+for the Lake and Cargo consumer checks. Only the Torch package goes to PyPI.
 
 ## Publish and verify
 
@@ -110,3 +147,15 @@ uv pip check
 ```
 
 We record the registry links, hashes, resolved versions and example results on T23.
+
+We check the public annotated tag and the GitHub Release against the
+reviewed product commit from a checkout with the public tags fetched.
+
+```sh
+test "$(git cat-file -t "refs/tags/$TAG")" = tag
+test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$SHA"
+gh release view "$TAG" --repo turian/torchzimtohrli --json url,tagName,isDraft
+```
+
+We require a public release at the selected tag. We check both links and
+the published hashes against the freeze record before closing T23.
