@@ -87,7 +87,7 @@ def blocked(samples, state, coeff, *, inject_early=False):
     return frames, bank._State(phase, first, second, third, current, pending, offset)
 
 
-def replay(process, samples, coeff, cuts=()):
+def replay(process, samples, coeff, cuts=(), *, carries=None):
     """Return frame-major energies and the state just before the one final flush."""
     state = bank._initial_state(samples, coeff)
     frames, start = [], 0
@@ -98,6 +98,8 @@ def replay(process, samples, coeff, cuts=()):
         frames.extend(emitted)
         if len(frames) != stop // 564 or state.offset != stop % 564:
             raise ValueError("incorrect frame count or phase of the overlap window")
+        if carries is not None:
+            carries.append(state)
         start = stop
     return torch.stack(frames + bank._flush(state)), state
 
@@ -119,27 +121,57 @@ def difference(left, right):
             "max_abs": (a.double() - b.double()).abs().amax().item()}
 
 
+def _carry_drift(state, carry):
+    if state.offset != carry.offset:
+        raise ValueError("carry offset mismatch")
+    return {key: difference(getattr(state, key), getattr(carry, key)) for key in state._fields[:-1]}
+
+
 def compare(left, right):
     frames, state = left
     other, carry = right
-    if state.offset != carry.offset:
-        raise ValueError("carry offset mismatch")
-    return {"frames": difference(frames, other), **{
-        key: difference(getattr(state, key), getattr(carry, key)) for key in state._fields[:-1]
-    }}
+    return {"frames": difference(frames, other), **_carry_drift(state, carry)}
 
 
 def _hash(tensor):
     return hashlib.sha256(tensor.cpu().numpy().astype("<f4", copy=False).tobytes()).hexdigest()
 
 
-def check_direct(baseline, current):
-    """Require every binary32 output and carry word to survive the loop change."""
-    exact = compare(baseline, current)
+def _require_exact(exact, label):
     for field, drift in exact.items():
         if drift["changed"]:
-            raise measure.InvalidMeasurement(f"direct recurrence changed {field}: {drift['first']}")
+            raise measure.InvalidMeasurement(f"{label} changed {field}: {drift['first']}")
     return exact
+
+
+def check_direct(baseline, current):
+    """Require every binary32 output and carry word to survive the loop change."""
+    return _require_exact(compare(baseline, current), "direct recurrence")
+
+
+def checkpoint_drift(samples, coeff, direct, candidate):
+    """Observe existing block ends without changing any prefix-sum grouping."""
+    # A 564-sample window ends in a four-sample block. The next group of
+    # sixteen starts at the new window, even if the input is contiguous.
+    cuts = tuple(n for n in (16, 560, 564, 580, 1124, 1128) if n < samples.size(1))
+    before, after, prototype = [], [], []
+    frozen = replay(original, samples, coeff, cuts, carries=before)
+    current = replay(bank._process, samples, coeff, cuts, carries=after)
+    grouped = replay(blocked, samples, coeff, cuts, carries=prototype)
+    report = []
+    for stop, ref, actual, trial_state in zip(
+        (*cuts, samples.size(1)), before, after, prototype, strict=True
+    ):
+        _require_exact(_carry_drift(ref, actual), f"after {stop} samples direct recurrence")
+        report.append({
+            "samples": stop, "offset": actual.offset,
+            "direct_vs_blocked": _carry_drift(actual, trial_state),
+        })
+    # Also require every emitted frame and final carry to survive observation.
+    _require_exact(compare(direct, frozen), "observed original")
+    _require_exact(compare(direct, current), "observed direct")
+    _require_exact(compare(candidate, grouped), "observed blocked")
+    return report
 
 
 @torch.inference_mode()
@@ -173,6 +205,7 @@ def trial(samples, coeff):
     split = replay(blocked, samples, coeff, cuts)
     return {
         "timings": timings, "cuts": cuts, "timed_cuts": chunks, "original_vs_direct": exact,
+        "checkpoints": checkpoint_drift(samples, coeff, outputs["direct"], outputs["blocked"]),
         "direct_vs_blocked": compare(outputs["direct"], outputs["blocked"]),
         "blocked_vs_split": compare(outputs["blocked"], split), "drive_sha256": _hash(samples),
         "coefficient_sha256": {name: _hash(t) for name, t in coeff._asdict().items()},

@@ -3,9 +3,11 @@
 We submit equal-length pairs through `zimtohrli(preds, target)`. The result
 has shape `[B, 2]` for stereo input `[B, 2, T]`. Each call starts with
 fresh auditory state. When a recording arrives in pieces we cannot score
-each piece and average the distances. The drive uses lookahead. We carry
-filter and overlap state across boundaries. Scaling and alignment depend on
-the complete pair. We expose no incremental scorer for one unfinished recording.
+each piece and average the distances. The drive uses lookahead. Within
+one call we carry filter and overlap state across internal chunk boundaries
+for each channel. Independent pairs share no such state. Scaling and alignment
+depend on the complete pair. We expose no incremental scorer for one
+unfinished recording.
 
 ## Eight-second forward throughput
 
@@ -17,7 +19,7 @@ the [earlier implementation](https://github.com/turian/torchzimtohrli/tree/28d4a
 and the [revised filter loop](https://github.com/turian/torchzimtohrli/tree/330cd7ac7021417561790fc7967b938ccdd2cff8).
 All timings are mean wall seconds per batch.
 
-| Stereo pairs | Google, 1 worker | Google, 4 workers | Earlier L4 | Revised L4 | Revised L4 pairs/s | Peak Torch allocation |
+| Stereo pairs | Google, 1 worker | Google, 4 workers | Earlier L4 | Revised L4 | Revised L4 pairs/s | Peak allocation on each L4 run |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 16 | 3.694 | 1.180 | 92.855 | 83.398 | 0.192 | 666 MiB |
 | 32 | 7.441 | 2.265 | 101.244 | 88.684 | 0.361 | 1,318 MiB |
@@ -37,6 +39,35 @@ both widths. Different worker allocations prevent attributing the time
 difference to the code change alone. We cannot isolate the effect of the device from a comparison
 between Google’s binding and the PyTorch implementation.
 
+## Matched PyTorch runs
+
+We repeated each comparison on a worker with two PyTorch CPU threads
+and an NVIDIA L4. Each batch size had its own four-vCPU guest exposing
+Intel family 6 model 85 and AVX512. We used the [same scorer](https://github.com/turian/torchzimtohrli/tree/7753aae5371bcc4b7bdc30fd0fdc1533cfe22ecb)
+with PyTorch 2.14.1+cu130 on both devices. We ran CPU first, included
+transfers of scores and any gradients, and averaged three successive
+batches after warmup. We checked the input hashes against the
+[recorded trials](https://github.com/turian/torchzimtohrli/issues/96#issuecomment-7732066590).
+The eight-second inputs match the preceding study. The short windows
+exercise backward with the grouping described below.
+
+| Pairs | Samples per channel | Work | CPU seconds | L4 seconds |
+| ---: | ---: | --- | ---: | ---: |
+| 16 | 384,000 | Forward | 45.285 | 89.283 |
+| 32 | 384,000 | Forward | 76.081 | 85.863 |
+| 16 | 256 | Forward and backward | 0.142 | 0.200 |
+| 32 | 256 | Forward and backward | 0.194 | 0.202 |
+| 16 | 1,137 | Forward and backward | 1.259 | 2.416 |
+| 32 | 1,137 | Forward and backward | 2.185 | 4.601 |
+
+The L4 processed 2.98 audio seconds per wall second at 32 pairs. Sustaining
+32 concurrent streams would require at least 32. The gap between the two
+devices narrowed with batch size, but we measured no crossover. Each
+device reproduced its own first call. CPU and CUDA score digests differed
+on every batch, as did the gradient digests on the short windows. Hashes
+alone give no numerical error bound. These runs tell us little about a
+training loop that keeps all tensors on the GPU.
+
 ## Where does time go?
 
 An [earlier stage profile](https://github.com/turian/torchzimtohrli/issues/23#issuecomment-7728642972)
@@ -44,6 +75,9 @@ of 14 stereo pairs measured 60.802 s for the filterbank and 19.011 s for
 the resonator drive on an L4. Alignment took 0.761 s and NSIM took
 0.085 s. Those last two stages were faster on the L4 than on the
 two-thread Torch CPU run. We report separate medians from that study.
+We removed the incidental `workers` field from stage records. The stage
+probe runs in one process. In the Google stream results `workers` counts
+scoring processes.
 
 We update the filter state in order across 384,000 samples. The eager
 loop dispatches several small tensor operations per step. Batching gives
@@ -61,7 +95,7 @@ be smaller. We divide each group sum by the original `2 * B`, so every
 pair and channel has the same weight. An eight-second stereo pair alone
 exceeds the cap. Splitting a batch across examples cannot solve that case.
 
-| Pairs | Samples per channel | Mean forward s | Mean backward s | Mean total s | Peak allocated |
+| Pairs | Samples per channel | Mean forward s | Mean backward s | Mean total s | Earlier L4 peak allocation |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 16 | 256 | 0.087 | 0.127 | 0.216 | 17.0 MiB |
 | 32 | 256 | 0.092 | 0.136 | 0.230 | 33.8 MiB |
@@ -135,4 +169,25 @@ for batch in 16 32; do
       --google-sha256 "$GOOGLE_SHA256"
   done
 done
+```
+
+We hash the Google binding's return values in pair and channel order as
+little-endian binary64 (`scores_f64_sha256`) and again after rounding to
+binary32 (`scores_f32_sha256`, also recorded as `scores_sha256`). Both
+digests must repeat on the warm call. The published Google runs above
+recorded only the binary32 digest. We cannot infer binary64 agreement
+between their worker counts.
+
+We record the harness hash, Python and NumPy versions, platform, CPU,
+available affinity and numeric OpenMP, MKL and OpenBLAS thread settings.
+We check the native files before allocating audio. A missing dependency
+produces `BLOCKED` and exit 2. A rejected pin, invalid score or failed
+replay produces `FAIL` and exit 1. Only `MEASURED` records include timings.
+
+To exercise the four-process pool on short inputs we export `NATIVE_DIR`
+and `GOOGLE_SHA256` and run the opt-in check on the staged worker.
+
+```sh
+TORCHZIMTOHRLI_GOOGLE_STREAM=1 uv run --locked --offline --no-sync \
+  python -m pytest -q tests/test_google_stream.py -k staged_worker_pool
 ```

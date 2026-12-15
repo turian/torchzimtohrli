@@ -18,6 +18,11 @@ import torch
 from torchzimtohrli._alignment import _POWER, _check, alignment_trace
 
 
+def _reverse_start(n, k, lo):
+    # The first row lo needs estimate k-lo in the reversed frames n-1..1.
+    return n - 1 - k + lo
+
+
 @torch.no_grad()
 def delta_pass(a, b, *, once, grid=None):
     _check(a, b)
@@ -32,8 +37,7 @@ def delta_pass(a, b, *, once, grid=None):
         if reverse is None:
             other = b[:, k - hi + 1 : k - lo + 1].flip(1)
         else:
-            # Entry r needs estimate k-r, at offset n-1-(k-r) in reverse.
-            start = n - 1 - k + lo
+            start = _reverse_start(n, k, lo)
             other = reverse[:, start : start + hi - lo]
         diff = (a[:, lo:hi] - other).double()
         local = diff.square_().sum(dim=-1).pow_(_POWER)
