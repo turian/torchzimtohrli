@@ -11,7 +11,7 @@ require their own frozen fixtures, budgets, hardware and candidate digest.
 ## Reproduce the development checks
 
 We run `make test` or `make verify` at a pushed commit to wait for the
-[CI workflow](../.github/workflows/ci.yml). Both commands need Go, the
+[CI workflow](../.github/workflows/ci.yml). Both commands require the
 installed `bakery ci-wait` and GitHub read access. We can also inspect the
 workflow directly on GitHub. We use `make help` to see the available targets.
 We leave deployment disabled.
