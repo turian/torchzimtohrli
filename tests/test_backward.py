@@ -10,6 +10,8 @@ from tools.probe_gradients import (
     gradient_at,
     observe,
     one_sided_check,
+    outcome,
+    replay_settings,
     valid_path,
     verdict,
     waveform_pair,
@@ -88,6 +90,73 @@ def test_directional_sweep_detects_a_missing_gradient_and_a_changed_branch(
     restored, replay = gradient_at(a, x)
     assert restored == original
     assert torch.equal(replay, gradient)
+
+
+def test_midpoint_transient_detects_a_disconnection_hidden_from_gain(gradient_device):
+    a, x = (v.to(gradient_device) for v in waveform_pair(96))
+    x = x / 8
+    middle = x.numel() // 2
+    x[middle] = 0
+    impulse = torch.zeros_like(x)
+    impulse[middle] = 1
+
+    def readout(*, detach_middle):
+        preds = x.detach().requires_grad_()
+        value = torch.where(impulse.bool(), preds.detach(), preds) if detach_middle else preds
+        score = zimtohrli(preds=value, target=a)
+        (g,) = torch.autograd.grad(score, preds)
+        return observe(a, value, score), g
+
+    original, gradient = readout(detach_middle=False)
+    rows = difference_rows(a, x, impulse, gradient)
+    assert verdict(original, rows) == "AGREEMENT", rows
+
+    # Drop just the center sample from the graph of the predictions-first
+    # scorer. The forward bytes and every term of a gain projection survive.
+    same, broken = readout(detach_middle=True)
+    assert same == original
+    assert gradient[middle] != 0 and broken[middle] == 0
+    assert torch.equal(gradient[impulse == 0], broken[impulse == 0])
+    assert torch.equal(gradient * x, broken * x)
+    assert torch.count_nonzero(broken) > 0
+    # The actual float32 impulse chord has support only at the missing sample.
+    assert verdict(original, difference_rows(a, x, impulse, broken)) == "MISMATCH"
+
+
+def test_replay_settings_describe_the_current_device(gradient_device):
+    settings = replay_settings(gradient_device)
+    assert settings["device"] == gradient_device
+    assert settings["deterministic_algorithms"] == torch.are_deterministic_algorithms_enabled()
+    assert (
+        settings["deterministic_warn_only"]
+        == torch.is_deterministic_algorithms_warn_only_enabled()
+    )
+    assert settings["autocast_enabled"] == torch.is_autocast_enabled(gradient_device)
+    assert settings["fp32_precision"] == torch.backends.fp32_precision
+    if gradient_device == "cuda":
+        assert settings["cudnn_deterministic"] == torch.backends.cudnn.deterministic
+        assert settings["cudnn_benchmark"] == torch.backends.cudnn.benchmark
+        assert settings["cuda_matmul_fp32_precision"] == torch.backends.cuda.matmul.fp32_precision
+    else:
+        assert "cudnn_deterministic" not in settings
+
+
+def test_same_device_repeatability_is_separate_from_cross_device_error():
+    # Exercise report classification independently of device availability.
+    settings = {"device": "cuda", "deterministic_warn_only": False}
+    comparison = {"conditioning": {"nonfinite": 0}, "residual": {"linf": 0.0}}
+    report = {
+        "device": "cuda", "cuda": {"driver_versions": ["control"]},
+        "settings": settings, "directional_verdict": "AGREEMENT",
+        "descent": {"decreased": True},
+        "cpu": dict(comparison, residual={"linf": 0.125}),
+        "repeat": dict(comparison, settings=settings.copy(), identical=True),
+    }
+    assert outcome(report)[0] == "PASS"
+    report["repeat"]["settings"]["deterministic_warn_only"] = True
+    assert outcome(report) == ("BLOCKED", "same-device settings changed on replay")
+    report["repeat"].update(settings=settings, identical=False)
+    assert outcome(report) == ("BLOCKED", "same-device gradient changed on replay")
 
 
 def test_public_vjp_stays_in_one_channel_across_batch_permutation_and_chunking(gradient_device):

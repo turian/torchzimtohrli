@@ -96,13 +96,34 @@ def compare(decoded):
     for schedule, widths in (("whole", [565]), ("split", [1, 30, 1, 531, 1, 1])):
         blocks = []
         drive = _run(signals.split(widths, dim=1), signals, blocks)
-        u, v, x, y = (torch.cat([block[i] for block in blocks], 1) for i in range(4))
+        columns = {
+            "reso_fir": [block.resonator_fir for block in blocks],
+            "linear_fir": [block.linear_fir for block in blocks],
+            "x_after": [block.acc0 for block in blocks],
+            "y_after": [block.acc1 for block in blocks],
+        }
+        # Check before cat/stack can promote a wrong dtype or fail on a short row.
+        for field, parts in (("drive", [drive]), *columns.items()):
+            if (
+                any(p.ndim != 2 or p.size(0) != expected.size(0) for p in parts)
+                or sum(p.size(1) for p in parts) != expected.size(1)
+            ):
+                return {
+                    "schedule": schedule, "field": field, "mismatch": "shape",
+                    "expected": list(expected.shape[:2]),
+                    "observed": [list(p.shape) for p in parts],
+                }
+            for p in parts:
+                if p.dtype != expected.dtype:
+                    return {
+                        "schedule": schedule, "field": field, "mismatch": "dtype",
+                        "expected": str(expected.dtype), "observed": str(p.dtype),
+                    }
+        u, v, x, y = (torch.cat(parts, 1) for parts in columns.values())
         zero = torch.zeros_like(x[:, :1])
         prev_x = torch.cat((zero, x[:, :-1]), 1)
         prev_y = torch.cat((zero, y[:, :-1]), 1)
         actual = torch.stack((u, v, prev_x, prev_y, x, y, drive), dim=-1)
-        if actual.shape != expected.shape or actual.dtype != expected.dtype:
-            raise ValueError("candidate shape or precision")
         # The native operand check treats signed zeros as numerically equal.
         bad = (actual != expected).nonzero()
         if bad.numel():
@@ -116,22 +137,32 @@ def compare(decoded):
     return None
 
 
-def main():
+def report_failure(difference, destination):
+    if "mismatch" in difference:
+        print("FAIL", difference["schedule"], difference["field"], difference["mismatch"])
+    else:
+        print("FAIL", *(difference[k] for k in ("schedule", "case", "sample", "field")))
+    if destination:
+        try:
+            with destination.open("x") as out:
+                json.dump(difference, out)
+        except (OSError, ValueError):
+            print("WARN: could not save the private diagnostic")
+    return 1
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", type=Path)
     parser.add_argument("--difference", type=Path, help="new private file for the first mismatch")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         difference = compare(load_stage(args.stage))
-        if difference:
-            if args.difference:
-                with args.difference.open("x") as out:
-                    json.dump(difference, out)
-            print("FAIL", *(difference[k] for k in ("schedule", "case", "sample", "field")))
-            return 1
     except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError, ImportError):
         print("BLOCKED: check the native filter stage, profile and Torch environment")
         return 2
+    if difference:
+        return report_failure(difference, args.difference)
     print("PASS: CPU resonator, 5 cases x 565 samples x 7 operands x 2 schedules")
     return 0
 

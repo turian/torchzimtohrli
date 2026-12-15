@@ -1,6 +1,7 @@
 """Independent operand checks for the FIRs and carried two-state recurrence."""
 
 import hashlib
+import json
 import struct
 
 import pytest
@@ -115,12 +116,31 @@ def test_one_final_flush_and_independent_lanes(length):
     assert torch.equal(waveforms, before)
 
 
-def test_irregular_carry_and_reset_control():
+def test_irregular_carry_and_reset_control(monkeypatch):
     signal = torch.zeros(1, 80)
     signal[0, 0] = -1
     reference = drive(signal)
     parts = signal.split([3, 28, 1, 16, 31, 1], dim=1)
     assert torch.equal(_run(parts, signal, None), reference)
+    # The template supplies metadata only. Poison its values while retaining
+    # the real samples and the same 31-sample lookahead across every cut.
+    template = torch.full_like(signal, torch.nan)
+    assert torch.equal(_run(parts, template, None), reference)
+    emitted = 0
+
+    def reset_once(excitation, x, y):
+        nonlocal emitted
+        # After 48 input samples, 17 windows have already been processed.
+        if emitted == 17:
+            x, y = torch.zeros_like(x), torch.zeros_like(y)
+        emitted += excitation.size(1)
+        return _resonate(excitation, x, y)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(_resonator, "_resonate", reset_once)
+        broken = _run(parts, template, None)
+    assert (reference != broken).nonzero()[0].tolist() == [0, 17]
+    assert torch.equal(_run(parts, template, None), reference)
     # All lookahead samples at the cut are zero, so this isolates a state reset.
     reset = torch.cat((drive(signal[:, :40]), drive(signal[:, 40:])), dim=1)
     assert (reference != reset).nonzero()[0].tolist() == [0, 40]
@@ -200,8 +220,8 @@ def test_invalid_chunk_size(size):
         drive(torch.ones(1, 4), chunk_size=size)
 
 
-def test_filter_drive_reader_and_first_divergence():
-    from tools.probe_resonator import CASES, compare, decode_case
+def test_filter_drive_reader_and_first_divergence(tmp_path, capsys):
+    from tools.probe_resonator import CASES, compare, decode_case, report_failure
 
     # A synthetic reader control. Native evidence must come from the private stage.
     case = {
@@ -213,10 +233,23 @@ def test_filter_drive_reader_and_first_divergence():
     case["rows"][0][9] = "80000000"  # sign of a silent drive
     assert compare([decode_case(case, CASES[0])]) is None
     case["rows"][564][7] = "00800000"  # smallest positive normal x_after
-    assert compare([decode_case(case, CASES[0])]) == {
+    mismatch = compare([decode_case(case, CASES[0])])
+    assert mismatch == {
         "case": "silence", "schedule": "whole", "sample": 564, "field": "x_after",
         "expected": "00800000", "observed": "00000000",
     }
+    private = tmp_path / "private.json"
+    assert report_failure(mismatch, private) == 1
+    assert json.loads(private.read_text()) == mismatch
+    # An existing destination must stay untouched and cannot undo the failure.
+    private.write_text("preserve")
+    assert report_failure(mismatch, private) == 1
+    assert private.read_text() == "preserve"
+    assert capsys.readouterr().out.splitlines() == [
+        "FAIL whole silence 564 x_after",
+        "FAIL whole silence 564 x_after",
+        "WARN: could not save the private diagnostic",
+    ]
     case["rows"][564][7] = "7fc00000"
     with pytest.raises(ValueError, match="nonfinite"):
         decode_case(case, CASES[0])
@@ -225,11 +258,36 @@ def test_filter_drive_reader_and_first_divergence():
         decode_case(case, CASES[0])
 
 
+@pytest.mark.parametrize("field, fault", [
+    ("drive", "shape"), ("drive", "dtype"), ("x_after", "shape"), ("x_after", "dtype")
+])
+def test_wrong_candidate_layout_is_a_failure(monkeypatch, capsys, field, fault):
+    from tools.probe_resonator import compare, report_failure
+
+    def change(values):
+        return values[:, :-1] if fault == "shape" else values.half()
+
+    def altered(chunks, template, blocks):
+        output = _run(chunks, template, blocks)
+        if field == "drive":
+            return change(output)
+        blocks[0] = blocks[0]._replace(acc0=change(blocks[0].acc0))
+        return output
+
+    # An all-zero trace would compare equal if mixed precision were promoted.
+    decoded = [([0.0] * 565, [(0.0,) * 7] * 565)]
+    with monkeypatch.context() as mutation:
+        mutation.setattr(_resonator, "_run", altered)
+        mismatch = compare(decoded)
+    assert report_failure(mismatch, None) == 1
+    assert capsys.readouterr().out == f"FAIL whole {field} {fault}\n"
+    assert compare(decoded) is None
+
+
 def test_filter_drive_rejects_a_trace_from_a_different_stage(tmp_path):
-    import json
+    from tools.probe_resonator import load_stage, main
 
-    from tools.probe_resonator import load_stage
-
+    assert main([str(tmp_path)]) == 2
     smoke = {
         "schema": "native-smoke-v1",
         "build": {"google_dispatch": "Highway static SSE2"},
@@ -239,3 +297,4 @@ def test_filter_drive_rejects_a_trace_from_a_different_stage(tmp_path):
     (tmp_path / "v07-v08.json").write_bytes(b"{}\n")
     with pytest.raises(ValueError, match="stage provenance"):
         load_stage(tmp_path)
+    assert main([str(tmp_path)]) == 2

@@ -41,21 +41,34 @@ For [chunk continuity](https://github.com/turian/torchzimtohrli/issues/13)
 we use 1,129 samples so the last block contains a single sample. We pair
 a transient lane with a silent neighbor. On the silent lane all three
 successors at (1, 1) tie, so we require the diagonal to (2, 2). We compare
-chunks of 1, 2, 7, 16, 31 and 64 samples against a single 1,130-sample
+chunks of 1, 2, 7, 16, 31, 64 and 564 samples against a single 1,130-sample
 capacity. On each device we require exact agreement in the drive, frame
 energies, perceptual bins, maxima, scaling decisions, ordered paths,
 validity masks, similarity windows and channel distances.
 
+We [test a lost overlap](https://github.com/turian/torchzimtohrli/issues/52)
+by clearing the energy carried into the second frame at the first
+564-sample boundary. We preserve the phase and three filter accumulators.
+We require the drive to stay fixed and the energy to change only in
+frame 1 of the active reference and estimate, counting from zero. This
+isolates the overlap from the silent lanes and the final partial frame.
+We restore the carry and repeat the identical 564-sample split on the
+same device, requiring every recorded stage to agree exactly.
+
 We run these short checks on CPU and also on CUDA when available. To
-replay them on a staged worker and see individual durations, we run
+replay them on a staged worker and see diagnostics and durations, we run
 
 ```sh
-uv run --locked --offline --no-sync python -m pytest -q -rs --durations=5 tests/test_batch.py -k 'short_checkpoint or chunk_sizes'
+uv run --locked --offline --no-sync python -m pytest -q -s -rs --durations=5 tests/test_batch.py -k 'short_checkpoint or chunk_sizes'
 ```
 
-We check the skip report for unavailable CUDA. These short cases compare
-splits on one device at a time. They leave cross-device numerical budgets
-and peak memory for long recordings to separate measurements.
+We check the skip report for unavailable CUDA. Each executed chunk case
+prints a `CHUNK_REPLAY` JSON record with the Torch build, device, thread
+count, deterministic algorithm and warning settings, and the first
+changed lane, frame, band and energy values under the reset. We record
+the same-device repeat separately from agreement across split sizes.
+We leave `cross_device_error` as `UNMEASURED` even if both devices pass.
+We measure [CPU and CUDA differences](../tests/test_cuda.py) separately.
 
 ## What can fail?
 

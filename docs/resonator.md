@@ -70,6 +70,13 @@ with `uv run --locked pytest tests/test_resonator.py`. An impulse at sample
 isolates the decay because subsequent windows see only zeros. We also
 check a reset after sample 39, a stale accumulator and an asymmetric batch.
 
+In the irregular chunk test we replace every value of the allocation
+template with NaN. Only the chunks supply samples, so the drive must stay
+unchanged. After 48 samples, we have emitted 17 windows and kept 31
+samples for lookahead. Resetting the accumulators at that point must
+change output 17 first. We then restore the carry and replay the same
+chunks.
+
 We distinguish two boundary faults with a negative impulse at sample 32
 and chunks of 3, 28, 1 and 1 samples. Flushing before the final sample
 loses tap 31 at output 1. If we instead reset the accumulators when the
@@ -102,9 +109,15 @@ once with the [native cuts](https://github.com/turian/verifyzimtohrli/blob/217f4
 Each window has at most one nonzero term. We require exact finite
 binary32 values and accept either sign of zero.
 
-Exit 0 means these checks passed. Exit 1 identifies the first changed
-schedule, case, sample and operand. We can add `--difference FILE` to
-retain both words in a new private file. Exit 2 indicates a blocked
-comparison. We rely on the upstream build for the pristine frame
-controls. This probe leaves frame energies, dense inputs, CUDA and
-release tolerances unmeasured.
+Exit 0 means these checks passed. Exit 1 identifies a candidate shape
+or dtype mismatch, or the first changed schedule, case, sample and
+operand. We check each operand before combining tensors so that implicit
+promotion cannot hide a precision change. We can add `--difference FILE`
+to retain the compared shapes, types or binary32 words in a new private
+file. If the file exists or the write fails, we warn and keep exit 1.
+Exit 2 indicates that missing or invalid evidence or an unavailable
+environment blocked the comparison.
+
+We rely on the upstream build for the pristine frame controls. This
+probe leaves frame energies, dense inputs, CUDA and release tolerances
+unmeasured.
