@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from torchzimtohrli import distance, distance_batch
+from torchzimtohrli.functional import zimtohrli
 
 
 def test_signed_pair_mono_and_batch_shapes():
@@ -41,6 +42,15 @@ def test_channel_swap_is_visible_before_folding():
     assert rms > channels.mean()
 
 
+def test_empty_waveform_identifies_operand_before_shape_mismatch():
+    sample = torch.ones(1)
+    empty = sample[:0]
+    with pytest.raises(ValueError, match=r"preds \(estimate\) must have nonempty"):
+        zimtohrli(empty, sample)
+    with pytest.raises(ValueError, match=r"target \(reference\) must have nonempty"):
+        zimtohrli(sample, empty)
+
+
 def test_silence_one_sample_and_final_impulse():
     # A lone drive update has yet to reach the last accumulator. The final
     # impulse in a 33-sample signal reaches earlier drives via FIR lookahead.
@@ -50,6 +60,7 @@ def test_silence_one_sample_and_final_impulse():
     baseline = distance(silence, silence)
     assert 0 <= baseline <= 1e-6
     torch.testing.assert_close(distance(silence[-1:], impulse[-1:]), baseline)
+    torch.testing.assert_close(zimtohrli(impulse[-1:], silence[-1:]), baseline)
     assert distance(silence, impulse) > baseline
 
 
