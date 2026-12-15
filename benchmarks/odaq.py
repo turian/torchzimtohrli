@@ -268,7 +268,7 @@ def score(stage, pairs, device, *, timings=None, resources=None):
                     item["cuda_peak_allocated_bytes"] = (
                         torch.cuda.max_memory_allocated(preds.device) if preds.is_cuda else None
                     )
-            if values.device != preds.device or values.shape != (len(batch), 2):
+            if preds.device.type != device or values.device != preds.device or values.shape != (len(batch), 2):
                 raise _Blocked("unexpected channel output shape or device")
             if not torch.isfinite(values).all():
                 raise _Blocked("nonfinite channel distance")
@@ -299,6 +299,7 @@ def _replay(stage, manifest_sha256, device, *, timings, measure):
         "version": VERSION,
         "manifest_sha256": manifest_sha256,
         "profile": "torch",
+        "device": device,
         "rows": rows,
     }
     return result, report, measurements

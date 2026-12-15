@@ -56,7 +56,7 @@ def test_complete_run_preserves_ids_and_channels(tmp_path, pairs, capsys):
     assert capsys.readouterr() == ("", "")
     record = json.loads(output.read_bytes())
     rows = record.pop("rows")
-    assert record == {"version": "odaq-v1-bsu", "manifest_sha256": digest, "profile": "torch"}
+    assert record == {"version": "odaq-v1-bsu", "manifest_sha256": digest, "profile": "torch", "device": "cpu"}
     assert [r["id"] for r in rows] == [p["id"] for p in pairs]
     for i, row in enumerate(rows):
         identical_channel = (i % 7) % 2
@@ -274,7 +274,8 @@ def test_private_measurements_follow_scored_batches(tmp_path, pairs, device):
     scores = json.loads(output.read_bytes())
     assert resources["scored_rows"] == len(scores["rows"]) == 210
     assert resources["scored_channels"] == sum(len(r["distances"]) for r in scores["rows"]) == 420
-    assert set(scores) == {"version", "manifest_sha256", "profile", "rows"}
+    assert scores["device"] == device
+    assert set(scores) == {"version", "manifest_sha256", "profile", "device", "rows"}
     assert [r["id"] for r in scores["rows"]] == [p["id"] for p in pairs]
     assert all(len(r["distances"]) == 2 for r in scores["rows"])
 
@@ -451,7 +452,8 @@ def test_estimate_identical_to_reference_keeps_its_trial_key(tmp_path, pairs, ca
     assert all(type(value) is int and value > 0 for value in times.values())
     assert times["range_scan_ns"] <= times["preflight_ns"]
     record = json.loads(output.read_bytes())
-    assert set(record) == {"version", "manifest_sha256", "profile", "rows"}
+    assert record["device"] == "cpu"
+    assert set(record) == {"version", "manifest_sha256", "profile", "device", "rows"}
     rows = record["rows"]
     assert [row["id"] for row in rows] == [p["id"] for p in pairs]
     assert rows[7]["distances"] == rows[-1]["distances"]
