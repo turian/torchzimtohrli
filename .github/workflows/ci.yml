@@ -90,7 +90,7 @@ jobs:
           uv build --offline --no-build-isolation --python "$build_env/bin/python" --sdist
           uv build --offline --no-build-isolation --python "$build_env/bin/python" \
             --wheel dist/*.tar.gz --out-dir dist
-      - name: Check both clean installations without networking
+      - name: Check both clean installations and replay the alignment tie offline
         run: |
           python_path="$(uv run --locked --offline python -Ic 'import sys; print(sys._base_executable)')"
           sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \

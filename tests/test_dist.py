@@ -12,11 +12,22 @@ from unittest.mock import patch
 
 from tools.check_dist import (
     ARCHIVES, INFO, MODULES, NAME, SCHEMA, VERSION,
-    _stage_archive, check_retrieval, validate_wheel, verify_manifest,
+    _change_tie, _stage_archive, check_retrieval, validate_wheel, verify_manifest,
 )
 
 
 class DistributionChecks(unittest.TestCase):
+    def test_tie_control_changes_only_one_strict_comparison(self):
+        source = Path(__file__).resolve().parents[1] / "src" / NAME / "_alignment.py"
+        original = source.read_bytes()
+        changed = _change_tie(original)
+        self.assertEqual(changed.count(b"(down <= diagonal)"), 1)
+        self.assertEqual(changed.replace(b"(down <= diagonal)", b"(down < diagonal)"), original)
+        for invalid in (changed, original + original):
+            with self.assertRaisesRegex(ValueError, "single strict"):
+                _change_tie(invalid)
+        self.assertEqual(_change_tie(source.read_bytes()), changed)
+
     def test_wheel_record_and_platform_tag(self):
         wheel = f"{INFO}/WHEEL"
         record = f"{INFO}/RECORD"

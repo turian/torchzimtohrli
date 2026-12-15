@@ -155,20 +155,26 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
     }
 
 
-def audit(archive: Path) -> dict:
+def _wheel_files(payload: bytes) -> dict[str, bytes]:
     files = {}
+    with zipfile.ZipFile(io.BytesIO(payload)) as z:
+        for member in z.infolist():
+            if member.is_dir():
+                continue
+            if member.filename in files:
+                raise ValueError(f"duplicate wheel member {member.filename}")
+            files[member.filename] = z.read(member)
+    return files
+
+
+def audit(archive: Path) -> dict:
     with _regular_file(archive, "archive") as stream:
         payload = stream.read()
     wheel = archive.suffix == ".whl"
     if wheel:
-        with zipfile.ZipFile(io.BytesIO(payload)) as z:
-            for member in z.infolist():
-                if member.is_dir():
-                    continue
-                if member.filename in files:
-                    raise ValueError(f"duplicate wheel member {member.filename}")
-                files[member.filename] = z.read(member)
+        files = _wheel_files(payload)
     else:
+        files = {}
         with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tar:
             for member in tar:
                 if member.isdir():
@@ -188,13 +194,14 @@ def audit(archive: Path) -> dict:
             raise
     else:
         raise AssertionError("a stale software citation passed the metadata check")
-    try:
-        validate(files | {"restricted.wav": b""}, wheel=wheel, citation=citation)
-    except ValueError as exc:
-        if "restricted.wav" not in str(exc):
-            raise
-    else:
-        raise AssertionError("a misplaced audio file passed the allowlist")
+    for extra in ("restricted.wav", "tools/installed_tie.py"):
+        try:
+            validate(files | {extra: b""}, wheel=wheel, citation=citation)
+        except ValueError as exc:
+            if extra not in str(exc):
+                raise
+        else:
+            raise AssertionError(f"{extra} passed the distribution allowlist")
     package = NAME if wheel else f"src/{NAME}"
     return {
         "filename": archive.name,
@@ -241,7 +248,62 @@ def _stage_archive(archive: Path, work: Path, expected_sha256: str) -> Path:
     return staged
 
 
-def installed(archive: Path, work: Path, receipt: dict) -> dict[str, int]:
+def _change_tie(source: bytes) -> bytes:
+    strict = b"down_only = (down < diagonal) & (down <= right)"
+    if source.count(strict) != 1:
+        raise ValueError("expected a single strict down/diagonal comparison")
+    return source.replace(strict, strict.replace(b"down < diagonal", b"down <= diagonal"))
+
+
+def _mutant_install(archive: Path, env: dict, deps: tuple, run: tuple) -> dict[str, str]:
+    """Build a private wheel from the audited modules with one changed comparison."""
+    root = archive.parent / "mutant"
+    source = root / "source"
+    package = source / "src" / NAME
+    package.mkdir(parents=True)
+    original = _wheel_files(archive.read_bytes())
+    for name in ("pyproject.toml", "README.md", *LICENSES):
+        shutil.copyfile(ROOT / name, source / name)
+    expected = {}
+    for module in MODULES:
+        name = f"{module}.py"
+        data = original[f"{NAME}/{name}"]
+        if module == "_alignment":
+            data = _change_tie(data)
+        (package / name).write_bytes(data)
+        expected[name] = hashlib.sha256(data).hexdigest()
+
+    mutant_env = dict(env, UV_PROJECT_ENVIRONMENT=str(root / ".venv"))
+
+    def uv(*args):
+        subprocess.run(["uv", *args], cwd=root, env=mutant_env, check=True)
+
+    uv(
+        "build", "--offline", "--no-build-isolation", "--python", sys.executable,
+        "--wheel", source, "--out-dir", root,
+    )
+    wheel = root / archive.name
+    payload = wheel.read_bytes()
+    files = _wheel_files(payload)
+    validate_wheel(files)
+    record = f"{INFO}/RECORD"
+    alignment = f"{NAME}/_alignment.py"
+    if files != original | {alignment: _change_tie(original[alignment]), record: files[record]}:
+        raise ValueError("unexpected payload change in tie control wheel")
+    python = root / ".venv/bin/python"
+    uv(*deps)
+    uv("pip", "install", "--python", python, "--no-deps", wheel)
+    uv("pip", "check", "--python", python)
+    uv(*run, "-c", PROBE, json.dumps(expected))
+    return {
+        "TORCHZIMTOHRLI_TIE_MUTANT_PYTHON": str(python),
+        "TORCHZIMTOHRLI_TIE_MUTANT_WHEEL": str(wheel),
+        "TORCHZIMTOHRLI_TIE_MUTANT_SHA256": expected["_alignment.py"],
+        "TORCHZIMTOHRLI_TIE_MUTANT_WHEEL_SHA256": hashlib.sha256(payload).hexdigest(),
+    }
+
+
+def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str, int]:
     archive = _stage_archive(archive, work, receipt["sha256"])
     env = dict(os.environ, UV_PROJECT_ENVIRONMENT=str(work / ".venv"), UV_OFFLINE="1")
     env.pop("VIRTUAL_ENV", None)
@@ -290,6 +352,25 @@ def installed(archive: Path, work: Path, receipt: dict) -> dict[str, int]:
 
     uv(*deps, "--inexact", "--group", "test")
     uv(*probe, digests)
+    (work / "tools").mkdir()
+    shutil.copy(ROOT / "tools/installed_tie.py", work / "tools")
+    shutil.copy(ROOT / "tests/test_installed_tie.py", work)
+    mode = "sdist" if archive.suffix != ".whl" else "pristine"
+    if mode == "pristine" and sys.version_info[:2] == (3, 13):
+        mode = "wheel"
+        env.update(_mutant_install(archive, env, deps, run))
+    env.update(
+        TORCHZIMTOHRLI_INSTALLED_TIE=mode,
+        TORCHZIMTOHRLI_TIE_ARCHIVE=str(archive),
+        TORCHZIMTOHRLI_TIE_ARCHIVE_SHA256=receipt["sha256"],
+        TORCHZIMTOHRLI_TIE_COMMIT=commit,
+        TORCHZIMTOHRLI_ALIGNMENT_SHA256=receipt["module_sha256"]["_alignment.py"],
+    )
+    # The tie replay emits its own receipt. Preserve the v1 manifest's three suite keys.
+    uv(*run, "-m", "pytest", "-q", "-s", "--junitxml=tie.xml", "test_installed_tie.py")
+    cases = ElementTree.parse(work / "tie.xml").findall(".//testcase")
+    if not cases or any(case.find("skipped") is not None for case in cases):
+        raise ValueError("expected all installed tie controls to execute")
     suites = ("test_api.py", "test_metric.py", "test_wav.py")
     for name in suites:
         shutil.copy(ROOT / "tests" / name, work)
@@ -390,7 +471,7 @@ def main() -> None:
     }
     for path, receipt in zip(artifacts, manifest["artifacts"], strict=True):
         with tempfile.TemporaryDirectory() as directory:
-            receipt["installed_tests"] = installed(path, Path(directory), receipt)
+            receipt["installed_tests"] = installed(path, Path(directory), receipt, manifest["commit"])
     report = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     digest = hashlib.sha256(report).hexdigest()
     (dist / "manifest.json").write_bytes(report)
