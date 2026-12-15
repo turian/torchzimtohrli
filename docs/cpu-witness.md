@@ -4,7 +4,8 @@ The [independent recount](https://github.com/turian/verifyzimtohrli/issues/17#is
 observed 15 or 27 unequal channel words among 154 comparisons with the
 same candidate revision. We replay the two controls that appeared first
 in those disagreement lists. We check both input hashes against the
-[synthetic-v1 inventory](https://github.com/turian/verifyzimtohrli/blob/4d513c1698c6a5a62cd514fd297da02dcbd2907c/fixtures/synthetic/v1.json).
+[synthetic-v1 inventory](https://github.com/turian/verifyzimtohrli/blob/48eb2a1404e3ed3bf165b50dcc2f2b8c257cacb7/fixtures/synthetic/v1.json)
+used by the [full replay](replay-controls.md).
 Each mono pair has 31 samples at 48 kHz, with zeros everywhere except
 one reference sample of +0.75 at index 0 for `first-31` or one estimate
 sample of −0.75 at index 30 for `final-31`.
@@ -22,8 +23,36 @@ from drive through energy, perceptual mapping, scaling, alignment and
 similarity. We hash row-major little-endian binary32 values with SHA-256.
 For paired arrays we concatenate reference then estimate, for scale we
 use maxima then factors, and for moments we use both variances then
-covariance. We record the generated filter coefficients once per worker
-in [field order](../src/torchzimtohrli/_filterbank.py).
+covariance.
+
+## Which coefficients differ?
+
+Across [eight CPU jobs](https://github.com/turian/torchzimtohrli/issues/21#issuecomment-7730291153)
+we saw identical drive hashes but two groups of coefficient and energy
+hashes. Both groups included AVX512 jobs. We retain the combined
+`coefficients` digest in [field order](../src/torchzimtohrli/_filterbank.py)
+and compare the six full digests in `coefficient_components` separately.
+We regenerate them after scoring and require exact agreement within a run.
+
+For each component, `words` maps fixed zero-based indices to hexadecimal
+binary32 values. We include band 21 and window offset 119 from a
+[two-frame device comparison](https://github.com/turian/torchzimtohrli/issues/22#issuecomment-7727599518).
+We compare `coefficient_inputs` at the same indices using the
+[reconstructed](../tests/test_coefficient_replay.py) bandwidths, angles
+and window exponents. A difference outside the sampled indices can change
+a digest without changing any listed word. The first unequal sampled
+word need not be the first unequal element.
+
+The two short controls use only offsets 0 through 30 of the window.
+We check `used_sha256` for this prefix of both weight and complement
+before attributing energy changes to the window. In separate controls
+we advance a weight by one binary32 step. At offset 14 we require the
+prefix and full digests to change while the sampled words stay fixed.
+At offset 119 we require the full digest and that single sampled word
+to change while the prefix stays fixed. We restore each original weight
+and require every component record to match again.
+
+## Can a score hide a difference?
 
 We require the diagnostic distance to match the public
 `zimtohrli(estimate, reference)` word exactly. Changing the silent lane's
