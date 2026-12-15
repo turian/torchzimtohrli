@@ -29,6 +29,18 @@ def test_stereo_pcm16_scale_layout_order_and_rate(tmp_path):
         score(ref, pred)
 
 
+def test_zero_frame_wav_is_rejected_but_one_silent_frame_scores(tmp_path):
+    empty, silent = tmp_path / "empty.wav", tmp_path / "silent.wav"
+    for path, frames in ((empty, 0), (silent, 1)):
+        with wave.open(str(path), "wb") as target:
+            target.setparams((1, 2, 48_000, 0, "NONE", "not compressed"))
+            target.writeframes(bytes(2 * frames))
+
+    with pytest.raises(ValueError, match="expected 1 to 816000 frames"):
+        score(empty, empty)
+    assert 0 <= score(silent, silent).item() <= 1e-6
+
+
 def test_incomplete_stereo_frame_cannot_be_scored_as_an_equal_length_pair(tmp_path):
     pred, ref = tmp_path / "pred.wav", tmp_path / "ref.wav"
     write(ref, 48_000, 0)

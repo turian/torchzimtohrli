@@ -73,8 +73,10 @@ signals. With one sample the [rotators](filterbank.md) inject the drive
 after computing that sample's energy. Every one-sample signal therefore
 produces the same energy frame. For longer signals the last sample can
 affect earlier [FIR windows](resonator.md). We apply neither an identity
-shortcut nor a separate silence score. We reject empty tensors even though
-the pinned C++ distance method has a zero-frame fallback.
+shortcut nor a separate silence score. The [pinned Google distance method](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L669)
+returns `1.0` if either side has zero frames, even if both are empty.
+We raise `ValueError` for any empty axis so missing audio cannot enter
+the metric average. A rejected update leaves the sum and count unchanged.
 
 ## Errors and development limits
 

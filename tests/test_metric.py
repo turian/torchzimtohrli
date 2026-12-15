@@ -72,7 +72,8 @@ def test_no_implicit_broadcast_or_resampling():
         zimtohrli(preds, target, fs=44_100)
     with pytest.raises(RuntimeError, match="same shape"):
         zimtohrli(preds, target[:1])
-    for x in (torch.tensor(0.0), torch.zeros(0, 1), torch.zeros(1, 0)):
+    for shape in ((), (0,), (0, 1), (1, 0), (2, 0, 1), (2, 2, 0)):
+        x = torch.zeros(shape)
         with pytest.raises(ValueError, match="nonempty"):
             zimtohrli(x, x)
 
@@ -143,9 +144,19 @@ def test_rejected_batches_preserve_count_mean_and_recovery(use_forward):
     assert not metric.update_called
     metric.update(preds[1:], target[1:])
     before = metric.compute().clone()
+    previous_sum = metric.sum_distance.clone()
     assert before > 0
+    empty = torch.empty(0)
+    no_channels = torch.empty(2, 0, 1)
+    sample = torch.ones(1)
     for error, message, bad_preds, bad_target in [
         (RuntimeError, "same shape", preds, target[:1]),
+        (ValueError, "nonempty", empty, empty),
+        (ValueError, "preds .*nonempty", empty, sample),
+        (ValueError, "target .*nonempty", sample, empty),
+        (ValueError, "nonempty", preds[:, :0], target[:, :0]),
+        (ValueError, "nonempty", preds[:0], target[:0]),
+        (ValueError, "nonempty", no_channels, no_channels),
         (TypeError, "dtype", preds, target.double()),
         (ValueError, "finite samples", preds * float("nan"), target),
         (ValueError, "samples must lie", preds, target + 2),
@@ -154,10 +165,15 @@ def test_rejected_batches_preserve_count_mean_and_recovery(use_forward):
         with pytest.raises(error, match=message):
             call(bad_preds, bad_target)
         assert metric.update_count == 1 and metric.total.item() == 2
+        torch.testing.assert_close(metric.sum_distance, previous_sum, rtol=0, atol=0)
         torch.testing.assert_close(metric.compute(), before)
     call(preds[:1], target[:1])
     assert metric.update_count == 2 and metric.total.item() == 3
     torch.testing.assert_close(metric.compute(), zimtohrli(preds, target).mean())
+    # A one-sample clip counts even when its score is zero.
+    call(sample, torch.zeros_like(sample))
+    assert metric.update_count == 3 and metric.total.item() == 4
+    torch.testing.assert_close(metric.compute(), previous_sum / 4, rtol=0, atol=1e-6)
 
 
 def test_rejected_gradient_budget_preserves_state_even_inside_no_grad():
