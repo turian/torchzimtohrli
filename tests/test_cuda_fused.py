@@ -124,9 +124,13 @@ def test_automatic_dispatch_preserves_gradients_and_explicit_controls(monkeypatc
 
     monkeypatch.setattr(_cuda_fused, "frontend", observe)
     monkeypatch.setattr(_alignment, "_cuda_walk", observe_walk)
-    preds, target = (x[0, 0].cuda() for x in _pair(4096))
+    preds, target = (x[0].cuda() for x in _pair(4096))
+    # Only the partial eighth frame differs on the right, beyond FIR lookahead.
+    target[1].zero_()
+    preds[1].zero_()
+    preds[1, 7 * 564 + 32:] = 0.5
     baseline = zimtohrli(preds, target, backend="torch")
-    zimtohrli(preds[:-1], target[:-1])
+    zimtohrli(preds[..., :-1], target[..., :-1])
     assert not calls and not grids
     from test_cuda import _DeviceWatch
 
@@ -135,9 +139,10 @@ def test_automatic_dispatch_preserves_gradients_and_explicit_controls(monkeypatc
     before = preds.clone(), target.clone()
     with _DeviceWatch(preds.device) as watch:
         observed = zimtohrli(preds, target)
-    assert calls == [(2, 4096)] and grids == [(1, 8, 8)]
+    assert calls == [(4, 4096)] and grids == [(2, 8, 8)]
     assert watch.scalar_reads <= 5 and observed.device == preds.device
     assert torch.equal(preds, before[0]) and torch.equal(target, before[1])
+    assert observed[1] > 0
     _close(observed, baseline)
     with torch.inference_mode():
         _close(zimtohrli(preds, target), baseline)
