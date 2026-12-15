@@ -1,0 +1,43 @@
+# torchzimtohrli agent notes
+
+- For what the project is and where it stands, read [README.md](README.md) and
+  [docs/omnibus.md](docs/omnibus.md). Read the omnibus first, then the open issues.
+- The global agent notes (turian/dotfiles `dot_claude/AGENTS.md`) apply too. This file adds only
+  this repo's rules.
+
+## Read before the relevant task
+
+| Task | Where to start |
+| --- | --- |
+| Change the scorer or input handling | [T01 · Public contract](https://github.com/turian/torchzimtohrli/issues/2) and [V05 · Reference profiles](https://github.com/turian/verifyzimtohrli/issues/15) |
+| Change state, alignment or batching | [T09 · Alignment walk](https://github.com/turian/torchzimtohrli/issues/5), [T13 · Batch independence](https://github.com/turian/torchzimtohrli/issues/7) and [T15 · Chunk boundaries](https://github.com/turian/torchzimtohrli/issues/13) |
+| Make a gradient or speed claim | [T16 · Waveform derivatives](https://github.com/turian/torchzimtohrli/issues/8) and [T18 · Matched benchmarks](https://github.com/turian/torchzimtohrli/issues/11) |
+| Package or release a wheel | [T21 · Installed artifacts](https://github.com/turian/torchzimtohrli/issues/10) and [V20 · Independent qualification](https://github.com/turian/verifyzimtohrli/issues/9) |
+
+## Development and review
+
+- **DO: Compare the first differing operation.** Replay the same operands. Check frame
+  coordinates, state, scaling, alignment and per-channel distances before the final reduction.
+  For example, two equal-length clips can follow different alignment paths.
+- **DO: Exercise the public caller.** Compare each example alone and in a permuted batch.
+  For a derivative claim, run backward and check the selected path on both perturbations.
+  A smaller distance establishes a numerical change. It does not establish listener preference.
+- **DO: Keep the runtime independent.** Use pinned verification data in checks. Exercise the
+  installed wheel outside both checkouts.
+
+## Where things run
+
+- **DO: Use native PyTorch and run project Python with uv (`uv run --locked`).**
+  Keep `uv.lock` in sync with `pyproject.toml`. Use `uv lock` for local resolution once
+  the project is configured.
+- **DO: Keep local checks small.** Use GitHub-hosted Actions for CI and approved build boxes
+  for heavy work. Check [the Makefile](Makefile) for available entry points.
+
+## Writing and review
+
+- **DO: Write Markdown in the scientific “we”.** Explain the question, evidence and limitations
+  in reading order. Describe disagreements through their technical consequences. Keep review
+  names and chronological work logs out of the narrative.
+- **DO: Review the exact commit.** Follow the [Loom judge process](https://github.com/2AMLogic/loom/blob/3d42b09cd181756addc2e977a4b07f13d00c49ca/defaults/.agents/skills/loom-judge/SKILL.md)
+  with a separate, named Claude Opus subagent. Check the diff, executed checks and unresolved
+  threads. Recheck the head before merging.

@@ -30,7 +30,7 @@ can reuse the numerical fixtures after the release.
 
 ## Working in this checkout
 
-Run `make help` to see which operations are available. The package, locked
+Run `make help` to see which operations are available. The PyTorch package, uv-managed
 Python environment and CI are part of [T01 · project setup](https://github.com/turian/torchzimtohrli/issues/2). Until those
 land, unavailable targets return an error so they cannot be mistaken for
 passing tests.

@@ -49,3 +49,8 @@ check applies to the tested local branches. Neither establishes that optimizing
 the score improves what listeners hear.
 
 [Development guide](docs/omnibus.md) · [All issues](https://github.com/turian/torchzimtohrli/issues) · [Verification roadmap](https://github.com/turian/verifyzimtohrli/issues/1)
+
+## License
+
+Our original code uses [Apache-2.0](LICENSE). Vendored verification code retains
+its own license. See [third-party notices](THIRD_PARTY_NOTICES.md).
