@@ -89,8 +89,21 @@ We use Python `math.pow` with `ctypes.c_float` at the exponent and result.
 For maxima 1 and 7 we predict binary32 words `405a80b8` and `3ea4b609`.
 Keeping the growth exponent in binary64 raises the first by one step.
 Rounding 1/7 to binary32 before the power raises the second by one step.
-We check both orders using a unit bin on each side so we can read the
-factor directly from the scaled output.
+We independently derive the two words using Python decimal arithmetic.
+With 65 significant digits we evaluate
+`Decimal.from_float(ratio) ** Decimal.from_float(c_float(power).value)`
+for the binary64 ratios `7.0` and `1 / 7` and their respective powers.
+We convert each result to a Python float and use `struct.pack(">f", value).hex()`
+to display the binary32 word. We pin these predictions in the scalar check.
+
+We pass one frame with bins (1, ½) and (1, 7) to `scale_pair` in both
+orders. For the control we round only the ratio to binary32 and widen it
+again immediately before `torch.pow`. The first difference is the reciprocal
+base, which changes from `0x1.2492492492492p-3` to `0x1.24924a0000000p-3`.
+The two bins on the larger side change from `3ea4b609`, `40101f48` to
+`3ea4b60a`, `40101f49`. The smaller side stays fixed. We restore the
+original operation and require both scaled spectra to agree exactly with
+the initial CPU replay. These are supplied inputs and predicted words.
 
 We then supply three frames with one nonzero band, (1, ¼, ¾) and
 (4, 4, 1½). At (1, 1) we subtract the common prefix cost from all three

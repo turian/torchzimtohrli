@@ -30,7 +30,12 @@ the complete directory and verifies each recipe, layout and ordered pair
 of little-endian binary32 hashes before scoring. We use those same bytes
 with `zimtohrli(preds=estimate, target=reference, fs=48000)` once per pair,
 preserving both channels and the exact length. We require finite binary32
-results. The new private report records per-channel input hashes and scores,
+results. Before scoring we reject existing destinations, including dangling
+symlinks, and create a private temporary file in the destination directory.
+We link the completed report to its final name only if that name is still
+free. Scoring or serialization failures leave no partial report.
+
+The private report records per-channel input hashes and scores,
 package module hashes, Python and Torch versions, CPU dispatch and threads.
 
 ## Interpret the comparison
@@ -39,10 +44,13 @@ We encode the candidate’s ordered IDs, channel indices and distance words
 in the verifier’s [synthetic-scores-v1 format](https://github.com/turian/verifyzimtohrli/blob/48eb2a1404e3ed3bf165b50dcc2f2b8c257cacb7/adapters/reference/repeat.py)
 with the target profile tag `google_latest`. We compare this digest to the
 [published native observation](https://github.com/turian/verifyzimtohrli/issues/18#issuecomment-7727507983).
-A mismatch establishes that at least one word differs. A digest alone
-cannot identify the differing channels.
+We check the encoding against the [verifier’s digest function](https://github.com/turian/verifyzimtohrli/blob/48eb2a1404e3ed3bf165b50dcc2f2b8c257cacb7/adapters/reference/repeat.py#L161-L171)
+using two [sentinel rows](../tests/test_replay_controls.py) that distinguish
+positive and negative zero. These values test serialization only.
+Without native rows we report whether the digests agree and leave channel
+differences unmeasured.
 
-To locate them we can append `--native "$RUNNER_TEMP/zimt/fixtures.json"`
+To compare individual score words we append `--native "$RUNNER_TEMP/zimt/fixtures.json"`
 to the same command with a fresh output path after the
 [verifier’s native replay](https://github.com/turian/verifyzimtohrli/blob/48eb2a1404e3ed3bf165b50dcc2f2b8c257cacb7/adapters/reference/README.md).
 We require the Google rows in exact input and channel order, including
