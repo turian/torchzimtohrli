@@ -208,6 +208,8 @@ def _checked_batches(pairs, device):
 
     if sys.byteorder != "little":
         raise _Blocked("this reader requires a little-endian host")
+    if not isinstance(device, str) or device not in ("cpu", "cuda"):
+        raise _Blocked("expected device cpu or cuda")
     if device == "cuda" and not torch.cuda.is_available():
         raise _Blocked("CUDA unavailable")
 
