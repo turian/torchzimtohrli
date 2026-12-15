@@ -80,6 +80,37 @@ We inject each fault, check the affected coordinates and restore the
 original calculation. These are supplied spectra for a stage check.
 The full eight-second batch remains a separate waveform test.
 
+## Can the alignment hide a scaling error?
+
+We derive the factors in [the scalar prediction and replay](../tests/test_perceptual.py)
+from the types in [`RescaleToMatchEnergy`](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L636-L656)
+and [`Spectrogram::rescale`](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L459-L462).
+We use Python `math.pow` with `ctypes.c_float` at the exponent and result.
+For maxima 1 and 7 we predict binary32 words `405a80b8` and `3ea4b609`.
+Keeping the growth exponent in binary64 raises the first by one step.
+Rounding 1/7 to binary32 before the power raises the second by one step.
+We check both orders using a unit bin on each side so we can read the
+factor directly from the scaled output.
+
+We then supply three frames with one nonzero band, (1, ¼, ¾) and
+(4, 4, 1½). At (1, 1) we subtract the common prefix cost from all three
+[successors](alignment.md). The two axial increments are the local costs.
+For these inputs the diagonal takes the discounted local cost.
+
+| Powers on smaller and larger sides | Diagonal | Reference only | Estimate only | Last pair |
+| --- | ---: | ---: | ---: | --- |
+| Source order | 0.9782 | 0.0686 | 0.1782 | (2, 1) |
+| Swapped | 0.9369 | 0.0657 | 0.1707 | (2, 1) |
+| Both ½ | 0.7508 | 0.6394 | 0.4088 | (1, 2) |
+
+Swapping the exponents multiplies both spectra by the same constant in
+exact arithmetic. Here we detect changed bins even though the walk agrees.
+Equalizing the maxima changes the walk itself. We inject each change into
+the scaling code and replay the original powers after each check.
+We reproduce the predictions and CPU checks with
+`uv run --locked pytest -q tests/test_perceptual.py`. The rounded costs
+illustrate the choice and set no numerical thresholds.
+
 [The stage tests](../tests/test_perceptual.py) exercise supplied operands,
 lane independence, rejected frame counts and the derivative of a scaled
 reference bin with respect to an estimate maximum. We still need

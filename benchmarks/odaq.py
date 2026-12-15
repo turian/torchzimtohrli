@@ -149,8 +149,52 @@ def batches(pairs):
         yield from batched(group, 14)
 
 
-def score(stage, pairs, device, *, timings=None):
+def workload(pairs):
+    """Count ordered PCM pairs without collapsing trials or allocating their tensors."""
+    keys = [(p["reference_sha256"], p["estimate_sha256"]) for p in pairs]
+    return {
+        "trial_rows": len(keys),
+        "channel_comparisons": 2 * len(keys),
+        "distinct_references": len({a for a, _ in keys}),
+        "distinct_ordered_pairs": len(set(keys)),
+        "identity_rows": sum(a == b for a, b in keys),
+        "batches": [
+            {
+                "pairs": len(batch),
+                "samples_per_channel": batch[0]["samples_per_channel"],
+                "input_bytes": 2 * len(batch) * 2 * batch[0]["samples_per_channel"] * 4,
+            }
+            for batch in batches(pairs)
+        ],
+    }
+
+
+def _peak_rss_bytes():
+    import resource
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "linux":
+        return peak * 1024
+    return peak if sys.platform == "darwin" else None
+
+
+def _packed(stage, batch, role, row_numbers):
+    # Recheck every occurrence, including repeated references. Fill one
+    # writable buffer so frombuffer can use it directly without a second stack.
+    stride = 8 * batch[0]["samples_per_channel"]
+    packed = bytearray(stride * len(batch))
+    view = memoryview(packed)
+    for i, pair in enumerate(batch):
+        view[i * stride : (i + 1) * stride] = _pcm(
+            stage, pair, role, row_numbers[pair["id"]], "batch recheck"
+        )
+    return packed
+
+
+def score(stage, pairs, device, *, timings=None, resources=None):
     import torch
+    from torchzimtohrli._inputs import check_extent
+    from torchzimtohrli._perceptual import spectrogram_steps
     from torchzimtohrli.functional import zimtohrli
 
     if sys.byteorder != "little":
@@ -159,39 +203,58 @@ def score(stage, pairs, device, *, timings=None):
         raise _Blocked("CUDA unavailable")
 
     row_numbers = {pair["id"]: i for i, pair in enumerate(pairs, 1)}
+    groups = list(batches(pairs))
+    # The installed scorer may enforce a stricter tier than the study reader.
+    # Check even the final length bucket before allocating the first batch.
+    for index, batch in enumerate(groups, 1):
+        try:
+            check_extent(2 * len(batch), batch[0]["samples_per_channel"])
+        except ValueError:
+            raise _Blocked(f"unsupported forward extent at batch {index}") from None
 
     def waveforms(batch, role):
         n = batch[0]["samples_per_channel"]
-        signals = []
-        for pair in batch:
-            data = _pcm(stage, pair, role, row_numbers[pair["id"]], "batch recheck")
-            signals.append(torch.frombuffer(bytearray(data), dtype=torch.float32).view(2, n))
-        return torch.stack(signals).to(device)
+        data = _packed(stage, batch, role, row_numbers)
+        return torch.frombuffer(data, dtype=torch.float32).view(len(batch), 2, n).to(device)
 
     results = {}
     with torch.inference_mode():
-        for batch in batches(pairs):
+        for index, batch in enumerate(groups):
             preds = waveforms(batch, "estimate")
             target = waveforms(batch, "reference")
-            if timings is not None:
+            if resources is not None:
+                item = resources["batches"][index]
+                frames = spectrogram_steps(preds.shape[-1])
+                item["frames"] = frames
+                item["alignment_cells"] = 2 * len(batch) * (frames - 1) ** 2
+                item["process_peak_before_bytes"] = _peak_rss_bytes()
+            if timings is not None or resources is not None:
                 if preds.is_cuda:
                     torch.cuda.synchronize(preds.device)
                 start = perf_counter_ns()
             values = zimtohrli(preds, target, fs=RATE)
-            if timings is not None:
+            if timings is not None or resources is not None:
                 if preds.is_cuda:
                     torch.cuda.synchronize(preds.device)
-                timings["forward_ns"] += perf_counter_ns() - start
+                elapsed = perf_counter_ns() - start
+                if timings is not None:
+                    timings["forward_ns"] += elapsed
+                if resources is not None:
+                    item["forward_ns"] = elapsed
+                    item["process_peak_after_bytes"] = _peak_rss_bytes()
             if values.device != preds.device or values.shape != (len(batch), 2):
                 raise _Blocked("unexpected channel output shape or device")
             if not torch.isfinite(values).all():
                 raise _Blocked("nonfinite channel distance")
             for pair, channels in zip(batch, values.tolist(), strict=True):
                 results[pair["id"]] = channels
+            del preds, target, values
     return [{"id": p["id"], "distances": results[p["id"]]} for p in pairs]
 
 
-def run(stage, manifest_sha256, output, device, *, timings=False):
+def run(stage, manifest_sha256, output, device, *, timings=False, resources=None):
+    if resources is not None and (type(resources) is not dict or resources):
+        raise ValueError("resource measurements require a fresh, empty dictionary")
     if output.exists() or output.is_symlink():
         raise FileExistsError("choose a new output file")
     start = perf_counter_ns()
@@ -204,7 +267,8 @@ def run(stage, manifest_sha256, output, device, *, timings=False):
             "range_scan_ns": scan_ns,
             "forward_ns": 0,
         }
-    rows = score(stage, pairs, device, timings=report)
+    measurements = workload(pairs) if resources is not None else None
+    rows = score(stage, pairs, device, timings=report, resources=measurements)
     result = {
         "version": VERSION,
         "manifest_sha256": manifest_sha256,
@@ -216,6 +280,8 @@ def run(stage, manifest_sha256, output, device, *, timings=False):
         json.dump(result, temp, allow_nan=False)
         temp.flush()
         os.link(temp.name, output)
+    if resources is not None:
+        resources.update(measurements)
     return report
 
 

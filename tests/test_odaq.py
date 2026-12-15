@@ -67,6 +67,80 @@ def test_exact_length_buckets(tmp_path, pairs):
     assert all(len({p["samples_per_channel"] for p in group}) == 1 for group in groups)
 
 
+def test_packed_batches_preserve_role_channel_and_row_bytes(tmp_path, pairs):
+    records = odaq.inventory(tmp_path, seal(tmp_path, pairs))
+    numbers = {row["id"]: i for i, row in enumerate(records, 1)}
+    for batch in odaq.batches(records):
+        for role in ("reference", "estimate"):
+            packed = odaq._packed(tmp_path, batch, role, numbers)
+            assert isinstance(packed, bytearray)
+            assert packed == b"".join(
+                (tmp_path / (row[f"{role}_sha256"] + ".f32le")).read_bytes() for row in batch
+            )
+
+
+def test_workload_counts_ordered_pairs_and_partial_long_batches():
+    def pair(a, b, n):
+        return {"reference_sha256": a, "estimate_sha256": b, "samples_per_channel": n}
+
+    # Plan calls at both limits without pretending to have measured either one.
+    rows = [pair("a", "b", 816_000)] * 13 + [
+        pair("x", "x", 384_000), pair("b", "a", 816_000), pair("b", "b", 816_000),
+    ]
+    report = odaq.workload(rows)
+    assert report["trial_rows"] == 16
+    assert report["channel_comparisons"] == 32
+    assert report["distinct_references"] == 3
+    assert report["distinct_ordered_pairs"] == 4
+    assert report["identity_rows"] == 2
+    assert report["batches"] == [
+        {"pairs": 14, "samples_per_channel": 816_000, "input_bytes": 182_784_000},
+        {"pairs": 1, "samples_per_channel": 816_000, "input_bytes": 13_056_000},
+        {"pairs": 1, "samples_per_channel": 384_000, "input_bytes": 6_144_000},
+    ]
+
+
+def test_installed_extent_checked_before_loading_first_batch(tmp_path, pairs):
+    # Exercise the scorer directly. Even a missing first-batch file should
+    # remain untouched when the installed scorer rejects the last request.
+    (tmp_path / (pairs[0]["estimate_sha256"] + ".f32le")).unlink()
+    last = dict(pairs[-1], samples_per_channel=816_001)
+    with pytest.raises(ValueError, match="unsupported forward extent at batch 2"):
+        odaq.score(tmp_path, [pairs[0], last], "cpu")
+
+
+def test_private_measurements_follow_scored_batches(tmp_path, pairs, capsys):
+    # One trial crosses the first 564-sample block boundary. Its two frames
+    # require one interior alignment cell on each of the 14 channel lanes.
+    for role, value in (("reference", 0.25), ("estimate", -0.25)):
+        raw = struct.pack("<f", value) * (2 * 565)
+        digest = hashlib.sha256(raw).hexdigest()
+        (tmp_path / (digest + ".f32le")).write_bytes(raw)
+        for row in pairs[-7:]:
+            row[f"{role}_sha256"] = digest
+            row["samples_per_channel"] = 565
+    pin = seal(tmp_path, pairs)
+    output = tmp_path / "private.json"
+    resources = {}
+    times = odaq.run(tmp_path, pin, output, "cpu", timings=True, resources=resources)
+    assert capsys.readouterr() == ("", "")
+    assert resources["trial_rows"] == 210
+    assert resources["channel_comparisons"] == 420
+    assert resources["distinct_references"] == 3
+    assert resources["distinct_ordered_pairs"] == 5
+    assert resources["identity_rows"] == 0
+    batches = resources["batches"]
+    assert sum(item["forward_ns"] for item in batches) == times["forward_ns"]
+    assert sum(item["pairs"] for item in batches) == 210
+    assert batches[-1]["frames"] == 2 and batches[-1]["alignment_cells"] == 14
+    assert all(item["frames"] == 1 and item["alignment_cells"] == 0 for item in batches[:-1])
+    for item in batches:
+        assert item["process_peak_after_bytes"] >= item["process_peak_before_bytes"] > 0
+    assert set(json.loads(output.read_bytes())) == {
+        "version", "manifest_sha256", "profile", "rows",
+    }
+
+
 @pytest.mark.parametrize(
     "change",
     [
