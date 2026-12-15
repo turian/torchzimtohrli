@@ -189,7 +189,11 @@ device blocks the run without publishing a partial result. We reserve
 aligned eight-second excerpts for timing and never assign them the
 full-recording listener scores.
 
-We restore manifest order and write two raw distances per pair. The verifier
+We restore manifest order and write two raw distances per pair. We record
+the device type (`cpu` or `cuda`) after checking the input and output
+devices in every batch. The [budget reader](https://github.com/turian/verifyzimtohrli/pull/142)
+can then reject a mismatch with the selected policy. We still need
+separate evidence of the installed wheel and hardware. The verifier
 computes the channel RMS in binary64 and the absolute Spearman correlation
 against the listening scores. We keep that statistic separate from timing
 and numerical agreement with Google.
