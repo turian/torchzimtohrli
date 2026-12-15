@@ -7,6 +7,7 @@ import math
 import platform
 import sys
 from contextlib import ExitStack
+from itertools import zip_longest
 from pathlib import Path
 from time import perf_counter
 
@@ -18,6 +19,35 @@ else:
     import measure
 
     sys.path.pop(0)
+
+
+_STAGES = (
+    "input_copy", "validation", "combine", "drive", "filterbank", "perceptual",
+    "scaling", "alignment", "nsim", "fold", "output_copy",
+)
+
+
+def _record_timing(timings, label, elapsed):
+    # A second write to a dict would silently discard the first observation.
+    if label in timings:
+        raise measure.InvalidMeasurement(f"duplicate stage timing for {label}")
+    if elapsed <= 0 or not math.isfinite(elapsed):
+        raise measure.InvalidMeasurement(f"{label} elapsed time must be positive and finite")
+    timings[label] = elapsed
+
+
+def _check_stages(durations, peaks, device, replay_index):
+    for required, observed in zip_longest(_STAGES, durations):
+        if required is None:
+            raise measure.InvalidMeasurement(
+                f"replay {replay_index} unexpected trailing timing for {observed}"
+            )
+        if observed != required:
+            raise measure.InvalidMeasurement(
+                f"replay {replay_index} expected {required} timing, got {observed}"
+            )
+    if tuple(peaks) != (_STAGES if device == "cuda" else ()):
+        raise measure.InvalidMeasurement(f"unexpected stage peaks on replay {replay_index}")
 
 
 def replay(host, device, *, progress=False):
@@ -42,11 +72,7 @@ def replay(host, device, *, progress=False):
         result = operation(*args)
         measure.synchronize(device)
         elapsed = perf_counter() - start
-        if elapsed <= 0 or not math.isfinite(elapsed):
-            raise measure.InvalidMeasurement(
-                f"{label} elapsed time must be positive and finite"
-            )
-        timings[label] = elapsed
+        _record_timing(timings, label, elapsed)
         if cuda:
             peaks[label] = torch.cuda.max_memory_allocated() - baseline
         # Keep these extra checks out of all stage timers.
@@ -85,10 +111,11 @@ def replay(host, device, *, progress=False):
 
 
 def profile(args, report):
+    shape, audio_seconds = measure.workload(args, report)
+
     import numpy as np
     import torch
 
-    shape = args.batch, args.channels, measure.SAMPLES[args.case]
     x, y, hashes = measure.inputs(*shape)
 
     def check_pcm():
@@ -109,10 +136,6 @@ def profile(args, report):
 
     check_pcm()
     report.update(
-        shape=shape,
-        sample_rate=measure.RATE,
-        recipe="zim-bench-v1",
-        dtype="<f4",
         pair_sha256=hashes,
         pair_sha256_order=["reference", "estimate"],
         numpy=np.__version__,
@@ -139,6 +162,8 @@ def profile(args, report):
                 print(f"{phase} {index}", file=sys.stderr, flush=True)
             result, durations, peaks = replay(host, args.device, progress=args.progress)
             check(result, expected)
+            # Check each replay before discarding warmups or pooling samples.
+            _check_stages(durations, peaks, args.device, i + 1)
             if i >= args.warmup:
                 for name, elapsed in durations.items():
                     seconds.setdefault(name, []).append(elapsed)
@@ -146,7 +171,7 @@ def profile(args, report):
                     peak_bytes.setdefault(name, []).append(peak)
         stages = {}
         for name, values in seconds.items():
-            summary = measure.stats(values, args.batch * shape[-1] / measure.RATE)
+            summary = measure.stats(values, audio_seconds)
             del summary["audio_seconds_per_second"]
             stages[name] = dict(summary, extra_peak_allocated_bytes=peak_bytes.get(name))
         if args.device == "cuda":
@@ -167,7 +192,7 @@ def profile(args, report):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", choices=measure.SAMPLES, default="latency")
-    parser.add_argument("--batch", type=int, choices=(1, 2, 8, 14, 32), default=1)
+    parser.add_argument("--batch", type=int, choices=measure.BATCHES, default=1)
     parser.add_argument("--channels", type=int, choices=(1, 2), default=1)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--warmup", type=int, default=0)
@@ -175,7 +200,7 @@ def main(argv=None):
     parser.add_argument(
         "--progress", action="store_true", help="show provisional stages on stderr"
     )
-    parser.set_defaults(profile="functional", scope="host")
+    parser.set_defaults(profile="functional", scope="host", workers=1)
     args = parser.parse_args(argv)
     if args.warmup < 0 or args.repeats < 1:
         parser.error("require warmup >= 0 and repeats >= 1")

@@ -10,11 +10,20 @@ We have no measured speedup or recommended batch size.
 
 ## Match the inputs
 
-We use 48 kHz audio with one or two channels and 1, 2, 8, 14 or 32 pairs.
+We use 48 kHz audio with one or two channels and 1, 2, 8, 14, 16 or 32 pairs.
 The default latency case has 512 samples. The checkpoint case has 384,000
-samples per channel (eight seconds). The ten-second stress case exercises the
-longer forward path for up to 28 channel pairs. We preserve a rejected call
-as a blocked result.
+samples per channel (eight seconds). With `--case checkpoint --channels 2`
+we can use `--batch 16` or `--batch 32` for 32 or 64 channel pairs. One
+complete batch covers 128 or 256 seconds of stereo programme. We time
+repeated calls on the same inputs here and treat sustained throughput
+on a stream of different batches as a separate measurement.
+
+The ten-second stress case exceeds the [forward limit](api.md) for more
+than 28 channel pairs in one Torch call. We report those `functional` and
+`batch` runs as blocked before allocating inputs. For example, 16 mono
+pairs fit but 16 stereo pairs do not. The sequential and native callers
+score one pair or channel at a time. We never shorten or split a requested
+Torch batch to make it fit.
 
 For recipe `zim-bench-v1`, we hash the ASCII string
 `zim-bench-v1/{pair}/{channel}` with SHAKE256 using zero-based indices.

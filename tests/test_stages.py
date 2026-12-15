@@ -1,6 +1,7 @@
 """Exercise the installed scorer and each timed boundary on tiny inputs."""
 
 import json
+from inspect import signature
 from time import perf_counter
 
 import pytest
@@ -50,6 +51,123 @@ def test_replay_rejects_nonfinite_intermediate_before_timing_is_reported():
     bad = torch.tensor([[float("inf")]])
     with pytest.raises(measure.InvalidMeasurement, match="nonfinite input_copy"):
         stages.replay((bad, bad), "cpu")
+
+
+def test_cuda_peaks_must_cover_the_same_stages_as_timings():
+    durations = dict.fromkeys(stages._STAGES, 1.0)
+    peaks = dict.fromkeys(stages._STAGES, 0)
+    missing = peaks.copy()
+    del missing["alignment"]
+    with pytest.raises(measure.InvalidMeasurement, match="stage peaks on replay 2"):
+        stages._check_stages(durations, missing, "cuda", 2)
+    stages._check_stages(durations, peaks, "cuda", 2)
+
+
+def test_unexpected_trailing_stage_names_the_extra_timing():
+    durations = dict.fromkeys(stages._STAGES, 1.0)
+    durations["extra"] = 1.0
+    reason = "replay 3 unexpected trailing timing for extra"
+    with pytest.raises(measure.InvalidMeasurement, match=reason):
+        stages._check_stages(durations, {}, "cpu", 3)
+    del durations["extra"]
+    stages._check_stages(durations, {}, "cpu", 3)
+
+
+@pytest.mark.parametrize("batch", [16, 32])
+def test_large_stereo_stress_is_blocked_before_staging(capsys, batch):
+    assert stages.main(["--batch", str(batch), "--channels", "2", "--case", "stress"]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "BLOCKED" and "28 channel pairs" in report["reason"]
+    assert report["shape"] == [batch, 2, 480_000]
+    assert "pair_sha256" not in report and "stages" not in report
+
+
+def test_missing_or_duplicate_stage_with_unchanged_scores_fails_then_recovers(monkeypatch, capsys):
+    args = ["--warmup", "1", "--repeats", "2"]
+    record = stages._record_timing
+    failures = []
+    for writes, replay, reason in (
+        (2, 1, "duplicate stage timing for filterbank"),
+        (0, 3, "replay 3 expected filterbank timing, got perceptual"),
+    ):
+        count = 0
+
+        def faulty(timings, label, elapsed):
+            nonlocal count
+            if label == "filterbank":
+                count += 1
+                if count == replay:
+                    for _ in range(writes):
+                        record(timings, label, elapsed)
+                    return
+            record(timings, label, elapsed)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(stages, "_record_timing", faulty)
+            assert stages.main(args) == 1
+        failed = json.loads(capsys.readouterr().out)
+        assert failed["status"] == "FAIL" and failed["reason"] == reason
+        assert {"stages", "slowest_stage_by_median", "public_channel_agreement"}.isdisjoint(failed)
+        failures.append(failed)
+
+    assert stages.main(args) == 0
+    restored = json.loads(capsys.readouterr().out)
+    assert restored["public_channel_agreement"] == "EXACT"
+    assert all(len(row["seconds"]) == 2 for row in restored["stages"].values())
+    for failed in failures:
+        assert restored["channel_distances"] == failed["channel_distances"]
+        assert restored["pair_sha256"] == failed["pair_sha256"]
+
+
+def test_replays_time_the_public_operations_on_the_same_operands(monkeypatch, capsys):
+    from torchzimtohrli import _api, functional
+
+    # Include a partial second frame so the alignment actually takes a step.
+    monkeypatch.setitem(measure.SAMPLES, "latency", 565)
+    ticks, calls = [], {}
+
+    def clock():
+        ticks.append(perf_counter())
+        return ticks[-1]
+
+    def observe(module, function, stage):
+        operation = getattr(module, function)
+        parameters = signature(operation)
+        calls[stage] = []
+
+        def traced(*args, **kwargs):
+            bound = parameters.bind(*args, **kwargs)
+            bound.apply_defaults()
+            result = operation(*args, **kwargs)
+            calls[stage].append((len(ticks), (bound.arguments, result)))
+            return result
+
+        monkeypatch.setattr(module, function, traced)
+
+    monkeypatch.setattr(stages, "perf_counter", clock)
+    observe(functional, "_prepare_waveforms", "validation")
+    observe(_api, "drive", "drive")
+    observe(_api, "frame_energy", "filterbank")
+    observe(_api, "perceptual", "perceptual")
+    observe(_api, "scale_pair", "scaling")
+    observe(_api, "align", "alignment")
+    observe(_api, "nsim", "nsim")
+    assert stages.main(["--batch", "2", "--channels", "2", "--warmup", "1", "--repeats", "2"]) == 0
+    rows = json.loads(capsys.readouterr().out)["stages"]
+    stride = 2 * len(rows)
+    assert len(ticks) == 3 * stride
+    for slot, (label, row) in enumerate(rows.items()):
+        start = 2 * slot
+        # Exactly the last two replays contribute to the reported samples.
+        assert row["seconds"] == [
+            ticks[i + 1] - ticks[i] for i in (stride + start, 2 * stride + start)
+        ]
+        if label in calls:
+            public, *replays = calls[label]
+            assert public[0] == 0 and len(replays) == 3
+            for index, (tick, operands) in enumerate(replays):
+                assert tick == index * stride + start + 1
+                torch.testing.assert_close(operands, public[1], rtol=0, atol=0)
 
 
 def test_invalid_pcm_changed_bytes_and_changed_score_fail_then_recover(monkeypatch, capsys):

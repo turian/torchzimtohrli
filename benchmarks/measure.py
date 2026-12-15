@@ -20,6 +20,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 RATE = 48_000
+BATCHES = (1, 2, 8, 14, 16, 32)
 SAMPLES = {"latency": 512, "checkpoint": 8 * RATE, "stress": 10 * RATE}
 NATIVE = {"google": "pyohrli", "challenge": "zimtohrli"}
 TORCH_APIS = {
@@ -283,7 +284,8 @@ def synchronize(device):
         torch.cuda.synchronize()
 
 
-def measure(args, report):
+def workload(args, report):
+    """Check the requested calls before allocating PCM. Count stereo time once."""
     shape = args.batch, args.channels, SAMPLES[args.case]
     report.update(shape=shape, sample_rate=RATE, dtype="<f4", recipe="zim-bench-v1")
     if args.profile in NATIVE:
@@ -293,6 +295,14 @@ def measure(args, report):
             raise ValueError("challenge requires at least eight allocated frames")
     elif args.workers != 1:
         raise ValueError("Torch measurements use one process")
+    elif args.profile in ("functional", "batch") and args.case == "stress":
+        if args.batch * args.channels > 28:
+            raise ValueError("ten-second Torch batches support at most 28 channel pairs")
+    return shape, args.batch * shape[-1] / RATE
+
+
+def measure(args, report):
+    shape, audio_seconds = workload(args, report)
 
     import numpy as np
 
@@ -333,7 +343,7 @@ def measure(args, report):
                 )
             elif i > args.warmup:
                 samples.append(elapsed)
-        report.update(stats(samples, args.batch * shape[-1] / RATE))
+        report.update(stats(samples, audio_seconds))
         if args.device == "cuda":
             import torch
 
@@ -372,11 +382,11 @@ def cpu_name():
     return platform.processor()
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", choices=(*TORCH_APIS, *NATIVE))
     parser.add_argument("--case", choices=SAMPLES, default="latency")
-    parser.add_argument("--batch", type=int, choices=(1, 2, 8, 14, 32), default=1)
+    parser.add_argument("--batch", type=int, choices=BATCHES, default=1)
     parser.add_argument("--channels", type=int, choices=(1, 2), default=1)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--scope", choices=("host", "resident"), default="host")
@@ -385,9 +395,14 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--native-dir", type=Path)
     parser.add_argument("--google-sha256")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not 1 <= args.workers <= args.batch or args.warmup < 0 or args.repeats < 1:
         parser.error("require 1 <= workers <= batch, warmup >= 0, repeats >= 1")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
     report = {
         "schema": 1,
         "profile": args.profile,
