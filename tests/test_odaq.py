@@ -43,10 +43,11 @@ def pairs(tmp_path):
     return cases
 
 
-def test_complete_run_preserves_ids_and_channels(tmp_path, pairs):
+def test_complete_run_preserves_ids_and_channels(tmp_path, pairs, capsys):
     digest = seal(tmp_path, pairs)
     output = tmp_path / "result.json"
-    odaq.run(tmp_path, digest, output, "cpu")
+    odaq.main([str(tmp_path), digest, str(output)])
+    assert capsys.readouterr() == ("", "")
     record = json.loads(output.read_bytes())
     rows = record.pop("rows")
     assert record == {"version": "odaq-v1-bsu", "manifest_sha256": digest, "profile": "torch"}
@@ -206,7 +207,7 @@ def test_last_batch_defect_blocks_every_forward_call(tmp_path, pairs, fault, rea
     elif fault == "corrupt":
         path.write_bytes(bytes(len(raw)))
 
-    def unexpected_score(*args):
+    def unexpected_score(*args, **kwargs):
         pytest.fail("scoring started before the final batch passed preflight")
 
     monkeypatch.setattr(odaq, "score", unexpected_score)
@@ -216,12 +217,32 @@ def test_last_batch_defect_blocks_every_forward_call(tmp_path, pairs, fault, rea
     assert not output.exists()
 
 
-def test_estimate_identical_to_reference_keeps_its_trial_key(tmp_path, pairs):
-    pairs[-1]["estimate_sha256"] = pairs[-1]["reference_sha256"]
-    records = odaq.inventory(tmp_path, seal(tmp_path, pairs))
+def test_estimate_identical_to_reference_keeps_its_trial_key(tmp_path, pairs, capsys):
+    # The same two waveforms occur under different trial keys and in
+    # different batches of the same length bucket.
+    for i in (7, -1):
+        pairs[i]["estimate_sha256"] = pairs[i]["reference_sha256"]
+    assert pairs[7]["reference_sha256"] == pairs[-1]["reference_sha256"]
+    pin = seal(tmp_path, pairs)
+    records = odaq.inventory(tmp_path, pin)
     odaq.preflight(tmp_path, records)
     assert [p["id"] for batch in odaq.batches(records) for p in batch].count(pairs[-1]["id"]) == 1
     assert len(records) == 210
+
+    output = tmp_path / "private-results.json"
+    odaq.main([str(tmp_path), pin, str(output), "--timings"])
+    stdout, stderr = capsys.readouterr()
+    assert not stdout
+    times = json.loads(stderr)
+    assert set(times) == {"preflight_ns", "range_scan_ns", "forward_ns"}
+    assert all(type(value) is int and value > 0 for value in times.values())
+    assert times["range_scan_ns"] <= times["preflight_ns"]
+    record = json.loads(output.read_bytes())
+    assert set(record) == {"version", "manifest_sha256", "profile", "rows"}
+    rows = record["rows"]
+    assert [row["id"] for row in rows] == [p["id"] for p in pairs]
+    assert rows[7]["distances"] == rows[-1]["distances"]
+    assert rows[7]["distances"] != rows[8]["distances"]
 
 
 @pytest.mark.parametrize("lanes", [29, 64])
@@ -234,3 +255,46 @@ def test_eight_second_boundary_above_whole_trial_tier(lanes):
     signal = torch.tensor(0.25).expand(lanes, 1, 384_000)
     ref, est = prepare_pair(signal, signal, batched=True, sample_rate=48_000, reduction="none")
     assert ref is signal and est is signal
+
+
+def test_batch_recheck_identifies_original_row_without_private_values(tmp_path, pairs, monkeypatch, capsys):
+    # Row 15 is the eighth member of the first length bucket. Give it a
+    # unique estimate, then change that file after validating the whole stage.
+    pair = pairs[14]
+    raw = struct.pack("<64f", *([0.0] * 63 + [0.625]))
+    digest = hashlib.sha256(raw).hexdigest()
+    pair["estimate_sha256"] = digest
+    path = tmp_path / f"{digest}.f32le"
+    path.write_bytes(raw)
+    preflight = odaq.preflight
+
+    def change_after_scan(stage, records):
+        elapsed = preflight(stage, records)
+        path.write_bytes(bytes(len(raw)))
+        return elapsed
+
+    monkeypatch.setattr(odaq, "preflight", change_after_scan)
+    output = tmp_path / "private-results.json"
+    with pytest.raises(SystemExit) as exc:
+        odaq.main([str(tmp_path), seal(tmp_path, pairs), str(output), "--timings"])
+    assert exc.value.code == 2
+    assert not output.exists()
+    assert capsys.readouterr() == (
+        "", "ODAQ blocked: batch recheck: estimate PCM at row 15: SHA-256 mismatch\n"
+    )
+
+
+def test_private_output_path_not_in_diagnostic(tmp_path, pairs, capsys):
+    # The missing parent directory triggers a path-bearing filesystem error.
+    output = tmp_path / "private-name" / "result.json"
+    with pytest.raises(SystemExit) as exc:
+        odaq.main([str(tmp_path), seal(tmp_path, pairs), str(output), "--timings"])
+    assert exc.value.code == 2
+    assert capsys.readouterr() == ("", "ODAQ blocked: stage or result I/O failed\n")
+
+
+def test_no_follow_is_required(tmp_path, pairs, monkeypatch):
+    pin = seal(tmp_path, pairs)
+    monkeypatch.delattr(odaq.os, "O_NOFOLLOW")
+    with pytest.raises(ValueError, match="POSIX O_NOFOLLOW"):
+        odaq.inventory(tmp_path, pin)

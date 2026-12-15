@@ -9,7 +9,7 @@ description = "Audio distance for equal-length waveforms with PyTorch and TorchM
 authors = [{name = "Joseph Turian"}]
 maintainers = [{name = "Joseph Turian"}]
 readme = "README.md"
-requires-python = ">=3.12,<3.14"
+requires-python = ">=3.12,<3.16"
 license = "Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 dependencies = ["torch>=2.14.1,<2.15", "torchmetrics>=1.9,<1.10"]
@@ -29,7 +29,7 @@ environments = [
 ]
 
 [tool.uv.sources]
-torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' or python_version >= '3.15'" }]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

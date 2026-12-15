@@ -1,29 +1,32 @@
 """Audit archives, then score outside the checkout with each clean installation."""
 
+import argparse
+import base64
+import csv
 import hashlib
 import io
 import json
 import os
+import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
-import tomllib
 import wave
 import zipfile
 from email.parser import BytesParser
+from importlib.metadata import version as installed_version
 from pathlib import Path
 from xml.etree import ElementTree
 
-from packaging.requirements import Requirement
-from packaging.specifiers import SpecifierSet
-
 ROOT = Path(__file__).resolve().parents[1]
-PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+SCHEMA = "torchzimtohrli-distributions-v1"
 NAME = "torchzimtohrli"
 VERSION = "0.9.0"
 PREFIX = f"{NAME}-{VERSION}"
 INFO = f"{PREFIX}.dist-info"
+ARCHIVES = (f"{PREFIX}.tar.gz", f"{PREFIX}-py3-none-any.whl")
 MODULES = {
     "__init__", "_alignment", "_api", "_filterbank", "_inputs", "_nsim",
     "_perceptual", "_resonator", "functional", "metric",
@@ -31,8 +34,35 @@ MODULES = {
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
 
 
-def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> None:
+def validate_wheel(files: dict[str, bytes]) -> None:
+    """Check the advertised wheel tag and every entry in this backend's RECORD."""
+    metadata = BytesParser().parsebytes(files[f"{INFO}/WHEEL"])
+    if (
+        metadata.get_all("Wheel-Version") != ["1.0"]
+        or metadata.get_all("Root-Is-Purelib") != ["true"]
+        or metadata.get_all("Tag") != ["py3-none-any"]
+    ):
+        raise ValueError("expected a pure Python py3-none-any wheel")
+    record = f"{INFO}/RECORD"
+    rows = csv.reader(io.StringIO(files[record].decode("utf-8"), newline=""), strict=True)
+    expected = [[record, "", ""]]
+    for name, data in files.items():
+        if name != record:
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+            expected.append([name, f"sha256={digest}", str(len(data))])
+    if sorted(rows) != sorted(expected):
+        raise ValueError("wheel RECORD names, hashes or sizes do not match the archive")
+
+
+def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
     """Require an explicit inventory, including the original adapted source bytes."""
+    # Detached digest verification needs only the Python standard library.
+    import tomllib
+
+    from packaging.requirements import Requirement
+    from packaging.specifiers import SpecifierSet
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     sources = {f"{NAME}/{module}.py" for module in MODULES}
     embedded = {
         (name if wheel else f"src/{name}"): ROOT / "src" / name for name in sources
@@ -53,6 +83,8 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> None:
     diff = files.keys() ^ (generated | embedded.keys())
     if diff:
         raise ValueError(f"unexpected or missing distribution files: {sorted(diff)}")
+    if wheel:
+        validate_wheel(files)
     for name, source in embedded.items():
         if files[name] != source.read_bytes():
             raise ValueError(f"archive content differs from {source}")
@@ -69,18 +101,32 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> None:
     if versions != [f'version: "{version}"']:
         raise ValueError(f"CITATION.cff version must match {metadata} version {version}")
     if (
-        fields["Name"] != NAME
+        fields.get_all("Name") != [NAME]
+        or fields.get_all("Summary") != [project["description"]]
         or fields.get_all("Version") != [VERSION]
         or fields.get_all("Author") != ["Joseph Turian"]
         or fields.get_all("Maintainer") != ["Joseph Turian"]
-        or fields["License-Expression"] != "Apache-2.0"
+        or fields.get_all("License-Expression") != ["Apache-2.0"]
         or set(fields.get_all("License-File", [])) != LICENSES
         or "Private :: Do Not Upload" not in fields.get_all("Classifier", [])
-        or SpecifierSet(fields["Requires-Python"]) != SpecifierSet(PROJECT["requires-python"])
+        or len(fields.get_all("Requires-Python", [])) != 1
+        or SpecifierSet(fields["Requires-Python"]) != SpecifierSet(project["requires-python"])
+        or len(fields.get_all("Requires-Dist", [])) != 2
         or set(map(Requirement, fields.get_all("Requires-Dist", [])))
         != {Requirement("torch>=2.14.1,<2.15"), Requirement("torchmetrics>=1.9,<1.10")}
     ):
         raise ValueError(f"invalid package metadata in {metadata}")
+    return {
+        "name": fields["Name"],
+        "version": version,
+        "requires_python": str(SpecifierSet(fields["Requires-Python"])),
+        "requires_dist": sorted(str(Requirement(dep)) for dep in fields.get_all("Requires-Dist")),
+        "license": fields["License-Expression"],
+        "licenses_sha256": {
+            name: hashlib.sha256(files[f"{INFO}/licenses/{name}" if wheel else name]).hexdigest()
+            for name in sorted(LICENSES)
+        },
+    }
 
 
 def audit(archive: Path) -> dict:
@@ -106,7 +152,7 @@ def audit(archive: Path) -> dict:
                 files[name] = tar.extractfile(member).read()
 
     citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
-    validate(files, wheel=wheel, citation=citation)
+    metadata = validate(files, wheel=wheel, citation=citation)
     stale = citation.replace(f'\nversion: "{VERSION}"', f'\nversion: "{VERSION}.dev0"', 1)
     try:
         validate(files, wheel=wheel, citation=stale)
@@ -125,6 +171,7 @@ def audit(archive: Path) -> dict:
     package = NAME if wheel else f"src/{NAME}"
     return {
         "filename": archive.name,
+        "metadata": metadata,
         "sha256": hashlib.sha256(payload).hexdigest(),
         "files": sorted(files),
         "module_sha256": {
@@ -222,12 +269,77 @@ def installed(archive: Path, work: Path, receipt: dict) -> dict[str, int]:
     return counts
 
 
+def verify_manifest(path: Path, expected_sha256: str) -> None:
+    """Recheck a copied pair against a separately retained manifest digest."""
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError("manifest SHA-256 mismatch")
+    manifest = json.loads(raw)
+    if manifest["schema"] != SCHEMA:
+        raise ValueError("unknown distribution manifest schema")
+    rows = manifest["artifacts"]
+    if tuple(row["filename"] for row in rows) != ARCHIVES:
+        raise ValueError("expected the release sdist and wheel in order")
+    source, wheel = rows
+    if source["metadata"] != wheel["metadata"] or source["module_sha256"] != wheel["module_sha256"]:
+        raise ValueError("sdist and wheel differ in release metadata or source payload")
+    if set(source["module_sha256"]) != {f"{module}.py" for module in MODULES}:
+        raise ValueError("unexpected module inventory")
+    if source["metadata"]["name"] != NAME or source["metadata"]["version"] != VERSION:
+        raise ValueError("unexpected package name or version")
+    for name, row in zip(ARCHIVES, rows, strict=True):
+        archive = path.parent / name
+        if archive.is_symlink() or not archive.is_file():
+            raise ValueError(f"expected a regular archive: {name}")
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != row["sha256"]:
+            raise ValueError(f"archive SHA-256 mismatch: {name}")
+
+
+def check_retrieval(dist: Path, digest: str) -> None:
+    """Exercise the same read-only check on copied, swapped and restored bytes."""
+    with tempfile.TemporaryDirectory() as directory:
+        stage = Path(directory)
+        path = stage / "manifest.json"
+        for name in (*ARCHIVES, path.name):
+            shutil.copyfile(dist / name, stage / name)
+        verify_manifest(path, digest)
+        for name, other in zip(ARCHIVES, reversed(ARCHIVES), strict=True):
+            shutil.copyfile(dist / other, stage / name)
+            try:
+                verify_manifest(path, digest)
+            except ValueError as error:
+                if str(error) != f"archive SHA-256 mismatch: {name}":
+                    raise
+            else:
+                raise AssertionError(f"accepted wrong bytes for {name}")
+            shutil.copyfile(dist / name, stage / name)
+            verify_manifest(path, digest)
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-manifest", type=Path)
+    parser.add_argument("--expected-sha256")
+    args = parser.parse_args()
+    if args.verify_manifest is not None or args.expected_sha256 is not None:
+        if not args.verify_manifest or not args.expected_sha256:
+            parser.error("provide --verify-manifest and --expected-sha256 together")
+        verify_manifest(args.verify_manifest, args.expected_sha256)
+        print("Verified wheel and sdist digests")
+        return
+
     dist = ROOT / "dist"
-    artifacts = [dist / f"{PREFIX}.tar.gz", dist / f"{PREFIX}-py3-none-any.whl"]
+    artifacts = [dist / name for name in ARCHIVES]
     if set(dist.glob("*.whl")) | set(dist.glob("*.tar.gz")) != set(artifacts):
         raise ValueError("expected exactly one sdist and its wheel")
     manifest = {
+        "schema": SCHEMA,
+        "build": {
+            "python": platform.python_version(),
+            "system": platform.system(),
+            "machine": platform.machine(),
+            "packages": {name: installed_version(name) for name in ("torch", "torchmetrics", "uv-build")},
+        },
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "uv_lock_sha256": hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest(),
         "artifacts": [audit(path) for path in artifacts],
@@ -235,9 +347,14 @@ def main() -> None:
     for path, receipt in zip(artifacts, manifest["artifacts"], strict=True):
         with tempfile.TemporaryDirectory() as directory:
             receipt["installed_tests"] = installed(path, Path(directory), receipt)
-    report = json.dumps(manifest, indent=2)
-    (dist / "manifest.json").write_text(report + "\n")
-    print(report)
+    report = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    digest = hashlib.sha256(report).hexdigest()
+    (dist / "manifest.json").write_bytes(report)
+    check_retrieval(dist, digest)
+    checksum = f"{digest}  manifest.json\n"
+    (dist / "manifest.json.sha256").write_bytes(checksum.encode("ascii"))
+    print(checksum, file=sys.stderr, end="")
+    print(report.decode("utf-8"), end="")
 
 
 if __name__ == "__main__":

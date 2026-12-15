@@ -32,3 +32,35 @@ Before the first forward call, we check the entire study.
 Our [offline controls](../tests/test_odaq.py) include a corrupt estimate
 unique to the final batch and a check that scoring never starts. These
 controls test input handling. They contribute no listening-study evidence.
+
+## Diagnose a private run
+
+We require a little-endian POSIX worker with `O_NOFOLLOW`. We refuse a
+stage we cannot open with these protections. A failed file check identifies
+the manifest, the initial preflight or the batch recheck. For a PCM file we
+report its operand and one-based row in the **original manifest**, even when
+length grouping changes processing order. We keep paths, trial names, hashes,
+ratings and distances out of diagnostics.
+
+The three-argument command remains silent on success. To inspect elapsed
+time, we can add `--timings` to the same private replay.
+
+```sh
+uv run --locked --offline --no-sync python -I benchmarks/odaq.py \
+  "$STAGE" "$MANIFEST_SHA256" "$OUTPUT" --timings
+```
+
+After the result file is complete, we write one JSON object to standard
+error. All three durations are wall-clock nanoseconds.
+
+| Field | Work measured |
+| --- | --- |
+| `preflight_ns` | Manifest checks, input reads, hashes and sample validation before scoring |
+| `range_scan_ns` | The part of preflight spent checking finite samples and range, once per distinct payload |
+| `forward_ns` | The sum of calls to the functional API including input validation, synchronized on CUDA |
+
+We count the range scan inside preflight only once. Forward time excludes
+file rechecks, transfers, imports and result writing. The first call
+contributes to the sum. This diagnostic cannot establish throughput on the
+eight-second checkpoint workload. Our synthetic tests at 29 and 64 lanes
+exercise acceptance of 384,000 samples at the input gate only.

@@ -96,6 +96,24 @@ These figures exclude additional temporaries, allocator overhead and other
 processes. Peak memory, throughput and device-specific numerical agreement
 remain [unmeasured for the release](https://github.com/turian/torchzimtohrli/issues/13).
 
+## Recovering the running mean
+
+With `Zimtohrli` we count a batch only after scoring succeeds. If validation
+or scoring raises during `metric.update(preds, target)` or
+`metric(preds, target)`, we retain the previous local sum, waveform count,
+successful update count and cached results. We can correct the input and
+continue when the device and process remain usable. A new forward call
+keeps its own gradient path. We never backpropagate through earlier batches.
+
+Automatic synchronization can fail separately during `metric.compute()`
+or a forward call with `dist_sync_on_step=True`. We restore the local
+metric state and propagate the exception. Our [recovery checks](../tests/test_metric.py)
+use a single participant whose synchronization callback raises on the
+second field. They establish no recovery guarantee for other ranks, an
+interrupted collective, a failed device or manual `sync()` calls. After
+a real collective failure we need a working process group and a consistent
+checkpoint across ranks before resuming.
+
 ## Locating a batch disagreement
 
 We flatten the batch and channel axes in that order. Each lane keeps its

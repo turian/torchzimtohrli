@@ -1,6 +1,7 @@
 """Stateful mean over independently scored waveforms."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import wraps
 from typing import Any
 
@@ -53,7 +54,40 @@ class Zimtohrli(Metric):
         # Apply the same sample budget here. Only forward repeats validation.
         with torch.enable_grad():
             _prepare_waveforms(preds, target, self.fs)
-        return super().forward(preds, target)
+        with self._restore_on_error():
+            return super().forward(preds, target)
+
+    @contextmanager
+    def _restore_on_error(self) -> Iterator[None]:
+        # TorchMetrics 1.9 temporarily resets state and changes these flags
+        # during forward. Step synchronization can also update the global
+        # totals in place before scoring the batch a second time.
+        previous = self._copy_state_dict()
+        for name in (
+            "_update_count", "_computed", "_forward_cache", "_enable_grad",
+            "_to_sync", "_should_unsync", "_is_synced", "_cache", "compute_on_cpu",
+        ):
+            previous[name] = getattr(self, name)
+        try:
+            yield
+        except Exception:
+            for name, value in previous.items():
+                setattr(self, name, value)
+            raise
+
+    def _wrap_compute(self, compute: Callable) -> Callable:
+        synced = super()._wrap_compute(compute)
+
+        @wraps(compute)
+        def checked(*args: Any, **kwargs: Any) -> Tensor:
+            if self._computed is not None or not self._to_sync:
+                return synced(*args, **kwargs)
+            # A failed gather can leave a partial sync cache even when
+            # TorchMetrics has yet to set its synchronized flag.
+            with self._restore_on_error():
+                return synced(*args, **kwargs)
+
+        return checked
 
     def _wrap_update(self, update: Callable) -> Callable:
         # TorchMetrics 1.9 counts calls before executing update, including
@@ -62,11 +96,11 @@ class Zimtohrli(Metric):
 
         @wraps(update)
         def checked(*args: Any, **kwargs: Any) -> None:
-            previous = self.update_count
+            previous = self.update_count, self._computed
             try:
                 counted(*args, **kwargs)
-            except (TypeError, ValueError, RuntimeError, FloatingPointError):
-                self._update_count = previous
+            except Exception:
+                self._update_count, self._computed = previous
                 raise
 
         return checked
