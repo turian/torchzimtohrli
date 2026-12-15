@@ -2,6 +2,7 @@
 
 import math
 from ctypes import c_float
+from decimal import Decimal, localcontext
 from struct import pack
 
 import pytest
@@ -162,7 +163,13 @@ def _words(values):
 def test_scaling_precision_distinguishes_both_rounding_sites(monkeypatch):
     up, down = _predict_factors(7)
     # Independent high-precision derivation in docs/perceptual.md.
-    assert _words((up, down)) == ["405a80b8", "3ea4b609"]
+    with localcontext() as context:
+        context.prec = 65
+        predicted = [
+            float(Decimal.from_float(ratio) ** Decimal.from_float(c_float(power).value))
+            for ratio, power in ((7.0, _GROW), (1 / 7, _SHRINK))
+        ]
+    assert _words(predicted) == _words((up, down)) == ["405a80b8", "3ea4b609"]
     # Leaving the grow exponent wide and narrowing the shrink ratio early
     # each change one factor by one binary32 step on these operands.
     assert c_float(math.pow(7, _GROW)).value == up + 2**-22

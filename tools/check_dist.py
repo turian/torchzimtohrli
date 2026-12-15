@@ -3,6 +3,7 @@
 import argparse
 import base64
 import csv
+import errno
 import hashlib
 import io
 import json
@@ -47,6 +48,8 @@ def _regular_file(path: Path, kind: str) -> Iterator[BinaryIO]:
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise  # Preserve missing paths, permission failures and other I/O errors.
         raise ValueError(message) from error
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -335,11 +338,17 @@ def check_retrieval(dist: Path, digest: str) -> None:
     with tempfile.TemporaryDirectory() as directory:
         stage = Path(directory)
         path = stage / "manifest.json"
+
+        def copy(source: str, target: str) -> None:
+            kind = "manifest" if source == path.name else "archive"
+            with _regular_file(dist / source, kind) as src, (stage / target).open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+
         for name in (*ARCHIVES, path.name):
-            shutil.copyfile(dist / name, stage / name)
+            copy(name, name)
         verify_manifest(path, digest)
         for name, other in zip(ARCHIVES, reversed(ARCHIVES), strict=True):
-            shutil.copyfile(dist / other, stage / name)
+            copy(other, name)
             try:
                 verify_manifest(path, digest)
             except ValueError as error:
@@ -347,7 +356,7 @@ def check_retrieval(dist: Path, digest: str) -> None:
                     raise
             else:
                 raise AssertionError(f"accepted wrong bytes for {name}")
-            shutil.copyfile(dist / name, stage / name)
+            copy(name, name)
             verify_manifest(path, digest)
 
 

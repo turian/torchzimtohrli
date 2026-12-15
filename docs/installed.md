@@ -57,8 +57,10 @@ we require POSIX `O_NOFOLLOW` and `O_NONBLOCK`. We inspect the open
 descriptor and read only regular files through that descriptor. This
 rejects a symbolic link at the final filename and avoids waiting for a
 writer on a named pipe. We allow links in parent directories, so we choose
-a trusted staging directory. The archive audit and installation recheck
-use the same rule.
+a trusted staging directory. We preserve the operating system's errors for
+missing paths and denied access. We apply the same checks when auditing
+archives, staging each installation and copying the manifest and archives
+for the retrieval test.
 
 In CI we copy the pair to a fresh directory and replace each archive in turn
 with the other archive’s bytes. We require a digest failure naming that file
