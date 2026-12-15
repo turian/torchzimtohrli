@@ -118,6 +118,8 @@ jobs:
             --require-hashes "torch @ $WHEEL#sha256=$SHA256"
           uv --no-config pip install --python "$py" --offline --no-index dist/*.whl
           uv --no-config pip check --python "$py"
+          mkdir "$work/examples"
+          cp examples/score_wav.py "$work/examples/"
           cp tests/test_{api,metric,wav}.py "$work"
           cd "$work"
           "$py" -I - <<'PYTHON'
