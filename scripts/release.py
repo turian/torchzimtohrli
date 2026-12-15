@@ -18,6 +18,8 @@ PYTHONS = {
 }
 BUILD = "Build source archive, then wheel from that archive"
 TORCH_215 = "Exercise the installed wheel on Torch 2.15 CPU"
+# The only main revision with the Torch 2.15 step before it logged INSTALLED_WHEEL.
+TORCH_215_STEP_ONLY = "2e3c6877d30f416f13edb465ca9b5ca0592b4a1c"
 TIE_INSTALL = "Check both clean installations and replay the alignment tie offline"
 INSTALL = {
     "Check both clean installations without networking",
@@ -105,6 +107,24 @@ def check_manifest(log, ref, python, *, tie_replay=False):
             "installed_tie_checked": tie_replay}
 
 
+def check_compatibility(log, ref, receipt):
+    lines = (line.partition(" ")[2] for line in log.decode().splitlines())
+    rows = [json.loads(line.removeprefix("INSTALLED_WHEEL "))
+            for line in lines if line.startswith("INSTALLED_WHEEL ")]
+    if len(rows) != 1:
+        raise ValueError("expected exactly one INSTALLED_WHEEL receipt")
+    row = rows[0]
+    expected = {
+        "commit": ref, "python": PYTHONS["CPU compatibility"], "torch": "2.15.0+cpu",
+        "manifest_sha256": receipt["manifest_sha256"], "wheel_sha256": receipt["archives"][WHEEL],
+        "installed_tests": receipt["installed_tests"][WHEEL],
+    }
+    for key, value in expected.items():
+        if row[key] != value:
+            raise ValueError(f"INSTALLED_WHEEL {key} differs")
+    return row
+
+
 def installation_log(job, *, torch_215=False):
     """Require one successful step per check, including historical step names."""
     name = job["name"]
@@ -160,6 +180,10 @@ def check_run(run, ref):
             receipts[name] = check_manifest(
                 logs.read(entry), ref, PYTHONS[name], tie_replay=entry.endswith(f"_{TIE_INSTALL}.txt"),
             )
+            if name == "CPU compatibility" and torch_215 and ref != TORCH_215_STEP_ONLY:
+                step, = (s for s in job["steps"] if s["name"] == TORCH_215)
+                log = logs.read(f"{name}/{step['number']}_{TORCH_215}.txt")
+                receipts[name]["torch_215"] = check_compatibility(log, ref, receipts[name])
     print(json.dumps({"ref": ref, "run": run["html_url"], "attempt": run["run_attempt"],
                       "torch_215_step_checked": torch_215, "package_checks": receipts}, indent=2))
     print("PASS hosted package rehearsal. Candidate retention, independent qualification and publication require separate evidence.")
