@@ -32,8 +32,7 @@ def inventory(root):
         project = tomllib.loads((root / "pyproject.toml").read_text())
         require(project["tool"]["uv"]["exclude-newer"] == "14 days", "Check the uv cutoff")
         require((root / "uv.lock").is_file(), "Missing uv.lock")
-        tools = [*project["build-system"]["requires"], "uv" + project["tool"]["uv"]["required-version"]]
-        for tool in tools:
+        for tool in project["build-system"]["requires"]:
             name, version = tool.split("==")
             packages.add(("PyPI", name.replace("_", "-"), version))
 
@@ -78,6 +77,10 @@ def inventory(root):
                 name, version = spec.split("==")
                 packages.add(("PyPI", name.lower(), version))
 
+    # Both the command in use and every setup action must agree with the Makefile.
+    current = subprocess.check_output(["uv", "--version"], text=True).split()[1]
+    require({v for e, n, v in packages if (e, n) == ("PyPI", "uv")} == {current},
+            "Align the installed uv and setup-uv versions")
     updates = config["updates"]
     actual = {(entry["package-ecosystem"], entry["directory"]) for entry in updates}
     require(actual == expected and len(actual) == len(updates), f"Expected update coverage {sorted(expected)}")

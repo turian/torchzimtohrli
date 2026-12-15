@@ -68,6 +68,12 @@ temporary exception and constraint, then regenerate and recheck the lock.
 
 ## Checking dependencies
 
+Use `make lock` to resolve with uv 0.13.10. We pin the installer in CI and
+check its version before running the maintenance commands. Dependabot uses
+its own uv to propose changes. A direct `uv lock` skips the Makefile version
+check. We check the resulting lock with the pinned installer in CI. The
+separate `uv_build` backend stays at 0.13.8.
+
 We run `make check-deps` in CI to check weekly Dependabot coverage, the
 14-day cooldown for routine proposals and consistent GitHub Action pins.
 We also check the uv cutoff.
