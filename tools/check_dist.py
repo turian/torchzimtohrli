@@ -33,7 +33,7 @@ PREFIX = f"{NAME}-{VERSION}"
 INFO = f"{PREFIX}.dist-info"
 ARCHIVES = (f"{PREFIX}.tar.gz", f"{PREFIX}-py3-none-any.whl")
 MODULES = {
-    "__init__", "_alignment", "_api", "_filterbank", "_inputs", "_nsim",
+    "__init__", "_alignment", "_api", "_cuda_fused", "_filterbank", "_inputs", "_nsim",
     "_perceptual", "_resonator", "functional", "metric",
 }
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}

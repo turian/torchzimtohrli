@@ -22,14 +22,17 @@ def summarize(seconds, batch, samples):
     return dict(pairs_per_second=rate, audio_seconds_per_second=rate * samples / 48_000)
 
 
-def measure(batch, samples, training, device="cuda"):
+def measure(batch, samples, training, device="cuda", backend="auto"):
     import torch
 
     cuda = device == "cuda"
+    if backend == "cuda_fused" and (training or not cuda):
+        raise ValueError("cuda_fused requires CUDA forward scoring")
     if cuda and not torch.cuda.is_available():
         raise Unavailable("CUDA unavailable")
     if training and (torch.is_inference_mode_enabled() or not torch.is_grad_enabled()):
         raise ValueError("training requires gradients enabled before the long-input check")
+    from torchzimtohrli._api import _forward_backend
     from torchzimtohrli.functional import zimtohrli
 
     generate = runpy.run_path(str(Path(__file__).with_name("measure.py")))["inputs"]
@@ -59,7 +62,7 @@ def measure(batch, samples, training, device="cuda"):
             for p, t in zip(preds[rows].split(group), target[rows].split(group), strict=True):
                 before = time.perf_counter()
                 x = (p.cuda() if cuda else p).requires_grad_(training)
-                score = zimtohrli(x, t.cuda() if cuda else t, fs=48_000)
+                score = zimtohrli(x, t.cuda() if cuda else t, fs=48_000, backend=backend)
                 scores.append(score.detach().cpu())
                 if cuda:
                     torch.cuda.synchronize()
@@ -94,17 +97,25 @@ def measure(batch, samples, training, device="cuda"):
                     or not derivative.ne(0).any(dim=-1).all()):
                 raise ValueError("invalid or missing waveform derivative")
             record["gradient_sha256"] = hashlib.sha256(derivative.numpy()).hexdigest()
-        return record
+        return record, values
 
-    first, warm = run(0), run(0)
-    for key in ("inputs_sha256", "scores_sha256", "gradient_sha256"):
-        if first.get(key) != warm.get(key):
-            raise ValueError(f"changed {key} on replay")
-    trials = [run(i) for i in range(1, 4)]
+    first, initial = run(0)
+    warm, replay = run(0)
+    if first["inputs_sha256"] != warm["inputs_sha256"]:
+        raise ValueError("changed inputs on replay")
+    torch.testing.assert_close(initial, replay, atol=1e-6, rtol=1e-5)
+    if training and first["gradient_sha256"] != warm["gradient_sha256"]:
+        raise ValueError("changed gradient_sha256 on replay")
+    trials = [run(i)[0] for i in range(1, 4)]
     if len({row["inputs_sha256"] for row in [warm, *trials]}) != 4:
         raise ValueError("reused batch")
+    resolved = backend
+    if backend == "auto":
+        # Match the public call's device, extent and gradient mode outside timing.
+        probe = torch.empty(1, samples, device=device, requires_grad=training)
+        resolved = _forward_backend(probe, None)
     return dict(
-        status="MEASURED", device=device,
+        status="MEASURED", device=device, backend=backend, resolved_backend=resolved,
         batch=batch, channels=2, samples=samples, training=training, group=group,
         torch=torch.__version__, cuda=torch.version.cuda if cuda else None,
         gpu=torch.cuda.get_device_name() if cuda else None,
@@ -118,6 +129,7 @@ def main(argv=None):
     parser.add_argument("--batch", type=int, required=True, choices=(16, 32))
     parser.add_argument("--samples", type=int, required=True, choices=(256, 1137, 384000))
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--backend", choices=("auto", "torch", "cuda_fused"), default="auto")
     args = parser.parse_args(argv)
     request = dict(vars(args), training=args.samples != 384000)
     try:

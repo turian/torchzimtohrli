@@ -43,6 +43,11 @@ We can trace a waveform through [FIR and resonance](resonator.md),
 [derivative probes](backward.md), [staged application](adapter.md) and
 [benchmark harness](benchmark.md) from release qualification.
 
+We prioritize [automatic forward scoring](streaming.md#automatic-cuda-forward-scoring)
+for the first release. We retain short-window autograd regression tests and
+track [accelerated backward and derivative qualification](https://github.com/turian/torchzimtohrli/issues/8)
+after that release.
+
 For device work we check the [full batch](batch.md) and the
 [ordered alignment decisions](cuda-alignment.md) separately. We record
 [device and timing settings](measurement.md) with each measurement.

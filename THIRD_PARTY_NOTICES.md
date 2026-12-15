@@ -12,7 +12,8 @@ from `zimtohrli.h` and `zimtohrli.cc` under the
 We translated the FIR filters, resonator, rotators, loudness and scaling,
 alignment and similarity into batched differentiable PyTorch operations.
 Our changes include explicit lane dimensions, a rolling cost grid and
-masked path padding. We include no Google binary or third-party recording.
+masked path padding. We also adapted the FIR, resonator and rotator stages
+into forward CUDA kernels. We include no Google binary or third-party recording.
 
 ## Interfaces and dependencies
 

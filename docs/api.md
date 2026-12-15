@@ -19,6 +19,25 @@ channels = distance_batch(pairs, pairs.flip(0), reduction="none")
 assert score.shape == () and channels.shape == (2, 1)
 ```
 
+## Automatic execution
+
+We call `zimtohrli(preds, target)` on either device. The keyword-only
+`backend="auto"` selects the forward CUDA kernels for complete waveforms
+of at least 4,096 samples when the device, NVRTC bindings and PyTorch
+loader support them. The stateful metric and reference-first helpers
+share this selection. We use ordinary PyTorch on CPU, for smaller clips,
+for explicit chunking and while tracking reverse or forward derivatives.
+We never move a waveform to the CPU to select an implementation.
+
+For a controlled comparison the functional call accepts `backend="torch"`
+or `backend="cuda_fused"`. The latter requires CUDA and rejects active
+gradient tracking. We use the CUDA bindings shipped with the tested
+PyTorch 2.14.1+cu130 environment and its private module loader. We compile
+the three kernels together on first use per device and launch on the
+current stream. We propagate compilation and execution errors. No global
+precision or determinism setting changes. See the
+[measurements and checks](streaming.md#automatic-cuda-forward-scoring).
+
 ## Shapes and units
 
 We require matching dense `torch.float32` tensors on one CPU or CUDA device.
@@ -65,7 +84,7 @@ size. We check the reference samples before the estimate samples. A
 nonfinite channel result raises `FloatingPointError`. The helpers neither
 clip the inputs nor substitute a score for invalid data.
 
-We use provisional limits for this eager implementation. We allow up to
+We use provisional limits for both implementations. We allow up to
 384,000 samples per channel (eight seconds) and 64 channel pairs per call
 (`B*C`, counting a single pair as `B=1`). For up to 28 channel pairs we
 accept up to 816,000 samples each (17 seconds). This accommodates the
