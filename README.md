@@ -76,8 +76,8 @@ recordings. The current gradient limit is much shorter.
 
 ## How fast is scoring?
 
-For **14 eight-second stereo pairs**, the current PyTorch forward call on
-an NVIDIA L4 took **85.28 s**. Google’s optimized C++ code through Python
+For **14 eight-second stereo pairs**, the measured PyTorch forward call on
+an NVIDIA L4 took **85.28 s**. Google’s host-tuned C++ code through Python
 took **3.645 s** with one CPU worker and **1.10 s** with four on the same
 machine. In this batch CUDA took 23.4 and 77.7 times as long, respectively.
 
@@ -90,11 +90,13 @@ machine. In this batch CUDA took 23.4 and 77.7 times as long, respectively.
 
 We use three warm wall-time measurements per cell, including transfers.
 We check identical input bytes and count each stereo pair once. On the
-batch, 26 of 28 channel distances matched exactly and the largest absolute
-difference was 5.96 × 10⁻⁸. These [diagnostic timings](docs/benchmark.md#measured-forward-times)
+batch, Google with `-march=native` and PyTorch on CUDA agreed exactly on
+26 of 28 channel distances. The largest absolute difference was 5.96 × 10⁻⁸. These [diagnostic timings](docs/benchmark.md#measured-forward-times)
 use deterministic inputs. We still need a qualified wheel and real recordings
 for a production comparison. An [earlier stage profile](https://github.com/turian/torchzimtohrli/issues/23#issuecomment-7728642972)
 identified the auditory filterbank and its drive as the largest GPU costs.
+The earlier 53.778 s result below used another revision and worker.
+We cannot attribute the difference to code changes alone.
 
 **How this compares with published numbers.**
 [Google’s README](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/README.md#L87)
@@ -106,6 +108,15 @@ with the portable build of [Google’s two-second C++ workload](https://github.c
 for ten seconds via Python on an Intel Core i9-9900K. Channel count,
 compiler flags and timing boundaries are incomplete, so these published
 figures provide context for our measurements.
+
+### What about sustained batches and backward?
+
+For three consecutive batches of eight-second stereo pairs, we measured
+**1.38× real time at 16 pairs** and **2.53× at 32** on an NVIDIA L4
+[before the filter loop change](https://github.com/turian/torchzimtohrli/issues/96#issuecomment-7732066590).
+Peak Torch allocation was 666 and 1,318 MiB. We scored complete pairs.
+We cannot yet differentiate an eight-second pair. See the
+[per-batch timings, short-window gradients and training example](docs/streaming.md).
 
 ## Inputs and limits
 

@@ -63,6 +63,25 @@ def test_cuda_peaks_must_cover_the_same_stages_as_timings():
     stages._check_stages(durations, peaks, "cuda", 2)
 
 
+def test_unexpected_trailing_stage_names_the_extra_timing():
+    durations = dict.fromkeys(stages._STAGES, 1.0)
+    durations["extra"] = 1.0
+    reason = "replay 3 unexpected trailing timing for extra"
+    with pytest.raises(measure.InvalidMeasurement, match=reason):
+        stages._check_stages(durations, {}, "cpu", 3)
+    del durations["extra"]
+    stages._check_stages(durations, {}, "cpu", 3)
+
+
+@pytest.mark.parametrize("batch", [16, 32])
+def test_large_stereo_stress_is_blocked_before_staging(capsys, batch):
+    assert stages.main(["--batch", str(batch), "--channels", "2", "--case", "stress"]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "BLOCKED" and "28 channel pairs" in report["reason"]
+    assert report["shape"] == [batch, 2, 480_000]
+    assert "pair_sha256" not in report and "stages" not in report
+
+
 def test_missing_or_duplicate_stage_with_unchanged_scores_fails_then_recovers(monkeypatch, capsys):
     args = ["--warmup", "1", "--repeats", "2"]
     record = stages._record_timing

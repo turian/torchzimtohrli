@@ -17,7 +17,12 @@ from array import array
 from pathlib import Path
 
 # Reviewed measure.py and native pins. Recheck the schema when the harness changes.
-HARNESS = "ae3ab4acc7eb61809061b7d4f26480455af39dcc25bdea0276b06cea8aa6a404"
+HARNESS = "cd14f90454d55f84526ab4c70ef9e27982f33e4de8d113221456accc28068c0a"
+PREVIOUS_HARNESS = "ae3ab4acc7eb61809061b7d4f26480455af39dcc25bdea0276b06cea8aa6a404"
+BATCHES_BY_HARNESS = {
+    PREVIOUS_HARNESS: (1, 2, 8, 14, 32),
+    HARNESS: (1, 2, 8, 14, 16, 32),
+}
 WRAPPER = "60e5b898692db1a81c3167b8f79fc83dd1493d71638571beec390f8d3cc57c27"
 CHALLENGE = "12ff9334b8ea5685fd058411a198263cfad5c7220ff56eb7e35646f955e27dfd"
 SAMPLES = {"latency": 512, "checkpoint": 384_000, "stress": 480_000}
@@ -88,7 +93,6 @@ def _validate(row, *, google):
         dtype="<f4",
         scope="host",
         timer="time.perf_counter",
-        harness_sha256=HARNESS,
         pair_sha256_order=["reference", "estimate"],
     )
     shape = row.get("shape")
@@ -97,7 +101,9 @@ def _validate(row, *, google):
         "shape",
     )
     batch, channels, samples = shape
-    _require(batch in (1, 2, 8, 14, 32) and channels in (1, 2), "batch or channels")
+    harness = row.get("harness_sha256")
+    _require(isinstance(harness, str) and harness in BATCHES_BY_HARNESS, "harness_sha256")
+    _require(batch in BATCHES_BY_HARNESS[harness] and channels in (1, 2), "batch or channels")
     case = row.get("case")
     _require(isinstance(case, str) and samples == SAMPLES.get(case), "case length")
     _require(samples <= 384_000 or batch * channels <= 28, "stress extent")
@@ -177,7 +183,7 @@ def compare(google, functional):
     """Return aggregate diagnostics only. No raw scores or host metadata escape."""
     _validate(google, google=True)
     _validate(functional, google=False)
-    for key in ("shape", "warmup", "repeats", "pair_sha256"):
+    for key in ("harness_sha256", "shape", "warmup", "repeats", "pair_sha256"):
         _require(google.get(key) == functional.get(key), key)
     shape = google["shape"]
     hashes = google.get("pair_sha256")
@@ -196,6 +202,7 @@ def compare(google, functional):
     return {
         "schema": "timing-comparison-v1",
         "status": "DESCRIPTIVE",
+        "harness_sha256": google["harness_sha256"],
         "shape": shape,
         "google_workers": google["workers"],
         "warmup": google["warmup"],

@@ -1,4 +1,4 @@
-"""Pure Python controls for the two-report diagnostic, without native libraries."""
+"""Two-report controls with an independent cross-check of the NumPy recipe."""
 
 import hashlib
 import json
@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from benchmarks import compare_timings as timing
+from benchmarks import measure
 
 
 def reports():
@@ -84,6 +85,43 @@ def reports():
 
 
 class CompareTimings(unittest.TestCase):
+    def test_previous_reports_replay_but_versions_cannot_mix(self):
+        google, functional = reports()
+        # Published measurements from revision 5fd588f.
+        previous = "ae3ab4acc7eb61809061b7d4f26480455af39dcc25bdea0276b06cea8aa6a404"
+        google["harness_sha256"] = previous
+        with self.assertRaisesRegex(ValueError, "harness_sha256"):
+            timing.compare(google, functional)
+        functional["harness_sha256"] = previous
+        result = timing.compare(google, functional)
+        self.assertEqual(result["harness_sha256"], previous)
+
+    def test_batch_16_pcm_matches_the_harness_and_requires_its_revision(self):
+        self.assertEqual(timing.BATCHES_BY_HARNESS[timing.HARNESS], measure.BATCHES)
+        shape = [16, 2, 512]
+        reference, estimate, hashes = measure.inputs(*shape)
+        actual = [
+            [hashlib.sha256(pcm.tobytes()).hexdigest() for pcm in pair]
+            for pair in zip(reference, estimate, strict=True)
+        ]
+        self.assertEqual(hashes, actual)
+        self.assertEqual(list(timing._hashes(*shape)), actual)
+        pair = reports()
+        for row in pair:
+            row.update(shape=shape, pair_sha256=actual)
+            row["channel_distances"] *= 8
+            row["audio_seconds_per_second"] *= 8
+        pair[1]["call_shape"] = shape
+        expected = timing.compare(*pair)
+        self.assertEqual(expected["channel_count"], 32)
+        for row in pair:
+            row["harness_sha256"] = timing.PREVIOUS_HARNESS
+        with self.assertRaisesRegex(ValueError, "batch"):
+            timing.compare(*pair)
+        for row in pair:
+            row["harness_sha256"] = timing.HARNESS
+        self.assertEqual(timing.compare(*pair), expected)
+
     def test_mono_rank_and_hash_vector_from_the_measurement_harness(self):
         google, functional = reports()
         for row in (google, functional):
