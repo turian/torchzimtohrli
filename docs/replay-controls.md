@@ -38,7 +38,39 @@ free. Scoring or serialization failures leave no partial report.
 The private report records per-channel input hashes and scores,
 package module hashes, Python and Torch versions, CPU dispatch and threads.
 
-## Interpret the comparison
+## Isolate CPU variation on two controls
+
+The [independent recount](https://github.com/turian/verifyzimtohrli/issues/17#issuecomment-7729565718)
+identified two different first disagreements across runs. We can replay
+just those 31-sample mono cases in fresh processes using the export above.
+
+```sh
+for run in 1 2; do
+  uv run --locked --offline --no-sync python -I tools/replay_controls.py \
+    "$VERIFY/fixtures/synthetic/v1.json" "$RUNNER_TEMP/inputs" \
+    "$RUNNER_TEMP/cpu-diagnostic-$run.json" --cpu-diagnostic
+done
+```
+
+We verify the inventory digest and the two selected files, leaving other
+files unread. The reference in `first-31` starts with +0.75. The estimate
+in `final-31` ends with −0.75. Every other sample on either side is zero.
+We compare channel zero to the published Google words `3b9dca00` and
+`3c6e37c0`, respectively. We store both operands and the signed difference
+(candidate minus Google). A disagreement is an observation. We have no
+acceptance threshold or evidence that dispatch caused it.
+
+The private `torch-cpu-diagnostic-v1` report records numeric CPU family
+and model from the first processor when available, architecture, Torch
+dispatch, Python and Torch versions, thread counts and deterministic mode.
+Unknown identifiers are null and unrecognized strings become `UNKNOWN`.
+We keep host names, raw CPU descriptions and environment variables out
+of the report. We emit no scores on stdout. `full_native_score_sha256`
+identifies the published full baseline. This mode cannot take `--native`
+or supply a complete `torch-cpu-controls-v1` report. It adds zero benchmark
+pairs.
+
+## Interpret the full comparison
 
 We encode the candidate’s ordered IDs, channel indices and distance words
 in the verifier’s [synthetic-scores-v1 format](https://github.com/turian/verifyzimtohrli/blob/48eb2a1404e3ed3bf165b50dcc2f2b8c257cacb7/adapters/reference/repeat.py)

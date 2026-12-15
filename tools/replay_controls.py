@@ -20,6 +20,21 @@ INVENTORY_SHA256 = "bfb6fba02f9cb89e24056236aeb1bb56ff3b5e3b26c291d0da29339f1604
 GOOGLE_SHA256 = "570a4b78aec9c0845194a13c75705f237cf953e69531d3c2b7e9f1d15e0974be"
 PROFILE = "google_latest"
 
+# Published input SHA-256 pairs and Google distance words for channel zero.
+# https://github.com/turian/verifyzimtohrli/issues/17#issuecomment-7729565718
+CPU_CONTROLS = {
+    "first-31": (
+        "2590ceb142539e1933b812949682c224a63fac55951754fea9cc697e651f4293",
+        "7b8ec8dd836b564f0c85ad088fc744de820345204e154bc1503e04e9d6fdd9f1",
+        "3b9dca00",
+    ),
+    "final-31": (
+        "7b8ec8dd836b564f0c85ad088fc744de820345204e154bc1503e04e9d6fdd9f1",
+        "84def411d21e7f6b8b45a68e8880c8a5272db630661f6f51f4bea3996e71814c",
+        "3c6e37c0",
+    ),
+}
+
 
 class Pair(NamedTuple):
     reference: bytearray
@@ -89,12 +104,21 @@ def decode(case, fixture):
     return Pair(*signals, rows)
 
 
-def preflight(inventory, directory):
+def preflight(inventory, directory, *, cpu_diagnostic=False):
     cases = read_json(inventory, INVENTORY_SHA256)
+    if cpu_diagnostic:
+        cases = [case for case in cases if case["id"] in CPU_CONTROLS]
+        expected = [
+            {"id": name, "shape": [1, 31], "reference_sha256": ref, "estimate_sha256": est}
+            for name, (ref, est, _) in CPU_CONTROLS.items()
+        ]
+        exact(cases, expected, "CPU diagnostic inventory")
     names = {case["id"] + ".json" for case in cases}
-    if directory.is_symlink() or {p.name for p in directory.iterdir()} != names:
+    if directory.is_symlink() or (
+        not cpu_diagnostic and {p.name for p in directory.iterdir()} != names
+    ):
         raise ValueError("incomplete or unexpected synthetic-v1 files")
-    # Check the complete export first. Score the same bytes even if the files change.
+    # Score the same bytes checked here, even if the files change.
     return [decode(case, read_json(directory / (case["id"] + ".json"))) for case in cases]
 
 
@@ -159,7 +183,59 @@ def compare(rows, native):
     return result
 
 
-def measure(pairs):
+def cpu_identity(machine, dispatch, version, cpuinfo):
+    """Keep numeric identifiers for the first processor, never free-form host strings."""
+    ids = {}
+    for line in cpuinfo:
+        if not line.strip():
+            break
+        key, _, value = line.partition(":")
+        if key.strip() in ("cpu family", "model") and re.fullmatch(r"[0-9]{1,3}", value.strip()):
+            ids[key.strip()] = int(value)
+    capabilities = {"DEFAULT", "NO AVX", "AVX", "AVX2", "AVX512", "NEON", "SVE256"}
+    release = re.fullmatch(r"[0-9]{1,3}([.][0-9]{1,3}){2}([+]cpu)?", version)
+    return {
+        "machine": machine if machine in {"x86_64", "aarch64", "arm64"} else "UNKNOWN",
+        "cpu_family": ids.get("cpu family"), "cpu_model": ids.get("model"),
+        "cpu_dispatch": dispatch if dispatch in capabilities else "UNKNOWN",
+        "torch": version if release else "UNKNOWN",
+    }
+
+
+def cpu_settings():
+    import torch
+
+    identity = platform.machine(), torch.backends.cpu.get_cpu_capability(), str(torch.__version__)
+    try:
+        with open("/proc/cpuinfo", encoding="ascii", errors="replace") as stream:
+            settings = cpu_identity(*identity, stream)
+    except OSError:
+        settings = cpu_identity(*identity, ())
+    return {
+        **settings, "python": ".".join(map(str, sys.version_info[:3])),
+        "threads": torch.get_num_threads(), "interop_threads": torch.get_num_interop_threads(),
+        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+    }
+
+
+def diagnostic_rows(rows):
+    witnesses = []
+    for row, (name, (ref, est, word)) in zip(rows, CPU_CONTROLS.items(), strict=True):
+        expected = {
+            "id": name, "channel": 0, "samples": 31,
+            "reference_sha256": ref, "estimate_sha256": est,
+        }
+        exact({k: v for k, v in row.items() if k != "distance"}, expected, "CPU diagnostic row")
+        actual = score_word(row["distance"])
+        target = struct.unpack(">f", bytes.fromhex(word))[0]
+        witnesses.append({
+            **expected, "native_word": word, "candidate_word": actual,
+            "exact_match": actual == word, "signed_error": row["distance"] - target,
+        })
+    return witnesses
+
+
+def measure(pairs, *, cpu_diagnostic=False):
     import torch
     import torchzimtohrli
     from torchzimtohrli.functional import zimtohrli
@@ -180,6 +256,8 @@ def measure(pairs):
                 raise ValueError("unexpected channel output")
             for channel, distance in zip(pair.channels, scores.tolist(), strict=True):
                 rows.append({**channel, "distance": distance})
+    if cpu_diagnostic:
+        return rows, cpu_settings()
     package = Path(torchzimtohrli.__file__).parent
     return rows, {
         "module_sha256": {p.name: sha256(p.read_bytes()) for p in sorted(package.glob("*.py"))},
@@ -210,12 +288,23 @@ def main(argv=None):
     parser.add_argument("inventory", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--native", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--native", type=Path)
+    mode.add_argument("--cpu-diagnostic", action="store_true", help="replay only first-31 and final-31")
     args = parser.parse_args(argv)
-    pairs = preflight(args.inventory, args.directory)
+    pairs = preflight(args.inventory, args.directory, cpu_diagnostic=args.cpu_diagnostic)
     native = native_rows(read_json(args.native), pairs) if args.native else None
     with private_output(args.output) as stream:
-        rows, environment = measure(pairs)
+        rows, environment = measure(pairs, cpu_diagnostic=args.cpu_diagnostic)
+        if args.cpu_diagnostic:
+            diagnostic = {
+                "schema": "torch-cpu-diagnostic-v1", "inventory_sha256": INVENTORY_SHA256,
+                "sample_rate": 48000, "dtype": "f32le", "target_profile": PROFILE,
+                "full_native_score_sha256": GOOGLE_SHA256,
+                "settings": environment, "rows": diagnostic_rows(rows), "benchmark_pairs": 0,
+            }
+            json.dump(diagnostic, stream, allow_nan=False)
+            return
         comparison = compare(rows, native)
         report = {
             "schema": "torch-cpu-controls-v1", "inventory_sha256": INVENTORY_SHA256,

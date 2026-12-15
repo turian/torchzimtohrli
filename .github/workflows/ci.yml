@@ -79,3 +79,9 @@ jobs:
             --no-new-privs env -i HOME="$HOME" PATH="$PATH" UV_PYTHON="$python_path" \
             UV_CACHE_DIR="$(uv cache dir)" UV_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             uv run --locked --offline --no-sync python -I tools/check_dist.py
+      - name: Record the two public 31-sample CPU controls
+        env:
+          TORCHZIMTOHRLI_CPU_WITNESS: "1"
+        run: |
+          uv run --locked --offline --no-sync python -m pytest -q -s \
+            tests/test_cpu_witness.py::test_cpu_witness
