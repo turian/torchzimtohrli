@@ -65,8 +65,18 @@ def waveform():
     target = torch.zeros((1, 31), dtype=torch.float32, device="cpu")
     preds = torch.zeros_like(target)
     target[0, 0] = 0.75
-    public = functional.zimtohrli(preds, target, fs=48_000)
-    diagnostic = _api._diagnose(target[None], preds[None])
+    with torch.inference_mode():
+        public = functional.zimtohrli(preds, target, fs=48_000)
+        diagnostic = _api._diagnose(target[None], preds[None])
+
+    # Exercise the connected public call without changing the v1 observation.
+    operands = preds.requires_grad_(), target.requires_grad_()
+    tracked = functional.zimtohrli(*operands, fs=48_000)
+    if not torch.equal(tracked, public):
+        raise RuntimeError("first-31 score changed with gradients enabled")
+    for gradient in torch.autograd.grad(tracked.sum(), operands):
+        if not torch.isfinite(gradient).all():
+            raise FloatingPointError("nonfinite first-31 waveform gradient")
     return {
         "case": "first-31",
         "sample_rate": 48_000,
@@ -102,8 +112,8 @@ def main():
                 supplied_features("zero-features-3x128", zero, zero.clone()),
                 supplied_features("unique-features-3x128", unique, unique.clone()),
             ],
-            "waveform": waveform(),
         }
+    observation["waveform"] = waveform()
     print(json.dumps(observation, allow_nan=False, separators=(",", ":")))
 
 

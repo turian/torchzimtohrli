@@ -155,17 +155,11 @@ def test_stereo_batch_gradient_before_shared_reference_sum(replay_device, monkey
     pair = torch.stack((x.roll(13), x)).detach()
     estimates = torch.stack((pair, pair / 4))
 
-    def read(order, *, split):
+    def read(order, scorer):
         # Inspect each expanded row before ExpandBackward sums into shared.
         target = shared.expand(2, -1, -1)
         preds = estimates[order].requires_grad_()
-        if split:
-            trace = _diagnose(target, preds, chunk_size=563)
-            assert trace.lengths.tolist() == [2] * 4
-            assert trace.paths[:, :2].tolist() == [[[0, 0], [1, 1]]] * 4
-            scores = trace.distances
-        else:
-            scores = zimtohrli(preds, target)
+        scores = scorer(preds, target)
         row = order.index(0)
         selected = scores[row, 1]
         torch.testing.assert_close(selected, score, rtol=0, atol=_BATCH_ATOL)
@@ -177,8 +171,35 @@ def test_stereo_batch_gradient_before_shared_reference_sum(replay_device, monkey
         torch.testing.assert_close(total[1], da)
         return ref, pred, total, scores.detach()
 
-    direct, _, _, scores = read([0, 1], split=False)
+    direct, _, _, scores = read([0, 1], zimtohrli)
     assert direct.any(dim=-1).nonzero().tolist() == [[0, 1]]
+
+    def check_swap(fault, recovery):
+        broken, *unchanged = fault
+        restored, *repeated = recovery
+        torch.testing.assert_close(unchanged, repeated, rtol=0, atol=0)
+        assert torch.equal(repeated[-1], scores.flip(0))
+        assert broken.any(dim=-1).nonzero().tolist() == [[0, 1]]
+        assert restored.any(dim=-1).nonzero().tolist() == [[1, 1]]
+        assert torch.equal(broken, restored.flip(0))
+        torch.testing.assert_close(restored, direct.flip(0))
+
+    def wrong_target(preds, target):
+        # Reroute the public input before flattening. Differentiate with
+        # respect to the original expanded rows, upstream of this flip.
+        swapped = target.flip(0)
+        assert torch.equal(swapped, target)
+        return zimtohrli(preds, swapped)
+
+    wrong = read([1, 0], wrong_target)
+    check_swap(wrong, read([1, 0], zimtohrli))
+
+    def chunked(preds, target):
+        trace = _diagnose(target, preds, chunk_size=563)
+        assert trace.lengths.tolist() == [2] * 4
+        assert trace.paths[:, :2].tolist() == [[[0, 0], [1, 1]]] * 4
+        return trace.distances
+
     scale = _api.scale_pair
 
     def wrong_owner(reference, estimate):
@@ -189,14 +210,8 @@ def test_stereo_batch_gradient_before_shared_reference_sum(replay_device, monkey
 
     with monkeypatch.context() as patch:
         patch.setattr(_api, "scale_pair", wrong_owner)
-        broken, *unchanged = read([1, 0], split=True)
-    restored, *repeated = read([1, 0], split=True)
-    torch.testing.assert_close(unchanged, repeated, rtol=0, atol=0)
-    assert torch.equal(repeated[-1], scores.flip(0))
-    assert broken.any(dim=-1).nonzero().tolist() == [[0, 1]]
-    assert restored.any(dim=-1).nonzero().tolist() == [[1, 1]]
-    assert torch.equal(broken, restored.flip(0))
-    torch.testing.assert_close(restored, direct.flip(0))
+        wrong = read([1, 0], chunked)
+    check_swap(wrong, read([1, 0], chunked))
 
 
 def _chunk_observations(trace):

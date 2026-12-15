@@ -1,4 +1,4 @@
-"""Exercise the isolated probe only in the clean distribution installs."""
+"""Check receipt rejection everywhere and run the probe in clean installs."""
 
 import hashlib
 import json
@@ -44,6 +44,7 @@ def _observe(directory, run, python, archive, digest, module_digest):
 
 def _check(observed):
     # Reconstruct the little-endian binary32 inputs without importing Torch.
+    assert len(observed["rows"]) == 2
     zero, unique = observed["rows"]
     for row, name, last, costs in (
         (zero, "zero-features-3x128", 0.0, [0, 0, 0]),
@@ -54,6 +55,12 @@ def _check(observed):
         assert row["reference_sha256"] == row["estimate_sha256"] == _sha(features)
         assert row["successors"] == costs
         assert row["path"] == row["diagnostic_path"]
+        # JSON booleans otherwise compare equal to numeric 0 and 1.
+        for value in (*row["successors"], row["distance"], row["similarity"]):
+            assert type(value) in (int, float)
+        for field in ("path", "diagnostic_path"):
+            assert all(type(i) is int for pair in row[field] for i in pair)
+        assert all(type(i) is int for i in row["terminal"])
         assert row["length"] == len(row["path"]) == 3
         assert row["path"][:2] == [[0, 0], [1, 1]]
         assert row["terminal"] == row["path"][-1]
@@ -64,8 +71,55 @@ def _check(observed):
     assert wave["case"] == "first-31" and wave["sample_rate"] == 48_000
     assert wave["reference_sha256"] == _sha(struct.pack("<f", 0.75) + bytes(30 * 4))
     assert wave["estimate_sha256"] == _sha(bytes(31 * 4))
+    assert all(type(wave[key]) in (int, float) for key in ("public_distance", "diagnostic_distance"))
     assert 0 < wave["public_distance"] == wave["diagnostic_distance"] <= 1
     assert zero["path"][2] == [2, 2], "zero-features-3x128 path[2] after (1, 1)"
+
+
+def test_reject_altered_tie_observations():
+    # Original wheel observation from verifyzimtohrli@b4f36d3, fixtures/installed-tie.jsonl.
+    def row(case, digest, axial):
+        return {
+            "case": case, "shape": [3, 128],
+            "reference_sha256": digest, "estimate_sha256": digest,
+            "successors": [0.0, axial, axial], "length": 3, "terminal": [2, 2],
+            "path": [[0, 0], [1, 1], [2, 2]], "diagnostic_path": [[0, 0], [1, 1], [2, 2]],
+            "similarity": 1.0, "distance": 0.0,
+        }
+
+    zero = row(
+        "zero-features-3x128",
+        "80422bc3d307b4a25bdafcc84ac7fb01cb55a09810e8b0f37bb12e0edb5c48ca", 0.0,
+    )
+    unique = row(
+        "unique-features-3x128",
+        "d3f1231fb5562f3f78838e1bdfb32a1686d8d0e69b34998ae4e3ee0a67e11f05", 1.0,
+    )
+    wave = {
+        "case": "first-31", "sample_rate": 48_000,
+        "reference_sha256": "2590ceb142539e1933b812949682c224a63fac55951754fea9cc697e651f4293",
+        "estimate_sha256": "7b8ec8dd836b564f0c85ad088fc744de820345204e154bc1503e04e9d6fdd9f1",
+        "public_distance": 0.004815340042114258, "diagnostic_distance": 0.004815340042114258,
+    }
+    original = {"rows": [zero, unique], "waveform": wave}
+    _check(original)
+    wrong = [[0, 0], [1, 1], [2, 1]]
+    for rows in (
+        [zero], [zero, zero], [unique, zero],
+        [zero | {"estimate_sha256": unique["estimate_sha256"]}, unique],
+        [zero, unique | {"successors": [0, 0, 0]}],
+        [zero | {"distance": False}, unique],
+        [zero | {"diagnostic_path": wrong}, unique],
+        [zero | {"path": [[0, 0], [True, 1], [2, 2]]}, unique],
+    ):
+        with pytest.raises(AssertionError):
+            _check(original | {"rows": rows})
+    with pytest.raises(AssertionError):
+        _check(original | {"waveform": wave | {"public_distance": 0.5}})
+    changed = zero | {"path": wrong, "diagnostic_path": wrong, "terminal": [2, 1]}
+    with pytest.raises(AssertionError, match=r"zero-features-3x128 path\[2\]"):
+        _check(original | {"rows": [changed, unique]})
+    _check(original)
 
 
 @pytest.mark.skipif(
