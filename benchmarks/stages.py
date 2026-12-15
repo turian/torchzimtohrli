@@ -1,0 +1,169 @@
+"""Diagnose the installed functional scorer on the synthetic benchmark inputs."""
+
+import argparse
+import hashlib
+import json
+import platform
+import sys
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+if __package__:
+    from . import measure
+else:
+    # Python -I excludes even the script directory. Only load our sibling here.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import measure
+
+    sys.path.pop(0)
+
+
+def replay(host, device):
+    """Use the installed operations in functional order, preserving every lane."""
+    import torch
+    from torchzimtohrli import _api, functional
+
+    timings, peaks = {}, {}
+    cuda = device == "cuda"
+    destination = (
+        torch.device("cuda", torch.cuda.current_device()) if cuda else torch.device("cpu")
+    )
+
+    def timed(label, operation, *args):
+        measure.synchronize(device)
+        if cuda:
+            baseline = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+        start = time.perf_counter()
+        result = operation(*args)
+        measure.synchronize(device)
+        timings[label] = time.perf_counter() - start
+        if cuda:
+            peaks[label] = torch.cuda.max_memory_allocated() - baseline
+        # Keep these extra checks out of all stage timers.
+        expected = torch.device("cpu") if label == "output_copy" else destination
+        dtype = torch.long if label == "alignment" else torch.float32
+        for value in result if isinstance(result, tuple) else (result,):
+            if value.device != expected or value.dtype != dtype:
+                raise measure.InvalidMeasurement(f"{label} changed device or dtype")
+            if value.is_floating_point() and not torch.isfinite(value).all():
+                raise measure.InvalidMeasurement(f"nonfinite {label} result")
+        return result
+
+    reference, estimate = timed("input_copy", lambda: tuple(t.to(device) for t in host))
+    a, b = timed("validation", functional._prepare_waveforms, estimate, reference, measure.RATE)
+    with torch.autocast(device_type=device, enabled=False):
+        combined = timed("combine", lambda: torch.cat((a.flatten(0, 1), b.flatten(0, 1))))
+        signal = timed("drive", _api.drive, combined)
+        del combined
+        energy = timed("filterbank", _api.frame_energy, signal)
+        left, right = timed("perceptual", lambda: _api.perceptual(energy, a.shape[-1]).chunk(2))
+        x, y = timed("scaling", _api.scale_pair, left, right)
+        with torch.no_grad():
+            paths, lengths = timed("alignment", _api.align, x, y)
+        similarity = timed("nsim", _api.nsim, x, y, paths, lengths)
+
+        def fold():
+            distances = (1 - similarity).reshape(a.shape[:2])
+            if not torch.isfinite(distances).all():
+                raise FloatingPointError("nonfinite channel distance")
+            return distances.reshape(estimate.shape[:-1])
+
+        result = timed("fold", fold)
+    return timed("output_copy", result.cpu), timings, peaks
+
+
+def profile(args, report):
+    import numpy as np
+    import torch
+
+    shape = args.batch, args.channels, measure.SAMPLES[args.case]
+    x, y, hashes = measure.inputs(*shape)
+    report.update(
+        shape=shape,
+        sample_rate=measure.RATE,
+        recipe="zim-bench-v1",
+        dtype="<f4",
+        pair_sha256=hashes,
+        pair_sha256_order=["reference", "estimate"],
+        numpy=np.__version__,
+    )
+    host = tuple(torch.from_numpy(t[:, 0] if args.channels == 1 else t) for t in (x, y))
+
+    def check(result, expected=None):
+        if result.dtype != torch.float32 or result.shape != host[0].shape[:-1]:
+            raise measure.InvalidMeasurement("wrong functional output shape or dtype")
+        return measure.check_output(result.numpy().reshape(shape[:2]), shape[:2], expected)
+
+    with ExitStack() as stack:
+        public = measure.torch_call(args, x, y, stack, report)
+        expected = check(public())
+        report["channel_distances"] = expected.tolist()
+        seconds, peak_bytes = {}, {}
+        for i in range(args.warmup + args.repeats):
+            result, durations, peaks = replay(host, args.device)
+            check(result, expected)
+            if i >= args.warmup:
+                for name, elapsed in durations.items():
+                    seconds.setdefault(name, []).append(elapsed)
+                for name, peak in peaks.items():
+                    peak_bytes.setdefault(name, []).append(peak)
+        stages = {}
+        for name, values in seconds.items():
+            summary = measure.stats(values, args.batch * shape[-1] / measure.RATE)
+            del summary["audio_seconds_per_second"]
+            stages[name] = dict(summary, extra_peak_allocated_bytes=peak_bytes.get(name))
+        if args.device == "cuda":
+            report.update(
+                nvidia_driver=measure.nvidia_driver(),
+                cuda_runtime_version=measure.cuda_runtime_version(torch),
+            )
+        report.update(stages=stages, public_channel_agreement="EXACT")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=measure.SAMPLES, default="latency")
+    parser.add_argument("--batch", type=int, choices=(1, 2, 8, 14, 32), default=1)
+    parser.add_argument("--channels", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--warmup", type=int, default=0)
+    parser.add_argument("--repeats", type=int, default=1)
+    parser.set_defaults(profile="functional", scope="host")
+    args = parser.parse_args(argv)
+    if args.warmup < 0 or args.repeats < 1:
+        parser.error("require warmup >= 0 and repeats >= 1")
+    report = dict(
+        vars(args),
+        schema="stages-v1",
+        python=platform.python_version(),
+        processor=measure.cpu_name(),
+        timer="time.perf_counter",
+        synchronization=(
+            "torch.cuda.synchronize before and after each stage"
+            if args.device == "cuda"
+            else "synchronous CPU return"
+        ),
+        stages_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        harness_sha256=hashlib.sha256(Path(measure.__file__).read_bytes()).hexdigest(),
+        numerical_parity="UNMEASURED",
+        speedup="BLOCKED",
+    )
+    try:
+        profile(args, report)
+    except (measure.InvalidMeasurement, FloatingPointError) as error:
+        report.update(status="FAIL", reason=str(error))
+        code = 1
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        report.update(status="BLOCKED", reason=str(error))
+        code = 2
+    else:
+        report.update(status="MEASURED")
+        code = 0
+    print(json.dumps(report, allow_nan=False))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -125,3 +125,10 @@ We restore manifest order and write two raw distances per pair. The verifier
 computes the channel RMS in binary64 and the absolute Spearman correlation
 against the listening scores. We keep that statistic separate from timing
 and numerical agreement with Google.
+
+## Investigate a difference
+
+We [profile the forward stages](stages.md) before selecting an optimization.
+We compare [a compact alignment prototype](compact-alignment.md) on supplied
+local costs and [replay filterbank coefficients](coefficient-replay.md)
+on identical drive samples. Neither experiment changes public scoring.
