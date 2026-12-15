@@ -92,12 +92,13 @@ jobs:
             --wheel dist/*.tar.gz --out-dir dist
       - name: Check both clean installations and replay the alignment tie offline
         id: archives
+        shell: bash
         run: |
           python_path="$(uv run --locked --offline python -Ic 'import sys; print(sys._base_executable)')"
           sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
             --no-new-privs env -i HOME="$HOME" PATH="$PATH" UV_PYTHON="$python_path" \
             UV_CACHE_DIR="$(uv cache dir)" UV_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-            uv run --locked --offline --no-sync python -I tools/check_dist.py
+            uv run --locked --offline --no-sync python -I tools/check_dist.py 2>&1 | tee "$RUNNER_TEMP/installed.log"
           echo "manifest=$(sha256sum dist/manifest.json | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Record the two public 31-sample CPU controls and cosine sensitivity
         env:
@@ -138,3 +139,18 @@ jobs:
             "$py" -I "$GITHUB_WORKSPACE/tools/check_dist.py" \
               --verify-manifest "$GITHUB_WORKSPACE/dist/manifest.json" \
               --expected-sha256 "$MANIFEST" --check-installed-wheel
+      - name: Stage the independent alignment checker
+        if: matrix.python == '3.13.18'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: turian/verifyzimtohrli
+          ref: 587d987c7ac5dd0ba6d83499ebdaa5bab7e7a17f
+          path: verifier
+          persist-credentials: false
+      - name: Compare the installed wheel, wrong move and restoration with Rust
+        if: matrix.python == '3.13.18'
+        run: |
+          (cd verifier && cargo build --locked --bin tie)
+          git -C verifier rev-parse HEAD
+          uv run --locked --offline --no-sync python -m scripts.compare_tie \
+            verifier/target/debug/tie "$RUNNER_TEMP/installed.log"
