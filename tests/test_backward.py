@@ -1,5 +1,7 @@
 """Development controls for continuous gradients on a selected route."""
 
+import json
+
 import pytest
 import torch
 
@@ -154,6 +156,63 @@ def test_seeded_direction_has_a_resolved_nonzero_response(gradient_device):
     reversed_rows = [dict(row, projection=-row["projection"]) for row in report["steps"]]
     assert verdict(report["original"], reversed_rows) == "MISMATCH"
     assert verdict(report["original"], report["steps"]) == "AGREEMENT"
+
+
+def test_cuda_driver_query_rejects_unusable_rows_and_recovers(monkeypatch):
+    def query(*args, **kwargs):
+        assert kwargs["stderr"] == probe_gradients.subprocess.DEVNULL
+        return output
+
+    monkeypatch.setattr(probe_gradients.subprocess, "check_output", query)
+    for output in ("", "\n", "N/A\n", "620.70.06\ninvalid\n", "620.70.06\n620.73.04\n"):
+        assert probe_gradients._cuda_driver_versions() is None
+    output = "620.70.06\n 620.70.06 \n"
+    assert probe_gradients._cuda_driver_versions() == ["620.70.06"] * 2
+
+
+def test_gradient_cli_reason_priority_and_restoration(gradient_device, monkeypatch, capsys):
+    # Keep the real public forward and VJP. Corrupt the sweep observations
+    # only, so the CLI must retain their reasons alongside device blockers.
+    def invoke(code, status, reason):
+        actual = probe_gradients.main(["--device", gradient_device, "--case", "signs-96"])
+        report = json.loads(capsys.readouterr().out)
+        assert (actual, report["verdict"], report["reason"]) == (code, status, reason)
+        assert report["device"] == gradient_device and report["case"] == "signs-96"
+        return report
+
+    measure = probe_gradients.difference_rows
+
+    def corrupt(*args):
+        rows = measure(*args)
+        for row in rows:
+            row["projection"] *= -1
+        if tie:
+            rows[-1]["plus"]["strict"] = False
+        return rows
+
+    with monkeypatch.context() as patch:
+        patch.setattr(probe_gradients, "difference_rows", corrupt)
+        patch.setattr(probe_gradients, "_cuda_driver_versions", lambda: None)
+        tie = True
+        reason = "CUDA driver version unavailable" if gradient_device == "cuda" else "BRANCH_UNSTABLE"
+        blocked = invoke(2, "BLOCKED", reason)
+        assert blocked["directional_verdict"] == "BRANCH_UNSTABLE"
+        assert [(r["gate"], r["h"], r["side"]) for r in blocked["directional_reasons"]] == [
+            ("branch", STEPS[-1], "plus")
+        ]
+        tie = False
+        failed = invoke(1, "FAIL", "MISMATCH")
+        assert [(r["gate"], r["h"]) for r in failed["directional_reasons"]] == [
+            ("projection", h) for h in STEPS[-2:]
+        ]
+        if gradient_device == "cuda":
+            assert blocked["cuda"]["driver_versions"] is failed["cuda"]["driver_versions"] is None
+
+    restored = invoke(0, "PASS", "development splitmix64 probe only")
+    assert restored["directional_verdict"] == "AGREEMENT"
+    assert restored["directional_reasons"] == []
+    for key in ("original", "direction_sha256", "gradient_sha256"):
+        assert blocked[key] == failed[key] == restored[key]
 
 
 def test_directional_sweep_detects_a_missing_gradient_and_a_changed_branch(

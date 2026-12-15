@@ -3,6 +3,7 @@
 import hashlib
 import json
 import unittest
+from pathlib import Path
 
 from scripts import release
 
@@ -42,6 +43,31 @@ class ReleaseReceiptTest(unittest.TestCase):
         manifest["artifacts"][0]["installed_tests"]["test_api"] = 0
         with self.assertRaisesRegex(ValueError, "missing installed tests"):
             release.check_manifest(self.log(manifest), self.ref, self.python)
+
+    def test_required_steps_match_the_checked_in_workflow(self):
+        path = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+        # Use the workflow's literal step labels so an unhandled rename fails in CI.
+        steps = [
+            {"name": line.strip().removeprefix("- name: "), "number": number, "conclusion": "success"}
+            for number, line in enumerate(path.read_text().splitlines(), 1)
+            if line.strip().startswith("- name: ")
+        ]
+        job = {"name": "CPU compatibility", "conclusion": "success", "steps": steps}
+        install, = (s for s in steps if s["name"] in release.INSTALL)
+        expected = f"CPU compatibility/{install['number']}_{install['name']}.txt"
+        self.assertEqual(release.installation_log(job), expected)
+
+        controls, = (s for s in steps if s["name"] in release.CPU_CONTROLS)
+        others = [s for s in steps if s is not controls]
+        old = controls | {"name": "Record the two public 31-sample CPU controls"}
+        self.assertEqual(release.installation_log(job | {"steps": others + [old]}), expected)
+        for changed in (others, steps + [old], steps + [install]):
+            with self.assertRaisesRegex(ValueError, "exactly one step"):
+                release.installation_log(job | {"steps": changed})
+        for status in ("skipped", "failure"):
+            with self.assertRaisesRegex(ValueError, "did not pass"):
+                release.installation_log(job | {"steps": others + [controls | {"conclusion": status}]})
+        self.assertEqual(release.installation_log(job), expected)
 
     def test_run_binding_and_incomplete_matrix(self):
         from unittest.mock import patch

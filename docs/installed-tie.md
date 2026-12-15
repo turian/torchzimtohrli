@@ -34,6 +34,24 @@ and [kernel replay](https://github.com/turian/verifyzimtohrli/blob/3f38b91e1f8e0
 We require rejection of a provable restriction to equal axial costs.
 The installed examples test a consequence of the ranking rule in PyTorch.
 
+## Does NSIM reuse the frame chosen by the walk?
+
+We also run the verifier’s [strict axial example](https://github.com/turian/verifyzimtohrli/blob/3c6c16b330c47e119e8e3c42e64cad65016af8a8/docs/alignment.md#does-nsim-use-a-repeated-frame)
+in the source suite and both clean installations. Only reference frame 2,
+band 0 contains a one. All other features are zero. At (1, 1) the costs
+are 0.90394786214451761, 1 and 0. Advancing only the estimate gives
+(1, 2), so we gather reference frame 1 again and get distance zero.
+
+We keep the walk fixed and replace the reference indices on a copy passed
+to NSIM with the step numbers. At step 2 this reads (2, 2) instead of
+(1, 2). The extra one changes the means of bands 0 through 4 to the
+binary32 value of 1/15. Structure stays one. If the measured intensity in
+those five cells is $I$, the sum before averaging must be $379 + 5I$.
+We require a positive distance after rounding the similarity to binary32,
+then restore the lookup and check every captured NSIM tensor exactly.
+This separate [regression test](../tests/test_installed_tie.py) leaves the
+two rows in the `installed-tie-v1` exchange unchanged.
+
 ## Reproduce the check
 
 We follow the [offline build and installation procedure](packaging.md)

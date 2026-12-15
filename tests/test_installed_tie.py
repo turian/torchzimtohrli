@@ -122,6 +122,76 @@ def test_reject_altered_tie_observations():
     _check(original)
 
 
+def test_strict_axial_winner_reuses_the_reference_frame():
+    """V09 supplied spectra, run in the source, wheel and sdist suites."""
+    import torch
+    from torchzimtohrli import _alignment, _nsim
+
+    reference = torch.zeros((1, 3, 128), dtype=torch.float32)
+    estimate = torch.zeros_like(reference)
+    reference[0, 2, 0] = 1
+    walk = _alignment.alignment_trace(reference, estimate)
+    discount = 0.90394786214451761
+    assert walk.deltas[0, 1:, 1:].tolist() == [[0, 0], [1, 1]]
+    assert walk.costs[0, 1:, 1:].tolist() == [[0, 0], [1, discount]]
+    assert walk.lengths.tolist() == [3]
+    assert walk.paths[0, :3].tolist() == [[0, 0], [1, 1], [1, 2]]
+    assert walk.successors[0, 1].tolist() == [discount, 1, 0]
+    assert walk.margins[0, 1].item() == discount
+
+    def replay(*, zip_reference=False):
+        paths, lengths = _alignment.align(reference, estimate)
+        assert torch.equal(paths, walk.paths) and torch.equal(lengths, walk.lengths)
+        # Alter only the indices handed to NSIM. DTW still repeats frame 1.
+        lookup = paths.clone()
+        if zip_reference:
+            lookup[0, :3, 0] = torch.arange(3)
+            assert (lookup != paths).nonzero().tolist() == [[0, 2, 0]]
+        trace = {}
+        similarity = _nsim.nsim(reference, estimate, lookup, lengths, trace=trace)
+        assert not trace["aligned_b"].any()
+        assert (trace["structure"][0, :3] == 1).all()
+        return (1 - similarity).item(), trace
+
+    def check_repeated(trace):
+        assert trace["aligned_a"][0, 2, 0] == 0, "reference at step 2, band 0"
+        assert not trace["aligned_a"].any()
+        assert (trace["intensity"][0, :3] == 1).all()
+
+    distance, original = replay()
+    check_repeated(original)
+    assert distance == 0
+    changed, altered = replay(zip_reference=True)
+    with pytest.raises(AssertionError, match="reference at step 2, band 0"):
+        check_repeated(altered)
+    assert altered["aligned_a"].nonzero().tolist() == [[0, 2, 0]]
+    assert altered["aligned_a"][0, 2, 0] == 1
+
+    def f32(value):
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+
+    # Only five trailing 3x5 windows include the newly gathered one.
+    affected = [[2, k] for k in range(5)]
+    means = altered["mean_a"][0, :3]
+    assert means.nonzero().tolist() == affected
+    mean = f32(1 / 15)
+    assert means[2, :5].tolist() == [mean] * 5
+    residual = f32(1 - mean)
+    assert altered["var_a"][0, 2, 0].item() == f32(f32(residual * residual) * mean)
+    intensity = altered["intensity"][0, :3]
+    assert (intensity != 1).nonzero().tolist() == affected
+    factor = intensity[2, 0].item()
+    assert 0 < factor < 1 and intensity[2, :5].tolist() == [factor] * 5
+    total = 379 + 5 * factor
+    assert intensity.double().sum().item() == total
+    assert changed == 1 - f32(total / 384) > 0
+
+    restored, trace = replay()
+    check_repeated(trace)
+    assert restored == distance
+    torch.testing.assert_close(trace, original, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(
     "TORCHZIMTOHRLI_INSTALLED_TIE" not in os.environ,
     reason="requires the clean distribution installation in tools/check_dist.py",
