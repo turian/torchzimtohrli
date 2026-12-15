@@ -84,7 +84,7 @@ if device is not None:
     guard = runpy.run_path(str(Path(__file__).with_name("odaq_device.py")))["guard"]
     observation = guard(device, json.loads(manifest)["pairs"])
     manifest_pin, predictions = sys.argv[2], Path(sys.argv[3])
-with observation:
+with observation as call_records:
     try:
         runpy.run_path(sys.argv[0], run_name="__main__")
     except SystemExit as result:
@@ -105,6 +105,14 @@ if device is not None:
     scores = json.loads(raw)
     if scores["device"] != device or scores["manifest_sha256"] != manifest_pin:
         reject("wrong ODAQ prediction identity")
+    if call_records is not None:
+        try:
+            payload = json.dumps(call_records, allow_nan=False)
+            with open(str(predictions) + ".calls.json", "x",
+                      opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
+                output.write(payload)
+        except (OSError, TypeError, ValueError):
+            reject("cannot write private ODAQ calls")
     with open(str(predictions) + ".installed.json", "x") as output:
         json.dump({
             "schema": "installed-odaq-v1", "qualification": "UNMEASURED",
