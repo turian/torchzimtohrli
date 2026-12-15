@@ -17,6 +17,10 @@ from tools.check_dist import (
 
 
 class DistributionChecks(unittest.TestCase):
+    def test_distribution_inventory_matches_runtime_modules(self):
+        package = Path(__file__).resolve().parents[1] / "src" / NAME
+        self.assertEqual({path.stem for path in package.glob("*.py")}, MODULES)
+
     def test_tie_control_changes_only_one_strict_comparison(self):
         source = Path(__file__).resolve().parents[1] / "src" / NAME / "_alignment.py"
         original = source.read_bytes()
