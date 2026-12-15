@@ -90,6 +90,24 @@ def profile(args, report):
 
     shape = args.batch, args.channels, measure.SAMPLES[args.case]
     x, y, hashes = measure.inputs(*shape)
+
+    def check_pcm():
+        # The public call and the replay share NumPy storage on CPU. A score
+        # can stay unchanged even when one input word has been overwritten.
+        for column, (role, pcm) in enumerate((("reference", x), ("estimate", y))):
+            if (
+                not isinstance(pcm, np.ndarray)
+                or pcm.shape != shape
+                or pcm.dtype != np.dtype("<f4")
+                or not pcm.flags.c_contiguous
+                or not (-1 <= pcm.min() and pcm.max() <= 1)
+            ):
+                raise measure.InvalidMeasurement(f"invalid {role} PCM")
+            for pair, row in enumerate(pcm):
+                if hashlib.sha256(row).hexdigest() != hashes[pair][column]:
+                    raise measure.InvalidMeasurement(f"changed {role} PCM at pair {pair}")
+
+    check_pcm()
     report.update(
         shape=shape,
         sample_rate=measure.RATE,
@@ -102,6 +120,7 @@ def profile(args, report):
     host = tuple(torch.from_numpy(t[:, 0] if args.channels == 1 else t) for t in (x, y))
 
     def check(result, expected=None):
+        check_pcm()
         if result.dtype != torch.float32 or result.shape != host[0].shape[:-1]:
             raise measure.InvalidMeasurement("wrong functional output shape or dtype")
         return measure.check_output(result.numpy().reshape(shape[:2]), shape[:2], expected)
@@ -140,6 +159,7 @@ def profile(args, report):
             slowest_stage_by_median=max(
                 stages, key=lambda name: stages[name]["median_seconds"]
             ),
+            input_pcm_agreement="EXACT",
             public_channel_agreement="EXACT",
         )
 

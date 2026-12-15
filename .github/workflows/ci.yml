@@ -56,6 +56,13 @@ jobs:
           uv run --offline --script tools/citation.py --bibtex | grep -F "/tree/$(git rev-parse HEAD)"
       - name: Test the source tree
         run: uv run --locked --offline python -m pytest -q
+      - name: Record CPU recurrence drift on the pinned diagnostic inputs
+        if: matrix.python == '3.13.18'
+        env:
+          TORCHZIMTOHRLI_RECURRENCE: "1"
+          OMP_NUM_THREADS: "2"
+          MKL_NUM_THREADS: "2"
+        run: uv run --locked --offline --no-sync python -m pytest -q -s tests/test_recurrence.py
       - name: Build source archive, then wheel from that archive
         run: |
           test -z "$(git status --porcelain)"

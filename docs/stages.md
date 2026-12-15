@@ -17,11 +17,22 @@ case to observe the alignment walk.
 
 For a long run we add `--progress` to see the active stage and its provisional
 elapsed seconds on standard error. We write these messages outside the timers.
-Standard output contains one JSON record. Only a complete, checked run reports
-`slowest_stage_by_median`. We break ties in execution order and exclude warmups.
-We treat zero, negative or nonfinite elapsed time in any replay as a failed
-measurement (`FAIL`, exit 1). An unavailable device blocks the run
-(`BLOCKED`, exit 2). Neither outcome yields a stage ranking.
+Standard output contains one `stages-v1` JSON record. We keep new fields
+additive so a reader can ignore unfamiliar fields. We treat a field absent
+from an older record as unobserved.
+
+| Field | What we record |
+| --- | --- |
+| `progress` | Whether we requested provisional messages on standard error. |
+| `input_pcm_agreement` | `EXACT` when the host PCM matches both ordered hashes per pair before scoring and after the public call, each warmup and every measured replay. |
+| `public_channel_agreement` | `EXACT` when every replay matches every channel distance from the public control. |
+| `slowest_stage_by_median` | The largest median wall time among stages, excluding warmups. We break ties in execution order. |
+
+We check the generated PCM shape, contiguous binary32 layout, sample range
+and hashes outside the timers. Invalid or changed control inputs, changed
+channel distances and zero, negative or nonfinite intervals fail the run
+(`FAIL`, exit 1). An unavailable device or unsupported workload blocks it
+(`BLOCKED`, exit 2). We report agreement and a ranking only on success.
 
 We time the input transfer, validation, lane concatenation, FIR and resonator
 drive, filterbank, perceptual map and split, pair scaling, alignment, NSIM,
@@ -35,6 +46,8 @@ device and finiteness outside the timers. We report the extra peak allocated
 CUDA bytes above each stage’s entry value, including temporary tensors.
 CPU memory remains unmeasured here. The checks and barriers perturb execution,
 so we use [separate measurements](measurement.md) for whole-call timing.
-We make no claim about numerical agreement with Google, backward or speedup.
+We use the [recurrence diagnostic](recurrence.md) to inspect filterbank
+drift on an excerpt of a supplied pair. We make no claim about numerical
+agreement with Google, backward or speedup.
 
 [Back to the development guide](omnibus.md)

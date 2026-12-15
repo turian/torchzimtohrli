@@ -45,10 +45,11 @@ We can trace a waveform through [FIR and resonance](resonator.md),
 For device work we check the [full batch](batch.md) and the
 [ordered alignment decisions](cuda-alignment.md) separately. We record
 [device and timing settings](measurement.md) with each measurement.
-We use [forward stage timings](stages.md) to locate expensive operations,
-[coefficient replay](coefficient-replay.md) to isolate device differences
-and the [compact alignment prototype](compact-alignment.md) to compare
-storage for the same path decisions.
+We use [forward stage timings](stages.md) to locate expensive operations.
+For the filterbank we [replay coefficients](coefficient-replay.md) to isolate
+device differences and [compare recurrences](recurrence.md) to measure drift.
+The [compact alignment prototype](compact-alignment.md) compares storage
+for the same path decisions.
 
 ## Software citation
 

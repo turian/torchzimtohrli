@@ -5,7 +5,7 @@ import torch
 
 from benchmarks import compact_alignment
 from benchmarks.compact_alignment import compact, full, storage
-from test_alignment import _prefix, _walk
+from test_alignment import _DISCOUNT, _prefix, _walk
 from torchzimtohrli._alignment import align, alignment_trace
 
 
@@ -96,6 +96,40 @@ def test_removing_diagonal_discount_changes_the_walk(monkeypatch):
         wrong, _ = compact(local)
         assert wrong[0, 3].tolist() == [3, 1] and paths[0, 3].tolist() == [2, 2]
     assert torch.equal(compact(local)[0], paths)
+
+
+def test_discount_breaks_an_axial_tie_and_changes_only_one_stopping_edge(monkeypatch):
+    a = torch.tensor([[0, 1, 1, 0], [0, 0, 1, 1], [0, 0, 0, 0]], dtype=torch.float32)[..., None]
+    b = torch.tensor([[0, 1, 2], [0, 1, 0], [0, 0, 0]], dtype=torch.float32)[..., None]
+    trace = alignment_trace(a, b)
+    paths, lengths = _compare(trace.deltas)
+    assert torch.equal(paths, trace.paths) and torch.equal(lengths, trace.lengths)
+    assert lengths.tolist() == [4, 4, 3]
+    assert paths[0, :4].tolist() == [[0, 0], [1, 1], [2, 1], [2, 2]]
+    assert paths[1, :4].tolist() == [[0, 0], [1, 1], [2, 1], [3, 1]]
+    assert paths[2, :3].tolist() == [[0, 0], [1, 1], [2, 2]]
+
+    # At (2,1) only lane 0 prefers the right edge. Lane 1 already broke
+    # an exact axial tie at (1,1), and lane 2 took a three-way tie.
+    diag, down, right = trace.successors[0, 2].tolist()
+    assert right == _DISCOUNT < down == 1 < diag
+    assert trace.margins[0, 2] == 1 - _DISCOUNT
+    assert trace.successors[1, 1].tolist() == [2 * _DISCOUNT, _DISCOUNT, _DISCOUNT]
+    assert trace.successors[2, 1].tolist() == [0, 0, 0]
+
+    audit = torch.empty_like(trace.costs)
+    with monkeypatch.context() as fault:
+        fault.setattr(compact_alignment, "_DISCOUNT", 1.0)
+        wrong, counts = compact(trace.deltas, audit=audit)
+        assert audit[0, 3, 1] == audit[0, 2, 2] == 1 < audit[0, 3, 2]
+        assert torch.equal(counts, lengths)
+        assert torch.equal(wrong, paths[[1, 1, 2]])
+
+    order = [2, 0, 1, 0]
+    restored, counts = compact(trace.deltas[order])
+    production, valid = align(a[order], b[order])
+    assert torch.equal(restored, production) and torch.equal(restored, paths[order])
+    assert torch.equal(counts, valid) and torch.equal(counts, lengths[order])
 
 
 def test_first_edge_outside_a_width_one_band():

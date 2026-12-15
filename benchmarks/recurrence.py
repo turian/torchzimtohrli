@@ -119,7 +119,7 @@ def trial(samples, coeff):
             if len(elapsed) == 1:
                 initial = result
             elif any(r["changed"] for r in compare(initial, result).values()):
-                raise ValueError("same implementation changed on repeat")
+                raise measure.InvalidMeasurement(f"{name} recurrence changed on repeat")
             del result
         timings[name] = {"warmup_s": elapsed[0], "samples_s": elapsed[1:]}
         if samples.is_cuda:
@@ -143,25 +143,30 @@ def excerpt(stage, manifest_sha256):
         raw = odaq._pcm(stage, pair, role, 1, "recurrence")
         pcm = torch.frombuffer(bytearray(raw), dtype=torch.float32).view(2, -1)
         if not (pcm.abs() <= 1).all():
-            raise ValueError("invalid PCM")
+            raise odaq._Blocked(f"invalid {role} PCM")
         parts.append(pcm[:, 48_000 : 48_000 + 1160])
     # Preserve all 31 real lookahead samples for the last tested drive word.
     return drive(torch.cat(parts))[:, :1129].contiguous()
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", type=Path)
     parser.add_argument("manifest_sha256")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.exit(2, "BLOCKED: CUDA unavailable\n")
     try:
         samples = excerpt(args.stage, args.manifest_sha256).to(args.device)
-    except (odaq._Blocked, OSError, ValueError):
+    except odaq._Blocked as error:
+        parser.exit(2, f"BLOCKED: {error}\n")
+    except (OSError, ValueError):
         parser.exit(2, "BLOCKED: could not verify the staged ODAQ excerpt\n")
-    report = trial(samples, bank._coefficients(samples.device))
+    try:
+        report = trial(samples, bank._coefficients(samples.device))
+    except (ValueError, FloatingPointError) as error:
+        parser.exit(1, f"FAIL: {error}\n")
     report.update(
         schema="recurrence-v1", manifest_sha256=args.manifest_sha256, row=1,
         start_sample=48_000, shape=list(samples.shape), torch=torch.__version__,
