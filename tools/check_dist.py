@@ -30,7 +30,7 @@ MODULES = {
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
 
 
-def validate(files: dict[str, bytes], *, wheel: bool) -> None:
+def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> None:
     """Require an explicit inventory, including the original adapted source bytes."""
     sources = {f"{NAME}/{module}.py" for module in MODULES}
     embedded = {
@@ -61,9 +61,15 @@ def validate(files: dict[str, bytes], *, wheel: bool) -> None:
         raise ValueError("sdist build settings changed")
 
     fields = BytesParser().parsebytes(files[metadata])
+    # We keep one double-quoted, top-level version in CITATION.cff. Upstream
+    # references can have independent, indented versions.
+    versions = [line for line in citation.splitlines() if line.startswith("version:")]
+    version = fields["Version"]
+    if versions != [f'version: "{version}"']:
+        raise ValueError(f"CITATION.cff version must match {metadata} version {version}")
     if (
         fields["Name"] != NAME
-        or fields["Version"] != VERSION
+        or fields.get_all("Version") != [VERSION]
         or fields.get_all("Author") != ["Joseph Turian"]
         or fields.get_all("Maintainer") != ["Joseph Turian"]
         or fields["License-Expression"] != "Apache-2.0"
@@ -97,9 +103,18 @@ def audit(archive: Path) -> dict:
                     raise ValueError(f"invalid sdist member {member.name}")
                 files[name] = tar.extractfile(member).read()
 
-    validate(files, wheel=wheel)
+    citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    validate(files, wheel=wheel, citation=citation)
+    stale = citation.replace(f'\nversion: "{VERSION}"', f'\nversion: "{VERSION}.dev0"', 1)
     try:
-        validate(files | {"restricted.wav": b""}, wheel=wheel)
+        validate(files, wheel=wheel, citation=stale)
+    except ValueError as exc:
+        if "CITATION.cff version" not in str(exc):
+            raise
+    else:
+        raise AssertionError("a stale software citation passed the metadata check")
+    try:
+        validate(files | {"restricted.wav": b""}, wheel=wheel, citation=citation)
     except ValueError as exc:
         if "restricted.wav" not in str(exc):
             raise

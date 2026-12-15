@@ -26,10 +26,15 @@ size preserves earlier pairs. We compare shape, rate, order and both digests
 before comparing observations.
 
 On a prepared worker we run the locked project with the desired CPU thread
-budget. The two calls below measure the same eight-second stereo workload.
+budget. We time the same eight-second stereo workload through all three APIs.
+We call `zimtohrli(preds, target, fs=48000)` on `[B,T]` or `[B,2,T]` and
+`distance_batch(reference, estimate, reduction="none")` on `[B,C,T]`.
+We record the input hashes in reference–estimate order and compare raw
+channel distances as `[B,C]`.
 
 ```sh
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+uv run --locked --offline python -I benchmarks/measure.py functional --case checkpoint --batch 14 --channels 2
 uv run --locked --offline python -I benchmarks/measure.py sequential --case checkpoint --batch 14 --channels 2
 uv run --locked --offline python -I benchmarks/measure.py batch --case checkpoint --batch 14 --channels 2
 ```
@@ -38,8 +43,8 @@ The locked Linux build uses CPU Torch. An authorized CUDA environment needs
 its own pinned GPU build. With `--device cuda` we synchronize before and after
 each timed call. The default `--scope host` includes input transfers and the
 return to host memory. With `--scope resident` we transfer inputs during setup
-and retrieve outputs after the timer. Both use inference mode, retain channel
-order and request `reduction="none"`.
+and retrieve outputs after the timer. We use inference mode and retain channel
+order in both scopes.
 
 ## Measure one native build
 

@@ -50,22 +50,33 @@ A missing channel prevents both reductions.
 
 ## Failure boundaries
 
-- Empty or ambiguous manifests, stale digests, mismatched shapes and
-  malformed inputs prevent publication of the entire new result file.
-  We require nonempty finite mono or stereo float32 WAVs at 48 kHz.
-- If either signal exceeds the inclusive range [−1, 1], every channel is
-  `ineligible`. We check the reference first and preserve
-  `reference_samples_outside_unit_range` or
+We validate the staged inventory independently from scoring eligibility.
+We replace the destination atomically only after every block completes.
+
+- **Invalid run.** We withhold the entire new file for an empty or malformed
+  manifest, duplicate JSON fields or pair keys, missing files, mismatched
+  digests, an output path that would overwrite an input, or invalid WAVs.
+  The two sides must have identical shapes and contain nonempty finite mono
+  or stereo float32 samples at 48 kHz. Both sides must pass these checks
+  even when a sample is outside the accepted amplitude range. A failure
+  in a late block leaves any previous result file unchanged.
+- **Ineligible pair.** If either signal exceeds the inclusive range [−1, 1],
+  we mark every channel `ineligible`. We check the reference first and
+  preserve `reference_samples_outside_unit_range` or
   `estimate_samples_outside_unit_range`.
-- A scoring exception triggers a retry of each group member alone on the
-  same device. A persistent error produces `failed` with a null value and
-  `candidate_scoring_error` for each affected channel. This includes
-  recordings beyond the [public scorer's limits](api.md). The worker
-  protocol represents these rows, but the current host rejects them.
-  We retain the other results for diagnosis and block acceptance.
-- We keep the candidate file separate. To roll back, omit this command
-  and continue using the two pinned native commands. We have changed no
-  production registry, worker or default.
+- **Failed pair.** If scoring raises a value, runtime or floating-point
+  error, we retry the members of a failed batch individually on the same
+  device. A persistent error marks every channel of that pair `failed`
+  with a null value and `candidate_scoring_error`. We preserve the other
+  pairs in order for diagnosis. The host rejects a run with a failed row.
+  A failure can arise from the [public limits](api.md) or a nonfinite
+  channel distance. The candidate raises on a nonfinite distance. We
+  reserve `upstream_undefined` for a nonfinite measurement returned by a
+  native build.
+
+We keep the candidate file separate. To roll back, we omit this command
+and continue using the two pinned native commands. We have changed no
+production registry, worker or default.
 
 The [application replay](https://github.com/turian/verifyzimtohrli/issues/21)
 still needs a pinned host run, including host key association, reductions,

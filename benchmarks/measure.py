@@ -20,6 +20,11 @@ from pathlib import Path
 RATE = 48_000
 SAMPLES = {"latency": 512, "checkpoint": 8 * RATE, "stress": 10 * RATE}
 NATIVE = {"google": "pyohrli", "challenge": "zimtohrli"}
+TORCH_APIS = {
+    "functional": "torchzimtohrli.functional.zimtohrli",
+    "batch": "torchzimtohrli.distance_batch",
+    "sequential": "torchzimtohrli.distance",
+}
 WRAPPER = "60e5b898692db1a81c3167b8f79fc83dd1493d71638571beec390f8d3cc57c27"
 CHALLENGE = "12ff9334b8ea5685fd058411a198263cfad5c7220ff56eb7e35646f955e27dfd"
 
@@ -135,6 +140,7 @@ def torch_call(args, x, y, stack, report):
 
     import torch
     from torchzimtohrli import distance, distance_batch
+    from torchzimtohrli.functional import zimtohrli
 
     device = torch.device(args.device)
     if device.type == "cuda":
@@ -142,25 +148,38 @@ def torch_call(args, x, y, stack, report):
             raise RuntimeError("CUDA unavailable")
         report.update(gpu=torch.cuda.get_device_name(device), cuda=torch.version.cuda)
         torch.cuda.reset_peak_memory_stats(device)
+    # Stage the same reference-first PCM bytes for every profile. The
+    # functional API uses [B,T] mono and preserves a stereo channel axis.
+    host = (torch.from_numpy(x), torch.from_numpy(y))
+    functional = args.profile == "functional"
+    if functional and x.shape[1] == 1:
+        host = tuple(t[:, 0] for t in host)
     report.update(
+        api=TORCH_APIS[args.profile],
+        call_shape=host[0].shape[1:] if args.profile == "sequential" else host[0].shape,
+        operand_order=["estimate", "reference"] if functional else ["reference", "estimate"],
         torch=torch.__version__,
         torchzimtohrli=version("torchzimtohrli"),
         intraop=torch.get_num_threads(),
         interop=torch.get_num_interop_threads(),
     )
     stack.enter_context(torch.inference_mode())
-    host = (torch.from_numpy(x), torch.from_numpy(y))
     resident = tuple(t.to(device) for t in host) if args.scope == "resident" else None
 
     def score():
-        a, b = resident or tuple(t.to(device) for t in host)
-        if args.profile == "batch":
-            result = distance_batch(a, b, reduction="none")
+        reference, estimate = resident or tuple(t.to(device) for t in host)
+        if functional:
+            result = zimtohrli(preds=estimate, target=reference, fs=RATE)
+        elif args.profile == "batch":
+            result = distance_batch(reference, estimate, reduction="none")
         else:
             result = torch.stack(
-                [distance(r, e, reduction="none") for r, e in zip(a, b, strict=True)]
+                [
+                    distance(r, e, reduction="none")
+                    for r, e in zip(reference, estimate, strict=True)
+                ]
             )
-        if result.device != a.device:
+        if result.device != reference.device:
             raise InvalidMeasurement("scorer returned a different device")
         return result if resident else result.cpu()
 
@@ -190,7 +209,11 @@ def measure(args, report):
     report["numpy"] = np.__version__
     started = time.perf_counter()
     x, y, hashes = inputs(*shape)
-    report.update(pair_sha256=hashes, staging_seconds=time.perf_counter() - started)
+    report.update(
+        pair_sha256=hashes,
+        pair_sha256_order=["reference", "estimate"],
+        staging_seconds=time.perf_counter() - started,
+    )
     with ExitStack() as stack:
         prepare = native_call if args.profile in NATIVE else torch_call
         start = time.perf_counter()
@@ -207,6 +230,9 @@ def measure(args, report):
             elapsed = time.perf_counter() - start
             if args.profile not in NATIVE:
                 result = result.cpu().numpy()
+                if args.profile == "functional" and args.channels == 1:
+                    # Restore [B,C] for cross-profile comparisons outside the timer.
+                    result = result[..., None]
             checked = check_output(result, shape[:2], first)
             if i == 0:
                 first = checked
@@ -242,7 +268,7 @@ def cpu_name():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=("batch", "sequential", *NATIVE))
+    parser.add_argument("profile", choices=(*TORCH_APIS, *NATIVE))
     parser.add_argument("--case", choices=SAMPLES, default="latency")
     parser.add_argument("--batch", type=int, choices=(1, 2, 8, 14, 32), default=1)
     parser.add_argument("--channels", type=int, choices=(1, 2), default=1)
@@ -277,9 +303,7 @@ def main():
         },
         "numerical_parity": "UNMEASURED",
         "speedup": "BLOCKED",
-        "unmeasured_profiles": sorted(
-            {"batch", "sequential", "google", "challenge", "application"} - {args.profile}
-        ),
+        "unmeasured_profiles": sorted({*TORCH_APIS, *NATIVE, "application"} - {args.profile}),
     }
     try:
         measure(args, report)

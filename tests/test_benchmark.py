@@ -1,7 +1,9 @@
-"""Small controls for the timing harness and one real CPU scoring call."""
+"""Small controls for the timing harness and installed CPU scoring calls."""
 
 import json
 import sys
+from contextlib import ExitStack
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -63,3 +65,57 @@ def test_small_public_cpu_replay(monkeypatch, capsys):
     assert report["numerical_parity"] == "UNMEASURED"
     assert "google" in report["unmeasured_profiles"]
     assert report["speedup"] == "BLOCKED"
+
+
+@pytest.mark.parametrize(("channels", "scope"), [(1, "host"), (2, "resident")])
+def test_timed_functional_matches_pcm(monkeypatch, capsys, channels, scope):
+    def replay(profile):
+        args = [
+            "measure",
+            profile,
+            "--batch",
+            "2",
+            "--channels",
+            str(channels),
+            "--scope",
+            scope,
+            "--warmup",
+            "0",
+            "--repeats",
+            "1",
+        ]
+        monkeypatch.setattr(sys, "argv", args)
+        assert measure.main() == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["profile"] == profile
+        assert profile not in result["unmeasured_profiles"]
+        assert result["repeated_distances"] == "EXACT"
+        assert result["first_call_seconds"] > 0
+        assert len(result["seconds"]) == 1 and result["seconds"][0] > 0
+        assert result["pair_sha256_order"] == ["reference", "estimate"]
+        assert np.shape(result["channel_distances"]) == (2, channels)
+        return result
+
+    functional = replay("functional")
+    batch = replay("batch")
+    assert functional["api"] == "torchzimtohrli.functional.zimtohrli"
+    assert functional["call_shape"] == ([2, 512] if channels == 1 else [2, 2, 512])
+    assert batch["call_shape"] == [2, channels, 512]
+    assert functional["operand_order"] == ["estimate", "reference"]
+    assert batch["operand_order"] == ["reference", "estimate"]
+    for key in ("shape", "sample_rate", "dtype", "pair_sha256", "channel_distances"):
+        assert functional[key] == batch[key]
+
+
+def test_functional_benchmark_preserves_estimate_role():
+    # Swapping the arguments can leave a short pair's distance unchanged.
+    reference, estimate, _ = measure.inputs(2, 1, 32)
+    estimate[1, 0, -1] = np.nan
+    args = SimpleNamespace(profile="functional", scope="host", device="cpu")
+    with ExitStack() as stack:
+        score = measure.torch_call(args, reference, estimate, stack, {})
+        with pytest.raises(ValueError, match=r"^estimate must contain only finite samples"):
+            score()
+        swapped = measure.torch_call(args, estimate, reference, stack, {})
+        with pytest.raises(ValueError, match=r"^reference must contain only finite samples"):
+            swapped()

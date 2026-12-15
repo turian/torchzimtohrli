@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import io
 import json
-import math
 import re
 import sys
 import warnings
@@ -104,16 +103,6 @@ def _channels(path: Path, digest: str) -> torch.Tensor:
     return torch.from_numpy(data.T.copy())
 
 
-def _measured(value: float) -> dict:
-    if math.isfinite(value):
-        return {"value": value, "status": "scored", "reason": None}
-    reason = "positive_infinity" if value > 0 else "negative_infinity"
-    return {
-        "value": None, "status": "upstream_undefined",
-        "reason": "not_a_number" if math.isnan(value) else reason,
-    }
-
-
 def _missing(channels: int, status: str, reason: str) -> list[dict]:
     return [{"value": None, "status": status, "reason": reason} for _ in range(channels)]
 
@@ -136,7 +125,12 @@ def _score(group, device: str) -> list[list[dict]]:
     else:
         if values.shape != (len(group), channels):
             raise ValueError("unexpected candidate result shape")
-        return [[_measured(value) for value in row] for row in values.tolist()]
+        # distance_batch raises FloatingPointError for any nonfinite lane.
+        # Only the native workers can report an undefined upstream measurement.
+        return [
+            [{"value": value, "status": "scored", "reason": None} for value in row]
+            for row in values.tolist()
+        ]
     return [_score([item], device)[0] for item in group]
 
 

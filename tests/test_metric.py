@@ -69,6 +69,41 @@ def test_no_implicit_broadcast_or_resampling():
             zimtohrli(x, x)
 
 
+@pytest.mark.parametrize("use_forward", [False, True])
+def test_metric_device_preflight_preserves_accumulated_observations(use_forward):
+    preds, target = pairs()
+    metric = Zimtohrli()
+    metric.update(preds[1:], target[1:])
+    previous = metric.sum_distance.clone()
+    assert previous > 0
+    # The functional scorer rejects meta tensors. A placement error here
+    # must therefore occur before scoring, even on a CPU-only worker.
+    elsewhere = torch.empty_like(preds, device="meta")
+    call = metric if use_forward else metric.update
+    with pytest.raises(RuntimeError, match=r"metric\.to\(preds\.device\)"):
+        call(elsewhere, elsewhere)
+    assert metric.total.item() == 2
+    torch.testing.assert_close(metric.sum_distance, previous)
+    call(preds[:1], target[:1])
+    assert metric.total.item() == 3
+    torch.testing.assert_close(metric.compute(), zimtohrli(preds, target).mean())
+
+
+def test_metric_preflight_preserves_pair_validation():
+    valid = torch.zeros(4)
+    for call in (zimtohrli, Zimtohrli().update):
+        with pytest.raises(TypeError, match=r"preds \(estimate\) must be a dense"):
+            call(None, valid)
+        with pytest.raises(TypeError, match=r"target \(reference\) must be a dense"):
+            call(valid, None)
+        with pytest.raises(ValueError, match="same device"):
+            call(valid, torch.empty_like(valid, device="meta"))
+        with pytest.raises(TypeError, match=r"estimate must have dtype.*preds = estimate"):
+            call(valid.double(), valid)
+        with pytest.raises(ValueError, match=r"reference samples must lie.*target = reference"):
+            call(valid, valid + 2)
+
+
 def test_argument_roles_reach_pcm_validation():
     # Numeric distances often agree in both directions. A nonfinite sample
     # must instead identify the correct operand in every public interface.
@@ -77,9 +112,11 @@ def test_argument_roles_reach_pcm_validation():
     bad[..., 10] = float("nan")
     for role, preds, target in (("reference", valid, bad), ("estimate", bad, valid)):
         message = f"{role} must contain only finite samples"
-        with pytest.raises(ValueError, match=message):
+        argument = "target" if role == "reference" else "preds"
+        tensor_message = f"{message}.*{argument} = {role}"
+        with pytest.raises(ValueError, match=tensor_message):
             zimtohrli(preds, target)
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match=tensor_message):
             Zimtohrli().update(preds, target)
         with pytest.raises(ValueError, match=message):
             distance(target[0], preds[0])

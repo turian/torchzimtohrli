@@ -8,3 +8,27 @@ authors:
 version: "0.9.0"
 repository-code: "https://github.com/turian/torchzimtohrli"
 license: Apache-2.0
+references:
+  - type: article
+    title: "Zimtohrli: An Efficient Psychoacoustic Audio Similarity Metric"
+    authors:
+      - family-names: "Alakuijala"
+        given-names: "Jyrki"
+      - family-names: "Bruse"
+        given-names: "Martin"
+      - family-names: "Boukortt"
+        given-names: "Sami"
+      - family-names: "Coldenhoff"
+        given-names: "Jozef Marus"
+      - family-names: "Cernak"
+        given-names: "Milos"
+    year: 2025
+    doi: "10.48550/arXiv.2509.26133"
+    url: "https://arxiv.org/abs/2509.26133v1"
+  - type: software
+    title: "Zimtohrli"
+    authors:
+      - name: "The Zimtohrli Authors"
+    repository-code: "https://github.com/google/zimtohrli"
+    commit: "bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94"
+    url: "https://github.com/google/zimtohrli/tree/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94"
