@@ -50,4 +50,13 @@ We use [forward stage timings](stages.md) to locate expensive operations,
 and the [compact alignment prototype](compact-alignment.md) to compare
 storage for the same path decisions.
 
+## Software citation
+
+We read the software version from `pyproject.toml`.
+We keep the author and repository URL in `CITATION.cff`.
+Run `uv run --script tools/citation.py --write` to refresh the citation.
+CI runs the same command with `--check` and leaves the checkout untouched.
+Until we set `date-released` in the citation file, the entry describes a
+development snapshot. Include a top-level `doi` only for that release.
+
 [Back to the project](../README.md)

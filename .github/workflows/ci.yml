@@ -47,6 +47,11 @@ jobs:
           if actual != expected:
               raise SystemExit(f"Expected {expected}")
           PYTHON
+      - name: Check the software citation
+        if: startsWith(matrix.python, '3.13.')
+        run: |
+          uv run --no-build --script tools/citation.py --check
+          uv run --offline --script tools/citation.py --bibtex | grep -F "/tree/$(git rev-parse HEAD)"
       - name: Test the source tree
         run: uv run --locked --offline python -m pytest -q
       - name: Build source archive, then wheel from that archive
