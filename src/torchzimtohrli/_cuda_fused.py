@@ -45,18 +45,19 @@ extern "C" __global__ void fir(
 """
 
 # One thread per waveform, with adjacent lanes reading adjacent addresses.
-# The PyTorch launcher passes Python floats as doubles. Round once to float32.
+# Pass the two feedback coefficients as binary32 data, like the FIR taps.
 _RESONATE = r"""
 extern "C" __global__ void resonate(
-    const float* filtered, float* drive, int samples, int lanes, double m0, double m1
+    const float* filtered, float* drive, const float* feedback, int samples, int lanes
 ) {
     int lane = blockIdx.x * blockDim.x + threadIdx.x;
     if (lane >= lanes) return;
+    float m0 = feedback[0], m1 = feedback[1];
     float x = 0, y = 0;
     #pragma unroll 16
     for (int t = 0; t < samples; ++t) {
         int index = t * lanes + lane;
-        x = float(m0) * x + float(m1) * y + filtered[index];
+        x = m0 * x + m1 * y + filtered[index];
         y += x;
         drive[index] = x + filtered[lanes * samples + index];
     }
@@ -119,17 +120,51 @@ def _checked(result):
 @cache
 def available(device: torch.device) -> bool:
     """Check compiler and launcher availability without compiling a kernel."""
-    if torch.version.cuda is None:
+    if torch.version.cuda is None or device.type != "cuda":
+        return False
+    try:
+        from cuda.pathfinder import DynamicLibNotFoundError
+    except (ImportError, OSError):
         return False
     try:
         from cuda.bindings import nvrtc
         from torch.cuda._utils import _cuda_load_module
 
-        major, minor = torch.cuda.get_device_capability(device)
+        required = (
+            "nvrtcGetSupportedArchs", "nvrtcCreateProgram", "nvrtcCompileProgram",
+            "nvrtcGetPTXSize", "nvrtcGetPTX", "nvrtcDestroyProgram",
+        )
+        if not callable(_cuda_load_module) or any(
+            not callable(getattr(nvrtc, name, None)) for name in required
+        ):
+            return False
+        # The binding can defer loading the shared library to its first call.
         architectures = _checked(nvrtc.nvrtcGetSupportedArchs())
-    except (ImportError, OSError, AttributeError):
+    except (ImportError, OSError, DynamicLibNotFoundError):
         return False
-    return callable(_cuda_load_module) and 10 * major + minor in architectures
+    major, minor = torch.cuda.get_device_capability(device)
+    return 10 * major + minor in architectures
+
+
+def _compile(nvrtc, program, flags):
+    status, = nvrtc.nvrtcCompileProgram(program, len(flags), flags)
+    if status == 0:
+        return
+    failure = f"cuda_fused NVRTC returned {status}"
+    try:
+        size = _checked(nvrtc.nvrtcGetProgramLogSize(program))
+        # NVRTC writes the whole log, including NUL, with no capacity argument.
+        # Never pass a truncated buffer or allocate an unbounded diagnostic.
+        if 0 < size <= 65_536:
+            log = bytearray(size)
+            _checked(nvrtc.nvrtcGetProgramLog(program, log))
+            text = log.partition(b"\0")[0][:2048].decode("utf-8", errors="replace")
+            detail = "".join(c if c.isprintable() else " " for c in text).strip()
+        else:
+            detail = "compiler log omitted (invalid or excessive size)"
+    except (AttributeError, OSError, RuntimeError) as error:
+        raise RuntimeError(f"{failure} (compiler log unavailable)") from error
+    raise RuntimeError(f"{failure}: {detail or 'empty compiler log'}")
 
 
 def needs_grad(pcm: Tensor) -> bool:
@@ -152,7 +187,7 @@ def _kernels(device: torch.device):
         try:
             # Contraction is explicit above. Keep ordinary FIR multiplies separate.
             flags = [f"--gpu-architecture=compute_{major}{minor}".encode(), b"--fmad=false"]
-            _checked(nvrtc.nvrtcCompileProgram(program, len(flags), flags))
+            _compile(nvrtc, program, flags)
             size = _checked(nvrtc.nvrtcGetPTXSize(program))
             ptx = bytearray(size)
             _checked(nvrtc.nvrtcGetPTX(program, ptx))
@@ -180,10 +215,11 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
         raise RuntimeError("cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch")
     with torch.cuda.device(pcm.device):
         taps = pcm.new_tensor((_resonator._RESONATOR, _resonator._LINEAR))
+        feedback = pcm.new_tensor((_resonator._MUL0, _resonator._MUL1))
         coeff = _filterbank._coefficients(pcm.device)
         if taps.shape != (2, 32) or _filterbank._BLOCK != 564:
             raise RuntimeError("cuda_fused requires the 32-tap, 564-sample profile")
-        for value, length in zip(coeff, (128, 128, 128, 128, 564, 564), strict=True):
+        for value, length in zip((feedback, *coeff), (2, 128, 128, 128, 128, 564, 564), strict=True):
             if (
                 value.shape != (length,)
                 or not value.is_contiguous()
@@ -203,7 +239,7 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
         drive = pcm.new_empty(samples, lanes)
         resonate(
             grid=((lanes + 31) // 32, 1, 1), block=(32, 1, 1),
-            args=[packed, drive, samples, lanes, _resonator._MUL0, _resonator._MUL1],
+            args=[packed, drive, feedback, samples, lanes],
         )
         del packed
         energy = pcm.new_empty(lanes, (samples + 563) // 564, 128)
