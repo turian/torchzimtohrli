@@ -89,6 +89,44 @@ def test_metric_device_preflight_preserves_accumulated_observations(use_forward)
     torch.testing.assert_close(metric.compute(), zimtohrli(preds, target).mean())
 
 
+@pytest.mark.parametrize("use_forward", [False, True])
+def test_rejected_batches_preserve_count_mean_and_recovery(use_forward):
+    preds, target = pairs()
+    metric = Zimtohrli()
+    call = metric if use_forward else metric.update
+    with pytest.raises(TypeError, match="dtype"):
+        call(preds.double(), target)
+    assert not metric.update_called
+    metric.update(preds[1:], target[1:])
+    before = metric.compute().clone()
+    assert before > 0
+    for error, message, bad_preds, bad_target in [
+        (RuntimeError, "same shape", preds, target[:1]),
+        (TypeError, "dtype", preds, target.double()),
+        (ValueError, "finite samples", preds * float("nan"), target),
+        (ValueError, "samples must lie", preds, target + 2),
+        (ValueError, "same device", preds, target.to("meta")),
+    ]:
+        with pytest.raises(error, match=message):
+            call(bad_preds, bad_target)
+        assert metric.update_count == 1 and metric.total.item() == 2
+        torch.testing.assert_close(metric.compute(), before)
+    call(preds[:1], target[:1])
+    assert metric.update_count == 2 and metric.total.item() == 3
+    torch.testing.assert_close(metric.compute(), zimtohrli(preds, target).mean())
+
+
+def test_rejected_gradient_budget_preserves_state_even_inside_no_grad():
+    preds, target = pairs()
+    metric = Zimtohrli()
+    metric.update(preds, target)
+    long = torch.zeros(16_385, requires_grad=True)
+    with torch.no_grad(), pytest.raises(ValueError, match="autograd requires"):
+        metric(long, long)
+    assert metric.update_count == 1 and metric.total.item() == 3
+    torch.testing.assert_close(metric.compute(), zimtohrli(preds, target).mean())
+
+
 def test_metric_preflight_preserves_pair_validation():
     valid = torch.zeros(4)
     for call in (zimtohrli, Zimtohrli().update):

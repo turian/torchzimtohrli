@@ -3,8 +3,8 @@
 import torch
 from torch import Tensor
 
-from ._api import distance_batch
-from ._inputs import check_extent
+from ._api import _score
+from ._inputs import check_extent, prepare_pair
 
 
 def _check_fs(fs: int) -> None:
@@ -23,6 +23,13 @@ def zimtohrli(preds: Tensor, target: Tensor, fs: int = 48_000) -> Tensor:
     For shape (batch, channels, time), use .mean(-1) on the result for one
     arithmetic channel mean per example.
     """
+    reference, estimate = _prepare_waveforms(preds, target, fs)
+    values, _ = _score(reference, estimate)
+    return values.reshape(preds.shape[:-1])
+
+
+def _prepare_waveforms(preds: Tensor, target: Tensor, fs: int) -> tuple[Tensor, Tensor]:
+    """Check public operands and return reference-first mono lanes."""
     _check_fs(fs)
     for name, signal in (("preds (estimate)", preds), ("target (reference)", target)):
         if not isinstance(signal, Tensor) or signal.is_nested or signal.layout != torch.strided:
@@ -31,21 +38,22 @@ def zimtohrli(preds: Tensor, target: Tensor, fs: int = 48_000) -> Tensor:
             raise ValueError(f"{name} must have nonempty shape (..., time)")
     if preds.shape != target.shape:
         raise RuntimeError("preds (estimate) and target (reference) must have the same shape")
-    try:
-        return _waveform_distances(preds, target, fs)
-    except (TypeError, ValueError) as error:
-        # Keep the PCM validator's first failing operand and exception type.
-        raise type(error)(f"{error} (target = reference, preds = estimate)") from error
-
-
-def _waveform_distances(preds: Tensor, target: Tensor, fs: int) -> Tensor:
     samples = preds.shape[-1]
-    # Bound possible materialization of noncontiguous inputs before reshape.
-    check_extent(preds.numel() // samples, samples)
-    values = distance_batch(
-        reference=target.reshape(-1, 1, samples),
-        estimate=preds.reshape(-1, 1, samples),
-        sample_rate=fs,
-        reduction="none",
-    )
-    return values.reshape(preds.shape[:-1])
+    try:
+        # Bound possible materialization of noncontiguous inputs before reshape.
+        check_extent(preds.numel() // samples, samples)
+        return prepare_pair(
+            reference=target.reshape(-1, 1, samples),
+            estimate=preds.reshape(-1, 1, samples),
+            batched=True,
+            sample_rate=fs,
+            reduction="none",
+        )
+    except (TypeError, ValueError) as error:
+        # Preserve the original object, including any specialized constructor.
+        roles = "target = reference, preds = estimate"
+        if type(error) in (TypeError, ValueError):
+            error.args = (f"{error} ({roles})",)
+        else:
+            error.add_note(roles)
+        raise

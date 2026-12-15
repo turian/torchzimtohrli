@@ -1,12 +1,14 @@
 """Stateful mean over independently scored waveforms."""
 
+from collections.abc import Callable
+from functools import wraps
 from typing import Any
 
 import torch
 from torch import Tensor
 from torchmetrics import Metric
 
-from .functional import _check_fs, zimtohrli
+from .functional import _check_fs, _prepare_waveforms, zimtohrli
 
 
 class Zimtohrli(Metric):
@@ -45,9 +47,29 @@ class Zimtohrli(Metric):
             )
 
     def forward(self, preds: Tensor, target: Tensor) -> Tensor:
-        """Check placement before TorchMetrics resets state for the batch."""
+        """Reject invalid inputs before TorchMetrics resets the running totals."""
         self._check_metric_device(preds, target)
+        # TorchMetrics enables gradients for the batch even under no_grad().
+        # Apply the same sample budget here. Only forward repeats validation.
+        with torch.enable_grad():
+            _prepare_waveforms(preds, target, self.fs)
         return super().forward(preds, target)
+
+    def _wrap_update(self, update: Callable) -> Callable:
+        # TorchMetrics 1.9 counts calls before executing update, including
+        # rejected inputs. Our update validates and scores before accumulation.
+        counted = super()._wrap_update(update)
+
+        @wraps(update)
+        def checked(*args: Any, **kwargs: Any) -> None:
+            previous = self.update_count
+            try:
+                counted(*args, **kwargs)
+            except (TypeError, ValueError, RuntimeError, FloatingPointError):
+                self._update_count = previous
+                raise
+
+        return checked
 
     def update(self, preds: Tensor, target: Tensor) -> None:
         """Accumulate a sum and count without retaining the individual results."""

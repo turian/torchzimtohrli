@@ -43,6 +43,12 @@ metric.reset()
 | `metric(preds, target)` | The current batch mean. The call also updates the running sum and count. |
 | `metric.compute()` | The mean over all waveforms since reset, weighted by waveform count. With no observations the mean is undefined. |
 
+If we pass a batch with an invalid shape, dtype, device or sample value, we
+can correct it and continue. The rejected batch leaves the running mean,
+waveform count and successful update count unchanged. When we only need
+the running mean, we use `metric.update` to avoid the additional input
+validation before TorchMetrics computes a batch result.
+
 For stereo batches shaped `[B, 2, T]` the function returns `[B, 2]`.
 Each channel has its own alignment. We can take `distances.mean(-1)` for a
 channel mean per example. The [explicit channel helpers](docs/api.md)
