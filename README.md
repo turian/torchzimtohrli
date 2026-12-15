@@ -95,5 +95,9 @@ requires the exact tested bytes, CPU and CUDA evidence, the real application
 and measured performance. A local gradient or a smaller distance establishes
 no improvement in listener preference.
 
+## Citation and license
+
+Cite [Joseph Turian’s torchzimtohrli](CITATION.cff) and the revision used in your work.
+
 We license our original code under [Apache-2.0](LICENSE). See the
 [third-party notices](THIRD_PARTY_NOTICES.md).
