@@ -4,10 +4,12 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import re
 import subprocess
 import sys
 import zipfile
+from pathlib import Path
 
 REPO = "turian/torchzimtohrli"
 PYTHONS = {
@@ -76,7 +78,53 @@ def check_installed_ties(lines, manifest):
     return seen
 
 
-def check_manifest(log, ref, python, *, tie_replay=False):
+def requires_installed_gradient(ref):
+    # The install step kept its name when the wheel probe was added.
+    checker = subprocess.check_output(
+        ["git", "--no-lazy-fetch", "cat-file", "blob", f"{ref}:tools/check_dist.py"],
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    return b"INSTALLED_GRADIENT" in checker
+
+
+def check_installed_gradient(lines, manifest, required):
+    rows = [json.loads(line.removeprefix("INSTALLED_GRADIENT "))
+            for line in lines if line.startswith("INSTALLED_GRADIENT ")]
+    build = manifest["build"]
+    if not required or build["python"] != PYTHONS["CPU compatibility"]:
+        if rows:
+            raise ValueError("unexpected INSTALLED_GRADIENT receipt")
+        return None
+    if len(rows) != 1:
+        raise ValueError("expected exactly one INSTALLED_GRADIENT receipt")
+    row = rows[0]
+    wheel = next(item for item in manifest["artifacts"] if item["filename"] == WHEEL)
+    expected = {
+        "commit": manifest["commit"], "wheel_sha256": wheel["sha256"],
+        "python": build["python"], "torch": build["packages"]["torch"],
+        "protocol": "directional-f32-v3", "case": "signs-96", "device": "cpu",
+        "direction_sha256": "af9e0bca34fb027d42931072f757d030c5adb4db8548e2c66cd2b946b95aa3ff",
+        "verdict": "PASS", "directional_verdict": "AGREEMENT",
+    }
+    for key, value in expected.items():
+        if row[key] != value:
+            raise ValueError(f"INSTALLED_GRADIENT {key} differs")
+    # Only the finest step and the decrease survive in the installed log.
+    fine = row["finest"]
+    h, eps = 2**-11, 2**-23
+    slope, projection, budget = fine["slope"], fine["projection"], fine["budget"]
+    if not (fine["h"] == h and all(type(x) is float and math.isfinite(x)
+                                   for x in (slope, projection, budget))
+            and budget == 2 * eps / h + 0.005 * abs(slope)
+            and abs(slope) > 4 * budget and abs(projection - slope) <= budget):
+        raise ValueError("INSTALLED_GRADIENT finest step contradicts AGREEMENT")
+    decrease = row["decrease"]
+    if type(decrease) is not float or not math.isfinite(decrease) or decrease <= 8 * eps:
+        raise ValueError("INSTALLED_GRADIENT decrease contradicts PASS")
+    return row
+
+
+def check_manifest(log, ref, python, *, tie_replay=False, gradient_replay=False):
     # The distribution checker prints a detached digest followed by indented JSON.
     lines = [line.partition(" ")[2] for line in log.decode().splitlines()]
     markers = [i for i, line in enumerate(lines) if re.fullmatch(r"[0-9a-f]{64}  manifest\.json", line)]
@@ -105,7 +153,8 @@ def check_manifest(log, ref, python, *, tie_replay=False):
         check_installed_ties(lines, manifest)
     return {"manifest_sha256": digest, "archives": {i["filename"]: i["sha256"] for i in artifacts},
             "installed_tests": {i["filename"]: i["installed_tests"] for i in artifacts},
-            "installed_tie_checked": tie_replay}
+            "installed_tie_checked": tie_replay,
+            "installed_gradient": check_installed_gradient(lines, manifest, gradient_replay)}
 
 
 def check_compatibility(log, ref, receipt):
@@ -155,6 +204,22 @@ def installation_log(job, *, torch_215=False):
     return f"{name}/{install['number']}_{install['name']}.txt"
 
 
+def step_log(logs, entry):
+    if entry in logs.namelist():
+        return logs.read(entry)
+    # GitHub also serves archives with just a combined log per job.
+    job = re.escape(entry.partition("/")[0])
+    paths = [p for p in logs.namelist() if re.fullmatch(rf"\d+_{job}\.txt", p)]
+    if len(paths) != 1:
+        raise ValueError(f"expected one job log for {entry}")
+    start = b'work="$RUNNER_TEMP/torch-compat"' if entry.endswith(f"_{TORCH_215}.txt") else b'python_path="'
+    groups = logs.read(paths[0]).split(b" ##[group]Run ")[1:]
+    matches = [group for group in groups if group.startswith(start)]
+    if len(matches) != 1:
+        raise ValueError(f"expected one command for {entry}")
+    return matches[0]
+
+
 def check_run(run, ref):
     if (run["head_sha"], run["head_branch"], run["event"], run["path"],
         run["repository"]["full_name"], run["head_repository"]["full_name"]) != (
@@ -171,6 +236,7 @@ def check_run(run, ref):
     if jobs["total_count"] != len(PYTHONS) or sorted(j["name"] for j in jobs["jobs"]) != sorted(PYTHONS):
         raise ValueError("incomplete or unexpected Python job matrix")
     receipts = {}
+    gradient_replay = requires_installed_gradient(ref)
     # Older workflows predate the 2.15 step. In the newer matrix GitHub lists
     # it on every interpreter, with a skip expected outside the primary job.
     torch_215 = any(step["name"] == TORCH_215 for job in jobs["jobs"] for step in job["steps"])
@@ -179,11 +245,12 @@ def check_run(run, ref):
             name = job["name"]
             entry = installation_log(job, torch_215=torch_215)
             receipts[name] = check_manifest(
-                logs.read(entry), ref, PYTHONS[name], tie_replay=entry.endswith(f"_{TIE_INSTALL}.txt"),
+                step_log(logs, entry), ref, PYTHONS[name], tie_replay=entry.endswith(f"_{TIE_INSTALL}.txt"),
+                gradient_replay=gradient_replay,
             )
             if name == "CPU compatibility" and torch_215 and ref != TORCH_215_STEP_ONLY:
                 step, = (s for s in job["steps"] if s["name"] == TORCH_215)
-                log = logs.read(f"{name}/{step['number']}_{TORCH_215}.txt")
+                log = step_log(logs, f"{name}/{step['number']}_{TORCH_215}.txt")
                 receipts[name]["torch_215"] = check_compatibility(log, ref, receipts[name])
     print(json.dumps({"ref": ref, "run": run["html_url"], "attempt": run["run_attempt"],
                       "torch_215_step_checked": torch_215, "package_checks": receipts}, indent=2))
@@ -208,7 +275,7 @@ def main():
             run_id = runs["workflow_runs"][0]["id"]
         return check_run(json.loads(github(f"runs/{run_id}")), args.ref)
     except (OSError, subprocess.CalledProcessError) as exc:
-        print(f"BLOCKED GitHub run evidence unavailable: {exc}", file=sys.stderr)
+        print(f"BLOCKED package rehearsal evidence unavailable: {exc}", file=sys.stderr)
         return 2
     except (KeyError, TypeError, ValueError, zipfile.BadZipFile) as exc:
         print(f"FAIL {exc}", file=sys.stderr)
