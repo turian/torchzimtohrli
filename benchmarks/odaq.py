@@ -11,6 +11,7 @@ from collections import Counter, defaultdict
 from itertools import batched
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import perf_counter_ns
 
 VERSION = "odaq-v1-bsu"
 RATE = 48_000
@@ -21,9 +22,15 @@ NAME = r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*"
 PAIR_ID = re.compile(rf"({NAME})/({NAME})\.wav")
 
 
+class _Blocked(ValueError):
+    """A diagnostic safe for the CLI, containing no paths, identifiers or values."""
+
+
 def checked(path, digest, size=None):
+    if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+        raise _Blocked("staging requires POSIX O_NOFOLLOW support")
     if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
-        raise ValueError("invalid SHA-256 pin")
+        raise _Blocked("invalid SHA-256 pin")
 
     def open_regular(name, flags):
         return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -32,35 +39,39 @@ def checked(path, digest, size=None):
         with open(path, "rb", opener=open_regular) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
-                raise ValueError("expected a regular file")
+                raise _Blocked("expected a regular file")
             if size is not None and info.st_size != size:
-                raise ValueError("wrong PCM length")
+                raise _Blocked("wrong PCM length")
             data = stream.read() if size is None else stream.read(size + 1)
-    except OSError as error:
-        raise ValueError("expected a readable regular file") from error
+    except OSError:
+        raise _Blocked("expected a readable regular file") from None
     if size is not None and len(data) != size:
-        raise ValueError("wrong PCM length")
+        raise _Blocked("wrong PCM length")
     if hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError("SHA-256 mismatch")
+        raise _Blocked("SHA-256 mismatch")
     return data
 
 
 def _unique_fields(items):
     data = dict(items)
     if len(data) != len(items):
-        raise ValueError("duplicate JSON field")
+        raise _Blocked("duplicate JSON field")
     return data
 
 
 def _reject_constant(_):
-    raise ValueError("nonfinite JSON number")
+    raise _Blocked("nonfinite JSON number")
 
 
 def inventory(stage, manifest_sha256):
     if stage.is_symlink() or not stage.is_dir():
-        raise ValueError("expected a staging directory, without a symlink")
+        raise _Blocked("expected a staging directory, without a symlink")
+    try:
+        raw = checked(stage / "manifest.json", manifest_sha256)
+    except _Blocked as exc:
+        raise _Blocked(f"manifest: {exc}") from None
     manifest = json.loads(
-        checked(stage / "manifest.json", manifest_sha256),
+        raw,
         object_pairs_hook=_unique_fields,
         parse_constant=_reject_constant,
     )
@@ -68,39 +79,48 @@ def inventory(stage, manifest_sha256):
         not isinstance(manifest, dict) or manifest.get("version") != VERSION
         or type(manifest.get("sample_rate")) is not int or manifest["sample_rate"] != RATE
     ):
-        raise ValueError("expected odaq-v1-bsu at 48000 Hz")
+        raise _Blocked("expected odaq-v1-bsu at 48000 Hz")
     pairs = manifest.get("pairs")
     if not isinstance(pairs, list) or len(pairs) != 210:
-        raise ValueError("expected 210 ODAQ pairs")
+        raise _Blocked("expected 210 ODAQ pairs")
     seen, trials, references = set(), Counter(), {}
     for index, pair in enumerate(pairs, 1):
         key = pair.get("id") if isinstance(pair, dict) else None
         match = PAIR_ID.fullmatch(key) if isinstance(key, str) else None
         if not match or key in seen or match[2].lower() == "reference":
-            raise ValueError(f"duplicate or invalid ODAQ identifier at row {index}")
+            raise _Blocked(f"duplicate or invalid ODAQ identifier at row {index}")
         trial = match[1]
         seen.add(key)
         trials[trial] += 1
         n, channels = pair.get("samples_per_channel"), pair.get("channels")
         if type(channels) is not int or channels != 2 or type(n) is not int or n <= 0:
-            raise ValueError(f"expected nonempty stereo PCM at row {index}")
+            raise _Blocked(f"expected nonempty stereo PCM at row {index}")
         if n > MAX_SAMPLES:
-            raise ValueError(f"at most {MAX_SAMPLES} samples per channel at row {index}")
+            raise _Blocked(f"at most {MAX_SAMPLES} samples per channel at row {index}")
         for value in (pair.get("reference_sha256"), pair.get("estimate_sha256")):
             if not isinstance(value, str) or not DIGEST.fullmatch(value):
-                raise ValueError(f"invalid PCM digest at row {index}")
+                raise _Blocked(f"invalid PCM digest at row {index}")
         reference = (pair["reference_sha256"], n)
         if references.setdefault(trial, reference) != reference:
-            raise ValueError(f"inconsistent trial reference at row {index}")
+            raise _Blocked(f"inconsistent trial reference at row {index}")
     if len(trials) != 30 or set(trials.values()) != {7}:
-        raise ValueError("expected 30 trials with seven estimates each")
+        raise _Blocked("expected 30 trials with seven estimates each")
     return pairs
+
+
+def _pcm(stage, pair, role, index, phase):
+    digest = pair[f"{role}_sha256"]
+    try:
+        return checked(stage / f"{digest}.f32le", digest, 8 * pair["samples_per_channel"])
+    except _Blocked as error:
+        raise _Blocked(f"{phase}: {role} PCM at row {index}: {error}") from None
 
 
 def preflight(stage, pairs):
     """Validate each distinct payload before the first expensive forward call."""
     if sys.byteorder != "little":
-        raise RuntimeError("this reader requires a little-endian host")
+        raise _Blocked("this reader requires a little-endian host")
+    range_scan_ns = 0
     lengths = {}
     for index, pair in enumerate(pairs, 1):
         n = pair["samples_per_channel"]
@@ -108,17 +128,17 @@ def preflight(stage, pairs):
             digest = pair[f"{role}_sha256"]
             if digest in lengths:
                 if lengths[digest] != n:
-                    raise ValueError(f"inconsistent PCM length at row {index}")
+                    raise _Blocked(f"inconsistent PCM length at row {index}")
                 continue
-            try:
-                data = checked(stage / f"{digest}.f32le", digest, 2 * n * 4)
-            except ValueError as error:
-                raise ValueError(f"{role} PCM at row {index}: {error}") from error
+            data = _pcm(stage, pair, role, index, "preflight")
+            start = perf_counter_ns()
             # This comparison also rejects NaN and infinities. Inspect the
             # little-endian binary32 words without making a tensor or a copy.
             if not all(-1 <= x <= 1 for x in memoryview(data).cast("f")):
-                raise ValueError(f"{role} samples must be finite and in [-1, 1] at row {index}")
+                raise _Blocked(f"{role} samples must be finite and in [-1, 1] at row {index}")
+            range_scan_ns += perf_counter_ns() - start
             lengths[digest] = n
+    return range_scan_ns
 
 
 def batches(pairs):
@@ -129,45 +149,62 @@ def batches(pairs):
         yield from batched(group, 14)
 
 
-def score(stage, pairs, device):
+def score(stage, pairs, device, *, timings=None):
     import torch
     from torchzimtohrli.functional import zimtohrli
 
     if sys.byteorder != "little":
-        raise RuntimeError("this reader requires a little-endian host")
+        raise _Blocked("this reader requires a little-endian host")
     if device == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA unavailable")
+        raise _Blocked("CUDA unavailable")
 
-    def waveforms(batch, field):
+    row_numbers = {pair["id"]: i for i, pair in enumerate(pairs, 1)}
+
+    def waveforms(batch, role):
         n = batch[0]["samples_per_channel"]
         signals = []
         for pair in batch:
-            digest = pair[field]
-            data = checked(stage / f"{digest}.f32le", digest, 2 * n * 4)
+            data = _pcm(stage, pair, role, row_numbers[pair["id"]], "batch recheck")
             signals.append(torch.frombuffer(bytearray(data), dtype=torch.float32).view(2, n))
         return torch.stack(signals).to(device)
 
     results = {}
     with torch.inference_mode():
         for batch in batches(pairs):
-            preds = waveforms(batch, "estimate_sha256")
-            target = waveforms(batch, "reference_sha256")
+            preds = waveforms(batch, "estimate")
+            target = waveforms(batch, "reference")
+            if timings is not None:
+                if preds.is_cuda:
+                    torch.cuda.synchronize(preds.device)
+                start = perf_counter_ns()
             values = zimtohrli(preds, target, fs=RATE)
+            if timings is not None:
+                if preds.is_cuda:
+                    torch.cuda.synchronize(preds.device)
+                timings["forward_ns"] += perf_counter_ns() - start
             if values.device != preds.device or values.shape != (len(batch), 2):
-                raise ValueError("unexpected channel output shape or device")
+                raise _Blocked("unexpected channel output shape or device")
             if not torch.isfinite(values).all():
-                raise ValueError("nonfinite channel distance")
+                raise _Blocked("nonfinite channel distance")
             for pair, channels in zip(batch, values.tolist(), strict=True):
                 results[pair["id"]] = channels
     return [{"id": p["id"], "distances": results[p["id"]]} for p in pairs]
 
 
-def run(stage, manifest_sha256, output, device):
+def run(stage, manifest_sha256, output, device, *, timings=False):
     if output.exists() or output.is_symlink():
         raise FileExistsError("choose a new output file")
+    start = perf_counter_ns()
     pairs = inventory(stage, manifest_sha256)
-    preflight(stage, pairs)
-    rows = score(stage, pairs, device)
+    scan_ns = preflight(stage, pairs)
+    report = None
+    if timings:
+        report = {
+            "preflight_ns": perf_counter_ns() - start,
+            "range_scan_ns": scan_ns,
+            "forward_ns": 0,
+        }
+    rows = score(stage, pairs, device, timings=report)
     result = {
         "version": VERSION,
         "manifest_sha256": manifest_sha256,
@@ -179,16 +216,33 @@ def run(stage, manifest_sha256, output, device):
         json.dump(result, temp, allow_nan=False)
         temp.flush()
         os.link(temp.name, output)
+    return report
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", type=Path)
     parser.add_argument("manifest_sha256")
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    args = parser.parse_args()
+    parser.add_argument("--timings", action="store_true", help="emit aggregate timings on stderr")
+    args = parser.parse_args(argv)
     try:
-        run(args.stage, args.manifest_sha256, args.output, args.device)
-    except (ValueError, TypeError, KeyError, OSError, RuntimeError, FloatingPointError) as exc:
+        report = run(
+            args.stage, args.manifest_sha256, args.output, args.device, timings=args.timings
+        )
+    except _Blocked as exc:
         parser.exit(2, f"ODAQ blocked: {exc}\n")
+    except FileExistsError:
+        parser.exit(2, "ODAQ blocked: choose a new output file\n")
+    except OSError:
+        parser.exit(2, "ODAQ blocked: stage or result I/O failed\n")
+    except (ValueError, TypeError, KeyError, RuntimeError, FloatingPointError, ImportError):
+        # Third-party exceptions can include paths or private data.
+        parser.exit(2, "ODAQ blocked: invalid manifest or scoring failure\n")
+    if report is not None:
+        print(json.dumps(report), file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

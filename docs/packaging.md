@@ -17,11 +17,30 @@ workflow directly on GitHub. We use `make help` to see the available targets.
 We leave deployment disabled.
 
 We pin uv and its [build backend](https://docs.astral.sh/uv/concepts/build-backend/)
-to 0.13.8. On GitHub-hosted Ubuntu 24.04 x86-64 we request CPython 3.13.18
-for pull requests and add 3.12.16 on main. The [lock](../uv.lock) selects
-Torch 2.14.1+cpu from the [CPU index](https://download.pytorch.org/whl/cpu/)
-on Linux and TorchMetrics 1.9.0 from PyPI. It also resolves macOS arm64 for
-development. We make no macOS or CUDA qualification claim from Linux CI.
+to 0.13.8. We use one Torch and TorchMetrics version across Python
+interpreters so that a failed compatibility check is easier to reproduce.
+We run the same source suite, package build and offline installation checks
+for both formats in every job on GitHub-hosted Ubuntu 24.04 x86-64.
+
+| CPython | Pull request | Merged main |
+| --- | --- | --- |
+| 3.12.16 | | Yes |
+| 3.13.18 | Yes | Yes |
+| 3.14.10 | | Yes |
+| 3.15.2 | Yes | Yes |
+
+We keep the primary job name `CPU compatibility` stable across patch
+updates. We check and print the actual interpreter, Torch and TorchMetrics
+versions before testing.
+
+The [lock](../uv.lock) selects Torch 2.14.1+cpu from the
+[CPU index](https://download.pytorch.org/whl/cpu/torch/) on Linux and
+TorchMetrics 1.9.0 from PyPI. For CPython 3.15 we also take the macOS arm64
+Torch wheel from the CPU index. The [PyPI release](https://pypi.org/project/torch/2.14.1/#files)
+provides wheels through CPython 3.14. When installing our archives on
+3.15 outside the locked project, first install the matching Torch wheel
+from the CPU index. The source selection in uv does not travel in wheel
+metadata. We make no macOS or CUDA qualification claim from Linux CI.
 The [installation constraints](../pyproject.toml) allow compatible patch
 updates. We report test results only for the exact environment exercised.
 

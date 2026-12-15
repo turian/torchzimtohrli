@@ -224,3 +224,82 @@ def test_full_trial_limit_before_functional_reshape():
     bad = torch.tensor(float("nan")).expand(14, 2, 816_000)
     with pytest.raises(ValueError, match="reference must contain only finite"):
         zimtohrli(bad, bad)
+
+
+def _check_recovery(metric, batch, cached, previous, preds, target):
+    previous_sum, previous_cache = previous
+    assert metric.update_count == 1 and metric.total.item() == 2
+    torch.testing.assert_close(metric.sum_distance, previous_sum, rtol=0, atol=0)
+    assert metric._computed is cached and metric._forward_cache is batch
+    assert metric._cache is previous_cache and not metric._is_synced
+    assert metric._to_sync == metric.sync_on_compute and metric._should_unsync
+    assert metric.compute_on_cpu and not metric._enable_grad
+    torch.testing.assert_close(metric.compute(), previous_sum / 2)
+
+    prediction = preds[2].clone().requires_grad_()
+    score = metric(prediction, target[2])
+    score.backward()
+    assert prediction.grad.isfinite().all() and prediction.grad.abs().amax() > 0
+    assert not metric.sum_distance.requires_grad
+    assert metric.update_count == 2 and metric.total.item() == 3
+    torch.testing.assert_close(metric.compute(), zimtohrli(preds, target).mean())
+
+
+@pytest.mark.parametrize("use_forward", [False, True])
+def test_scoring_exception_preserves_local_history_and_next_gradient(use_forward):
+    failure = ArithmeticError("unable to flatten the validated waveform")
+
+    class Unscorable(torch.Tensor):
+        def flatten(self, *args, **kwargs):
+            # _score flattens the validated [B,C,T] operands before filtering.
+            assert torch.is_grad_enabled() == use_forward
+            raise failure
+
+    preds, target = pairs()
+    metric = Zimtohrli(compute_on_cpu=True)
+    batch = metric(preds[:2], target[:2])
+    cached = metric.compute()
+    previous = metric.sum_distance.clone(), metric._cache
+    call = metric if use_forward else metric.update
+    with torch.no_grad():
+        with pytest.raises(ArithmeticError) as raised:
+            call(preds[2].as_subclass(Unscorable), target[2])
+        assert not torch.is_grad_enabled()
+    assert raised.value is failure
+    _check_recovery(metric, batch, cached, previous, preds, target)
+
+
+@pytest.mark.parametrize("on_step", [False, True])
+def test_sync_callback_failure_restores_local_history_and_next_gradient(on_step):
+    # Exercise the framework's real sync path with a one-participant callback.
+    # A failed second field must leave neither a partial cache nor a new batch.
+    failure = RuntimeError("count gather failed")
+    failing = False
+    seen = []
+
+    def gather(value, group):
+        if failing:
+            seen.append(value.dtype)
+            if not value.is_floating_point():
+                raise failure
+        return [value]
+
+    preds, target = pairs()
+    metric = Zimtohrli(
+        compute_on_cpu=True, dist_sync_on_step=on_step,
+        distributed_available_fn=lambda: True, dist_sync_fn=gather,
+    )
+    batch = metric(preds[:2], target[:2])
+    # For compute failure we need a cache miss to reach the callback.
+    cached = metric.compute() if on_step else None
+    previous = metric.sum_distance.clone(), metric._cache
+    failing = True
+    with pytest.raises(RuntimeError) as raised:
+        if on_step:
+            metric(preds[2], target[2])
+        else:
+            metric.compute()
+    assert raised.value is failure
+    assert seen == [metric.sum_distance.dtype, metric.total.dtype]
+    failing = False
+    _check_recovery(metric, batch, cached, previous, preds, target)
