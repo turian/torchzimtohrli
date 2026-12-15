@@ -33,6 +33,17 @@ class _Diagnostics:
     distances: Tensor
 
 
+def _forward_backend(pcm: Tensor, chunk_size: int | None) -> str:
+    """Avoid compilation for small calls and preserve both modes of autograd."""
+    if not pcm.is_cuda or pcm.shape[-1] < 4096 or chunk_size is not None:
+        return "torch"
+    from ._cuda_fused import available, needs_grad
+
+    if needs_grad(pcm) or not available(pcm.device):
+        return "torch"
+    return "cuda_fused"
+
+
 def _score(
     reference: Tensor,
     estimate: Tensor,
@@ -47,14 +58,7 @@ def _score(
     with torch.autocast(device_type=reference.device.type, enabled=False):
         combined = torch.cat((reference.flatten(0, 1), estimate.flatten(0, 1)))
         if backend == "auto":
-            backend = "torch"
-            # Avoid first-call compilation on very short clips. Independent
-            # checks can still request either implementation explicitly.
-            if combined.is_cuda and samples >= 4096 and chunk_size is None:
-                from ._cuda_fused import available, needs_grad
-
-                if not needs_grad(combined) and available(combined.device):
-                    backend = "cuda_fused"
+            backend = _forward_backend(combined, chunk_size)
         if backend == "cuda_fused":
             from ._cuda_fused import frontend
 

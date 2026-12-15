@@ -1,9 +1,12 @@
 """Exercise the automatic forward path against independent lanes and the eager stages."""
 
+import os
+
 import pytest
 import torch
 
 from torchzimtohrli._api import _score
+from torchzimtohrli._perceptual import scale_fingerprint
 from torchzimtohrli.functional import zimtohrli
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
@@ -34,7 +37,7 @@ def test_backend_requires_explicit_supported_execution():
         _score(target, preds, backend="cuda_fused", chunk_size=1)
     values = zimtohrli(preds.requires_grad_(), target)
     _close(values, zimtohrli(preds, target, backend="torch"))
-    gradient, = torch.autograd.grad(values.sum(), preds)
+    (gradient,) = torch.autograd.grad(values.sum(), preds)
     assert torch.isfinite(gradient).all() and gradient.ne(0).any()
 
 
@@ -56,14 +59,22 @@ def test_frontend_boundaries_and_selected_paths(samples):
     preds, target = (x.cuda() for x in _pair(samples))
     expected, eager = _score(target, preds, backend="torch", diagnostics=True)
     actual, fused = _score(target, preds, backend="cuda_fused", diagnostics=True)
+    _compare_traces(fused, eager)
+    _close(actual, expected)
+
+
+def _compare_traces(fused, eager):
     _close(fused.drive, eager.drive)
     _close(fused.energy, eager.energy)
     _close(fused.scaled_reference, eager.scaled_reference)
     _close(fused.scaled_estimate, eager.scaled_estimate)
+    a = scale_fingerprint(fused.reference, fused.estimate)
+    b = scale_fingerprint(eager.reference, eager.estimate)
+    assert torch.equal(a.indices, b.indices)
+    assert torch.equal(a.branch, b.branch)
     assert torch.equal(fused.lengths, eager.lengths)
     for lane, length in enumerate(eager.lengths.tolist()):
         assert torch.equal(fused.paths[lane, :length], eager.paths[lane, :length])
-    _close(actual, expected)
 
 
 @cuda
@@ -87,6 +98,7 @@ def test_public_stream_permutation_duplicates_and_scalar_cpu():
         changed = zimtohrli(p, t, backend="cuda_fused")
         assert (changed[0, 0] - batch[0, 0]).abs() > 1e-4
         _close(changed.flatten()[1:], batch.flatten()[1:])
+
 
 @cuda
 def test_automatic_dispatch_preserves_gradients_and_explicit_controls(monkeypatch):
@@ -128,3 +140,43 @@ def test_complete_long_clip_keeps_the_partial_final_frame():
     changed = zimtohrli(preds, target)
     assert changed.isfinite() and changed > 0
     _close(zimtohrli(target, target), torch.zeros_like(changed))
+
+@cuda
+@torch.no_grad()
+def test_missing_overlap_changes_the_tail_and_restoration_recovers(monkeypatch):
+    from torchzimtohrli import _cuda_fused, _filterbank
+
+    pcm = torch.zeros((2, 565), device="cuda")
+    pcm[:, 510] = 1.0
+    drive, expected = _cuda_fused.frontend(pcm)
+    coeff = _filterbank._coefficients(pcm.device)
+    broken = coeff._replace(complement=torch.zeros_like(coeff.complement))
+    with monkeypatch.context() as patch:
+        patch.setattr(_filterbank, "_coefficients", lambda device: broken)
+        same_drive, observed = _cuda_fused.frontend(pcm)
+    _close(same_drive, drive)
+    _close(observed[:, 0], expected[:, 0])
+    with pytest.raises(AssertionError):
+        _close(observed[:, 1], expected[:, 1])
+    _close(_cuda_fused.frontend(pcm)[1], expected)
+
+
+@cuda
+@pytest.mark.skipif(
+    os.environ.get("TORCHZIMTOHRLI_FULL_CUDA") != "1",
+    reason="set TORCHZIMTOHRLI_FULL_CUDA=1 for the full eight-second comparison",
+)
+@pytest.mark.parametrize("batch", [16, 32])
+@torch.no_grad()
+def test_full_cuda_batch_against_eager_and_permuted_public_call(batch):
+    from benchmarks.measure import inputs
+
+    # The first disjoint timed batch, skipping the warm-up inputs.
+    target, preds, _ = inputs(2 * batch, 2, 384_000)
+    p, t = (torch.from_numpy(x[batch:]).cuda() for x in (preds, target))
+    expected, eager = _score(t, p, backend="torch", diagnostics=True)
+    actual, fused = _score(t, p, backend="cuda_fused", diagnostics=True)
+    _compare_traces(fused, eager)
+    _close(actual, expected)
+    order = (5 * torch.arange(batch, device=p.device) + 1) % batch
+    _close(zimtohrli(p[order], t[order]), expected[order])

@@ -45,6 +45,7 @@ def test_short_stereo_stream_fails_without_gradients_then_replays_on_cpu(capsys)
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "MEASURED" and result["device"] == "cpu"
     assert result["gpu"] is result["cuda"] is None
+    assert result["backend"] == "auto" and result["resolved_backend"] == "torch"
     assert result["training"] and result["channels"] == 2 and result["group"] == 16
     first, warm, trials = result["first"], result["warm"], result["trials"]
     for key in ("inputs_sha256", "scores_sha256", "gradient_sha256"):
@@ -54,3 +55,8 @@ def test_short_stereo_stream_fails_without_gradients_then_replays_on_cpu(capsys)
         assert row["allocated"] is row["reserved"] is None
         assert min(row["forward"], row["backward"], row["seconds"]) > 0
     assert result["pairs_per_second"] == 48 / sum(t["seconds"] for t in trials)
+
+def test_reject_fused_training_before_allocating_a_batch(capsys):
+    assert main(["--batch", "16", "--samples", "256", "--backend", "cuda_fused"]) == 1
+    record = json.loads(capsys.readouterr().out)
+    assert record["status"] == "FAIL" and "forward scoring" in record["reason"]

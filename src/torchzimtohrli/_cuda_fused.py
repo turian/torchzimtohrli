@@ -184,21 +184,31 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
         if taps.shape != (2, 32) or _filterbank._BLOCK != 564:
             raise RuntimeError("cuda_fused requires the 32-tap, 564-sample profile")
         for value, length in zip(coeff, (128, 128, 128, 128, 564, 564), strict=True):
-            if (value.shape != (length,) or not value.is_contiguous()
-                    or value.dtype != pcm.dtype or value.device != pcm.device):
+            if (
+                value.shape != (length,)
+                or not value.is_contiguous()
+                or value.dtype != pcm.dtype
+                or value.device != pcm.device
+            ):
                 raise RuntimeError("unexpected cuda_fused coefficient layout")
 
         fir, resonate, bank = _kernels(pcm.device)
         filtered = pcm.new_empty(2, lanes, samples)
-        fir(grid=((pcm.numel() + 127) // 128, 1, 1), block=(128, 1, 1),
-            args=[pcm, taps, filtered, samples, lanes])
+        fir(
+            grid=((pcm.numel() + 127) // 128, 1, 1), block=(128, 1, 1),
+            args=[pcm, taps, filtered, samples, lanes],
+        )
         packed = filtered.transpose(1, 2).contiguous()
         del filtered
         drive = pcm.new_empty(samples, lanes)
-        resonate(grid=((lanes + 31) // 32, 1, 1), block=(32, 1, 1),
-                 args=[packed, drive, samples, lanes, _resonator._MUL0, _resonator._MUL1])
+        resonate(
+            grid=((lanes + 31) // 32, 1, 1), block=(32, 1, 1),
+            args=[packed, drive, samples, lanes, _resonator._MUL0, _resonator._MUL1],
+        )
         del packed
         energy = pcm.new_empty(lanes, (samples + 563) // 564, 128)
-        bank(grid=(lanes, 1, 1), block=(128, 1, 1),
-             args=[drive, energy, *coeff, samples, lanes])
+        bank(
+            grid=(lanes, 1, 1), block=(128, 1, 1),
+            args=[drive, energy, *coeff, samples, lanes],
+        )
         return drive.T, energy
