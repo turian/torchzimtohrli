@@ -7,7 +7,7 @@ import sys
 import pytest
 import torch
 
-from tools.probe_gradients import replay_settings
+from tools.probe_gradients import replay_settings, waveform_pair
 from torchzimtohrli import _filterbank, distance, distance_batch
 from torchzimtohrli._alignment import align
 from torchzimtohrli._api import _diagnose
@@ -80,6 +80,68 @@ def test_chunked_full_path_keeps_lookahead_and_pending_energy():
     for field in ("drive", "energy", "reference", "estimate", "paths", "lengths", "distances"):
         torch.testing.assert_close(getattr(split, field), getattr(whole, field), rtol=0, atol=0)
     torch.testing.assert_close(whole.distances, distance_batch(x, y, reduction="none"))
+
+
+def test_stereo_batch_gradient_crosses_frame_cut(replay_device, monkeypatch):
+    # Two distinct channels, each with one sample in the final partial frame.
+    a, x = (v.to(replay_device) for v in waveform_pair(565))
+    target = torch.stack((a, a.roll(7)))
+    preds = torch.stack((x, x.roll(13) / 4)).requires_grad_()
+    alone = zimtohrli(preds, target)
+    (single,) = torch.autograd.grad(alone[1] - alone[0], preds)
+    assert torch.isfinite(single).all() and (single[:, 0] != 0).all()
+
+    # Independent copies in swapped, original and swapped channel order.
+    # Read a different channel from each duplicate and ignore the middle pair.
+    order = torch.tensor([[1, 0], [0, 1], [1, 0]], device=replay_device)
+    reference = target[order]
+    estimate = preds.detach()[order].requires_grad_()
+
+    def gradient(scores):
+        (g,) = torch.autograd.grad(scores[0, 0] - scores[2, 1], estimate)
+        assert torch.isfinite(g).all()
+        assert g.any(dim=-1).nonzero().tolist() == [[0, 0], [2, 1]]
+        return g
+
+    direct = distance_batch(reference, estimate, reduction="none")
+    torch.testing.assert_close(direct, alone[order], rtol=0, atol=_BATCH_ATOL)
+    public = gradient(direct)
+    original_order = torch.stack((public[2, 1], public[0, 0]))
+    torch.testing.assert_close(original_order, single)
+    assert torch.equal(original_order[:, 0].sign(), single[:, 0].sign())
+
+    def replay(size):
+        trace = _diagnose(reference, estimate, chunk_size=size)
+        assert trace.lengths.tolist() == [2] * 6
+        assert trace.paths[:, :2].tolist() == [[[0, 0], [1, 1]]] * 6
+        assert torch.equal(trace.distances, direct)
+        return gradient(trace.distances)
+
+    # The public filterbank already splits at 564 by default. Explicitly
+    # run both recurrences with room for the entire physical input too.
+    unsplit = replay(565)
+    torch.testing.assert_close(unsplit, public)
+    assert torch.equal(unsplit[..., 0].sign(), public[..., 0].sign())
+    process = _filterbank._process
+
+    def detach_last_overlap(chunk, state, coeff):
+        if chunk.size(1) == 1:
+            # At the cut, pending is now current. The last lane belongs to
+            # estimate[2, 1]. Keep every accumulator and forward value intact.
+            current = state.current
+            assert state.offset == 0 and current.size(0) == 12
+            state = state._replace(current=torch.cat((current[:-1], current[-1:].detach())))
+        return process(chunk, state, coeff)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_filterbank, "_process", detach_last_overlap)
+        broken = replay(564)
+    restored = replay(564)
+    torch.testing.assert_close(restored, unsplit)
+    assert torch.equal(restored[..., 0].sign(), unsplit[..., 0].sign())
+    assert (broken != restored).any(dim=-1).nonzero().tolist() == [[2, 1]]
+    first = (2, 1, 0)
+    assert (broken[first] - unsplit[first]).abs() > (restored[first] - unsplit[first]).abs()
 
 
 def _chunk_observations(trace):

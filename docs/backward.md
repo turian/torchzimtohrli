@@ -14,11 +14,28 @@ On an approved build worker with the locked CPU environment we run
 ```sh
 uv run --locked python -m pytest -q tests/test_backward.py
 uv run --locked python tools/probe_gradients.py --device cpu
+uv run --locked python tools/probe_gradients.py --device cpu --case signs-1137
+uv run --locked python tools/probe_gradients.py --device cpu --case signs-96
 ```
 
-We use a deterministic signed pair of 1,137 samples at 48 kHz. The
-[probe](../tools/probe_gradients.py) hashes each mono array in little-endian
-binary32 order and prints JSON. We use the gain direction and provisional
+We run the commands separately and keep every result. We use fixed signed
+waveforms at 48 kHz. The [probe](../tools/probe_gradients.py) prints JSON
+with SHA-256 digests of the reference, estimate, direction and gradient
+in little-endian binary32 order.
+
+| Case | Input and direction |
+| --- | --- |
+| `gain-1137` (default) | We divide the original 1,137-sample estimate by its peak to obtain the direction. The [reported CPU and CUDA sweeps](https://github.com/turian/torchzimtohrli/issues/8) remain unresolved. |
+| `signs-1137` | We keep those waveforms and change only the direction to SplitMix64 signs. |
+| `signs-96` | We use the unscaled 96-sample pair from the batch isolation test and the first 96 signs. We require a resolvable nonzero response in this separate development control. |
+
+We start SplitMix64 at seed zero and take the high bit of each successive
+word in sample order. A set bit gives +1 and a clear bit gives −1. We fix
+this direction before evaluating the gradient. These synthetic development
+cases supply no held-out evidence. A resolved short control cannot clear
+an unresolved longer case.
+
+For all three cases we use the same provisional
 thresholds of [directional-f32-v3](https://github.com/turian/verifyzimtohrli/blob/217f45e2ec3a92c26873258f1630d1dab09da94d/docs/gradient.md).
 For each step from 2⁻⁸ through 2⁻¹¹ we compare the distance slope with the
 gradient projected onto the actual rounded sample difference. We require the
@@ -27,7 +44,7 @@ exceed four times its own budget b(h) = 2ε/h + 0.005 |slope|, where ε = 2⁻²
 We require the projected and measured slopes to agree within b(h) at both steps.
 
 A centered difference never uses the original score D(0). We also compute
-the gap between the forward and backward slopes along the gain direction,
+the gap between the forward and backward slopes along the selected direction,
 q(h) = (D(h) − 2D(0) + D(−h)) / h. For the finest step h we require
 |2q(h) − q(2h)| ≤ 2(2b(h) + b(2h)). This cancels the contribution from
 quadratic curvature. We report the four gaps in step order, the extrapolated
@@ -59,14 +76,18 @@ decisions. We only interpret this as a numerical change in this distance.
 The `directional_verdict` covers the sweep alone. The `verdict` covers the
 full probe. The command exits 0 when the development checks also have a
 stable decrease and comparable gradients, 1 on failure, or 2 for unavailable
-or unresolved evidence.
+or unresolved evidence. When the slope agrees but the bounded update fails,
+we retain that failure even if replay settings also changed.
 
 ## Which failures can we detect?
 
-We run four [short public waveform tests](../tests/test_backward.py) on
+We run [short public waveform tests](../tests/test_backward.py) on
 CPU and, when available, CUDA. We use the same steps and derivative budgets
 on both devices.
 
+- We run the complete `signs-96` probe, including conditioning, replay
+  and descent. Reversing the projected gradient preserves its magnitude
+  and all forward observations. We require `MISMATCH` for this control.
 - We divide the 96-sample estimate by eight and check its gain direction.
   Detaching the two pair scaling factors keeps the score and path unchanged
   and leaves a nonzero gradient. We require the slope check to reject that
@@ -108,6 +129,8 @@ the project environment, we preserve that environment with `--no-sync`.
 
 ```sh
 uv run --locked --no-sync python tools/probe_gradients.py --device cuda
+uv run --locked --no-sync python tools/probe_gradients.py --device cuda --case signs-1137
+uv run --locked --no-sync python tools/probe_gradients.py --device cuda --case signs-96
 uv run --locked --no-sync python -m pytest -q -rs tests/test_backward.py -k cuda
 uv run --locked --no-sync python -m pytest -q -rs tests/test_cuda.py
 ```

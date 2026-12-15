@@ -1,4 +1,4 @@
-"""Development-only directional and descent probe on a fixed mono waveform."""
+"""Development-only directional and descent probes on fixed mono waveforms."""
 
 import argparse
 import hashlib
@@ -19,6 +19,11 @@ from torchzimtohrli._perceptual import scale_fingerprint
 
 EPS = torch.finfo(torch.float32).eps
 STEPS = (2**-8, 2**-9, 2**-10, 2**-11)
+CASES = {
+    "gain-1137": ("gain", 1137),
+    "signs-1137": ("splitmix64", 1137),
+    "signs-96": ("splitmix64", 96),
+}
 
 
 def waveform_pair(samples: int) -> tuple[Tensor, Tensor]:
@@ -28,6 +33,19 @@ def waveform_pair(samples: int) -> tuple[Tensor, Tensor]:
     estimate = ((t * 5) % 23 - 11).float() / 64
     estimate[samples // 3] = 0.5
     return reference, estimate
+
+
+def seeded_signs(samples: int) -> list[float]:
+    """V18 SplitMix64, seed zero, one high bit per sample in time order."""
+    mask = (1 << 64) - 1
+    state = 0
+    signs = []
+    for _ in range(samples):
+        state = (state + 0x9E3779B97F4A7C15) & mask
+        z = ((state ^ (state >> 30)) * 0xBF58476D1CE4E5B9) & mask
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
+        signs.append(1.0 if (z ^ (z >> 31)) >> 63 else -1.0)
+    return signs
 
 
 def _digest(x: Tensor) -> str:
@@ -236,13 +254,16 @@ def replay_gradient(reference: Tensor, x: Tensor) -> tuple[dict, Tensor, dict]:
     return observation, gradient, {"settings": before, "settings_after": replay_settings(device)}
 
 
-def run(device: str) -> dict:
-    a, x = (v.to(device) for v in waveform_pair(1137))
+def run(device: str, case: str = "gain-1137") -> dict:
+    name, samples = CASES[case]
+    a, x = (v.to(device) for v in waveform_pair(samples))
+    direction = x / x.abs().amax() if name == "gain" else x.new_tensor(seeded_signs(samples))
     settings = replay_settings(device)
     original, g = gradient_at(a, x)
     stats = conditioning(g)
     report = {
-        "protocol": "directional-f32-v3", "direction": "gain", "device": device,
+        "protocol": "directional-f32-v3", "case": case, "direction": name, "device": device,
+        "direction_sha256": _digest(direction), "gradient_sha256": _digest(g),
         "torch": torch.__version__,
         "python": platform.python_version(), "dtype": str(x.dtype), "rate": 48000,
         "cpu_dispatch": torch.backends.cpu.get_cpu_capability(), "machine": platform.machine(),
@@ -250,6 +271,8 @@ def run(device: str) -> dict:
         "deterministic": settings["deterministic_algorithms"], "settings": settings,
         "original": original, "conditioning": stats,
     }
+    if name == "splitmix64":
+        report["seed"] = 0
     if device == "cuda":
         torch.cuda.synchronize()
         try:
@@ -268,13 +291,12 @@ def run(device: str) -> dict:
         report["directional_verdict"] = "NONFINITE" if stats["nonfinite_fraction"] else "STATIONARY"
         return report
 
-    direction = x / x.abs().amax()
     rows = difference_rows(a, x, direction, g)
     report.update(steps=rows, one_sided=one_sided_check(original, rows),
                   directional_verdict=verdict(original, rows))
-    for name, sample in (("perturbed", x + STEPS[-1] * direction), ("quieter", x * (1 - STEPS[0]))):
+    for key, sample in (("perturbed", x + STEPS[-1] * direction), ("quieter", x * (1 - STEPS[0]))):
         obs, other = gradient_at(a, sample)
-        report[name] = {
+        report[key] = {
             "observation": obs, "conditioning": conditioning(other),
             "residual": residual(original, g, obs, other),
         }
@@ -330,17 +352,20 @@ def outcome(report: dict) -> tuple[str, str]:
         return "BLOCKED", "same-device gradient changed on replay"
     if report["device"] == "cuda" and not report["cuda"]["driver_versions"]:
         return "BLOCKED", "CUDA driver version unavailable"
-    return "PASS", "development gain probe only"
+    return "PASS", f"development {report['direction']} probe only"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
+    parser.add_argument("--case", choices=CASES, default="gain-1137")
     args = parser.parse_args()
     if args.device == "cuda" and not torch.cuda.is_available():
-        print(json.dumps({"device": "cuda", "verdict": "BLOCKED", "reason": "CUDA unavailable"}))
+        print(json.dumps({
+            "device": "cuda", "case": args.case, "verdict": "BLOCKED", "reason": "CUDA unavailable"
+        }))
         return 2
-    report = run(args.device)
+    report = run(args.device, args.case)
     report["verdict"], report["reason"] = outcome(report)
     print(json.dumps(report, allow_nan=False))
     return {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[report["verdict"]]

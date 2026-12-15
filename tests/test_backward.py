@@ -60,18 +60,26 @@ def test_matching_truncated_or_extended_paths_are_invalid():
     assert not valid_path([[0, 0], [2, 1]], 3, 4)
 
 
-@pytest.mark.parametrize("field", ("indices", "maxima", "margins"))
-def test_in_range_winner_and_margin_must_match_unscaled_bins(monkeypatch, field):
-    a, x = waveform_pair(96)
+@pytest.mark.parametrize(
+    "field,samples", [("indices", 96), ("maxima", 96), ("margins", 96), ("indices", 1137)]
+)
+def test_in_range_winner_and_margin_must_match_unscaled_bins(monkeypatch, field, samples):
+    a, x = waveform_pair(samples)
     original = observe(a, x)
+    if samples == 1137:
+        assert original["branch"]["winners"][1] >= 128
     fingerprint = probe_gradients.scale_fingerprint
 
     def corrupt(*args):
         scale = fingerprint(*args)
         values = getattr(scale, field).clone()
-        values[0, 1] += 1
         if field == "indices":
-            values[0, 1] %= 128  # still inside the single frame
+            # On multiple frames keep the winning band but lose the frame.
+            if samples == 96:
+                values[0, 1] += 1
+            values[0, 1] %= 128
+        else:
+            values[0, 1] += 1
         return scale._replace(**{field: values})
 
     with monkeypatch.context() as patch:
@@ -79,6 +87,21 @@ def test_in_range_winner_and_margin_must_match_unscaled_bins(monkeypatch, field)
         with pytest.raises(RuntimeError, match="unscaled spectrogram"):
             observe(a, x)
     assert observe(a, x) == original
+
+
+def test_seeded_direction_has_a_resolved_nonzero_response(gradient_device):
+    report = probe_gradients.run(gradient_device, "signs-96")
+    assert report["seed"] == 0 and report["conditioning"]["samples"] == 96
+    assert report["direction_sha256"] == (
+        "af9e0bca34fb027d42931072f757d030c5adb4db8548e2c66cd2b946b95aa3ff"
+    )
+    assert report["directional_verdict"] == "AGREEMENT", report["steps"]
+    assert report["descent"]["decreased"], report["descent"]
+    assert outcome(report)[0] == "PASS", outcome(report)
+    # Reversing the VJP preserves its norm and every forward decision.
+    reversed_rows = [dict(row, projection=-row["projection"]) for row in report["steps"]]
+    assert verdict(report["original"], reversed_rows) == "MISMATCH"
+    assert verdict(report["original"], report["steps"]) == "AGREEMENT"
 
 
 def test_directional_sweep_detects_a_missing_gradient_and_a_changed_branch(
@@ -196,7 +219,7 @@ def test_same_device_repeatability_is_separate_from_cross_device_error():
     comparison = {"conditioning": {"nonfinite": 0}, "residual": {"linf": 0.0}}
     report = {
         "device": "cuda", "cuda": {"driver_versions": ["control"]},
-        "settings": settings, "directional_verdict": "AGREEMENT",
+        "settings": settings, "direction": "gain", "directional_verdict": "AGREEMENT",
         "descent": {"decreased": True},
         "cpu": dict(comparison, residual={"linf": 0.125}, settings=cpu, settings_after=cpu.copy()),
         "repeat": dict(
@@ -209,6 +232,8 @@ def test_same_device_repeatability_is_separate_from_cross_device_error():
         report["repeat"][key]["deterministic_warn_only"] = True
         assert outcome(report) == ("BLOCKED", "same-device settings changed on replay")
         assert outcome(unresolved) == outcome(report)
+        failed_step = dict(report, descent={"decreased": False})
+        assert outcome(failed_step) == ("FAIL", "bounded decrease or unchanged replay failed")
         report["repeat"][key]["deterministic_warn_only"] = False
         assert outcome(report)[0] == "PASS"
         assert outcome(unresolved) == ("BLOCKED", "UNRESOLVED")

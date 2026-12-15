@@ -84,6 +84,32 @@ blocks the same-device repeat and fails the test.
 We leave `cross_device_error` as `UNMEASURED` even if both devices pass.
 We measure [CPU and CUDA differences](../tests/test_cuda.py) separately.
 
+## Can a correct score hide a lost gradient?
+
+We use 565 samples so that one sample follows the cut at 564. We
+differentiate the right channel distance minus the left for one stereo
+pair through `zimtohrli`. We then make three independent copies, swapping
+the channels in the first and last. Through `distance_batch` we subtract
+the last copy’s right output from the first copy’s left output. After
+undoing the swap we compare both waveform gradients with the single pair.
+The four unused channels must have exactly zero gradient.
+
+The public filterbank already splits at 564. We replay the batch with
+both recurrences taking all 565 samples together, then split both at 564.
+Both frames must appear on the diagonal in every lane. We detach only
+the overlap energy carried into frame two for the last estimate channel.
+This preserves every distance while changing the gradient only in
+that channel. We restore
+the connection and require the first sample’s derivative to be closer
+to the unsplit result than with the fault. Both selected channels must
+retain the original nonzero derivative signs at sample zero.
+
+We run `uv run --locked pytest -q -rs tests/test_batch.py -k stereo_batch_gradient`
+on CPU and on CUDA when available. We use Torch’s default float32
+`assert_close` for the full gradient comparisons on each device.
+This checks [gradient routing](backward.md) on the selected path.
+Independent directional agreement and cross-device error remain separate.
+
 ## What can fail?
 
 We construct signed, strided float32 views of shape `[14, C, 384000]`

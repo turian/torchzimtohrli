@@ -47,6 +47,22 @@ jobs:
           if actual != expected:
               raise SystemExit(f"Expected {expected}")
           PYTHON
+      - name: Record the short and full directional checks
+        if: matrix.python == '3.13.18'
+        shell: bash
+        run: |
+          for probe in signs-96 signs-1137 gain-1137; do
+            status=0
+            uv run --locked --offline --no-sync python -I tools/probe_gradients.py \
+              --device cpu --case "$probe" > "$RUNNER_TEMP/$probe.json" || status=$?
+            jq -e -c --arg probe "$probe" --argjson code "$status" '
+              select(.case == $probe and .device == "cpu") |
+              {case, verdict, reason, direction_sha256, directional_verdict,
+               finest: (.steps[-1] | {projection, slope, budget}), decrease: .descent.decrease}
+              | if ($code == 0 and .verdict == "PASS") or
+                   ($code == 2 and .verdict == "BLOCKED" and $probe != "signs-96")
+                then . else error(tostring) end' "$RUNNER_TEMP/$probe.json"
+          done
       - name: Check the software citation and update policy
         if: startsWith(matrix.python, '3.13.')
         run: |
