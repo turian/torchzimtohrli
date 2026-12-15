@@ -40,6 +40,16 @@ an authorized CUDA worker using `--device cuda`. We time resident inputs
 through path extraction, synchronize CUDA before and after each call, and
 check every result outside timing. The CUDA peak measures extra allocated
 bytes above the resident baseline, including warmup. We require exact
-agreement with a scalar replay on the small test grids. We check that
-removing the discount changes a successor. We leave the scoring code and
-performance claims unchanged.
+agreement with a scalar replay on the small test grids. We leave the
+scoring code and performance claims unchanged.
+
+## A change of edge with the same path length
+
+We use [one-bin frame sequences](../tests/test_compact_alignment.py)
+$(0,1,1,0)$ and $(0,1,2)$. At $(2,1)$ the right successor costs the
+diagonal discount $q$, the down successor costs $1$ and the diagonal
+costs more than $1$. The walk ends at $(2,2)$. Setting $q=1$ ties the
+two axial costs, so the walk ends at $(3,1)$ instead. Both paths have
+four points. We check the ordered coordinates alongside an axial tie and
+a shorter three-way tie in the same batch. We restore the discount and
+compare reordered and duplicated lanes with the production walk.

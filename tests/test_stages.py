@@ -20,6 +20,7 @@ def test_stage_replay_or_unavailable_device(capsys, device, channels):
         assert record["reason"] == "CUDA unavailable" and "stages" not in record
         return
     assert code == 0 and record["status"] == "MEASURED"
+    assert record["input_pcm_agreement"] == "EXACT"
     assert record["public_channel_agreement"] == "EXACT"
     assert len(record["channel_distances"][0]) == channels
     assert list(record["stages"]) == [
@@ -49,6 +50,52 @@ def test_replay_rejects_nonfinite_intermediate_before_timing_is_reported():
     bad = torch.tensor([[float("inf")]])
     with pytest.raises(measure.InvalidMeasurement, match="nonfinite input_copy"):
         stages.replay((bad, bad), "cpu")
+
+
+def test_invalid_pcm_changed_bytes_and_changed_score_fail_then_recover(monkeypatch, capsys):
+    args = ["--batch", "2"]
+    inputs, replay = measure.inputs, stages.replay
+    agreements = {"input_pcm_agreement", "public_channel_agreement"}
+
+    def run(code):
+        assert stages.main(args) == code
+        record = json.loads(capsys.readouterr().out)
+        if code:
+            assert record["status"] == "FAIL"
+            assert "stages" not in record and "slowest_stage_by_median" not in record
+            assert agreements.isdisjoint(record)
+        return record
+
+    original = run(0)
+    for bad in (float("nan"), 1.25):
+
+        def invalid(*shape, value=bad):
+            x, y, hashes = inputs(*shape)
+            y[1, 0, -1] = value
+            return x, y, hashes
+
+        with monkeypatch.context() as patch:
+            patch.setattr(measure, "inputs", invalid)
+            assert run(1)["reason"] == "invalid estimate PCM"
+
+    for cause in ("changed reference PCM at pair 1", "changed distance"):
+
+        def corrupt(host, *args, fault=cause, **kwargs):
+            result, durations, peaks = replay(host, *args, **kwargs)
+            if fault == "changed distance":
+                result[1] += 1
+            else:
+                # An in-range overwrite after computing the same score.
+                host[0][1, -1] = 1
+            return result, durations, peaks
+
+        with monkeypatch.context() as patch:
+            patch.setattr(stages, "replay", corrupt)
+            assert run(1)["reason"].startswith(cause)
+
+    restored = run(0)
+    for key in ("pair_sha256", "channel_distances", *agreements):
+        assert restored[key] == original[key]
 
 
 def test_invalid_stage_timer_fails_and_restores_public_replay(monkeypatch, capsys):

@@ -23,17 +23,41 @@ boundary to apply the [original overlap and phasor correction](https://github.co
 These real-arithmetic identities change binary32 rounding. A different
 chunk partition can change the rounding again.
 
-On a prepared worker we run
+## Can we detect a one-sample window shift?
+
+We supply unit decay, gain and rotation with drive $1,-2,1,0,\ldots$.
+The third accumulator is zero at the first sample and one thereafter.
+For zero-based window offset $i$ we use $(i+1)/1024$ and its complement.
+We can therefore predict both overlap sums by counting integer units of
+$1/1024$. The final flush adds the two sums and can hide a wrong offset.
+We [check each cut](../tests/test_recurrence.py) before flushing, including
+both sides of the 564-sample boundary. We advance both weight indices by
+one modulo 564, require a changed carry, then restore the indices and
+check every carry tensor against the sample loop.
+
+On a prepared worker we run the [drift diagnostic](https://github.com/turian/torchzimtohrli/issues/61)
+with the following command.
 
 ```sh
-uv run --locked --offline --no-sync python -m pytest -q -s tests/test_recurrence.py
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 TORCHZIMTOHRLI_RECURRENCE=1 \
+  uv run --locked --offline --no-sync python -m pytest -q -s tests/test_recurrence.py
+```
+
+We retain the `RECURRENCE_CONTROLS` JSON line with the tested revision.
+It compares the direct and blocked loops, then the blocked loop with its
+split replay. We record the first changed words, counts and maximum
+absolute differences for frames and each final carry, together with CPU
+dispatch, threads, Torch version, cuts and SHA-256 hashes of the drive
+and concatenated coefficients. The five lanes use an immediate impulse,
+a delayed impulse, seeded noise, a tone and a transient. We also force
+premature injection to change the first energy. We exclude controls from timing.
+
+## Timing an excerpt
+
+```sh
 OMP_NUM_THREADS=2 uv run --locked --offline --no-sync python -m benchmarks.recurrence \
   "$STAGE" "$MANIFEST_SHA256" --device cpu
 ```
-
-The tests use supplied impulses, noise, a tone and a transient. We check
-an exactly representable case and force premature injection to change
-the first energy. We exclude these controls from timing.
 
 For timing we use only the first manifest row of the [staged ODAQ pairs](benchmark.md).
 We verify its two stereo payloads and start one second into each. We
@@ -42,9 +66,8 @@ resident inference from initialized inputs through the final flush.
 We exclude drive and coefficient preparation and drift checks. We
 synchronize around each CUDA call when using `--device cuda`.
 
-We keep the JSON record private. It gives the first different words
-and maximum absolute difference for emitted energies in frame, lane,
-band order and for each final carry tensor. We also compare the blocked
-run with an irregularly split replay. We require exact repeats within
-each method. We assign no cross-method tolerance, native agreement,
-speedup or full-recording score to this diagnostic.
+We keep the ODAQ timing and drift record private. Invalid staged PCM,
+including nonfinite samples or values outside $[-1,1]$, blocks the run
+(`BLOCKED`, exit 2). If a method changes on repeat or produces a nonfinite
+observation, we withhold timings (`FAIL`, exit 1). We assign no cross-method
+tolerance, native agreement, speedup or full-recording score to this diagnostic.
