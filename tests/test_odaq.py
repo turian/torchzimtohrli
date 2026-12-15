@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import shlex
 import struct
 import subprocess
@@ -64,6 +65,39 @@ def test_complete_run_preserves_ids_and_channels(tmp_path, pairs, capsys):
         assert distances[identical_channel] < distances[1 - identical_channel]
     with pytest.raises(FileExistsError):
         odaq.run(tmp_path, digest, output, "cpu")
+
+
+@pytest.mark.parametrize("tty", [True, False])
+def test_scoring_progress(tmp_path, pairs, monkeypatch, capsys, tty):
+    from torchzimtohrli import functional
+
+    score = functional.zimtohrli
+    elapsed = 0
+
+    def timed_score(*args, **kwargs):
+        nonlocal elapsed
+        values = score(*args, **kwargs)
+        elapsed += 64
+        return values
+
+    monkeypatch.setattr(functional, "zimtohrli", timed_score)
+    monkeypatch.setattr(odaq, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: tty)
+    output = tmp_path / "private-results.json"
+    args = [str(tmp_path), seal(tmp_path, pairs), str(output)]
+    odaq.main(args if tty else [*args, "--progress"])
+    stdout, stderr = capsys.readouterr()
+    assert not stdout and stderr.endswith("\n") and ("\r" in stderr) == tty
+    lines = [line.rstrip() for line in stderr.strip().splitlines()]
+    for line in lines:
+        assert re.fullmatch(r"ODAQ \d+/210 \[elapsed \d+:\d\d, ETA (?:--:--|\d+:\d\d)\]", line)
+    assert lines[0] == "ODAQ 0/210 [elapsed 00:00, ETA --:--]"
+    # After eight calls, 105 short pairs are done and 105 longer ones remain.
+    # At the observed rate the remaining time is 512 * 33 / 32 seconds.
+    assert lines[8] == "ODAQ 105/210 [elapsed 08:32, ETA 08:48]"
+    assert lines[-1] == "ODAQ 210/210 [elapsed 17:04, ETA 00:00]"
+    assert len(lines) == 17 and elapsed == 16 * 64
+    assert len(json.loads(output.read_bytes())["rows"]) == 210
 
 
 def test_exact_length_buckets(tmp_path, pairs):
@@ -156,7 +190,7 @@ def test_unsupported_api_device_blocks_before_pcm(tmp_path, pairs, monkeypatch):
         odaq.score(tmp_path, pairs, "cpu:0")
 
 
-def test_wrong_result_device_blocks_both_files_then_cpu_recovers(tmp_path, pairs, monkeypatch):
+def test_wrong_result_device_blocks_both_files_then_cpu_recovers(tmp_path, pairs, monkeypatch, capsys):
     from torchzimtohrli import functional
 
     pin = seal(tmp_path, pairs)
@@ -173,7 +207,8 @@ def test_wrong_result_device_blocks_both_files_then_cpu_recovers(tmp_path, pairs
             odaq.run(tmp_path, pin, output, "cpu", resource_report=report)
     assert set(tmp_path.iterdir()) == original
 
-    odaq.run(tmp_path, pin, output, "cpu", resource_report=report)
+    odaq.main([str(tmp_path), pin, str(output), "--resource-report", str(report), "--progress"])
+    assert capsys.readouterr() == ("", "")
     assert len(json.loads(output.read_bytes())["rows"]) == 210
     assert json.loads(report.read_bytes())["resources"]["device"] == "cpu"
 
@@ -631,7 +666,7 @@ def test_interrupted_publication_then_both_reports(tmp_path, pairs, monkeypatch,
     assert exc.value.code == 130 and set(tmp_path.iterdir()) == original
     assert capsys.readouterr() == ("", "ODAQ interrupted\n")
 
-    odaq.main(args)
+    odaq.main([*args, "--progress"])
     stdout, stderr = capsys.readouterr()
     private = json.loads(report.read_bytes())
     assert not stdout and json.loads(stderr) == private["timings"]

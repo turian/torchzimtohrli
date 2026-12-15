@@ -63,8 +63,14 @@ report its operand and one-based row in the **original manifest**, even when
 length grouping changes processing order. We keep paths, trial names, hashes,
 ratings and distances out of diagnostics.
 
-The three-argument command remains silent on success. To inspect elapsed
-time, we can add `--timings` to the same private replay.
+After preflight we show scoring progress on interactive standard error.
+With redirected standard error we stay silent on success unless we add
+`--progress` to log updates such as `ODAQ 105/210 [elapsed 08:32, ETA 08:48]`.
+We update after each batch and estimate the time left from waveform
+samples scored per second. Until the first batch finishes we show `--:--`.
+
+Both measurement modes suppress progress, even with `--progress`.
+To inspect elapsed time, we can add `--timings` to the same private replay.
 
 ```sh
 uv run --locked --offline --no-sync python -I benchmarks/odaq.py \
