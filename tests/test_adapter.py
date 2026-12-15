@@ -88,10 +88,57 @@ def test_worker_preserves_pairs_channels_and_both_rejection_reasons(tmp_path):
                 assert single == batch
 
 
+def test_nonfinite_candidate_channel_isolates_one_pair(tmp_path, monkeypatch, capsys):
+    from torchzimtohrli import _api
+
+    # Only one channel of the middle pair matches. Inject a rare nonfinite
+    # similarity there, upstream of the public scorer's finiteness check.
+    ref = np.zeros((96, 2), np.float32)
+    ref[10, 0], ref[45, 1] = 0.8, -0.625
+    silent = np.zeros_like(ref)
+    partial = silent.copy()
+    partial[:, 0] = ref[:, 0]
+    swapped = ref[:, ::-1].copy()
+    rows = [
+        _stage(tmp_path, "before", ref, silent),
+        _stage(tmp_path, "bad", ref, partial),
+        _stage(tmp_path, "after", swapped, silent),
+    ]
+    expected = [
+        distance(torch.from_numpy(x.T), torch.from_numpy(silent.T), reduction="none").tolist()
+        for x in (ref, swapped)
+    ]
+    assert expected[0] != expected[1]
+    nsim = _api.nsim
+    calls = []
+
+    def inject_nonfinite(a, b, paths, lengths):
+        similarity = nsim(a, b, paths, lengths)
+        same = (a == b).flatten(1).all(1)
+        calls.append((len(same), same.sum().item()))
+        return similarity.masked_fill(same, float("nan"))
+
+    monkeypatch.setattr(_api, "nsim", inject_nonfinite)
+    scores = tmp_path / "scores"
+    worker.score_pairs(_manifest(tmp_path, *rows), scores)
+    assert calls == [(6, 1), (2, 0), (2, 1), (2, 0)]
+    assert "nonfinite channel distance" in capsys.readouterr().err
+    found = _read(scores)
+    assert [row["pair_key"] for row in found] == ["before", "bad", "after"]
+    assert found[1]["outputs"]["channel_distances"] == [
+        {"status": "failed", "value": None, "reason": "candidate_scoring_error"}
+    ] * 2
+    for row, alone in zip((found[0], found[2]), expected, strict=True):
+        channels = row["outputs"]["channel_distances"]
+        assert all(v["status"] == "scored" and v["reason"] is None for v in channels)
+        assert [v["value"] for v in channels] == pytest.approx(alone)
+
+
 def test_bad_manifest_or_hash_never_replaces_previous_results(tmp_path):
     x = np.ones(33, dtype=np.float32)
     valid = _stage(tmp_path, "a", x, x)
-    stale = _stage(tmp_path, "b", x, x)
+    # Even an ineligible reference cannot excuse a stale estimate digest.
+    stale = _stage(tmp_path, "b", 2 * x, x)
     stale["output_sha256"] = "0" * 64
     scores = tmp_path / "results"
     scores.write_text("original")
@@ -119,9 +166,10 @@ def test_invalid_staging(tmp_path, reference, estimate, rate, reason):
     row = _stage(
         tmp_path, "bad", np.asarray(reference, np.float32), np.asarray(estimate, np.float32), rate
     )
+    valid = _stage(tmp_path, "good", np.ones(5, np.float32), np.zeros(5, np.float32))
     scores = tmp_path / "out"
     with pytest.raises(ValueError, match=reason):
-        worker.score_pairs(_manifest(tmp_path, row), scores)
+        worker.score_pairs(_manifest(tmp_path, valid, row), scores, batch_size=1)
     assert not scores.exists()
 
 

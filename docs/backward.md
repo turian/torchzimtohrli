@@ -43,6 +43,17 @@ estimate divided by eight, a permuted stereo batch with a silent neighbor, and a
 sample 511. In that last control we detach the state at 564. The second
 frame keeps its value but loses its derivative with respect to the impulse.
 
+We also send a 565-sample waveform through the FIRs, resonator and filterbank.
+We set sample 511 to ½ and all others to zero. We read band 63 of the
+second energy frame before scaling or alignment. The lone sample after
+the cut at 564 enters the first accumulator too late to affect this frame.
+The carried state therefore determines its energy. Since both filters and
+the recurrences are linear in the input, the energy is quadratic in the
+impulse amplitude and its derivative at ½ equals four times the energy.
+Detaching the carry preserves the energy and removes the derivative.
+Resetting the carry removes both. We restore the normal update and require
+both original values again.
+
 ## CUDA requires a separate run
 
 Our Linux development lock selects CPU Torch. On a separately authorized

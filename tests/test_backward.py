@@ -10,7 +10,7 @@ from tools.probe_gradients import (
     verdict,
     waveform_pair,
 )
-from torchzimtohrli import distance_batch
+from torchzimtohrli import _filterbank, distance_batch
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._filterbank import _coefficients, _flush, _initial_state, _process
 
@@ -54,6 +54,10 @@ def test_public_vjp_stays_in_one_channel_across_batch_permutation_and_chunking()
         torch.testing.assert_close(chunked, g)
 
 
+def _detach_state(state):
+    return type(state)(*(v.detach() if torch.is_tensor(v) else v for v in state))
+
+
 def test_late_energy_sees_an_earlier_drive_unless_we_detach_state():
     # A supplied drive isolates rotator history from the parallel FIR and IIR.
     drive = torch.zeros(1, 568)
@@ -61,7 +65,7 @@ def test_late_energy_sees_an_earlier_drive_unless_we_detach_state():
     drive.requires_grad_()
     coeff = _coefficients(drive.device)
     _, state = _process(drive[:, :564], _initial_state(drive, coeff), coeff)
-    broken = type(state)(*(v.detach() if torch.is_tensor(v) else v for v in state))
+    broken = _detach_state(state)
 
     def late(carry):
         _, tail = _process(drive[:, 564:], carry, coeff)
@@ -77,6 +81,43 @@ def test_late_energy_sees_an_earlier_drive_unless_we_detach_state():
     _, restored = _process(drive[:, :564], _initial_state(drive, coeff), coeff)
     (replayed,) = torch.autograd.grad(late(restored), drive)
     assert torch.equal(replayed, connected)
+
+
+def test_waveform_impulse_reaches_the_last_frame_through_the_chunk_carry(monkeypatch):
+    estimate = torch.zeros(1, 1, 565)
+    estimate[0, 0, 511] = 0.5
+    estimate.requires_grad_()
+    reference = torch.zeros_like(estimate)
+
+    def readout():
+        trace = _diagnose(reference, estimate, chunk_size=564)
+        energy = trace.energy[1, 1, 63]  # estimate lane, last frame, one band
+        (gradient,) = torch.autograd.grad(energy, estimate)
+        return energy.detach(), gradient[0, 0, 511]
+
+    # The two FIRs and both recurrences are linear before squaring. Thus
+    # E(x) = k*x² for this isolated sample and E'(0.5) = 4*E(0.5).
+    energy, slope = readout()
+    assert energy > 0
+    torch.testing.assert_close(slope, 4 * energy, rtol=1e-4, atol=0)
+
+    # Only one sample remains. Its drive enters the first accumulator too
+    # late to contribute to this frame, isolating the state at the cut.
+    def with_fault(*, reset):
+        def process(chunk, state, coeff):
+            if chunk.shape[1] == 1:
+                state = _initial_state(chunk, coeff) if reset else _detach_state(state)
+            return _process(chunk, state, coeff)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_filterbank, "_process", process)
+            return readout()
+
+    detached, lost = with_fault(reset=False)
+    assert detached == energy and lost == 0
+    reset, lost = with_fault(reset=True)
+    assert reset == 0 and lost == 0
+    assert readout() == (energy, slope)
 
 
 def test_silence_is_a_tie_diagnostic():
