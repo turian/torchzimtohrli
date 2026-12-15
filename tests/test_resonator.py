@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import stat
 import struct
 
 import pytest
@@ -240,11 +241,13 @@ def test_filter_drive_reader_and_first_divergence(tmp_path, capsys):
     }
     private = tmp_path / "private.json"
     assert report_failure(mismatch, private) == 1
+    assert stat.S_IMODE(private.stat().st_mode) == 0o600
     assert json.loads(private.read_text()) == mismatch
     # An existing destination must stay untouched and cannot undo the failure.
     private.write_text("preserve")
     assert report_failure(mismatch, private) == 1
     assert private.read_text() == "preserve"
+    assert list(tmp_path.iterdir()) == [private]
     assert capsys.readouterr().out.splitlines() == [
         "FAIL whole silence 564 x_after",
         "FAIL whole silence 564 x_after",
@@ -258,13 +261,36 @@ def test_filter_drive_reader_and_first_divergence(tmp_path, capsys):
         decode_case(case, CASES[0])
 
 
-@pytest.mark.parametrize("field, fault", [
-    ("drive", "shape"), ("drive", "dtype"), ("x_after", "shape"), ("x_after", "dtype")
-])
-def test_wrong_candidate_layout_is_a_failure(monkeypatch, capsys, field, fault):
+def test_failed_diagnostic_keeps_verdict_and_leaves_no_partial_file(tmp_path, capsys):
+    from tools.probe_resonator import report_failure
+
+    mismatch = {
+        "schedule": "split", "field": "drive", "mismatch": "dtype",
+        "expected": "torch.float32", "observed": "torch.float16",
+    }
+    private = tmp_path / "missing" / "private.json"
+    # An absent parent fails even under a privileged test account.
+    assert report_failure(mismatch, private) == 1
+    private.parent.mkdir()
+    # The final field cannot be serialized, after a valid prefix.
+    assert report_failure({**mismatch, "observed": object()}, private) == 1
+    assert not list(private.parent.iterdir())
+    assert report_failure(mismatch, private) == 1
+    assert json.loads(private.read_bytes()) == mismatch
+    assert list(private.parent.iterdir()) == [private]
+    fail = "FAIL split drive dtype"
+    warn = "WARN: could not save the private diagnostic"
+    assert capsys.readouterr().out.splitlines() == [fail, warn, fail, warn, fail]
+
+
+@pytest.mark.parametrize("field", ["drive", "x_after"])
+@pytest.mark.parametrize("fault", ["shape", "dtype", "type"])
+def test_wrong_candidate_output_is_a_failure(monkeypatch, capsys, field, fault):
     from tools.probe_resonator import compare, report_failure
 
     def change(values):
+        if fault == "type":
+            return None
         return values[:, :-1] if fault == "shape" else values.half()
 
     def altered(chunks, template, blocks):
@@ -279,6 +305,8 @@ def test_wrong_candidate_layout_is_a_failure(monkeypatch, capsys, field, fault):
     with monkeypatch.context() as mutation:
         mutation.setattr(_resonator, "_run", altered)
         mismatch = compare(decoded)
+    if fault == "type":
+        assert (mismatch["expected"], mismatch["observed"]) == ("torch.Tensor", "NoneType")
     assert report_failure(mismatch, None) == 1
     assert capsys.readouterr().out == f"FAIL whole {field} {fault}\n"
     assert compare(decoded) is None

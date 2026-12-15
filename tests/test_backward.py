@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from tools import probe_gradients
 from tools.probe_gradients import (
     STEPS,
     difference,
@@ -11,6 +12,7 @@ from tools.probe_gradients import (
     observe,
     one_sided_check,
     outcome,
+    replay_gradient,
     replay_settings,
     valid_path,
     verdict,
@@ -56,6 +58,27 @@ def test_matching_truncated_or_extended_paths_are_invalid():
     assert not valid_path(route[:-1], 3, 4)
     assert not valid_path(route + [[2, 2]], 3, 4)
     assert not valid_path([[0, 0], [2, 1]], 3, 4)
+
+
+@pytest.mark.parametrize("field", ("indices", "maxima", "margins"))
+def test_in_range_winner_and_margin_must_match_unscaled_bins(monkeypatch, field):
+    a, x = waveform_pair(96)
+    original = observe(a, x)
+    fingerprint = probe_gradients.scale_fingerprint
+
+    def corrupt(*args):
+        scale = fingerprint(*args)
+        values = getattr(scale, field).clone()
+        values[0, 1] += 1
+        if field == "indices":
+            values[0, 1] %= 128  # still inside the single frame
+        return scale._replace(**{field: values})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(probe_gradients, "scale_fingerprint", corrupt)
+        with pytest.raises(RuntimeError, match="unscaled spectrogram"):
+            observe(a, x)
+    assert observe(a, x) == original
 
 
 def test_directional_sweep_detects_a_missing_gradient_and_a_changed_branch(
@@ -141,21 +164,59 @@ def test_replay_settings_describe_the_current_device(gradient_device):
         assert "cudnn_deterministic" not in settings
 
 
+def test_settings_change_during_backward_is_visible_after_replay(monkeypatch):
+    a, x = waveform_pair(32)
+    baseline = replay_settings("cpu")
+    enabled = baseline["deterministic_algorithms"]
+    distance = probe_gradients.distance
+
+    def change_on_backward(reference, estimate):
+        def change(_gradient):
+            torch.use_deterministic_algorithms(not enabled, warn_only=True)
+
+        estimate.register_hook(change)
+        return distance(reference, estimate)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(probe_gradients, "distance", change_on_backward)
+            _, _, snapshots = replay_gradient(a, x)
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=baseline["deterministic_warn_only"])
+    assert snapshots["settings"] == baseline
+    assert snapshots["settings_after"]["deterministic_algorithms"] != enabled
+    _, _, restored = replay_gradient(a, x)
+    assert restored["settings"] == restored["settings_after"] == baseline
+
+
 def test_same_device_repeatability_is_separate_from_cross_device_error():
     # Exercise report classification independently of device availability.
     settings = {"device": "cuda", "deterministic_warn_only": False}
+    cpu = dict(settings, device="cpu")
     comparison = {"conditioning": {"nonfinite": 0}, "residual": {"linf": 0.0}}
     report = {
         "device": "cuda", "cuda": {"driver_versions": ["control"]},
         "settings": settings, "directional_verdict": "AGREEMENT",
         "descent": {"decreased": True},
-        "cpu": dict(comparison, residual={"linf": 0.125}),
-        "repeat": dict(comparison, settings=settings.copy(), identical=True),
+        "cpu": dict(comparison, residual={"linf": 0.125}, settings=cpu, settings_after=cpu.copy()),
+        "repeat": dict(
+            comparison, settings=settings.copy(), settings_after=settings.copy(), identical=True
+        ),
     }
     assert outcome(report)[0] == "PASS"
-    report["repeat"]["settings"]["deterministic_warn_only"] = True
-    assert outcome(report) == ("BLOCKED", "same-device settings changed on replay")
-    report["repeat"].update(settings=settings, identical=False)
+    unresolved = dict(report, directional_verdict="UNRESOLVED")
+    for key in ("settings", "settings_after"):
+        report["repeat"][key]["deterministic_warn_only"] = True
+        assert outcome(report) == ("BLOCKED", "same-device settings changed on replay")
+        assert outcome(unresolved) == outcome(report)
+        report["repeat"][key]["deterministic_warn_only"] = False
+        assert outcome(report)[0] == "PASS"
+        assert outcome(unresolved) == ("BLOCKED", "UNRESOLVED")
+    report["cpu"]["settings_after"]["deterministic_warn_only"] = True
+    assert outcome(report) == ("BLOCKED", "CPU settings changed on cross-device replay")
+    report["cpu"]["settings_after"] = cpu
+    assert outcome(report)[0] == "PASS"
+    report["repeat"]["identical"] = False
     assert outcome(report) == ("BLOCKED", "same-device gradient changed on replay")
 
 

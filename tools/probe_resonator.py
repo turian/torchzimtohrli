@@ -4,9 +4,11 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import struct
+import tempfile
 
 PINS = {
     "schema": "filter-drive/1",
@@ -104,6 +106,12 @@ def compare(decoded):
         }
         # Check before cat/stack can promote a wrong dtype or fail on a short row.
         for field, parts in (("drive", [drive]), *columns.items()):
+            for part in parts:
+                if not isinstance(part, torch.Tensor):
+                    return {
+                        "schedule": schedule, "field": field, "mismatch": "type",
+                        "expected": "torch.Tensor", "observed": type(part).__name__,
+                    }
             if (
                 any(p.ndim != 2 or p.size(0) != expected.size(0) for p in parts)
                 or sum(p.size(1) for p in parts) != expected.size(1)
@@ -144,9 +152,16 @@ def report_failure(difference, destination):
         print("FAIL", *(difference[k] for k in ("schedule", "case", "sample", "field")))
     if destination:
         try:
-            with destination.open("x") as out:
-                json.dump(difference, out)
-        except (OSError, ValueError):
+            payload = json.dumps(difference, allow_nan=False).encode("utf-8")
+            # Publish only a complete, closed file. The hard link fails if the
+            # destination already exists, including a dangling symbolic link.
+            with tempfile.NamedTemporaryFile(dir=destination.parent, delete_on_close=False) as out:
+                os.fchmod(out.fileno(), 0o600)
+                if out.write(payload) != len(payload):
+                    raise OSError("short diagnostic write")
+                out.close()
+                os.link(out.name, destination)
+        except (OSError, TypeError, ValueError, RecursionError):
             print("WARN: could not save the private diagnostic")
     return 1
 

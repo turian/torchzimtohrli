@@ -52,6 +52,16 @@ def observe(reference: Tensor, x: Tensor, score: Tensor | None = None) -> dict:
     score = score.detach()
     trace = _diagnose(reference[None, None], x[None, None])
     scale = scale_fingerprint(trace.reference, trace.estimate)
+    # A consistently wrong in-range winner would survive every branch comparison.
+    # Stable sorting retains the first frame-major index on ties.
+    magnitudes = torch.stack((trace.reference[0], trace.estimate[0])).flatten(1).abs()
+    peaks, indices = magnitudes.sort(descending=True, stable=True)
+    if (
+        not torch.equal(scale.indices[0], indices[:, 0])
+        or not torch.equal(scale.maxima[0], peaks[:, 0])
+        or not torch.equal(scale.margins[0], peaks[:, 0] - peaks[:, 1])
+    ):
+        raise RuntimeError("maximum index, value or margin differs from unscaled spectrogram")
     a, b = trace.scaled_reference, trace.scaled_estimate
     route = alignment_trace(a, b)
     stats = {}
@@ -219,6 +229,13 @@ def replay_settings(device: str) -> dict:
     return settings
 
 
+def replay_gradient(reference: Tensor, x: Tensor) -> tuple[dict, Tensor, dict]:
+    device = x.device.type
+    before = replay_settings(device)
+    observation, gradient = gradient_at(reference, x)
+    return observation, gradient, {"settings": before, "settings_after": replay_settings(device)}
+
+
 def run(device: str) -> dict:
     a, x = (v.to(device) for v in waveform_pair(1137))
     settings = replay_settings(device)
@@ -262,17 +279,15 @@ def run(device: str) -> dict:
             "residual": residual(original, g, obs, other),
         }
     if device == "cuda":
-        cpu_settings = replay_settings("cpu")
-        cpu, cpu_gradient = gradient_at(a.cpu(), x.cpu())
+        cpu, cpu_gradient, cpu_settings = replay_gradient(a.cpu(), x.cpu())
         report["cpu"] = {
-            "settings": cpu_settings,
+            **cpu_settings,
             "observation": cpu, "conditioning": conditioning(cpu_gradient),
             "residual": residual(original, g, cpu, cpu_gradient),
         }
-    repeat_settings = replay_settings(device)
-    control, repeated = gradient_at(a, x)
+    control, repeated, repeat_settings = replay_gradient(a, x)
     report["repeat"] = {
-        "settings": repeat_settings,
+        **repeat_settings,
         "conditioning": conditioning(repeated),
         "residual": residual(original, g, control, repeated),
         "identical": torch.equal(g, repeated),
@@ -298,16 +313,19 @@ def outcome(report: dict) -> tuple[str, str]:
     if any(row["conditioning"]["nonfinite"] for row in paired):
         return "FAIL", "nonfinite gradient on a comparison waveform"
     result = report["directional_verdict"]
-    if result in ("BRANCH_UNSTABLE", "UNRESOLVED"):
-        return "BLOCKED", result
-    if result != "AGREEMENT":
+    if result not in ("AGREEMENT", "BRANCH_UNSTABLE", "UNRESOLVED"):
         return "FAIL", result
-    if not report["descent"]["decreased"]:
+    if result == "AGREEMENT" and not report["descent"]["decreased"]:
         return "FAIL", "bounded decrease or unchanged replay failed"
+    repeat = report["repeat"]
+    if not report["settings"] == repeat["settings"] == repeat["settings_after"]:
+        return "BLOCKED", "same-device settings changed on replay"
+    if "cpu" in report and report["cpu"]["settings"] != report["cpu"]["settings_after"]:
+        return "BLOCKED", "CPU settings changed on cross-device replay"
+    if result != "AGREEMENT":
+        return "BLOCKED", result
     if any(row["residual"] is None for row in paired):
         return "BLOCKED", "gradient comparison crossed a branch"
-    if report["repeat"]["settings"] != report["settings"]:
-        return "BLOCKED", "same-device settings changed on replay"
     if not report["repeat"]["identical"]:
         return "BLOCKED", "same-device gradient changed on replay"
     if report["device"] == "cuda" and not report["cuda"]["driver_versions"]:

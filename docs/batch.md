@@ -55,18 +55,32 @@ isolates the overlap from the silent lanes and the final partial frame.
 We restore the carry and repeat the identical 564-sample split on the
 same device, requiring every recorded stage to agree exactly.
 
+We also put a single impulse at the end of a 32-sample stereo batch
+and split just before that sample. Only the second pair's first estimate channel
+can see that impulse in its first FIR window. We check that the drive,
+energy and public score distinguish the same lane. After scoring, we
+deliberately switch Torch's deterministic mode before taking the final
+settings snapshot. We require a blocked comparison even though the
+scores match. We restore the original mode and warning policy and require
+the entire trace to match again.
+
 We run these short checks on CPU and also on CUDA when available. To
 replay them on a staged worker and see diagnostics and durations, we run
 
 ```sh
-uv run --locked --offline --no-sync python -m pytest -q -s -rs --durations=5 tests/test_batch.py -k 'short_checkpoint or chunk_sizes'
+uv run --locked --offline --no-sync python -m pytest -q -s -rs --durations=5 tests/test_batch.py -k 'short_checkpoint or chunk_sizes or chunk_repeat'
 ```
 
-We check the skip report for unavailable CUDA. Each executed chunk case
+We check the skip report for unavailable CUDA. Each split-size sweep
 prints a `CHUNK_REPLAY` JSON record with the Torch build, device, thread
 count, deterministic algorithm and warning settings, and the first
-changed lane, frame, band and energy values under the reset. We record
-the same-device repeat separately from agreement across split sizes.
+changed lane, frame, band and energy values under the reset. We include
+the repeated size of 564 in `split_sizes` and identify it in
+`repeat_chunk_size`. We compare `repeat.settings` and
+`repeat.settings_after` to the original `settings` using the
+[gradient probe](backward.md) settings on each device.
+[A change at either observation](https://github.com/turian/torchzimtohrli/issues/59)
+blocks the same-device repeat and fails the test.
 We leave `cross_device_error` as `UNMEASURED` even if both devices pass.
 We measure [CPU and CUDA differences](../tests/test_cuda.py) separately.
 
