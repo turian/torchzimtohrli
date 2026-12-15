@@ -73,6 +73,7 @@ def check_installed_ties(lines, manifest):
         raise ValueError(f"missing installed replay: {sorted(expected - seen.keys())}")
     if ("restored", WHEEL) in seen and seen["restored", WHEEL] != seen["original", WHEEL]:
         raise ValueError("restored wheel observation differs")
+    return seen
 
 
 def check_manifest(log, ref, python, *, tie_replay=False):
