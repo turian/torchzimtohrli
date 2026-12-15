@@ -14,12 +14,13 @@ POS = "9a8208635e00348ab64aac2b759e76391fd47089e9a749bbcec770d9eb5c6421"
 NEG = "accdb4bb2acbc6f54c90bfd9199701013573082c919461ac70872e410a4bd44d"
 
 
-def stage(tmp_path, monkeypatch, samples):
+def stage(tmp_path, monkeypatch, samples, *, stereo=False):
     def array(words):
         data = b"".join(bytes.fromhex(word)[::-1] for word in words)
+        shape = [len(words) // samples, samples]
         return {
             "dtype": "f32", "axes": ["channel", "sample"], "origin": [0, 0],
-            "shape": [1, samples], "valid": [1, samples],
+            "shape": shape, "valid": shape,
             "sha256": hashlib.sha256(data).hexdigest(), "words": words,
         }
 
@@ -28,12 +29,18 @@ def stage(tmp_path, monkeypatch, samples):
     inventory = tmp_path / "v1.json"
     cases = []
     silence = ["00000000"] * samples
-    for name, ref, est in (
-        (f"first-{samples}", array(["3f400000", *silence[1:]]), array(silence)),
-        (f"final-{samples}", array(silence), array([*silence[:-1], "bf400000"])),
-    ):
+    start, end = ["3f400000", *silence[1:]], [*silence[:-1], "bf400000"]
+    controls = [(f"first-{samples}", start, silence), (f"final-{samples}", silence, end)]
+    if stereo:
+        controls[1:1] = [
+            ("left", start + silence, silence + end),
+            ("right", silence + start, end + silence),
+            ("both", silence + silence, end + end),
+        ]
+    for name, reference, estimate in controls:
+        ref, est = array(reference), array(estimate)
         cases.append({
-            "id": name, "shape": [1, samples],
+            "id": name, "shape": ref["shape"],
             "reference_sha256": ref["sha256"], "estimate_sha256": est["sha256"],
         })
         fixture = {
@@ -228,6 +235,77 @@ def test_public_cpu_replay(export, capsys):
     assert "distance" not in logs.out and "first-1" not in logs.out
     with pytest.raises(FileExistsError):
         replay.main(args)
+
+
+def test_native_batch_channel_order_and_recovery(tmp_path, monkeypatch, capsys):
+    from torchzimtohrli import functional
+
+    export = stage(tmp_path, monkeypatch, 31, stereo=True)
+    # Assemble channel expectations from the two published mono observations.
+    first, final = replay.CPU_CONTROLS.values()
+    layout = [
+        ("first-31", [first]), ("left", [first, final]), ("right", [final, first]),
+        ("both", [final, final]), ("final-31", [final]),
+    ]
+    native = [
+        {
+            "id": name, "channel": index, "samples": 31,
+            "reference_sha256": ref, "estimate_sha256": est,
+            "distance": struct.unpack(">f", bytes.fromhex(word))[0],
+        }
+        for name, channels in layout for index, (ref, est, word) in enumerate(channels)
+    ]
+    source = tmp_path / "native.json"
+    source.write_text(json.dumps({
+        "schema": "native-smoke-v1", "dtype": "f32le", "sample_rate": 48000,
+        "profiles": {"google_latest": {"exit_status": 0, "rows": native}},
+    }))
+    monkeypatch.setattr(replay, "GOOGLE_SHA256", replay.score_digest(native))
+
+    def run(name, mode="--native-batches"):
+        output = tmp_path / name
+        replay.main([*map(str, export), str(output), mode, str(source)])
+        report = json.loads(output.read_bytes())
+        assert report["schema"] == "torch-cpu-controls-v1" and report["benchmark_pairs"] == 0
+        assert (report["pairs"], report["channels"]) == (5, 8)
+        assert report["comparison"] == replay.compare(report["rows"], native)
+        return report
+
+    single = run("single", "--native")
+    baseline = run("baseline")
+    assert capsys.readouterr().out.count("Permuted CPU batches 2") == 1
+    for report in (single, baseline):
+        # CPU words can drift. The two native controls have distinct score order.
+        d = [row["distance"] for row in report["rows"]]
+        assert max(d[0], d[1], d[4]) < min(d[2], d[3], d[5], d[6], d[7])
+
+    score = functional.zimtohrli
+    calls = []
+
+    def swap_channels(preds, target, fs):
+        calls.append(tuple(preds.shape))
+        result = score(preds, target, fs)
+        if preds.shape[1] == 2:
+            # The first pair after rotating [left, right, both] is right.
+            assert preds[0, 0, -1] == -0.75 and target[0, 1, 0] == 0.75
+            result[0] = result[0].flip(0)
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(functional, "zimtohrli", swap_channels)
+        changed = run("changed")
+    assert calls == [(2, 1, 31), (3, 2, 31)]
+    differences = changed["comparison"]["channel_differences"]
+    right = [row for row in differences if row["id"] == "right"]
+    assert [(row["channel"], row["native_word"]) for row in right] == [
+        (0, "3c6e37c0"), (1, "3b9dca00"),
+    ]
+    assert [row["candidate_word"] for row in right] == [
+        replay.score_word(baseline["rows"][i]["distance"]) for i in (4, 3)
+    ]
+    restored = run("restored")
+    assert restored["rows"] == baseline["rows"]
+    assert restored["comparison"] == baseline["comparison"]
 
 
 def test_cpu_identity_limits_free_form_text():

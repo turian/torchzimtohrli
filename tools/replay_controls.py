@@ -235,27 +235,53 @@ def diagnostic_rows(rows):
     return witnesses
 
 
-def measure(pairs, *, cpu_diagnostic=False):
+def permuted_batches(pairs):
+    """Rotate each exact shape by one position, leaving singletons intact."""
+    groups = {}
+    for index, pair in enumerate(pairs):
+        shape = len(pair.channels), pair.channels[0]["samples"]
+        groups.setdefault(shape, []).append(index)
+    return [indices[1:] + indices[:1] for indices in groups.values()]
+
+
+def measure(pairs, *, cpu_diagnostic=False, batches=None):
     import torch
     import torchzimtohrli
     from torchzimtohrli.functional import zimtohrli
 
     if sys.byteorder != "little":
         raise ValueError("the CPU replay requires little-endian float32")
-    rows = []
+
+    def waveform(data, count):
+        return torch.frombuffer(data, dtype=torch.float32).reshape(count, -1)
+
+    # Preserve the original [C,T] public call for individual controls.
+    calls = batches if batches is not None else [[i] for i in range(len(pairs))]
+    results = {}
     with torch.inference_mode():
-        for pair in pairs:
-            count = len(pair.channels)
-            preds = torch.frombuffer(pair.estimate, dtype=torch.float32).reshape(count, -1)
-            target = torch.frombuffer(pair.reference, dtype=torch.float32).reshape(count, -1)
+        for indices in calls:
+            count = len(pairs[indices[0]].channels)
+            estimates = [waveform(pairs[i].estimate, count) for i in indices]
+            references = [waveform(pairs[i].reference, count) for i in indices]
+            if batches is None:
+                preds, target = estimates[0], references[0]
+            else:
+                preds, target = torch.stack(estimates), torch.stack(references)
             scores = zimtohrli(preds, target, fs=48000)
             if (
-                scores.shape != (count,) or scores.dtype != torch.float32
+                scores.shape != preds.shape[:-1] or scores.dtype != torch.float32
                 or scores.device.type != "cpu"
             ):
                 raise ValueError("unexpected channel output")
-            for channel, distance in zip(pair.channels, scores.tolist(), strict=True):
-                rows.append({**channel, "distance": distance})
+            for index, distances in zip(indices, scores.reshape(-1, count).tolist(), strict=True):
+                if index in results:
+                    raise ValueError("duplicate replay pair")
+                results[index] = distances
+    rows = [
+        {**channel, "distance": distance}
+        for index, pair in enumerate(pairs)
+        for channel, distance in zip(pair.channels, results[index], strict=True)
+    ]
     if cpu_diagnostic:
         return rows, cpu_settings()
     package = Path(torchzimtohrli.__file__).parent
@@ -290,12 +316,19 @@ def main(argv=None):
     parser.add_argument("output", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--native", type=Path)
+    mode.add_argument(
+        "--native-batches", type=Path, metavar="FILE",
+        help="compare native rows after rotating each exact [channels, samples] group by one "
+        "and scoring [batch, channels, samples] in a single call per group",
+    )
     mode.add_argument("--cpu-diagnostic", action="store_true", help="replay only first-31 and final-31")
     args = parser.parse_args(argv)
     pairs = preflight(args.inventory, args.directory, cpu_diagnostic=args.cpu_diagnostic)
-    native = native_rows(read_json(args.native), pairs) if args.native else None
+    native_path = args.native or args.native_batches
+    native = native_rows(read_json(native_path), pairs) if native_path else None
+    batches = permuted_batches(pairs) if args.native_batches else None
     with private_output(args.output) as stream:
-        rows, environment = measure(pairs, cpu_diagnostic=args.cpu_diagnostic)
+        rows, environment = measure(pairs, cpu_diagnostic=args.cpu_diagnostic, batches=batches)
         if args.cpu_diagnostic:
             diagnostic = {
                 "schema": "torch-cpu-diagnostic-v1", "inventory_sha256": INVENTORY_SHA256,
@@ -313,6 +346,8 @@ def main(argv=None):
             "rows": rows, "comparison": comparison,
         }
         json.dump(report, stream, allow_nan=False)
+    if batches is not None:
+        print("Permuted CPU batches", len(batches))
     print(f"CPU controls {len(pairs)} pairs, {len(rows)} channels, 0 benchmark pairs")
     print("Candidate score SHA-256", comparison["candidate_score_sha256"])
     print("Exact Google digest match", comparison["exact_digest_match"])
