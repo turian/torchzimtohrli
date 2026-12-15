@@ -55,7 +55,8 @@ storage for the same path decisions.
 We read the software version from `pyproject.toml`.
 We keep the author and repository URL in `CITATION.cff`.
 Run `uv run --script tools/citation.py --write` to refresh the citation.
-CI runs the same command with `--check` and leaves the checkout untouched.
+Use `--check` to detect drift without writing files. CI also validates the file
+against the [CFF 1.2.0 schema](https://github.com/citation-file-format/citation-file-format/blob/396f738fb025b1d8acdb02a56ffc923f95dc8999/schema.json) and rejects a numeric family name.
 Until we set `date-released` in the citation file, the entry describes a
 development snapshot. Include a top-level `doi` only for that release.
 
