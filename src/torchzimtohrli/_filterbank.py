@@ -86,17 +86,20 @@ def _process(
     """Consume [lane, sample] drive values without flushing a partial frame."""
     phase, first, second, third, current, pending, offset = state
     decay, gain, cosine, negative_sine, weight, complement = coeff
+    # Both signs are fixed for this chunk. Insert the broadcast dimension
+    # once so unbinding yields the same [lane, 1] view at every step.
+    sine = -negative_sine
     frames = []
-    for sample in chunk.unbind(dim=1):
+    for sample in chunk.unsqueeze(-1).unbind(dim=1):
         # Only the *decayed* old first accumulator feeds the second. Inject
         # the current drive after both downstream accumulators have advanced.
         decayed = first * decay
         second = torch.addcmul(decayed, second, decay)
         third = torch.addcmul(second, third, decay)
-        first = torch.addcmul(decayed, phase, sample[:, None])
+        first = torch.addcmul(decayed, phase, sample)
 
         real, imag = phase.unbind()
-        new_real = torch.addcmul(-negative_sine * imag, cosine, real)
+        new_real = torch.addcmul(sine * imag, cosine, real)
         new_imag = torch.addcmul(negative_sine * real, cosine, imag)
         phase = torch.stack((new_real, new_imag))
 

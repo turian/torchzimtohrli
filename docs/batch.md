@@ -116,14 +116,21 @@ retain the original nonzero derivative signs at sample zero.
 We expand one stereo reference across two predictions with different
 gains. We differentiate one right-channel score with respect to both
 inputs and the shared reference. We compare those derivatives with the
-same 597-sample pair scored alone. We reverse the batch and split at
-sample 563, one sample before the first frame ends.
+same 597-sample pair scored alone. We then reverse the predictions so
+that the selected right channel moves from row 0 to row 1.
 
-As a control we exchange the two identical reference spectrograms before
-pair scaling. The scores, paths, prediction gradient and summed reference
-gradient all survive the swap. Only the reference gradient **before the
-sum** reveals the wrong row. We restore the original pairing and require
-exact zeros outside the selected row and channel on both inputs.
+We [exchange the identical reference rows](../tests/test_batch.py)
+before calling `zimtohrli(preds, target)`. The scores, prediction gradient
+and summed reference gradient survive the swap. We inspect the gradient
+of the expanded reference **before the sum**. Its only active channel
+is now in row 0 while the prediction gradient remains in row 1.
+Restoring the pairing must put both gradients in row 1, with exact
+zeros in every other channel.
+
+We also split at sample 563, one sample before the first frame ends,
+and exchange the reference spectrograms just before pair scaling.
+We require the same wrong row and recovery. In this diagnostic we
+also check the two diagonal alignment positions in every lane.
 
 We run `uv run --locked python -m pytest -q -rs tests/test_batch.py -k stereo_batch_gradient`
 on CPU and add `--offline --no-sync` before `python` on a staged CUDA

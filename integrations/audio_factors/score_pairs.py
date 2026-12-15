@@ -142,6 +142,15 @@ def _result(key: str, channels: list[dict]) -> dict:
     }
 
 
+def _batches(groups):
+    """Split equal shapes before stacking or transferring the waveforms."""
+    for (channels, samples), group in groups.items():
+        # docs/api.md allows 28 lanes beyond eight seconds. The public
+        # scorer still decides whether an individual duration is supported.
+        size = 28 // channels if samples > 8 * 48_000 else len(group)
+        yield from batched(group, size)
+
+
 def _results(block: tuple[Pair, ...], device: str):
     groups = defaultdict(list)
     outcomes = {}
@@ -159,8 +168,8 @@ def _results(block: tuple[Pair, ...], device: str):
         else:
             groups[ref.shape].append((pair.key, ref, est))
 
-    for group in groups.values():
-        for (key, _, _), scores in zip(group, _score(group, device), strict=True):
+    for batch in _batches(groups):
+        for (key, _, _), scores in zip(batch, _score(batch, device), strict=True):
             outcomes[key] = scores
     for pair in block:
         yield _result(pair.key, outcomes[pair.key])

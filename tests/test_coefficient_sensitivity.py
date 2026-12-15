@@ -1,12 +1,13 @@
 """One-word intervention on the two public CPU controls, with exact restoration."""
 
 import json
+import os
 
 import pytest
 import torch
 
 from test_coefficient_replay import _compare
-from test_cpu_witness import _digest, _observe
+from test_cpu_witness import _digest, _observe, _revision
 from tools.replay_controls import CPU_CONTROLS, cpu_settings, score_word
 from torchzimtohrli import _filterbank as bank
 from torchzimtohrli._resonator import drive
@@ -36,6 +37,7 @@ def _replay(signal, coeff):
 ])
 @torch.inference_mode()
 def test_one_ulp_cosine_sensitivity(monkeypatch, name, lane, index, amplitude):
+    settings = cpu_settings()
     pair = torch.zeros(2, 1, 31, dtype=torch.float32)
     pair[lane, 0, index] = amplitude
     assert tuple(map(_digest, pair)) == CPU_CONTROLS[name][:2]
@@ -62,7 +64,9 @@ def test_one_ulp_cosine_sensitivity(monkeypatch, name, lane, index, amplitude):
 
     with monkeypatch.context() as patch:
         patch.setattr(bank, "_coefficients", supply)
-        observed = _observe(*pair)
+        observed = _observe(*pair, coefficient_calls=calls)
+    # _observe checks the first lookup immediately after the public call.
+    # The diagnostic replay must request the substituted coefficients once more.
     assert calls == [signal.device, signal.device]
     altered_phase, altered_energy = _replay(signal, changed)
     assert _digest(altered_energy) == observed["energy"]
@@ -88,10 +92,16 @@ def test_one_ulp_cosine_sensitivity(monkeypatch, name, lane, index, amplitude):
     assert _digest(*_replay(signal, restored)) == _digest(phase, energy)
     assert _observe(*pair) == original
     assert tuple(map(_digest, pair)) == CPU_CONTROLS[name][:2]
-    print("\nCOEFFICIENT_SENSITIVITY", json.dumps({
-        "case": name, "settings": cpu_settings(), "benchmark_pairs": 0,
+    assert cpu_settings() == settings
+    record = {
+        "case": name, "settings": settings, "benchmark_pairs": 0,
+        "coefficients": _digest(*coeff), "coefficient_calls": len(calls),
         "cosine_band": _BAND, "cosine_words": words, "first_phase": rotation["first"],
         "first_energy": frame["first"], "changed_stages": stages,
         "distance_masked": original["candidate_word"] == observed["candidate_word"],
         "distance_words": [original["candidate_word"], observed["candidate_word"]],
-    }, allow_nan=False))
+        "restored": True,
+    }
+    if os.environ.get("TORCHZIMTOHRLI_CPU_WITNESS") == "1":
+        record["revision"] = _revision()
+    print("\nCOEFFICIENT_SENSITIVITY", json.dumps(record, allow_nan=False, separators=(",", ":")))
