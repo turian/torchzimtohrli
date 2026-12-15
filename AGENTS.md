@@ -16,6 +16,9 @@
 
 ## Development and review
 
+- **DO: Keep Python observers for paired verification in the Torch repository, outside the package.**
+  Pin the observer independently of the installed wheel. Give it inputs only.
+  Keep independent expectations, tolerances, mutations and verdicts in the verifier.
 - **DO: Match release versions within each pair.** Use the same release version for the PyTorch package and its companion verifier.
 - **DO: Compare the first differing operation.** Replay the same operands. Check frame
   coordinates, state, scaling, alignment and per-channel distances before the final reduction.
