@@ -146,3 +146,16 @@ def test_cuda_strided_stereo_matches_standalone_cpu_and_preserves_operand_roles(
         zimtohrli(preds=invalid, target=target)
     with pytest.raises(ValueError, match="reference samples must lie.*target = reference"):
         zimtohrli(preds=preds, target=invalid)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_offset_pulse_train_follows_google_path():
+    # Static SSE2 reproduction and the old extra (11, 10) step on A100:
+    # https://github.com/turian/verifyzimtohrli/issues/199#issuecomment-7749713438
+    t = torch.arange(8192, device="cuda")[None, None]
+    reference = (t % 573 == 0).float() * 0.5
+    estimate = ((t + 286) % 573 == 0).float() * 0.5
+    trace = _diagnose(reference, estimate)
+    expected = [[i, i] for i in range(12)] + [[12, 11], [12, 12], [13, 12], [13, 13], [14, 13]]
+    assert trace.lengths.item() == len(expected)
+    assert trace.paths[0, :len(expected)].tolist() == expected
