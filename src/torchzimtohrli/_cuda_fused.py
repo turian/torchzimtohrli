@@ -108,17 +108,36 @@ extern "C" __global__ void bank(
 """
 
 
+def _checked(result):
+    status, *values = result
+    if status != 0:
+        raise RuntimeError(f"cuda_fused NVRTC returned {status}")
+    return values[0] if values else None
+
+
 @cache
 def _kernels(device: torch.device):
-    compile_kernel = getattr(torch.cuda, "_compile_kernel", None)
-    if compile_kernel is None or torch.version.cuda is None:
-        raise RuntimeError("cuda_fused requires the PyTorch CUDA kernel compiler and NVRTC")
+    # The CUDA wheel supplies NVRTC. These kernels need no CUDA toolkit
+    # headers, filesystem lookup, external compiler or build directory.
+    from cuda.bindings import nvrtc
+    from torch.cuda._utils import _cuda_load_module
+
     with torch.cuda.device(device):
-        # Contraction is explicit above. Keep the FIR and resonator unfused.
-        return tuple(
-            compile_kernel(source, name, nvcc_options=["--fmad=false"])
-            for source, name in ((_FIR, "fir"), (_RESONATE, "resonate"), (_BANK, "bank"))
-        )
+        major, minor = torch.cuda.get_device_capability(device)
+        source = (_FIR + _RESONATE + _BANK).encode()
+        program = _checked(nvrtc.nvrtcCreateProgram(source, b"frontend.cu", 0, [], []))
+        try:
+            # Contraction is explicit above. Keep ordinary FIR multiplies separate.
+            flags = [f"--gpu-architecture=compute_{major}{minor}".encode(), b"--fmad=false"]
+            _checked(nvrtc.nvrtcCompileProgram(program, len(flags), flags))
+            size = _checked(nvrtc.nvrtcGetPTXSize(program))
+            ptx = bytearray(size)
+            _checked(nvrtc.nvrtcGetPTX(program, ptx))
+        finally:
+            _checked(nvrtc.nvrtcDestroyProgram(program))
+        names = ["fir", "resonate", "bank"]
+        module = _cuda_load_module(bytes(ptx), names)
+        return tuple(module[name] for name in names)
 
 
 def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
