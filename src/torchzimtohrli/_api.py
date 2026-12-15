@@ -77,7 +77,10 @@ def _score(
         # Only the discrete route is held fixed. NSIM gathers the connected
         # scaled tensors, including any repeated positions along the route.
         with torch.no_grad():
-            paths, lengths = align(scaled_a, scaled_b)
+            if backend == "cuda_fused":
+                paths, lengths = align(scaled_a, scaled_b, fused=True)
+            else:
+                paths, lengths = align(scaled_a, scaled_b)
         similarity = nsim(scaled_a, scaled_b, paths, lengths)
         distances = (1 - similarity).reshape(batch, channels)
         if not torch.isfinite(distances).all():

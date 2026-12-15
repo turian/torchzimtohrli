@@ -1,7 +1,7 @@
 # Copyright 2025 The Zimtohrli Authors. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from google/zimtohrli bca3c9c, cpp/zimt/zimtohrli.cc.
-# We replace the full matrix with batched rolling anti-diagonals in PyTorch.
+# We use batched rolling anti-diagonals in PyTorch and CUDA.
 """Discrete alignment of already scaled [lanes, frames, features] tensors."""
 
 from typing import NamedTuple
@@ -13,6 +13,116 @@ from torch import Tensor
 _POWER = 0.32264041900634765625  # binary32(0.32264042946823823)
 _DISCOUNT = 0.90394786214451761
 _BORDER = torch.finfo(torch.float64).max
+
+_MAX_FRAMES = (816_000 + 563) // 564
+_CHECKPOINT_FRAMES = (384_000 + 563) // 564
+_MAX_GRID_CELLS = 64 * _CHECKPOINT_FRAMES**2
+_WALK_SOURCE = f"#define MAX_FRAMES {_MAX_FRAMES}\n" + r"""
+extern "C" __global__ void walk(const double* local, long long* path, long long* length,
+                                double* audit, int rows, int cols, int save) {
+    __shared__ double ring[3][MAX_FRAMES];
+    int lane = blockIdx.x, t = threadIdx.x;
+    int i = 0, j = 0, count = 1;
+    for (int k = 0; k < rows + cols - 1; ++k) {
+        double* current = ring[k % 3];
+        const double* prev = ring[(k + 2) % 3];
+        const double* older = ring[(k + 1) % 3];
+        for (int r = t; r < rows; r += blockDim.x) {
+            int c = k - r, index = (lane * rows + r) * cols + c;
+            double value = k == 0 && r == 0 ? 0.0 : 1.7976931348623157e308;
+            if (r > 0 && c > 0 && c < cols) {
+                double d = local[index];
+                double diagonal = older[r-1] + 0.90394786214451761 * d;
+                value = fmin(diagonal, fmin(prev[r-1], prev[r]) + d);
+            }
+            current[r] = value;
+            if (save && c >= 0 && c < cols) audit[index] = value;
+        }
+        // The next iteration writes only older, which the walk no longer reads.
+        __syncthreads();
+        if (t == 0 && i + j == k - 2 && i + 1 < rows && j + 1 < cols) {
+            double diag = current[i+1], down = prev[i+1], right = prev[i];
+            if (diag <= down && diag <= right) { ++i; ++j; }
+            else if (down <= right) ++i;
+            else ++j;
+            int slot = 2 * (lane * (rows + cols - 1) + count++);
+            path[slot] = i;
+            path[slot+1] = j;
+        }
+    }
+    if (t == 0) length[lane] = count;
+}
+"""
+
+
+def _capacity(rows: int, cols: int) -> int:
+    return 1 if min(rows, cols) == 1 else rows + cols - 1
+
+
+def _fits_walk(lanes: int, rows: int, cols: int) -> bool:
+    # Limit the grid to the tested 64 x 681² cells. Both grid and path
+    # offsets (at most 64 x 2893 pairs) then fit signed 32-bit indices.
+    return (
+        0 < lanes <= 64 and 0 < rows <= _MAX_FRAMES and 0 < cols <= _MAX_FRAMES
+        and lanes * rows * cols <= _MAX_GRID_CELLS
+    )
+
+
+@torch.no_grad()
+def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, Tensor | None]:
+    """Consume finite interior binary64 deltas. Borders are never read."""
+    from ._cuda_fused import _kernels
+
+    if not isinstance(audit, bool):
+        raise TypeError("audit must be a bool")
+    if local.ndim != 3 or not local.numel() or local.dtype != torch.float64:
+        raise ValueError("expected nonempty binary64 [lanes, rows, columns]")
+    lanes, rows, cols = local.shape
+    if not _fits_walk(lanes, rows, cols):
+        raise ValueError("grid exceeds the bounded walk dimensions")
+    if not local.is_cuda or local.layout != torch.strided:
+        raise ValueError("expected strided CUDA costs")
+    with torch.cuda.device(local.device):
+        local = local.resolve_neg().contiguous()
+        paths = local.new_zeros((lanes, _capacity(rows, cols), 2), dtype=torch.long)
+        lengths = local.new_empty((lanes,), dtype=torch.long)
+        grid = local.new_empty(local.shape if audit else (1,))
+        (walk,) = _kernels(local.device, walk=True)
+        walk(
+            grid=(lanes, 1, 1), block=(256, 1, 1),
+            args=[local, paths, lengths, grid, rows, cols, int(audit)],
+        )
+    return paths, lengths, grid if audit else None
+
+
+def _reverse_start(n: int, k: int, lo: int) -> int:
+    # The first row lo needs estimate k-lo in the reversed frames n-1..1.
+    return n - 1 - k + lo
+
+
+@torch.no_grad()
+def _delta_pass(a: Tensor, b: Tensor, *, once: bool, grid: Tensor | None = None) -> None:
+    """Evaluate equal-length diagonals. The benchmark can omit grid writes."""
+    _check(a, b)
+    if a.shape != b.shape:
+        raise ValueError("delta grid requires equal frame counts")
+    n = a.size(1)
+    if grid is not None:
+        grid.fill_(torch.nan)
+    reverse = b[:, 1:].flip(1) if once else None
+    for k in range(2, 2 * n - 1):
+        lo, hi = max(1, k - n + 1), min(n, k)
+        if reverse is None:
+            other = b[:, k - hi + 1 : k - lo + 1].flip(1)
+        else:
+            start = _reverse_start(n, k, lo)
+            other = reverse[:, start : start + hi - lo]
+        diff = (a[:, lo:hi] - other).double()
+        local = diff.square_().sum(dim=-1).pow_(_POWER)
+        del diff, other
+        if grid is not None:
+            r = torch.arange(lo, hi, device=a.device)
+            grid[:, r, k - r] = local
 
 
 class AlignmentTrace(NamedTuple):
@@ -44,7 +154,7 @@ def _rolling(
     lanes, rows, _ = reference.shape
     cols = estimate.shape[1]
     device = reference.device
-    capacity = 1 if min(rows, cols) == 1 else rows + cols - 1
+    capacity = _capacity(rows, cols)
     paths = torch.zeros((lanes, capacity, 2), dtype=torch.long, device=device)
     lengths = torch.ones(lanes, dtype=torch.long, device=device)
     if capacity == 1:
@@ -95,9 +205,21 @@ def _rolling(
     return paths, lengths
 
 
-def align(reference: Tensor, estimate: Tensor) -> tuple[Tensor, Tensor]:
+def align(reference: Tensor, estimate: Tensor, *, fused: bool = False) -> tuple[Tensor, Tensor]:
     """Return padded long [L,P,2] paths and [L] valid lengths, including (0,0)."""
     _check(reference, estimate)
+    if fused and reference.is_cuda and reference.shape == estimate.shape:
+        from ._cuda_fused import needs_grad
+
+        lanes, frames, bins = reference.shape
+        if (
+            frames > 1 and bins == 128 and _fits_walk(lanes, frames, frames)
+            and (lanes <= 28 or frames <= _CHECKPOINT_FRAMES)
+            and not needs_grad(reference) and not needs_grad(estimate)
+        ):
+            grid = reference.new_empty((lanes, frames, frames), dtype=torch.float64)
+            _delta_pass(reference, estimate, once=True, grid=grid)
+            return _cuda_walk(grid)[:2]
     return _rolling(reference, estimate)
 
 

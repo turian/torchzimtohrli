@@ -3,7 +3,7 @@
 # Adapted from google/zimtohrli bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94,
 # cpp/zimt/zimtohrli.{h,cc}. We fuse the forward recurrences within each
 # independent lane and reuse the PyTorch parameter tables.
-"""Complete-waveform CUDA front end for forward scoring without gradients."""
+"""CUDA forward scoring kernels and per-device NVRTC loader."""
 
 from functools import cache
 
@@ -174,7 +174,7 @@ def needs_grad(pcm: Tensor) -> bool:
 
 
 @cache
-def _kernels(device: torch.device):
+def _kernels(device: torch.device, *, walk: bool = False):
     # The CUDA wheel supplies NVRTC. These kernels need no CUDA toolkit
     # headers, filesystem lookup, external compiler or build directory.
     from cuda.bindings import nvrtc
@@ -182,8 +182,14 @@ def _kernels(device: torch.device):
 
     with torch.cuda.device(device):
         major, minor = torch.cuda.get_device_capability(device)
-        source = (_FIR + _RESONATE + _BANK).encode()
-        program = _checked(nvrtc.nvrtcCreateProgram(source, b"frontend.cu", 0, [], []))
+        if walk:
+            from ._alignment import _WALK_SOURCE
+
+            source, filename, names = _WALK_SOURCE, b"walk.cu", ["walk"]
+        else:
+            source, filename = _FIR + _RESONATE + _BANK, b"frontend.cu"
+            names = ["fir", "resonate", "bank"]
+        program = _checked(nvrtc.nvrtcCreateProgram(source.encode(), filename, 0, [], []))
         try:
             # Contraction is explicit above. Keep ordinary FIR multiplies separate.
             flags = [f"--gpu-architecture=compute_{major}{minor}".encode(), b"--fmad=false"]
@@ -193,7 +199,6 @@ def _kernels(device: torch.device):
             _checked(nvrtc.nvrtcGetPTX(program, ptx))
         finally:
             _checked(nvrtc.nvrtcDestroyProgram(program))
-        names = ["fir", "resonate", "bank"]
         module = _cuda_load_module(bytes(ptx), names)
         return tuple(module[name] for name in names)
 

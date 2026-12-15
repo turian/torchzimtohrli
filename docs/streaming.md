@@ -38,8 +38,9 @@ The FIR kernel reads ahead within each lane. The resonator keeps its
 two states in one thread per waveform. A third kernel updates one
 filter per thread, passing the complementary energy to the next block
 and flushing the final partial frame. This removes per-sample launches
-while retaining the sequential dependencies. Perceptual mapping, scaling,
-the alignment walk and NSIM still run through the same PyTorch code.
+while retaining the sequential dependencies. In this timed revision we used
+PyTorch for perceptual mapping, scaling, alignment and NSIM. These timings
+predate the [CUDA alignment walk](alignment.md#cuda-inference).
 
 In [a separate latency probe](https://github.com/turian/torchzimtohrli/tree/dddc9e81439d77e44dab5bdbca8a9aa81baed5dd)
 the first fused call on a 256-sample stereo pair took 0.481 s including
