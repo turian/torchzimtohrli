@@ -1,5 +1,7 @@
 # Preflight for the ODAQ listening study
 
+We keep the [independent regression controls](replay-controls.md) outside the real listening trials.
+
 We use [the verifier’s stage](https://github.com/turian/verifyzimtohrli/blob/4e921bd4a6b37671b20fc52cac9ddf9712dae309/docs/odaq.md)
 and the [offline command](benchmark.md#replay-googles-odaq-listening-test-pairs).
 We supply the frozen manifest SHA-256 independently. We keep recordings,
@@ -25,9 +27,12 @@ Before the first forward call, we check the entire study.
    [selection rule](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/go/bin/odaq/odaq.go#L153-L273)
    excludes the hidden reference by filename. We make no claim about
    how many supplied estimates are byte-identical without a private run.
-4. We check the actual bytes again when loading each batch. A changed file
-   aborts the run. We write a fresh private result only after scoring all
-   210 pairs, in manifest order, with two raw distances per row.
+4. We check every planned batch against the installed scorer's extent
+   limits before loading the first batch. We recheck each file as we fill
+   a contiguous buffer for each operand in batch, channel and sample order.
+   We wrap those buffers directly as CPU tensors. A changed file aborts
+   the run. We write a fresh private result only after scoring all 210
+   pairs, in manifest order, with two raw distances per row.
 
 Our [offline controls](../tests/test_odaq.py) include a corrupt estimate
 unique to the final batch and a check that scoring never starts. These
@@ -64,3 +69,47 @@ file rechecks, transfers, imports and result writing. The first call
 contributes to the sum. This diagnostic cannot establish throughput on the
 eight-second checkpoint workload. Our synthetic tests at 29 and 64 lanes
 exercise acceptance of 384,000 samples at the input gate only.
+
+## Inspect whole-trial resource use
+
+We can inspect `workload(inventory(stage, pin))` before reading the PCM.
+This counts manifest declarations. For measurements we use the following
+private CPU replay in a fresh process. We choose new output and report
+paths outside the checkout. We keep the report separate from the score file.
+
+```sh
+umask 077
+uv run --locked --offline --no-sync python -I - "$STAGE" "$MANIFEST_SHA256" "$OUTPUT" "$REPORT" <<'PY'
+import json, runpy, sys
+from pathlib import Path
+
+stage, pin, output, report = sys.argv[1:]
+study = runpy.run_path("benchmarks/odaq.py")
+resources = {}
+times = study["run"](Path(stage), pin, Path(output), "cpu", timings=True, resources=resources)
+with Path(report).open("x") as stream:
+    json.dump({"timings": times, "resources": resources}, stream)
+PY
+```
+
+We count distinct reference hashes, ordered pairs of PCM hashes and rows
+with identical reference and estimate bytes. We still score every trial,
+including repeated pairs, for 420 channel comparisons. We report each
+forward call separately in execution order. For $L$ channel pairs of $T$
+samples we need $8LT$ bytes for the two input tensors. With $F$ allocated
+frames the [rolling alignment](../src/torchzimtohrli/_alignment.py)
+evaluates $L(F-1)^2$ interior cells. We derive these examples for 14 stereo
+pairs from the [frame calculation](../src/torchzimtohrli/_perceptual.py).
+
+| Seconds | Samples per channel | Input bytes | Frames | Interior cells |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 384,000 | 86,016,000 | 681 | 12,947,200 |
+| 17 | 816,000 | 182,784,000 | 1,447 | 58,545,648 |
+
+These are shape calculations. We measure `forward_ns` per call and read
+the process peak resident set in bytes immediately before and after the
+call on Linux and macOS. These peaks include Python, imports, file loading
+and prior batches. An unchanged peak can hide allocations below an earlier
+high-water mark. The counters give no GPU memory measurement. We keep the
+whole-trial results separate from [eight-second timings](benchmark.md) and
+[independent CPU qualification](https://github.com/turian/torchzimtohrli/issues/21).

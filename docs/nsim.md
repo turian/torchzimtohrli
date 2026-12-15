@@ -29,7 +29,7 @@ and approximately 0.35355.
 ## Checking the operands
 
 In a checkout with the locked dependencies, we run
-`uv run --locked pytest tests/test_nsim.py`. We compare tiny examples with
+`uv run --locked python -m pytest -s tests/test_nsim.py`. We compare tiny examples with
 direct rectangle sums. We also check all 25 float32 means in
 [Google's three-by-three window example](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/nsim_test.cc#L35-L60)
 for exact equality before comparing similarity.
@@ -44,6 +44,27 @@ path to match the [pre-aligned entry point](https://github.com/google/zimtohrli/
 We use its expected distance of 0.000929296 and absolute tolerance of
 $10^{-7}$ for this example alone. Omitting pair scaling must fail the same
 comparison. This check leaves the choice of alignment untested.
+
+## Does a window error reach the waveform score?
+
+We pass the [96-sample waveform pair](../tools/probe_gradients.py) to
+`zimtohrli(preds, target)` at 48 kHz. Each signal produces one frame with
+128 bins. The only pair is (0, 0), so the first reference mean must be
+the first scaled bin multiplied by the float32 reciprocal of five.
+We change only the NSIM frequency window to one bin. We require the path,
+mask and gathered operands to stay fixed, the first mean check to fail and
+the public distance to change. We check `1 - similarity` in both runs and
+repeat the ordinary public call after restoring the window.
+
+On CUDA we also replay the gathered frames and path on CPU. We report the
+first differing operands and maximum absolute difference at each stage.
+To isolate reduction order, we copy the same two float32 nonlinear factors
+from CUDA, widen before multiplying on each device and compare both sums
+with `math.fsum` before the quotient rounds to float32. These are diagnostic
+measurements for [the device comparison](https://github.com/turian/torchzimtohrli/issues/40).
+They set no cross-device tolerance. The CUDA check skips without a CUDA
+build and device. We use `--offline --no-sync` with the command above in an
+already provisioned CUDA environment to preserve its Torch build.
 
 ## Which channel used the repeated frame?
 

@@ -60,7 +60,7 @@ jobs:
       - name: Check both clean installations without networking
         run: |
           python_path="$(uv run --locked --offline python -Ic 'import sys; print(sys._base_executable)')"
-          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
             --no-new-privs env -i HOME="$HOME" PATH="$PATH" UV_PYTHON="$python_path" \
             UV_CACHE_DIR="$(uv cache dir)" UV_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             uv run --locked --offline --no-sync python -I tools/check_dist.py

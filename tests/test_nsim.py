@@ -5,7 +5,8 @@ import math
 import pytest
 import torch
 
-from torchzimtohrli import _api, _nsim, distance
+from tools.probe_gradients import waveform_pair
+from torchzimtohrli import _api, _nsim, distance, zimtohrli
 from torchzimtohrli._nsim import nsim, reduce_channels
 from torchzimtohrli._perceptual import scale_pair
 
@@ -161,6 +162,86 @@ def test_first_window_shift_distinguishes_widened_prefixes(monkeypatch):
     assert (wrong != expected).nonzero().tolist() == [[1, 8]]
     assert wrong[1, 8].item() == 16 + ulp
     assert torch.equal(means(), expected)
+
+
+def _check_public_window(monkeypatch, device):
+    target, preds = (wave.to(device) for wave in waveform_pair(96))
+
+    def score(**options):
+        trace = {}
+
+        def observe(a, b, paths, lengths):
+            trace.update(paths=paths, lengths=lengths)
+            trace["similarity"] = nsim(a, b, paths, lengths, trace=trace, **options)
+            return trace["similarity"]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_api, "nsim", observe)
+            result = zimtohrli(preds, target)
+        assert result.device == device and result.ndim == 0
+        assert result == 1 - trace["similarity"][0]
+        return result, trace
+
+    def check_first_bin(trace):
+        assert trace["paths"].tolist() == [[[0, 0]]]
+        assert trace["lengths"].tolist() == [1]
+        # One frame, 128 bins. At the leading corner only x[0,0] is
+        # present, but the fixed divisor still includes all five bins.
+        first = trace["aligned_a"][0, 0, 0]
+        assert first > 0
+        assert trace["mean_a"][0, 0, 0] == first * (1 / 5), "reference mean at (0, 0)"
+
+    baseline, original = score()
+    check_first_bin(original)
+    wrong, altered = score(channel_window=1)
+    for field in ("paths", "lengths", "valid", "aligned_a", "aligned_b"):
+        assert torch.equal(original[field], altered[field]), field
+    with pytest.raises(AssertionError, match="reference mean at"):
+        check_first_bin(altered)
+    assert wrong != baseline
+    # Restore the uninstrumented public scorer as a positive control.
+    assert zimtohrli(preds, target) == baseline
+    return original
+
+
+def test_public_distance_detects_one_bin_nsim_window(monkeypatch):
+    _check_public_window(monkeypatch, torch.device("cpu"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, T14 remains unmeasured")
+def test_cuda_nsim_replays_identical_operands(monkeypatch):
+    device = torch.device("cuda", torch.cuda.current_device())
+    gpu = _check_public_window(monkeypatch, device)
+    # A single (0,0) pair makes the aligned frames the full NSIM inputs.
+    cpu = {}
+    cpu["similarity"] = nsim(
+        gpu["aligned_a"].cpu(), gpu["aligned_b"].cpu(),
+        gpu["paths"].cpu(), gpu["lengths"].cpu(), trace=cpu,
+    )
+    for name in ("valid", "aligned_a", "aligned_b"):
+        assert torch.equal(cpu[name], gpu[name].cpu()), name
+    for name in (
+        "reciprocal", "mean_a", "mean_b", "var_a", "var_b", "cov",
+        "intensity", "structure_base", "structure", "pre_clamp", "similarity",
+    ):
+        assert gpu[name].device == device
+        left, right = cpu[name].double(), gpu[name].cpu().double()
+        delta = (left - right).abs()
+        assert torch.isfinite(delta).all(), name
+        differences = delta.nonzero()
+        first = tuple(differences[0].tolist()) if len(differences) else None
+        print(f"NSIM {name} first={first} max_abs={delta.max().item()}")
+        if first is not None:
+            print(f"  CPU={left[first].item()} CUDA={right[first].item()}")
+
+    # Hold the nonlinear factors fixed too. Observe the reduction before
+    # narrowing can hide a difference. Each float32 product fits in float64.
+    x, y = gpu["intensity"], gpu["structure"]
+    products = x.cpu().double() * y.cpu().double()
+    reference_sum = math.fsum(products.flatten().tolist())
+    cpu_sum = products.sum(dim=(1, 2)).item()
+    gpu_sum = (x.double() * y.double()).sum(dim=(1, 2)).item()
+    print(f"NSIM float64 sum errors CPU={cpu_sum - reference_sum} CUDA={gpu_sum - reference_sum}")
 
 
 def test_native_supplied_frame_example():

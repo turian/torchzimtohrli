@@ -1,9 +1,13 @@
 """Supplied-energy and supplied-spectrum checks for the pinned source profile."""
 
+import math
+from ctypes import c_float
+
 import pytest
 import torch
 
 from torchzimtohrli import _perceptual
+from torchzimtohrli._alignment import align
 from torchzimtohrli._perceptual import (
     perceptual,
     scale_fingerprint,
@@ -135,6 +139,66 @@ def test_one_binary32_step_changes_the_scaling_branch():
     assert trace.factors.tolist() == [[below, 1.0], [1.0, 1.0], [above, below]]
     scaled, _ = scale_pair(reference, estimate)
     assert scaled[:, 0, 0].tolist() == [below, 1.0, above]
+
+
+# Scalar predictions from RescaleToMatchEnergy and Spectrogram::rescale.
+# The C++ exponents and the factor argument are float. The ratio is double.
+_GROW = 0.6310239126768997
+_SHRINK = 0.5828284197882053
+
+
+def _predict_factors(ratio, grow=_GROW, shrink=_SHRINK):
+    return (
+        c_float(math.pow(ratio, c_float(grow).value)).value,
+        c_float(math.pow(1 / ratio, c_float(shrink).value)).value,
+    )
+
+
+def test_scaling_precision_distinguishes_both_rounding_sites():
+    up, down = _predict_factors(7)
+    # Leaving the grow exponent wide and narrowing the shrink ratio early
+    # each change one factor by one binary32 step on these operands.
+    assert c_float(math.pow(7, _GROW)).value == up + 2**-22
+    narrow_ratio = c_float(1 / 7).value
+    assert c_float(math.pow(narrow_ratio, c_float(_SHRINK).value)).value == down + 2**-25
+
+    # Unit bins expose the actual multipliers even on the side peaking at 7.
+    reference = torch.tensor([[[1.0, 0.5]], [[1.0, 7.0]]])
+    estimate = reference.flip(0)
+    expected = torch.tensor([[up, down], [down, up]])
+    trace = scale_fingerprint(reference, estimate)
+    torch.testing.assert_close(trace.factors, expected, rtol=0, atol=0)
+    a, b = scale_pair(reference, estimate)
+    applied = torch.stack((a[:, 0, 0], b[:, 0, 0]), dim=1)
+    torch.testing.assert_close(applied, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("fault", ["swapped_powers", "equal_levels"])
+def test_scaling_faults_before_alignment(monkeypatch, fault):
+    # Only one band contributes to the successor costs in docs/perceptual.md.
+    reference = torch.zeros(1, 3, 128)
+    estimate = torch.zeros_like(reference)
+    reference[0, :, 0] = torch.tensor([1, 0.25, 0.75])
+    estimate[0, :, 0] = torch.tensor([4, 4, 1.5])
+
+    def replay(factors, endpoint):
+        a, b = scale_pair(reference, estimate)
+        torch.testing.assert_close(a, reference * factors[0], rtol=0, atol=0)
+        torch.testing.assert_close(b, estimate * factors[1], rtol=0, atol=0)
+        paths, lengths = align(a, b)
+        assert lengths.tolist() == [3]
+        assert paths[0, :3].tolist() == [[0, 0], [1, 1], endpoint]
+        return a, b
+
+    baseline = replay(_predict_factors(4), [2, 1])
+    grow, shrink = (_SHRINK, _GROW) if fault == "swapped_powers" else (0.5, 0.5)
+    with monkeypatch.context() as patch:
+        patch.setattr(_perceptual, "_UP", c_float(grow).value)
+        patch.setattr(_perceptual, "_DOWN", c_float(shrink).value)
+        endpoint = [2, 1] if fault == "swapped_powers" else [1, 2]
+        changed = replay(_predict_factors(4, grow, shrink), endpoint)
+        assert all(not torch.equal(x, y) for x, y in zip(baseline, changed, strict=True))
+    replay(_predict_factors(4), [2, 1])
 
 
 @pytest.mark.parametrize("fault", ["stale_reference", "batch_maximum"])
