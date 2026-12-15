@@ -117,9 +117,26 @@ def test_out_of_range_estimate_preserves_operand_role(tmp_path, pairs):
     (tmp_path / f"{digest}.f32le").write_bytes(raw)
     pairs[0]["estimate_sha256"] = digest
     output = tmp_path / "scores.json"
-    with pytest.raises(ValueError, match="estimate samples"):
-        odaq.run(tmp_path, seal(tmp_path, pairs), output, "cpu")
+    pin = seal(tmp_path, pairs)
+    with pytest.raises(ValueError, match="^estimate samples must be finite"):
+        odaq.run(tmp_path, pin, output, "cpu")
     assert not output.exists()
+
+    # Exercise the scorer itself, even though preflight rejects this stage.
+    # Both diagnostics mention both roles, so require the leading operand.
+    row = odaq.inventory(tmp_path, pin)[0]
+    with pytest.raises(ValueError, match="^estimate samples must lie"):
+        odaq.score(tmp_path, [row], "cpu")
+    swapped = dict(row, estimate_sha256=row["reference_sha256"], reference_sha256=digest)
+    with pytest.raises(ValueError, match="^reference samples must lie"):
+        odaq.score(tmp_path, [swapped], "cpu")
+
+
+@pytest.mark.parametrize("constant", [float("nan"), float("inf"), float("-inf")])
+def test_reject_nonfinite_numbers_before_manifest_validation(tmp_path, pairs, constant):
+    pairs[-1]["samples_per_channel"] = constant
+    with pytest.raises(ValueError, match="^nonfinite JSON number"):
+        odaq.inventory(tmp_path, seal(tmp_path, pairs))
 
 
 @pytest.mark.parametrize("field", ["sample_rate", "estimate_sha256"])
