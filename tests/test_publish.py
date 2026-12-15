@@ -1,0 +1,78 @@
+"""Exercise promotion offline with both archive formats and the checked-out modules."""
+
+import hashlib
+import io
+import json
+import subprocess
+import tarfile
+import unittest
+import zipfile
+
+from scripts.publish import verify_pair
+from tools import check_dist as dist
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+COMMIT = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=dist.ROOT, text=True).strip()
+
+
+def candidate(*, private=None, commit=COMMIT, corrupt=None, extra=False, changed_module=False, wrong_lock=False):
+    modules = {f"{m}.py": (dist.ROOT / "src" / dist.NAME / f"{m}.py").read_bytes() for m in dist.MODULES}
+    if changed_module:
+        modules["metric.py"] += b"\n# changed\n"
+    metadata = {"name": dist.NAME, "version": dist.VERSION}
+    rows = []
+    bundle = io.BytesIO()
+    with zipfile.ZipFile(bundle, "w") as outer:
+        for name in dist.ARCHIVES:
+            fields = f"Name: {dist.NAME}\nVersion: {dist.VERSION}\n".encode()
+            if name == private:
+                fields += b"Classifier: Private :: Do Not Upload\n"
+            data = io.BytesIO()
+            if name.endswith(".whl"):
+                with zipfile.ZipFile(data, "w") as wheel:
+                    wheel.writestr(f"{dist.INFO}/METADATA", fields)
+                    for path, content in modules.items():
+                        wheel.writestr(f"{dist.NAME}/{path}", content)
+            else:
+                files = {f"src/{dist.NAME}/{path}": content for path, content in modules.items()}
+                files["PKG-INFO"] = fields
+                with tarfile.open(fileobj=data, mode="w:gz") as source:
+                    for path, content in files.items():
+                        member = tarfile.TarInfo(f"{dist.PREFIX}/{path}")
+                        member.size = len(content)
+                        source.addfile(member, io.BytesIO(content))
+            rows.append(dict(filename=name, sha256=digest(data.getvalue()), metadata=metadata,
+                             module_sha256={k: digest(v) for k, v in modules.items()}))
+            outer.writestr(name, b"changed" if name == corrupt else data.getvalue())
+        manifest = json.dumps({
+            "schema": dist.SCHEMA, "commit": commit, "artifacts": rows,
+            "uv_lock_sha256": "0" * 64 if wrong_lock else digest((dist.ROOT / "uv.lock").read_bytes()),
+        }).encode()
+        outer.writestr("manifest.json", manifest)
+        if extra:
+            outer.writestr("extra.whl", b"")
+    return bundle, digest(manifest), tuple(row["sha256"] for row in rows)
+
+
+class Promotion(unittest.TestCase):
+    def test_only_the_reviewed_pair(self):
+        bundle, pin, hashes = candidate()
+        self.assertEqual(verify_pair(bundle, pin, COMMIT), hashes)
+        with self.assertRaisesRegex(ValueError, "manifest SHA-256"):
+            verify_pair(bundle, "0" * 64, COMMIT)
+        for change, reason in [
+            ({"commit": "0" * 40}, "manifest source"),
+            ({"wrong_lock": True}, "lock differs"),
+            ({"changed_module": True}, "differs from reviewed source"),
+            ({"extra": True}, "expected only"),
+            *[({"corrupt": name}, "archive SHA-256") for name in dist.ARCHIVES],
+            *[({"private": name}, "private distribution") for name in dist.ARCHIVES],
+        ]:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
+                changed, changed_pin, _ = candidate(**change)
+                verify_pair(changed, changed_pin, COMMIT)
+        self.assertEqual(verify_pair(bundle, pin, COMMIT), hashes)

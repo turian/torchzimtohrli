@@ -1,0 +1,135 @@
+name: Publish torchzimtohrli 0.9.0
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_id:
+        description: Immutable Actions artifact ID for the approved pair and manifest
+        required: true
+        type: string
+      manifest_sha256:
+        description: Independently reviewed manifest SHA-256 from the candidate freeze
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sdist: ${{ steps.verify.outputs.sdist }}
+      wheel: ${{ steps.verify.outputs.wheel }}
+    steps:
+      - name: Require the release tag at main and a successful staging run on that commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+        run: |
+          test "$GITHUB_REPOSITORY" = turian/torchzimtohrli
+          test "$GITHUB_REF" = refs/tags/v0.9.0
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh api "$repo/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          run=$(gh api "$repo/actions/artifacts/$ARTIFACT_ID" | jq -er '
+            select(.expired == false and .workflow_run.head_sha == env.GITHUB_SHA)
+            | .workflow_run.id')
+          gh api "$repo/actions/runs/$run" | jq -e '
+            .head_repository.full_name == env.GITHUB_REPOSITORY and
+            .head_sha == env.GITHUB_SHA and .head_branch == "main" and
+            (.event == "push" or .event == "workflow_dispatch") and
+            .status == "completed" and .conclusion == "success"'
+          gh api "$repo/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/pair.zip"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          checksum: bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
+          enable-cache: false
+      - name: Check the independent pin, reviewed source and both archives
+        id: verify
+        env:
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+        run: uv run --locked --no-sync python -m scripts.publish
+
+  publish:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    environment: pypi
+    concurrency: publish-torchzimtohrli
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      # No checkout, build, install or execution of candidate code in this job.
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          checksum: bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
+          enable-cache: false
+      - name: Recheck the approved bytes and release gates, then upload once
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          SDIST: ${{ needs.preflight.outputs.sdist }}
+          WHEEL: ${{ needs.preflight.outputs.wheel }}
+          UV_HTTP_RETRIES: "0"
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_REF" = refs/tags/v0.9.0
+          repo="repos/$GITHUB_REPOSITORY"
+          gh api "$repo/actions/runs/$GITHUB_RUN_ID/approvals" | jq -e '
+            any(.[]; .state == "approved" and .user.login == "turian" and
+                any(.environments[]; .name == "pypi"))'
+          gh api "$repo/actions/artifacts/$ARTIFACT_ID/zip" > pair.zip
+          base=torchzimtohrli-0.9.0
+          unzip -p pair.zip "$base.tar.gz" > "$base.tar.gz"
+          unzip -p pair.zip "$base-py3-none-any.whl" > "$base-py3-none-any.whl"
+          printf '%s  %s\n' "$SDIST" "$base.tar.gz" "$WHEEL" "$base-py3-none-any.whl" | sha256sum --check --strict
+          test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh api "$repo/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' https://pypi.org/pypi/torchzimtohrli/0.9.0/json)
+          test "$code" = 404
+          uv --no-config publish --trusted-publishing always --publish-url https://upload.pypi.org/legacy/ \
+            "$base.tar.gz" "$base-py3-none-any.whl"
+
+  served:
+    needs: [preflight, publish]
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || needs.publish.result == 'failure') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Compare the PyPI inventory and downloaded bytes with the approved pair
+        shell: bash
+        env:
+          SDIST: ${{ needs.preflight.outputs.sdist }}
+          WHEEL: ${{ needs.preflight.outputs.wheel }}
+        run: |
+          for attempt in {1..6}; do
+            code=$(curl -sS -o index.json -w '%{http_code}' https://pypi.org/pypi/torchzimtohrli/0.9.0/json)
+            if [[ "$code" == 200 ]]; then
+              jq -r '.urls[].filename' index.json
+              if jq -e '.urls | length >= 2' index.json; then break; fi
+            elif [[ "$code" != 404 ]]; then exit 1; fi
+            sleep 5
+          done
+          test "$code" = 200
+          jq -e '.urls | length == 2' index.json
+          download() {
+            local url
+            url=$(jq -er --arg name "$1" --arg hash "$2" '.urls[] |
+              select(.filename == $name and .digests.sha256 == $hash and .yanked == false) |
+              .url | select(startswith("https://files.pythonhosted.org/"))' index.json)
+            curl -fsS "$url" -o "$1"
+            printf '%s  %s\n' "$2" "$1" | sha256sum --check --strict
+          }
+          download torchzimtohrli-0.9.0.tar.gz "$SDIST"
+          download torchzimtohrli-0.9.0-py3-none-any.whl "$WHEEL"
