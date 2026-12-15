@@ -16,6 +16,7 @@ def test_stage_replay_or_unavailable_device(capsys, device, channels):
     record = json.loads(capsys.readouterr().out)
     assert record["pair_sha256"] == measure.inputs(1, channels, 512)[2]
     assert record["speedup"] == "BLOCKED"
+    assert "workers" not in record
     if device == "cuda" and (not torch.version.cuda or not torch.cuda.is_available()):
         assert code == 2 and record["status"] == "BLOCKED"
         assert record["reason"] == "CUDA unavailable" and "stages" not in record

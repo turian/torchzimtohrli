@@ -77,8 +77,8 @@ recordings. The current gradient limit is much shorter.
 ## How fast is scoring?
 
 For **14 eight-second stereo pairs**, the measured PyTorch forward call on
-an NVIDIA L4 took **85.28 s**. Google’s host-tuned C++ code through Python
-took **3.645 s** with one CPU worker and **1.10 s** with four on the same
+an NVIDIA L4 took **85.279 s**. Google’s host-tuned C++ code through Python
+took **3.645 s** with one CPU worker and **1.098 s** with four on the same
 machine. In this batch CUDA took 23.4 and 77.7 times as long, respectively.
 
 | 48 kHz workload | Google CPU, one worker | Google CPU, four workers | PyTorch L4 |
@@ -109,14 +109,23 @@ for ten seconds via Python on an Intel Core i9-9900K. Channel count,
 compiler flags and timing boundaries are incomplete, so these published
 figures provide context for our measurements.
 
-### What about sustained batches and backward?
+### Which device should we use?
 
-For three consecutive batches of eight-second stereo pairs, we measured
-**1.38× real time at 16 pairs** and **2.53× at 32** on an NVIDIA L4
-[before the filter loop change](https://github.com/turian/torchzimtohrli/issues/96#issuecomment-7732066590).
-Peak Torch allocation was 666 and 1,318 MiB. We scored complete pairs.
-We cannot yet differentiate an eight-second pair. See the
-[per-batch timings, short-window gradients and training example](docs/streaming.md).
+For forward scoring we measured the lowest times with Google’s optimized
+CPU binding. In our [three-batch runs](docs/streaming.md) each stereo
+pair contained eight seconds of audio. We show mean wall seconds per batch.
+
+| Pairs | Google CPU, one worker | Google CPU, four workers | PyTorch L4 | L4 audio seconds per second |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 3.694 | 1.180 | 83.398 | 1.53 |
+| 32 | 7.441 | 2.265 | 88.684 | 2.89 |
+
+We used the same input hashes on separate virtual machines. This compares
+implementations as well as devices. The [filter states](docs/recurrence.md)
+depend on preceding samples, so a wider batch adds parallel work across
+pairs while the time steps still run in order. We process complete pairs.
+For training we can [backpropagate through short windows](docs/streaming.md#backward-on-short-windows).
+We cannot yet differentiate one eight-second stereo pair.
 
 ## Inputs and limits
 
