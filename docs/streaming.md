@@ -9,6 +9,64 @@ for each channel. Independent pairs share no such state. Scaling and alignment
 depend on the complete pair. We expose no incremental scorer for one
 unfinished recording.
 
+## Automatic CUDA forward scoring
+
+We timed [the installed implementation](https://github.com/turian/torchzimtohrli/tree/ff20ddf4217790b2bff649a473abbd72d2ca9324)
+with default selection on a single worker. We used an NVIDIA L4, driver
+620.70.06, PyTorch 2.14.1+cu130 and four Intel family 6 model 85 vCPUs.
+The VM reported no CPU SKU or clock speed. We compiled the
+[pinned Google binding](https://github.com/google/zimtohrli/tree/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94)
+with GCC 14.2, `-O3 -march=native -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC`
+(target `cascadelake`). We ran each width in a fresh interpreter. Each
+pair has two channels, 384,000 samples per channel at 48 kHz. We count
+a stereo pair once.
+
+| Pairs | First CUDA call | CUDA repeat | Three disjoint CUDA batches (s) | Mean Google, 1 worker | Mean Google, 4 workers | Peak CUDA allocation |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 16 | 1.662 s | 1.139 s | 1.160, 1.159, 1.146 | 4.118 s | 1.074 s | 659 MiB |
+| 32 | 1.783 s | 1.306 s | 1.288, 1.275, 1.274 | 7.663 s | 2.391 s | 1,317 MiB |
+
+We include input transfers, public validation, the forward pass, the
+return to CPU and synchronization. We include CPU pool dispatch. We
+exclude audio loading, input generation and the first call and its replay
+from the means. Across all ten calls the input and score digests matched
+[the earlier eager CUDA records](https://github.com/turian/torchzimtohrli/issues/96#issuecomment-7732066590).
+We use hashes for diagnosis. Numerical qualification against the reference
+requires a separate comparison of scores and decisions.
+
+The FIR kernel reads ahead within each lane. The resonator keeps its
+two states in one thread per waveform. A third kernel updates one
+filter per thread, passing the complementary energy to the next block
+and flushing the final partial frame. This removes per-sample launches
+while retaining the sequential dependencies. Perceptual mapping, scaling,
+the alignment walk and NSIM still run through the same PyTorch code.
+
+In [a separate latency probe](https://github.com/turian/torchzimtohrli/tree/dddc9e81439d77e44dab5bdbca8a9aa81baed5dd)
+the first fused call on a 256-sample stereo pair took 0.481 s including
+compilation. The repeat took 0.013 s. At 4,096 samples a warm fused call
+took 0.023 s and an eager CUDA call took 0.930 s. We chose 4,096 to
+avoid first-call overhead for short clips. The best threshold can vary
+with hardware and reuse. A single eight-second stereo pair took 1.033 s
+fused and 86.677 s eager in one trial. The scores agreed on both channels.
+
+We compare both front ends at frame boundaries, then check scaling
+winners, active branches, valid alignment coordinates and channel scores.
+We require a missing overlap contribution to change the tail, and the
+restored coefficients to recover it. We use `atol=1e-6` and `rtol=1e-5`
+for these development comparisons. To include the first timed batch
+at both full widths, run in a staged CUDA environment from the checkout.
+
+```sh
+TORCHZIMTOHRLI_FULL_CUDA=1 uv run --locked --offline --no-sync \
+  python -m pytest -q tests/test_cuda_fused.py
+```
+
+For timing, the [stream runner](../benchmarks/stream.py) defaults to
+automatic selection. Add `--backend torch` for the earlier eager path or
+`--backend cuda_fused` to require acceleration. We record both the
+requested and selected implementation. The following historical results
+use eager PyTorch.
+
 ## Eight-second forward throughput
 
 We scored [the same input bytes](https://github.com/turian/torchzimtohrli/issues/96#issuecomment-7732066590)
@@ -61,8 +119,9 @@ exercise backward with the grouping described below.
 | 32 | 1,137 | Forward and backward | 2.185 | 4.601 |
 
 The L4 processed 2.98 audio seconds per wall second at 32 pairs. Sustaining
-32 concurrent streams would require at least 32. The gap between the two
-devices narrowed with batch size, but we measured no crossover. Each
+32 concurrent streams would require at least 32. The gap narrowed for forward scoring
+and 256-sample training as we increased batch size. It widened at 1,137
+samples. We measured no crossover in these eager runs. Each
 device reproduced its own first call. CPU and CUDA score digests differed
 on every batch, as did the gradient digests on the short windows. Hashes
 alone give no numerical error bound. These runs tell us little about a

@@ -2,7 +2,7 @@
 
 We measure the raw [Zimtohrli](https://arxiv.org/abs/2509.26133v1) distance
 between a predicted waveform and an aligned reference. **Lower means closer.**
-Our native PyTorch implementation follows the
+Our PyTorch implementation follows the
 [TorchMetrics Audio interface](https://lightning.ai/docs/torchmetrics/stable/audio/perceptual_evaluation_speech_quality).
 We pass predictions first and keep time on the last axis.
 
@@ -76,7 +76,32 @@ recordings. The current gradient limit is much shorter.
 
 ## How fast is scoring?
 
-For **14 eight-second stereo pairs**, the measured PyTorch forward call on
+For **32 eight-second stereo pairs**, we measured **1.279 s** on an
+NVIDIA L4 with the default scorer and **2.391 s** with four Google CPU
+workers on the same host. At 16 pairs the CPU workers were slightly
+faster. We include transfers and the complete alignment in these
+[three-batch measurements](docs/streaming.md#automatic-cuda-forward-scoring).
+
+| Stereo pairs | Google CPU, 1 worker | Google CPU, 4 workers | PyTorch L4 | L4 audio seconds per second |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 4.118 s | 1.074 s | 1.155 s | 110.8 |
+| 32 | 7.663 s | 2.391 s | 1.279 s | 200.2 |
+
+We use the same call on CPU and CUDA. On supported CUDA installations
+we compile the forward filters on first use for at least 4,096 samples.
+We keep the PyTorch operations for smaller inputs and when tracking
+gradients. See [backend selection](docs/api.md#automatic-execution).
+
+These timings use deterministic performance inputs. The first calls,
+including compilation, took 1.66 and 1.78 seconds respectively. A single
+eight-second stereo pair took 1.03 seconds in one warm CUDA trial.
+We saw the largest gain from processing many independent pairs together.
+We still need a retained wheel and licensed A–B recordings to measure
+production throughput.
+
+### Earlier eager implementation
+
+For **14 eight-second stereo pairs**, the earlier eager PyTorch call on
 an NVIDIA L4 took **85.279 s**. Google’s host-tuned C++ code through Python
 took **3.645 s** with one CPU worker and **1.098 s** with four on the same
 machine. In this batch CUDA took 23.4 and 77.7 times as long, respectively.
@@ -109,27 +134,12 @@ for ten seconds via Python on an Intel Core i9-9900K. Channel count,
 compiler flags and timing boundaries are incomplete, so these published
 figures provide context for our measurements.
 
-### Which device should we use?
+### What changes for training?
 
-For forward scoring we measured the lowest times with Google’s optimized
-CPU binding. In our [three-batch runs](docs/streaming.md) each stereo
-pair contained eight seconds of audio. We show mean wall seconds per batch.
-
-| Pairs | Google CPU, one worker | Google CPU, four workers | PyTorch L4 | L4 audio seconds per second |
-| ---: | ---: | ---: | ---: | ---: |
-| 16 | 3.694 | 1.180 | 83.398 | 1.53 |
-| 32 | 7.441 | 2.265 | 88.684 | 2.89 |
-
-We used the same input hashes on separate virtual machines. This compares
-implementations as well as devices. The [filter states](docs/recurrence.md)
-depend on preceding samples, so a wider batch adds parallel work across
-pairs while the time steps still run in order. We process complete pairs.
-
-When we [held the PyTorch implementation fixed](docs/streaming.md#matched-pytorch-runs),
-two CPU threads also beat the L4 on the same worker. At 32 pairs we
-measured 76.1 s on CPU and 85.9 s on the L4. Neither sustained a new
-batch every eight seconds. The CPU and CUDA scores differed at the bit
-level, so we still need to establish numerical agreement.
+We parallelize the [filter states](docs/recurrence.md) across channels and
+pairs. Within each channel we preserve sample order. The CUDA forward
+kernels keep only the running state. For derivatives we use the original
+differentiable operations so PyTorch can retain the required intermediates.
 
 For training we can [backpropagate through short windows](docs/streaming.md#backward-on-short-windows).
 We cannot yet differentiate one eight-second stereo pair.
