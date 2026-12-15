@@ -91,7 +91,7 @@ and hardware-specific numerical budgets separately.
 
 ## Comparing a staged native run
 
-We use the [filter-drive/1 record](https://github.com/turian/verifyzimtohrli/blob/217f45e2ec3a92c26873258f1630d1dab09da94d/docs/filter.md)
+We use the [filter-drive/1 record](https://github.com/turian/verifyzimtohrli/blob/main/docs/filter.md)
 from a trusted, private SSE2 build. We keep its `smoke.json` and
 `v07-v08.json` together in `$STAGE`. From the locked Torch environment
 we run the [offline probe](../tools/probe_resonator.py).
@@ -109,7 +109,7 @@ once with the [native cuts](https://github.com/turian/verifyzimtohrli/blob/217f4
 Each window has at most one nonzero term. We require exact finite
 binary32 values and accept either sign of zero.
 
-Exit 0 means these checks passed. Exit 1 identifies a non-tensor result,
+Exit 0 means the resonator and replay controls passed. Exit 1 identifies a non-tensor result,
 a shape or dtype mismatch, or the first changed schedule, case, sample and
 operand. We check each operand before combining tensors so that implicit
 promotion cannot hide a precision change.
@@ -122,6 +122,26 @@ linking it to the requested name. We never overwrite an existing file.
 If serialization, writing or linking fails, we warn and keep exit 1.
 The console omits the private values and path.
 
-We rely on the upstream build for the pristine frame controls. This
-probe leaves frame energies, dense inputs, CUDA and release tolerances
-unmeasured.
+### Replaying the native drive
+
+We supply the recorded drive directly to the CPU [filterbank](filterbank.md).
+We compare the two emitted energy frames before loudness conversion and
+the overlap carried into the second frame with the instrumented native
+observations. We require the independent reconstruction to agree with
+the observed native energies. Older stages without these observations
+block the replay.
+
+We check that the split replay recovers the whole-input energy words.
+The native reset control replaces the delayed impulse's last resonator
+transition with the silent transition. We replay its changed drive at
+sample 564 and require both frames to stay fixed. That drive enters the
+first accumulator too late to change the third accumulator's energy.
+We then restore the original sample.
+
+`CPU_FRAME_ENERGY` reports the number of unequal binary32 words and the
+maximum absolute difference over 1,280 frame values and 640 carry values.
+We count both signs of zero separately here. With `--difference` we keep
+the first differing case, coordinates and words for each comparison in
+the private file. We label these differences `MEASURED`. We have no
+frozen energy tolerance or release verdict. Invalid candidate values,
+layouts and inconsistent split or reset replays fail the controls.

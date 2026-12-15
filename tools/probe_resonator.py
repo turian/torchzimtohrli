@@ -17,7 +17,7 @@ PINS = {
     "source_sha256": "83ece07c8702ca7a0fe9f645a46a4d86953a107d91812eb52183a277299a698d",
     "header_sha256": "a8f52791a5ec89e505605f3eecd8e89d91ebe50260f42609e23732d477955814",
     "probe_sha256": "1cc8f02a3dc3f46747a647a31d92ab6f55747b2e3bfd7dc4dbc3b3844ec34b9a",
-    "instrumented_sha256": "53582740f384be5159d1002ca1ed5d5d7b1e4dadc5a54748d0fecd3c3cdd55f5",
+    "instrumented_sha256": "fa466afee97cf190ce481e48ef55f4664c1c687f97f8b82d6c9f329ea6d71d9c",
     "rate": 48000,
     "compiler": "14.2.0",
     "cxxflags": "-O3 -march=x86-64 -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC",
@@ -59,6 +59,59 @@ def decode_case(case, recipe):
     return samples, expected
 
 
+def _bands(words):
+    if not isinstance(words, list) or len(words) != 128 or not all(
+        isinstance(w, str) and re.fullmatch("[0-9a-f]{8}", w) for w in words
+    ):
+        raise ValueError("expected 128 native energy words")
+    values = struct.unpack(">128f", bytes.fromhex("".join(words)))
+    if not all(math.isfinite(x) and x >= 0 for x in values):
+        raise ValueError("invalid native energy")
+    return values
+
+
+def energy_observations(trace):
+    frames, carry = [], []
+    for case in trace["cases"]:
+        # Only the instrumented emission is the target. The verifier separately
+        # requires its scalar reconstruction to match those bytes.
+        rows = case["observed_energy"]
+        if not isinstance(rows, list) or len(rows) != 2 or rows != case["derived_energy"]:
+            raise ValueError("missing or inconsistent native energy")
+        frames.append([_bands(row) for row in rows])
+        carry.append(_bands(case["observed_carry"]))
+
+    silence, delayed = trace["cases"][0], trace["cases"][2]
+    tail = delayed["rows"][-1]
+    reset = silence["rows"][-1]
+    state = FIELDS.index("x_before")
+    drive = FIELDS.index("drive")
+    energy = b"".join(struct.pack("<128f", *row) for row in frames[2])
+    witness = {
+        "case": "delayed", "fault": "reset_resonator", "sample": 564, "field": "x_before",
+        "expected": tail[state], "observed": reset[state],
+        "energy_sha256": hashlib.sha256(energy).hexdigest(),
+    }
+    if (trace["reset_control"] != witness or tail[state] == reset[state]
+            or tail[drive] == reset[drive]):
+        raise ValueError("missing or ineffective reset control")
+    dropped = trace["native_carry_control"]
+    change = dropped["energy"]
+    band = change["band"]
+    if (
+        dropped["case"] != "delayed" or dropped["fault"] != "drop_carry"
+        or dropped["field"] != "observed_carry" or (dropped["step"], dropped["band"]) != (0, 0)
+        or dropped["observed"] != "00000000" or carry[2][0] == 0
+        or dropped["predicted"] != delayed["observed_carry"][0]
+        or change["step"] != 1 or type(band) is not int or not 0 <= band < 128
+        or change["predicted"] != delayed["observed_energy"][1][band]
+        or change["predicted"] == change["observed"]
+        or dropped["altered_frames_sha256"] == delayed["frames_sha256"]
+    ):
+        raise ValueError("missing or ineffective native carry control")
+    return frames, carry
+
+
 def load_stage(stage):
     smoke = json.loads((stage / "smoke.json").read_bytes())
     raw = (stage / "v07-v08.json").read_bytes()
@@ -84,7 +137,7 @@ def load_stage(stage):
         or control["altered_frames_sha256"] == trace["cases"][2]["frames_sha256"]
     ):
         raise ValueError("missing or ineffective linear control")
-    return decoded
+    return decoded, energy_observations(trace)
 
 
 def compare(decoded):
@@ -145,11 +198,70 @@ def compare(decoded):
     return None
 
 
-def report_failure(difference, destination):
-    if "mismatch" in difference:
-        print("FAIL", difference["schedule"], difference["field"], difference["mismatch"])
-    else:
-        print("FAIL", *(difference[k] for k in ("schedule", "case", "sample", "field")))
+class InvalidEnergy(Exception):
+    """A candidate contract or internal consistency failure."""
+
+
+def _measure(field, expected, actual):
+    import torch
+
+    if (
+        not isinstance(actual, torch.Tensor) or actual.device != expected.device
+        or actual.shape != expected.shape or actual.dtype != expected.dtype
+    ):
+        raise InvalidEnergy(field, "layout")
+    if not torch.isfinite(actual).all() or (actual < 0).any():
+        raise InvalidEnergy(field, "value")
+    indices = (expected.view(torch.int32) != actual.view(torch.int32)).nonzero()
+    first = None
+    if len(indices):
+        i = tuple(indices[0].tolist())
+        first = {
+            "case": CASES[i[0]][0], "band": i[-1],
+            "native": struct.pack(">f", expected[i].item()).hex(),
+            "torch": struct.pack(">f", actual[i].item()).hex(),
+        }
+        if field == "frames":
+            first["step"] = i[1]
+    return {
+        field: expected.numel(), field + "_different": len(indices),
+        field + "_max_abs": (actual.double() - expected.double()).abs().amax().item(),
+    }, first
+
+
+def measure_energy(decoded, observations):
+    import torch
+    from torchzimtohrli import _filterbank as bank
+
+    # Bypass the Torch front end. Replay the native drive even for signed zeros.
+    drive = torch.tensor(
+        [[row[-1] for row in rows] for _, rows in decoded], dtype=torch.float32, device="cpu"
+    )
+    frames, carry = (torch.tensor(x, dtype=torch.float32, device="cpu") for x in observations)
+    actual = bank.frame_energy(drive, chunk_size=SAMPLES)
+    summary, first = _measure("frames", frames, actual)
+    coeff = bank._coefficients(drive.device)
+    state = bank._initial_state(drive, coeff)
+    emitted = []
+    for part in drive[:, :-1].split([1, 30, 1, 531, 1], dim=1):
+        block, state = bank._process(part, state, coeff)
+        emitted.extend(block)
+    # At rollover, the preceding frame's pending energy is now current.
+    overlap, first_carry = _measure("carry", carry, state.current)
+    last = drive[:, -1:]
+    reset = last.clone()
+    reset[2] = last[0]
+    if reset[2].item() == last[2].item():
+        raise ValueError("ineffective supplied drive reset")
+    for tail in (reset, last):
+        block, final = bank._process(tail, state, coeff)
+        split = torch.stack(emitted + block + bank._flush(final), dim=1)
+        if not torch.equal(actual.view(torch.int32), split.view(torch.int32)):
+            raise InvalidEnergy("frames", "tail_reset" if tail is reset else "split")
+    return {**summary, **overlap}, {"frames": first, "carry": first_carry}
+
+
+def _save_difference(difference, destination):
     if destination:
         try:
             payload = json.dumps(difference, allow_nan=False).encode("utf-8")
@@ -163,6 +275,14 @@ def report_failure(difference, destination):
                 os.link(out.name, destination)
         except (OSError, TypeError, ValueError, RecursionError):
             print("WARN: could not save the private diagnostic")
+
+
+def report_failure(difference, destination):
+    if "mismatch" in difference:
+        print("FAIL", difference["schedule"], difference["field"], difference["mismatch"])
+    else:
+        print("FAIL", *(difference[k] for k in ("schedule", "case", "sample", "field")))
+    _save_difference(difference, destination)
     return 1
 
 
@@ -172,13 +292,23 @@ def main(argv=None):
     parser.add_argument("--difference", type=Path, help="new private file for the first mismatch")
     args = parser.parse_args(argv)
     try:
-        difference = compare(load_stage(args.stage))
+        decoded, observations = load_stage(args.stage)
+        difference = compare(decoded)
+        if difference:
+            return report_failure(difference, args.difference)
+        summary, first = measure_energy(decoded, observations)
+    except InvalidEnergy as error:
+        field, mismatch = error.args
+        return report_failure(
+            {"schedule": "supplied", "field": field, "mismatch": mismatch}, args.difference
+        )
     except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError, ImportError):
         print("BLOCKED: check the native filter stage, profile and Torch environment")
         return 2
-    if difference:
-        return report_failure(difference, args.difference)
     print("PASS: CPU resonator, 5 cases x 565 samples x 7 operands x 2 schedules")
+    if any(first.values()):
+        _save_difference({"status": "MEASURED", **first}, args.difference)
+    print("CPU_FRAME_ENERGY", json.dumps(summary, allow_nan=False, separators=(",", ":")))
     return 0
 
 
