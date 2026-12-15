@@ -64,6 +64,8 @@ def validate(files: dict[str, bytes], *, wheel: bool) -> None:
     if (
         fields["Name"] != NAME
         or fields["Version"] != VERSION
+        or fields.get_all("Author") != ["Joseph Turian"]
+        or fields.get_all("Maintainer") != ["Joseph Turian"]
         or fields["License-Expression"] != "Apache-2.0"
         or set(fields.get_all("License-File", [])) != LICENSES
         or "Private :: Do Not Upload" not in fields.get_all("Classifier", [])
