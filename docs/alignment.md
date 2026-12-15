@@ -54,6 +54,20 @@ first different successor and the gap between the two cheapest choices.
 A zero gap marks a tie. NaN marks an unused local border or a position
 without successors in this trace.
 
+We first calculate the local costs independently from the frames. We then
+replay the rolling implementation’s exact local costs in the row-major
+recurrence. This second comparison isolates the walk from rounding in the
+feature reduction. We require identical prefix costs, ordered successor
+triples, margins and coordinates for this replay. We include singleton
+grids and repeated frames in both orientations of a rectangular grid.
+
+One binary32 step can change the selected axis. With $a=(0,0,4)$ and
+$b=(0,3,1)$, the two axial costs tie at $(1,1)$ and we choose $(2,1)$.
+Replacing the last estimate by $1-2^{-24}$ makes $(1,2)$ cheaper by
+about $3.85\times10^{-8}$. We deliberately round the interior prefix
+costs to binary32 before walking. That restores the tie and our transition
+check rejects the changed successor at $(1,1)$.
+
 We restrict this prototype to those two layouts. Torch reduction order and
 power evaluation may differ from Highway's runtime SIMD dispatch. The small
 scalar checks cannot establish native path agreement, a speedup or a

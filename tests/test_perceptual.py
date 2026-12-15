@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from torchzimtohrli import _perceptual
 from torchzimtohrli._perceptual import (
     perceptual,
     scale_fingerprint,
@@ -115,6 +116,56 @@ def test_cached_unscaled_reference_is_independent_of_lane_and_call_order():
         torch.testing.assert_close(rb[0], b[i])
     assert torch.equal(reference, original[0])
     assert torch.equal(estimate, original[1])
+
+
+def test_one_binary32_step_changes_the_scaling_branch():
+    below, above = 1.0 - 2**-24, 1.0 + 2**-23
+    reference = torch.zeros(3, 2, 128)
+    reference[:, 0, 0] = 1.0
+    estimate = torch.zeros_like(reference)
+    estimate[:, 0, 127] = -below
+    estimate[:, 1, 0] = torch.tensor([below, 1.0, above])
+    trace = scale_fingerprint(reference, estimate)
+    # The two equal magnitudes straddle a frame boundary in the first lane.
+    assert trace.indices[:, 1].tolist() == [127, 128, 128]
+    assert trace.margins[:, 1].tolist() == [0, 2**-24, 3 * 2**-24]
+    assert trace.branch.tolist() == [1, 0, -1]
+    # The source's double powers round to these adjacent binary32 words.
+    # A tolerance-based equality guard would suppress both active branches.
+    assert trace.factors.tolist() == [[below, 1.0], [1.0, 1.0], [above, below]]
+    scaled, _ = scale_pair(reference, estimate)
+    assert scaled[:, 0, 0].tolist() == [below, 1.0, above]
+
+
+@pytest.mark.parametrize("fault", ["stale_reference", "batch_maximum"])
+def test_last_lane_outlier_distinguishes_scaling_faults(monkeypatch, fault):
+    # Fourteen lanes share one reference. Only the final estimate has a peak
+    # in the second frame that should change the reference's first frame.
+    reference = torch.zeros(1, 2, 128)
+    reference[0, 0, 0] = 1.0
+    reference = reference.expand(14, -1, -1)
+    estimate = reference.clone()
+    estimate[-1, 1, 127] = 4.0
+    expected = reference.clone()
+    expected[-1, 0, 0] = 2.3983592987060547  # binary32(4 ** binary32(0.6310239126768997))
+    assert torch.equal(scale_pair(reference, estimate)[0], expected)
+
+    factors = _perceptual._factors
+
+    def mutated(maxima):
+        if fault == "batch_maximum":
+            return factors(maxima.amax(dim=0, keepdim=True).expand_as(maxima))
+        result = factors(maxima)
+        result[:, 0] = result[0, 0].clone()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_perceptual, "_factors", mutated)
+        wrong, _ = scale_pair(reference, estimate)
+        affected = (wrong != expected).nonzero().tolist()
+        lanes = [13] if fault == "stale_reference" else range(13)
+        assert affected == [[lane, 0, 0] for lane in lanes]
+    assert torch.equal(scale_pair(reference, estimate)[0], expected)
 
 
 def test_zero_and_tied_maxima_are_identity_with_finite_backward():

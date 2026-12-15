@@ -38,11 +38,21 @@ on the last state.
 Run `uv run --locked pytest tests/test_filterbank.py` in the development
 environment. We check three scalar coefficient predictions, a short
 complex-number replay, the impulse result, chunk invariance, lane
-permutations, a gradient across a split and three changed behaviors.
+permutations, a gradient across a split and mutations of the recurrence.
 The frequency-table digest uses 130 little-endian binary32 words in
 header order, including both outside neighbors. The local tolerances
 compare short analytical examples to floating-point evaluation. They
 do not set release budgets.
+
+We distinguish a phase reset from magnitude correction with drives $+1$
+and $-1$ at zero-based samples 563 and 564. Let $p$ and $q$ be the complex
+phasors used at those samples. The first frame remains silent. The next
+two values of the third accumulator are $wp$ and $3w^2p-wq$. We predict
+about 534 units of partial-frame energy in band 63. Resetting only $q$
+to the initial real gain preserves its magnitude but raises the prediction
+to about 902. We replay both cases from the same boundary state and then
+restore the original phase. These are analytical predictions pending
+comparison with native traces.
 
 We restrict this prototype to a direct scalar check and an eager lane
 and band vectorization. The sample order remains serial. With $L$

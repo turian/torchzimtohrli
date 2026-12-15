@@ -117,6 +117,40 @@ def test_boundary_overlap_renormalization_and_reset_witness():
     assert torch.equal(frame_energy(drive), torch.stack([frames[0], _flush(tail)[0]], 1))
 
 
+def test_boundary_preserves_phase_direction_for_opposite_impulses():
+    # A phase reset preserves the norm and is invisible to one isolated
+    # impulse. Opposite impulses across the boundary interfere at sample 565.
+    drive = torch.zeros(1, 566)
+    drive[0, 563], drive[0, 564] = 1.0, -1.0
+    coeff = _coefficients(drive.device)
+    initial = _initial_state(drive, coeff)
+    frames, boundary = _process(drive[:, :564], initial, coeff)
+    assert len(frames) == 1 and not torch.count_nonzero(frames[0])
+
+    # Independent scalar prediction for band 63, using the rotation raised
+    # to the sample index. Renormalization changes only its magnitude.
+    gain, w = 10.62498474, 0.9784405231
+    rotation = complex(0.9667060375, -0.2558895051)
+    p = gain * rotation**563
+    q = gain * (rotation / abs(rotation)) ** 564
+    assert complex(*boundary.first[:, 0, 63].tolist()) == pytest.approx(p, rel=5e-5)
+    assert complex(*boundary.phase[:, 0, 63].tolist()) == pytest.approx(q, rel=5e-5)
+
+    def tail_energy(state):
+        _, tail = _process(drive[:, 564:], state, coeff)
+        return _flush(tail)[0][0, 63].item()
+
+    # The two third-accumulator values are w*p and 3*w²*p - w*q.
+    expected = abs(w * p) ** 2 + abs(3 * w**2 * p - w * q) ** 2
+    reset = abs(w * p) ** 2 + abs(3 * w**2 * p - w * gain) ** 2
+    baseline = tail_energy(boundary)
+    changed = tail_energy(boundary._replace(phase=initial.phase))
+    assert baseline == pytest.approx(expected, rel=1e-4)
+    assert changed == pytest.approx(reset, rel=1e-4)
+    assert changed > 1.5 * baseline
+    assert tail_energy(boundary) == baseline
+
+
 def test_chunks_and_lane_independence():
     # Off-center tone, silence, deterministic noise, and an isolated transient.
     generator = torch.Generator().manual_seed(43)

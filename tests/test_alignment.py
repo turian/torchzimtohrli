@@ -11,22 +11,38 @@ import torch
 from torchzimtohrli._alignment import align, alignment_trace
 
 
-def _scalar(a, b, *, discount=0.90394786214451761, power=c_float(0.32264042946823823).value):
+_DISCOUNT = 0.90394786214451761
+
+
+def _scalar(a, b, *, discount=_DISCOUNT, power=c_float(0.32264042946823823).value):
     """Compute one complete grid first, then inspect it from the origin."""
     rows, cols = len(a), len(b)
     deltas = [[math.nan] * cols for _ in range(rows)]
+    for i in range(1, rows):
+        for j in range(1, cols):
+            squares = [c_float(x - y).value ** 2 for x, y in zip(a[i], b[j], strict=True)]
+            deltas[i][j] = sum(squares) ** power
+    costs = _prefix(deltas, discount)
+    return deltas, costs, _walk(costs)
+
+
+def _prefix(deltas, discount=_DISCOUNT):
+    rows, cols = len(deltas), len(deltas[0])
     costs = [[sys.float_info.max] * cols for _ in range(rows)]
     costs[0][0] = 0.0
     for i in range(1, rows):
         for j in range(1, cols):
-            squares = [c_float(x - y).value ** 2 for x, y in zip(a[i], b[j], strict=True)]
-            d = deltas[i][j] = sum(squares) ** power
+            d = deltas[i][j]
             costs[i][j] = min(
                 costs[i - 1][j - 1] + discount * d,
                 costs[i - 1][j] + d,
                 costs[i][j - 1] + d,
             )
+    return costs
 
+
+def _walk(costs):
+    rows, cols = len(costs), len(costs[0])
     i = j = 0
     path = [[0, 0]]
     while i + 1 < rows and j + 1 < cols:
@@ -35,7 +51,30 @@ def _scalar(a, b, *, discount=0.90394786214451761, power=c_float(0.3226404294682
             key=lambda pair: costs[pair[0]][pair[1]],
         )
         path.append([i, j])
-    return deltas, costs, path
+    return path
+
+
+def _check_transitions(trace, lane):
+    # Replay *identical* local costs to isolate recurrence and walk errors
+    # from last-bit differences in the reduction over features.
+    costs = _prefix(trace.deltas[lane].tolist())
+    assert trace.costs[lane].tolist() == costs
+    expected = _walk(costs)
+    assert trace.lengths[lane].item() == len(expected)
+    path = trace.paths[lane, : len(expected)].tolist()
+    assert path[0] == [0, 0]
+    for step, (i, j) in enumerate(expected[:-1]):
+        candidates = [costs[i + 1][j + 1], costs[i + 1][j], costs[i][j + 1]]
+        best, second, _ = sorted(candidates)
+        gap = second - best
+        assert trace.successors[lane, step].tolist() == candidates, (lane, step)
+        assert trace.margins[lane, step].item() == gap, (lane, step)
+        assert path[step + 1] == expected[step + 1], (
+            f"wrong successor at lane {lane}, step {step}, {i=}, {j=}, {candidates=}, {gap=}"
+        )
+    terminal = len(expected) - 1
+    assert torch.isnan(trace.successors[lane, terminal:]).all()
+    assert torch.isnan(trace.margins[lane, terminal:]).all()
 
 
 @pytest.mark.parametrize("rows,cols", [(1, 1), (1, 6), (5, 1), (2, 2), (3, 8), (8, 3), (9, 9)])
@@ -48,6 +87,7 @@ def test_rolling_matches_full_grid(rows, cols):
     assert torch.equal(paths, trace.paths) and torch.equal(lengths, trace.lengths)
     assert paths.dtype == lengths.dtype == torch.long
     for lane in range(3):
+        _check_transitions(trace, lane)
         deltas, costs, expected = _scalar(a[lane].tolist(), b[lane].tolist())
         for actual, oracle in [(trace.deltas[lane], deltas), (trace.costs[lane], costs)]:
             torch.testing.assert_close(
@@ -57,7 +97,6 @@ def test_rolling_matches_full_grid(rows, cols):
         assert lengths[lane].item() == len(expected)
         assert paths[lane, : len(expected)].tolist() == expected
         assert not paths[lane, len(expected) :].any()
-        assert torch.isnan(trace.margins[lane, len(expected) - 1 :]).all()
 
 
 def test_every_binary_one_bin_pair_through_six_frames():
@@ -79,6 +118,8 @@ def test_supplied_spectrograms_distinguish_walk_ties_and_first_edge():
     a = torch.tensor([[0, 0, 0], [0, 0, 8], [0, 1, 0]], dtype=torch.float32)[..., None]
     b = torch.tensor([[0, 0, 0], [0, 0, 0], [0, 0, 1]], dtype=torch.float32)[..., None]
     trace = alignment_trace(a, b)
+    for lane in range(3):
+        _check_transitions(trace, lane)
     assert trace.lengths.tolist() == [3, 3, 3]
     assert trace.paths[:, :3].tolist() == [
         [[0, 0], [1, 1], [2, 2]],
@@ -103,6 +144,9 @@ def test_different_lane_lengths_and_order():
     a = torch.tensor([[0] * 5, [0, 0, 0, 1, 0]], dtype=torch.float32)[..., None]
     b = torch.tensor([[0] * 5, [0, 1, 2, 0, 0]], dtype=torch.float32)[..., None]
     paths, lengths = align(a, b)
+    trace = alignment_trace(a, b)
+    for lane in range(2):
+        _check_transitions(trace, lane)
     assert lengths.tolist() == [5, 6]
     assert paths[1, :6].tolist() == [[0, 0], [1, 1], [2, 1], [3, 1], [3, 2], [4, 3]]
     order = [1, 0, 1]
@@ -111,6 +155,25 @@ def test_different_lane_lengths_and_order():
     for lane in range(2):
         single, count = align(a[lane : lane + 1], b[lane : lane + 1])
         assert torch.equal(single[0], paths[lane]) and count[0] == lengths[lane]
+
+
+@pytest.mark.parametrize("transpose", [False, True])
+def test_repeated_frames_on_both_rectangular_orientations(transpose):
+    a = torch.tensor([[0, 0, 0, 1, 1, 2], [0, 0, 1, 1, 2, 2]], dtype=torch.float32)[..., None]
+    b = torch.tensor([0.0, 0.0, 1.0, 2.0]).reshape(1, 4, 1).expand(2, -1, -1)
+    expected = [
+        [[0, 0], [1, 1], [2, 1], [3, 2], [4, 2], [5, 3]],
+        [[0, 0], [1, 1], [2, 2], [3, 2], [4, 3]],
+    ]
+    if transpose:
+        a, b = b, a
+        expected = [[[j, i] for i, j in path] for path in expected]
+    trace = alignment_trace(a, b)
+    paths, lengths = align(a, b)
+    assert lengths.tolist() == [6, 5] and torch.equal(paths, trace.paths)
+    for lane, path in enumerate(expected):
+        _check_transitions(trace, lane)
+        assert paths[lane, : len(path)].tolist() == path
 
 
 def test_discount_and_power_change_successors():
@@ -133,6 +196,29 @@ def test_near_tie_and_round_before_widening():
     power = c_float(0.32264042946823823).value
     assert trace.deltas[1, 1, 1].item() == pytest.approx((2**48) ** power, rel=1e-14)
     assert not math.isclose(trace.deltas[1, 1, 1].item(), ((2**24 + 1) ** 2) ** power)
+
+
+def test_rounding_prefix_costs_invents_an_axial_tie():
+    # The two estimates differ by one binary32 step. Rounding their prefix
+    # grids to binary32 hides that difference and selects the wrong axis.
+    a = torch.tensor([0.0, 0.0, 4.0]).reshape(1, 3, 1).expand(2, -1, -1)
+    b = torch.tensor([[0.0, 3.0, 1.0], [0.0, 3.0, 1.0 - 2**-24]])[..., None]
+    trace = alignment_trace(a, b)
+    paths, lengths = align(a, b)
+    assert torch.equal(paths, trace.paths) and lengths.tolist() == [3, 3]
+    assert paths[:, 2].tolist() == [[2, 1], [1, 2]]
+    assert trace.margins[0, 1] == 0 < trace.margins[1, 1] < 4e-8
+    for lane in range(2):
+        _check_transitions(trace, lane)
+
+    narrowed = trace.costs[1].clone()
+    narrowed[1:, 1:] = narrowed[1:, 1:].float()
+    assert narrowed[2, 1] == narrowed[1, 2]
+    mutant = paths.clone()
+    mutant[1, :3] = torch.tensor(_walk(narrowed.tolist()))
+    with pytest.raises(AssertionError, match="wrong successor at lane 1, step 1"):
+        _check_transitions(trace._replace(paths=mutant), 1)
+    _check_transitions(trace, 1)
 
 
 def test_empty_and_mismatched_grids():

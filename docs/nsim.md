@@ -36,6 +36,13 @@ aligned frames, the valid mask, reciprocal area, moments, nonlinear terms
 and unclamped lane similarity. We inspect the first differing valid position
 before comparing the final score.
 
+We also test where the eight-step window first drops an observation. We
+supply seven values of 16 followed by two values of $16 + 3\cdot 2^{-19}$.
+The float32 prefixes round to 128 and 144. Subtracting the first value and
+dividing by eight gives 16. A deliberately widened prefix changes this mean
+by $2^{-19}$. In a neighboring lane with only eight valid steps, the ninth
+position stays masked in both runs.
+
 We use a zero gradient convention at a zero square-root argument, including
 zero RMS. This keeps inactive entries finite. It supplies no evidence of
 differentiability at a branch boundary. SIMD fused operations, powers and

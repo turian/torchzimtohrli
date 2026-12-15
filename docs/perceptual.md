@@ -66,6 +66,20 @@ indices in frame-major order, gaps to the runners-up and scale factors.
 The branch code is −1 for a smaller reference, +1 for a larger reference
 and 0 for inactive scaling. A zero gap warns that the winner is tied.
 
+We test the strict comparison using a reference maximum of 1 and three
+estimate maxima, the binary32 values immediately below, at and above 1.
+The branch codes must be +1, 0 and −1 even though one of the active
+scale factors rounds to 1. We put two equal absolute peaks on either
+side of a frame boundary to check which coordinate we report first.
+
+We also supply 14 lanes with a shared reference. Only the last estimate
+has a fourfold peak in its second frame. Its reference must change in
+the first frame. Reusing the first lane’s reference scale misses that
+change, while pooling maxima across lanes changes the other 13 references.
+We inject each fault, check the affected coordinates and restore the
+original calculation. These are supplied spectra for a stage check.
+The full eight-second batch remains a separate waveform test.
+
 [The stage tests](../tests/test_perceptual.py) exercise supplied operands,
 lane independence, rejected frame counts and the derivative of a scaled
 reference bin with respect to an estimate maximum. We still need
