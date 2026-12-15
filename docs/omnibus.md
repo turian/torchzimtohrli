@@ -42,4 +42,8 @@ We can trace a waveform through [FIR and resonance](resonator.md),
 [derivative probes](backward.md), [staged application](adapter.md) and
 [benchmark harness](benchmark.md) from release qualification.
 
+For device work we check the [full batch](batch.md) and the
+[ordered alignment decisions](cuda-alignment.md) separately. We record
+[device and timing settings](measurement.md) with each measurement.
+
 [Back to the project](../README.md)

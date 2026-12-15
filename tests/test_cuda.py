@@ -1,13 +1,20 @@
 """Small on-device checks. The named GPU census is a separate release gate."""
 
+from itertools import zip_longest
+
 import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 
 from tools.probe_gradients import waveform_pair
-from torchzimtohrli import distance_batch
+from torchzimtohrli import distance, distance_batch
 from torchzimtohrli._api import _diagnose
+from torchzimtohrli._perceptual import scale_fingerprint
+from torchzimtohrli.functional import zimtohrli
+
+# Existing development smoke threshold for distances. This sets no release budget.
+_DISTANCE_ATOL = 1e-4
 
 
 class _DeviceWatch(TorchDispatchMode):
@@ -30,6 +37,28 @@ class _DeviceWatch(TorchDispatchMode):
             if isinstance(value, torch.Tensor) and value.device != self.device:
                 raise AssertionError(f"{func} produced a tensor on {value.device}")
         return result
+
+
+def _decisions(trace):
+    scale = scale_fingerprint(trace.reference, trace.estimate)
+    return zip(
+        scale.indices.tolist(), scale.branch.tolist(),
+        trace.paths.tolist(), trace.lengths.tolist(), strict=True,
+    )
+
+
+def _compare_decisions(cpu, cuda, order):
+    for lane, (expected, actual) in enumerate(zip(_decisions(cpu), _decisions(cuda), strict=True)):
+        row, channel = divmod(lane, cpu.distances.size(1))
+        where = f"order={order} pair={order[row]} channel={channel}"
+        for stage, left, right in zip(("max winners", "scale branch"), expected[:2], actual[:2]):
+            assert left == right, f"{where} {stage} CPU={left} CUDA={right}"
+        # A premature stop differs at the first missing coordinate. Ignore padding.
+        cpu_path, n = expected[2:]
+        gpu_path, m = actual[2:]
+        for step, (left, right) in enumerate(zip_longest(cpu_path[:n], gpu_path[:m])):
+            assert left == right, f"{where} step={step} CPU={left} CUDA={right}"
+        assert n == m, f"{where} path length CPU={n} CUDA={m}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, T14 remains unmeasured")
@@ -56,12 +85,64 @@ def test_cuda_public_batch_has_no_fallback_or_per_frame_scalar_reads():
         (g,) = torch.autograd.grad(scores[order.index(0), 0], gpu_b)
         torch.cuda.synchronize(device)
         assert g.device == device and torch.isfinite(g).all()
-        assert g[order.index(0), 0].abs().amax() > 0
+        active = g[order.index(0), 0]
+        assert active.abs().amax() > 0
+        assert g.count_nonzero() == active.count_nonzero(), f"gradient leaked for order={order}"
         assert torch.equal(before[0], gpu_a) and torch.equal(before[1], gpu_b)
         with torch.no_grad():
             cpu = _diagnose(cpu_a, cpu_b)
             cuda = _diagnose(gpu_a, gpu_b)
-        assert torch.equal(cpu.lengths, cuda.lengths.cpu())
-        for lane, n in enumerate(cpu.lengths.tolist()):
-            assert torch.equal(cpu.paths[lane, :n], cuda.paths[lane, :n].cpu()), lane
-        torch.testing.assert_close(scores.cpu(), cpu.distances, rtol=0, atol=1e-4)
+        _compare_decisions(cpu, cuda, order)
+        torch.testing.assert_close(
+            scores.cpu(), cpu.distances, rtol=0, atol=_DISTANCE_ATOL,
+            msg=lambda failure: f"order={order} per-channel distance\n{failure}",
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, T14 remains unmeasured")
+@torch.no_grad()
+def test_cuda_strided_stereo_matches_standalone_cpu_and_preserves_operand_roles():
+    device = torch.device("cuda", torch.cuda.current_device())
+    a, x = waveform_pair(96)
+    reference = torch.stack((a, x))
+    estimates = torch.stack((x, x, a, torch.zeros_like(x))).reshape(2, 2, -1)
+    alone = torch.stack([distance(reference, y, reduction="none") for y in estimates])
+    # The changed channel switches sides. Folding before checking could conceal a swap.
+    assert alone[0, 0] > alone[0, 1] and alone[1, 1] > alone[1, 0]
+    order = [1, 0, 1]
+    expected = alone[order]
+
+    # Slice *after* transfer. Copying a CPU view may materialize a contiguous tensor.
+    # Out-of-domain neighbors also expose code that ignores the sample stride.
+    rows = torch.cat((reference[None], estimates[order]))
+    storage = torch.stack((rows, torch.full_like(rows, 2)), dim=-1).to(device)
+    before = storage.clone()
+    target = storage[0, ..., 0].expand(len(order), -1, -1)
+    preds = storage[1:, ..., 0]
+    assert target.stride(0) == 0 and target.stride(-1) == preds.stride(-1) == 2
+
+    with _DeviceWatch(device) as watch:
+        functional = zimtohrli(preds=preds, target=target)
+        channels = distance_batch(target, preds, reduction="none")
+        mean = distance_batch(target, preds, reduction="mean")
+        rms = distance_batch(target, preds, reduction="rms")
+    assert watch.scalar_reads <= 4 * 5
+    assert torch.equal(storage, before)
+    torch.testing.assert_close(functional, channels, rtol=0, atol=0)
+    for name, actual, wanted in (
+        ("channels", channels, expected),
+        ("mean", mean, expected.mean(-1)),
+        ("rms", rms, expected.square().mean(-1).sqrt()),
+    ):
+        assert actual.device == device, name
+        torch.testing.assert_close(
+            actual.cpu(), wanted, rtol=0, atol=_DISTANCE_ATOL,
+            msg=lambda failure: f"order={order} {name} against CPU single pairs\n{failure}",
+        )
+
+    # Valid distances may be symmetric. Use invalid samples to distinguish roles.
+    invalid = storage[1:, ..., 1]
+    with pytest.raises(ValueError, match="estimate samples must lie.*preds = estimate"):
+        zimtohrli(preds=invalid, target=target)
+    with pytest.raises(ValueError, match="reference samples must lie.*target = reference"):
+        zimtohrli(preds=preds, target=invalid)
