@@ -18,7 +18,7 @@ import tempfile
 import wave
 import zipfile
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from email.parser import BytesParser
 from importlib.metadata import version as installed_version
 from pathlib import Path
@@ -496,6 +496,29 @@ def check_installed_wheel(manifest: dict, digest: str) -> None:
     }, sort_keys=True))
 
 
+def copy_pair(source: Path, destination: Path, expected_sha256: str) -> None:
+    """Retain or restore in private staging with exclusive control of both trees."""
+    for directory in (source, destination.parent):
+        for path in (*reversed(directory.parents), directory):
+            if not stat.S_ISDIR(path.lstat().st_mode):
+                raise NotADirectoryError("staging requires real directories")
+
+    verify_manifest(source / "manifest.json", expected_sha256)
+    with ExitStack() as rollback:
+        destination.mkdir(mode=0o700)
+        rollback.callback(destination.rmdir)
+        for name in (*ARCHIVES, "manifest.json"):
+            kind = "manifest" if name == "manifest.json" else "archive"
+            with _regular_file(source / name, kind) as src:
+                target = destination / name
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                rollback.callback(target.unlink, missing_ok=True)
+                with os.fdopen(fd, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+        verify_manifest(destination / "manifest.json", expected_sha256)
+        rollback.pop_all()
+
+
 def check_retrieval(dist: Path, digest: str) -> None:
     """Exercise the same read-only check on copied, swapped and restored bytes."""
     with tempfile.TemporaryDirectory() as directory:
@@ -527,12 +550,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify-manifest", type=Path)
     parser.add_argument("--expected-sha256")
-    parser.add_argument("--check-installed-wheel", action="store_true",
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--copy-to", type=Path, help="copy the verified trio to a new private directory")
+    action.add_argument("--check-installed-wheel", action="store_true",
                         help="also verify the current installation and run its public tests")
     args = parser.parse_args()
-    if args.check_installed_wheel or args.verify_manifest is not None or args.expected_sha256 is not None:
+    if (args.copy_to or args.check_installed_wheel
+            or args.verify_manifest is not None or args.expected_sha256 is not None):
         if not args.verify_manifest or not args.expected_sha256:
             parser.error("provide --verify-manifest and --expected-sha256 together")
+        if args.copy_to:
+            if args.verify_manifest.name != "manifest.json":
+                parser.error("copy requires manifest.json")
+            try:
+                copy_pair(args.verify_manifest.parent, args.copy_to, args.expected_sha256)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, EOFError,
+                    tarfile.TarError, zipfile.BadZipFile) as error:
+                parser.error(f"blocked distribution copy ({type(error).__name__})")
+            print("Verified copied manifest, sdist and wheel")
+            return
         manifest = verify_manifest(args.verify_manifest, args.expected_sha256)
         if args.check_installed_wheel:
             check_installed_wheel(manifest, args.expected_sha256)
@@ -564,7 +600,11 @@ def main() -> None:
     report = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     digest = hashlib.sha256(report).hexdigest()
     (dist / "manifest.json").write_bytes(report)
-    check_retrieval(dist, digest)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        copy_pair(dist, root / "saved", digest)
+        copy_pair(root / "saved", root / "restored", digest)
+        check_retrieval(root / "restored", digest)
     checksum = f"{digest}  manifest.json\n"
     (dist / "manifest.json.sha256").write_bytes(checksum.encode("ascii"))
     print(checksum, file=sys.stderr, end="")
