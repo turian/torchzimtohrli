@@ -22,7 +22,6 @@ test = ["pytest==9.2.0", "packaging==26.4"]
 
 [tool.uv]
 exclude-newer = "14 days"
-required-version = "==0.13.8"
 constraint-dependencies = ["torch==2.14.1", "torchmetrics==1.9.0"]
 environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
