@@ -91,7 +91,7 @@ and hardware-specific numerical budgets separately.
 
 ## Comparing a staged native run
 
-We use the [filter-drive/1 record](https://github.com/turian/verifyzimtohrli/blob/main/docs/filter.md)
+We use the [filter-drive/1 record](https://github.com/turian/verifyzimtohrli/blob/536931c0b4b998636931e4d48a48d07a58a601e1/docs/filter.md)
 from a trusted, private SSE2 build. We keep its `smoke.json` and
 `v07-v08.json` together in `$STAGE`. From the locked Torch environment
 we run the [offline probe](../tools/probe_resonator.py).
@@ -105,21 +105,24 @@ instrumentation and C++ probe, then reconstruct all five input hashes.
 We compare the two FIRs, pre-update and post-update states and drive
 at each of 565 samples. We reconstruct the prior Torch state from the
 previous output, starting at zero. We run once with whole inputs and
-once with the [native cuts](https://github.com/turian/verifyzimtohrli/blob/217f45e2ec3a92c26873258f1630d1dab09da94d/fixtures/filter/native.cc).
+once with the [native cuts](https://github.com/turian/verifyzimtohrli/blob/536931c0b4b998636931e4d48a48d07a58a601e1/fixtures/filter/native.cc).
 Each window has at most one nonzero term. We require exact finite
 binary32 values and accept either sign of zero.
 
-Exit 0 means the resonator and replay controls passed. Exit 1 identifies a non-tensor result,
+The `PASS` line covers the exact drive comparison. We check the exit
+status separately because the energy controls run afterward. Exit 0
+means the controls passed. Exit 1 identifies a non-tensor result,
 a shape or dtype mismatch, or the first changed schedule, case, sample and
 operand. We check each operand before combining tensors so that implicit
 promotion cannot hide a precision change.
-Exit 2 indicates that missing or invalid evidence or an unavailable
-environment blocked the comparison.
+Exit 2 distinguishes invalid native operands, unavailable evidence or
+dependencies, and failure to publish a requested energy export.
 
 We can add `--difference FILE` to retain the compared shapes, types or
 binary32 words. We close a complete JSON record with mode `0600` before
 linking it to the requested name. We never overwrite an existing file.
-If serialization, writing or linking fails, we warn and keep exit 1.
+If this optional diagnostic cannot be saved, we warn and preserve the
+original verdict.
 The console omits the private values and path.
 
 ### Replaying the native drive
@@ -145,3 +148,27 @@ the first differing case, coordinates and words for each comparison in
 the private file. We label these differences `MEASURED`. We have no
 frozen energy tolerance or release verdict. Invalid candidate values,
 layouts and inconsistent split or reset replays fail the controls.
+
+### Private words for an independent recount
+
+We can export the exact Torch operands compared above to a new private
+file. We use a separate destination for `--difference`.
+
+```sh
+uv run --locked --offline --no-sync python -I tools/probe_resonator.py "$STAGE" \
+  --energy-words "$PRIVATE/energy.json"
+```
+
+The `torch-supplied-energy-v1` JSON record binds `filter_sha256` to the
+bytes of `v07-v08.json` read during this run. In native case order we
+store `id`, `frames` (two rows of 128 bands) and `carry` (128 bands).
+Each value is an eight-digit lowercase hexadecimal binary32 word,
+including the sign of zero. We publish the completed file with mode
+`0600` and refuse to replace an existing destination. Only this option
+adds a `CPU_ENERGY_SHA256` line after the aggregate, with the digest of
+the exact file bytes. We keep the raw words and paths out of the log.
+
+The [independent recount](https://github.com/turian/verifyzimtohrli/issues/116)
+can compare these words directly with the native observations. These
+five sparse CPU inputs leave dense FIR reductions, CUDA and release
+agreement unmeasured.
