@@ -94,6 +94,11 @@ def test_small_public_cpu_replay(monkeypatch, capsys):
     assert "gpu" not in report and "nvidia_driver" not in report
 
 
+def test_unavailable_precision_is_distinct_from_a_reported_setting():
+    assert measure.fp32_precision(SimpleNamespace()) is None
+    assert measure.fp32_precision(SimpleNamespace(fp32_precision="ieee")) == "ieee"
+
+
 def test_driver_version_requires_one_consistent_numeric_release():
     assert measure.driver_release("550.54.15\n550.54.15\n") == "550.54.15"
     for bad in ("", "N/A", "550.54.15\n555.10", "GPU 0, 550.54.15"):

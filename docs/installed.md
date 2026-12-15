@@ -23,9 +23,9 @@ context. We also pass valid CPU waveforms to a metric on the meta device
 and check that rejection preserves the update count. This exercises
 placement validation without a GPU.
 
-These checks cover package contents, import resolution and input validation.
-Recovery after scoring or distributed synchronization fails remains a
-[separate question](https://github.com/turian/torchzimtohrli/issues/43).
+We also check [local recovery](api.md#recovering-the-running-mean) after a scoring
+error or a failing synchronization callback in each installation. A callback
+with one participant cannot establish recovery across ranks.
 We still require [independent numerical qualification](https://github.com/turian/verifyzimtohrli/issues/9)
 of the retained candidate.
 
@@ -49,7 +49,9 @@ uv run --locked --offline --no-sync python -I tools/check_dist.py \
 ```
 
 This mode uses only the standard library. It checks the exact manifest
-bytes before resolving either archive. In CI we copy the pair to a fresh
+bytes before resolving either archive. We require POSIX no-follow support
+and hash the same regular file we opened and inspected. We reject symbolic
+links and named pipes. In CI we copy the pair to a fresh
 directory, replace each archive in turn with the other archive’s bytes,
 require a digest failure naming that file, and verify the restored copy.
 This checks local retrieval. [Candidate retention and approval](https://github.com/turian/torchzimtohrli/issues/25)

@@ -24,6 +24,8 @@ We record the actual output dtype, default dtype, inference mode,
 ambient autocast and its configured dtype. The scorer disables autocast
 during arithmetic. We read the [FP32 precision settings](https://docs.pytorch.org/docs/2.14/notes/cuda.html)
 and deterministic algorithm and warning flags without changing them.
+If a separately staged build lacks a precision setting, we record `null`.
+We still require the supported pinned build for device qualification.
 A setting describes permitted behavior. Seeing a CUDA matrix precision
 mode does not establish that the scorer invoked a matrix kernel.
 
@@ -49,7 +51,10 @@ A requested but unavailable CUDA device returns `BLOCKED` and exit 2.
 We use `time.perf_counter` and synchronize CUDA before and after each
 timed call. In host scope the call includes the return transfer. In
 resident scope we retrieve results after timing. We keep setup, first
-call and repeated samples separate.
+call and repeated samples separate. The `staging_seconds` timer includes input
+creation and hashing. The `setup_seconds` timer includes imports, hashing
+the installed sources and Torch build settings, input preparation and the
+initial device synchronization. None of these hashes enter the call timings.
 
 We reset the [PyTorch allocator peaks](https://docs.pytorch.org/docs/2.14/cuda.html#memory-management)
 before moving the inputs to CUDA. We report allocated and reserved

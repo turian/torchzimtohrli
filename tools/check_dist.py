@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -289,9 +290,18 @@ def verify_manifest(path: Path, expected_sha256: str) -> None:
         raise ValueError("unexpected package name or version")
     for name, row in zip(ARCHIVES, rows, strict=True):
         archive = path.parent / name
-        if archive.is_symlink() or not archive.is_file():
-            raise ValueError(f"expected a regular archive: {name}")
-        if hashlib.sha256(archive.read_bytes()).hexdigest() != row["sha256"]:
+        try:
+            fd = os.open(archive, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as error:
+            raise ValueError(f"expected a regular archive: {name}") from error
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f"expected a regular archive: {name}")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        finally:
+            os.close(fd)
+        if digest != row["sha256"]:
             raise ValueError(f"archive SHA-256 mismatch: {name}")
 
 
