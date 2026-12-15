@@ -17,10 +17,12 @@ from array import array
 from pathlib import Path
 
 # Reviewed measure.py and native pins. Recheck the schema when the harness changes.
-HARNESS = "cd14f90454d55f84526ab4c70ef9e27982f33e4de8d113221456accc28068c0a"
+HARNESS = "bcc7d2e06d972a6f8bde5285112196c007e1c85b9aa0959f7b937fdea2470905"
+BEFORE_DISPATCH = "cd14f90454d55f84526ab4c70ef9e27982f33e4de8d113221456accc28068c0a"
 PREVIOUS_HARNESS = "ae3ab4acc7eb61809061b7d4f26480455af39dcc25bdea0276b06cea8aa6a404"
 BATCHES_BY_HARNESS = {
     PREVIOUS_HARNESS: (1, 2, 8, 14, 32),
+    BEFORE_DISPATCH: (1, 2, 8, 14, 16, 32),
     HARNESS: (1, 2, 8, 14, 16, 32),
 }
 WRAPPER = "60e5b898692db1a81c3167b8f79fc83dd1493d71638571beec390f8d3cc57c27"
@@ -107,6 +109,13 @@ def _validate(row, *, google):
     case = row.get("case")
     _require(isinstance(case, str) and samples == SAMPLES.get(case), "case length")
     _require(samples <= 384_000 or batch * channels <= 28, "stress extent")
+    if not google and harness == HARNESS:
+        fixed["backend"] = "auto"
+        # The reviewed automatic selector always uses eager Torch for short inputs.
+        allowed = ("torch",) if samples < 4096 else ("torch", "cuda_fused")
+        _require(row.get("resolved_backend") in allowed, "resolved_backend")
+    else:
+        _require("backend" not in row and "resolved_backend" not in row, "backend metadata")
     for name in ("workers", "warmup", "repeats"):
         _require(type(row.get(name)) is int, name)
     _require(
@@ -199,7 +208,7 @@ def compare(google, functional):
     ]
     ratio = google["median_seconds"] / functional["median_seconds"]
     _require(_positive(ratio), "ratio")
-    return {
+    result = {
         "schema": "timing-comparison-v1",
         "status": "DESCRIPTIVE",
         "harness_sha256": google["harness_sha256"],
@@ -217,6 +226,11 @@ def compare(google, functional):
         "numerical_parity": "UNMEASURED",
         "speedup": "BLOCKED",
     }
+    if functional["harness_sha256"] == HARNESS:
+        result.update(
+            backend=functional["backend"], resolved_backend=functional["resolved_backend"]
+        )
+    return result
 
 
 def main(argv=None):

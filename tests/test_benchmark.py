@@ -64,6 +64,7 @@ def test_small_public_cpu_replay(monkeypatch, capsys):
     assert measure.main() == 0
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == "MEASURED"
+    assert report["backend"] == "auto" and report["resolved_backend"] == "torch"
     assert len(report["seconds"]) == 1 and report["seconds"][0] > 0
     assert report["repeated_distances"] == "EXACT"
     assert report["numerical_parity"] == "UNMEASURED"
@@ -126,8 +127,10 @@ def test_cuda_evidence_or_explicit_block(monkeypatch, capsys):
     if not torch.version.cuda or not torch.cuda.is_available():
         assert status == 2 and report["status"] == "BLOCKED"
         assert report["reason"] == "CUDA unavailable" and "seconds" not in report
+        assert "resolved_backend" not in report
         return
     assert status == 0 and report["status"] == "MEASURED"
+    assert report["resolved_backend"] == "torch"  # The latency case has 512 samples.
     assert report["gpu"] == torch.cuda.get_device_name()
     assert tuple(report["gpu_capability"]) == torch.cuda.get_device_capability()
     assert report["cuda_matmul_fp32_precision"] == torch.backends.cuda.matmul.fp32_precision
@@ -162,6 +165,7 @@ def test_timed_functional_matches_pcm(monkeypatch, capsys, channels, scope):
         assert measure.main() == 0
         result = json.loads(capsys.readouterr().out)
         assert result["profile"] == profile
+        assert result["backend"] == "auto" and result["resolved_backend"] == "torch"
         assert profile not in result["unmeasured_profiles"]
         assert result["repeated_distances"] == "EXACT"
         assert result["first_call_seconds"] > 0
@@ -179,6 +183,78 @@ def test_timed_functional_matches_pcm(monkeypatch, capsys, channels, scope):
     assert batch["operand_order"] == ["reference", "estimate"]
     for key in ("shape", "sample_rate", "dtype", "pair_sha256", "channel_distances"):
         assert functional[key] == batch[key]
+
+
+def test_measurement_requires_every_sequential_dispatch_and_restores_selector(monkeypatch, capsys):
+    from torchzimtohrli import _api
+
+    selector = _api._forward_backend
+    args = ["sequential", "--batch", "2", "--warmup", "0", "--repeats", "1"]
+    calls = 0
+
+    def bypass_one(reference, estimate, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            # Identical CPU computation, but no auto selection on the final pair.
+            return _api._score(reference[None], estimate[None], backend="torch")[0][0]
+        return _api.distance(reference, estimate, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("torchzimtohrli.distance", bypass_one)
+        assert measure.main(args) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["reason"] == "missing or extra forward dispatch"
+    assert "seconds" not in failed and "resolved_backend" not in failed
+    assert _api._forward_backend is selector
+    assert measure.main(args) == 0
+    restored = json.loads(capsys.readouterr().out)
+    assert restored["resolved_backend"] == "torch"
+    assert restored["channel_distances"] == failed["channel_distances"]
+    assert _api._forward_backend is selector
+
+
+def test_cuda_backend_record_matches_actual_frontend_calls(monkeypatch, capsys):
+    import torch
+    from torchzimtohrli import _api, _cuda_fused
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    selector = _api._forward_backend
+    frontend = _cuda_fused.frontend
+    calls = []
+
+    def observe(pcm):
+        calls.append(tuple(pcm.shape))
+        return frontend(pcm)
+
+    monkeypatch.setitem(measure.SAMPLES, "latency", 4096)
+    monkeypatch.setattr(_cuda_fused, "frontend", observe)
+    args = ["functional", "--device", "cuda", "--warmup", "1", "--repeats", "1"]
+    assert measure.main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert _api._forward_backend is selector
+    assert report["backend"] == "auto"
+    if not _cuda_fused.available(torch.device("cuda", torch.cuda.current_device())):
+        assert report["resolved_backend"] == "torch" and not calls
+        return
+    assert report["resolved_backend"] == "cuda_fused"
+    assert calls == [(2, 4096)] * 3
+
+    # Lose compiler support after the first real fused call. The warmup now
+    # executes eager Torch, even if the resulting scores happen to match.
+    with monkeypatch.context() as fault:
+        def switch(pcm):
+            result = frontend(pcm)
+            fault.setattr(_cuda_fused, "available", lambda device: False)
+            return result
+
+        fault.setattr(_cuda_fused, "frontend", switch)
+        assert measure.main(args) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["reason"] == "unknown or changed forward backend"
+    assert "seconds" not in failed and "resolved_backend" not in failed
+    assert _api._forward_backend is selector
 
 
 def test_functional_benchmark_preserves_estimate_role():
