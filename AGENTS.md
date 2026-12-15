@@ -38,6 +38,10 @@
 - **DO: Write Markdown in the scientific “we”.** Explain the question, evidence and limitations
   in reading order. Describe disagreements through their technical consequences. Keep review
   names and chronological work logs out of the narrative.
-- **DO: Review the exact commit.** Follow the [Loom judge process](https://github.com/2AMLogic/loom/blob/3d42b09cd181756addc2e977a4b07f13d00c49ca/defaults/.agents/skills/loom-judge/SKILL.md)
-  with a separate, named Claude Opus subagent. Check the diff, executed checks and unresolved
-  threads. Recheck the head before merging.
+- **DO: Use a separate Claude Code subagent as the PR judge.** Select the latest Claude
+  Opus (`model: opus`) and set `effort: xhigh` on the subagent. Confirm the resolved model
+  and effort. If either is unavailable, leave the PR unmerged.
+- **DO: Follow the [rjwalters/loom judging process](https://github.com/2AMLogic/loom/blob/3d42b09cd181756addc2e977a4b07f13d00c49ca/defaults/.agents/skills/loom-judge/SKILL.md).**
+  We can run the review directly in Claude Code without installing or running Loom.
+  Read the requirement, inspect the exact diff, check executed tests and unresolved threads,
+  and record the verdict against the reviewed commit. Recheck the head before merging.
