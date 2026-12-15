@@ -124,6 +124,13 @@ We used the same input hashes on separate virtual machines. This compares
 implementations as well as devices. The [filter states](docs/recurrence.md)
 depend on preceding samples, so a wider batch adds parallel work across
 pairs while the time steps still run in order. We process complete pairs.
+
+When we [held the PyTorch implementation fixed](docs/streaming.md#matched-pytorch-runs),
+two CPU threads also beat the L4 on the same worker. At 32 pairs we
+measured 76.1 s on CPU and 85.9 s on the L4. Neither sustained a new
+batch every eight seconds. The CPU and CUDA scores differed at the bit
+level, so we still need to establish numerical agreement.
+
 For training we can [backpropagate through short windows](docs/streaming.md#backward-on-short-windows).
 We cannot yet differentiate one eight-second stereo pair.
 

@@ -124,6 +124,31 @@ def test_wrong_injection_order_is_visible_in_the_first_frame():
     assert not compare(correct, replay(blocked, x, coeff))["frames"]["changed"]
 
 
+def test_checkpoint_catches_transient_reset_word_and_recovers(monkeypatch):
+    signal = torch.ones(1, 565)
+    coeff = _dyadic()
+    process = bank._process
+    direct = replay(process, signal, coeff)
+    candidate = replay(blocked, signal, coeff)
+
+    def negative_reset(*args):
+        frames, state = process(*args)
+        if state.offset == 0:
+            state = state._replace(pending=-state.pending)
+        return frames, state
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bank, "_process", negative_reset)
+        # The next positive contribution erases the sign of the reset zero.
+        recurrence.check_direct(direct, replay(bank._process, signal, coeff, cuts=(564,)))
+        fault = r"after 564 samples .*changed pending.*00000000.*80000000"
+        with pytest.raises(recurrence.measure.InvalidMeasurement, match=fault):
+            recurrence.checkpoint_drift(signal, coeff, direct, candidate)
+    restored = recurrence.checkpoint_drift(signal, coeff, direct, candidate)
+    assert restored[2]["samples"] == 564
+    assert restored[2]["direct_vs_blocked"]["pending"]["changed"] == 0
+
+
 def test_supplied_drive_records_drift_without_a_release_tolerance():
     signal = torch.zeros(5, 1129)
     signal[0, 0] = 1
@@ -138,6 +163,19 @@ def test_supplied_drive_records_drift_without_a_release_tolerance():
     cuts = (1, 31, 563, 565, 1127)
     split = replay(blocked, signal, coeff, cuts=cuts)
     report = {"direct_vs_blocked": compare(direct, candidate), "blocked_vs_split": compare(candidate, split)}
+    rows = recurrence.checkpoint_drift(signal, coeff, direct, candidate)
+    report["checkpoints"] = rows
+    assert [row["samples"] for row in rows] == [16, 560, 564, 580, 1124, 1128, 1129]
+    for row in rows:
+        assert row["offset"] == row["samples"] % 564
+        assert row is rows[-1] or row["offset"] % 16 == 0
+        assert set(row["direct_vs_blocked"]) == set(bank._State._fields[:-1])
+    # An independent prefix ending on the first rollover must give the same
+    # unflushed state. A cut inside its four-sample tail could change rounding.
+    prefix = signal[:, :564]
+    rollover = compare(replay(bank._process, prefix, coeff), replay(blocked, prefix, coeff))
+    del rollover["frames"]
+    assert rows[2]["direct_vs_blocked"] == rollover
     assert report["direct_vs_blocked"]["frames"]["count"] == 3 * 5 * 128
     assert torch.all(candidate[0].sum((0, 2)) > 0)
     assert torch.equal(direct[0].transpose(0, 1), bank.frame_energy(signal))

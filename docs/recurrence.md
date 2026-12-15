@@ -71,6 +71,24 @@ and concatenated coefficients. The five lanes use an immediate impulse,
 a delayed impulse, seeded noise, a tone and a transient. We also force
 premature injection to change the first energy. We exclude controls from timing.
 
+### Where does the carry first differ?
+
+In the five-lane control and the staged excerpt we record `checkpoints`
+after 16, 560, 564, 580, 1,124, 1,128 and 1,129 consumed samples, before
+the final flush. Each 564-sample window contains 35 groups of 16 and a
+last group of four. We observe the state at those existing group boundaries.
+Splitting at 563 would change the prefix sums we want to measure.
+
+At each checkpoint we require the frozen and current sample loops to agree
+word for word. We report the current loop's differences from the blocked
+prototype for phase, three accumulators and both overlaps. We check that
+observation preserves the emitted frames and final state of each loop.
+Our [reset control](../tests/test_recurrence.py) changes the pending buffer
+to negative zero at 564. The next update erases that change. We require
+the checkpoint comparison to detect it and pass again after restoration.
+These checks compare Torch implementations with shared coefficients.
+We still need the [native state replay](https://github.com/turian/verifyzimtohrli/issues/5).
+
 ## Measured CPU drift
 
 We check the table against a [saved aggregate](../tests/test_recurrence_history.py).
