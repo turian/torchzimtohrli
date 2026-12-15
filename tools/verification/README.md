@@ -10,3 +10,9 @@ loading the scorer. We record device use in `odaq_device.py` and return paths,
 lengths and prefix costs in `observe_walk.py`. The separate `observe_ranks.py`
 process runs SciPy on numeric vectors in the development environment.
 It receives neither trial identifiers nor expected correlations.
+
+With `ZIMT_OBSERVE_CALLS=1` the study launcher also writes a private
+`<predictions>.calls.json` file in forward-call order. Each entry records
+the sample rate, dtype, a SHA-256 digest for each stereo input in each role
+(channel-major little-endian binary32), and the returned distance pairs.
+We keep these observations on the study worker and disable them for timing.

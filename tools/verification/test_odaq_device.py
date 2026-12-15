@@ -1,10 +1,12 @@
 """Hosted controls using the installed CPU wheel and short synthetic stereo inputs."""
 
 import hashlib
+from itertools import batched
 import json
 import os
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -22,6 +24,29 @@ PAIRS = [{"channels": 2, "samples_per_channel": n} for n in [32, 31] * 15 for _ 
 def score(rows=14, samples=32):
     x = torch.linspace(-0.5, 0.5, samples).expand(rows, 2, samples)
     return functional.zimtohrli(x, -x, fs=48_000)
+
+
+def launcher_fixture(root, *, distinct=False):
+    def store(n, sample):
+        pcm = struct.pack("<f", sample) + bytes(8 * n - 4)
+        key = hashlib.sha256(pcm).hexdigest()
+        (root / f"{key}.f32le").write_bytes(pcm)
+        return key
+
+    pairs = []
+    for i, pair in enumerate(PAIRS):
+        n = pair["samples_per_channel"]
+        reference = store(n, -(i // 7 + 1) / 32 if distinct else 0)
+        estimate = store(n, (i + 1) / 256) if distinct else reference
+        pairs.append(dict(pair, id=f"trial{i // 7}/case{i % 7}.wav", ratings=42, mos=50,
+                          reference_sha256=reference, estimate_sha256=estimate))
+    raw = json.dumps(dict(version="odaq-v1-bsu", sample_rate=48000, pairs=pairs)).encode()
+    (root / "manifest.json").write_bytes(raw)
+    pin = hashlib.sha256(raw).hexdigest()
+    launcher = Path(__file__).with_name("verify-wheel.py")
+    command = [sys.executable, "-IB", launcher, "/odaq.py", root, pin, root / "scores",
+               "--device", "cpu"]
+    return command, pin, pairs
 
 
 class DeviceTest(unittest.TestCase):
@@ -79,34 +104,50 @@ class DeviceTest(unittest.TestCase):
         # Exercise the real installed launcher with two short synthetic durations.
         with TemporaryDirectory() as stage:
             root = Path(stage)
-            pairs = []
-            for i, pair in enumerate(PAIRS):
-                pcm = bytes(8 * pair["samples_per_channel"])
-                key = hashlib.sha256(pcm).hexdigest()
-                (root / f"{key}.f32le").write_bytes(pcm)
-                pairs.append(dict(pair, id=f"trial{i // 7}/case{i % 7}.wav", ratings=42, mos=50,
-                                  reference_sha256=key, estimate_sha256=key))
-            raw = json.dumps(dict(version="odaq-v1-bsu", sample_rate=48000, pairs=pairs)).encode()
-            (root / "manifest.json").write_bytes(raw)
-            pin = hashlib.sha256(raw).hexdigest()
-            launcher = Path(__file__).with_name("verify-wheel.py")
+            command, pin, _ = launcher_fixture(root)
             result = root / "scores"
-            command = [sys.executable, "-IB", launcher, "/odaq.py", root, pin, result,
-                       "--device", "cpu"]
+            env = dict(os.environ, ZIMT_ODAQ_DEVICE="cpu")
+            env.pop("ZIMT_OBSERVE_CALLS", None)
             # Only the observer expects CUDA. A late identity rejection would leave scores.
             inputs = set(root.iterdir())
-            failed = subprocess.run(command, env=dict(os.environ, ZIMT_ODAQ_DEVICE="cuda"),
+            failed = subprocess.run(command, env=dict(env, ZIMT_ODAQ_DEVICE="cuda"),
                                     capture_output=True, text=True)
             self.assertEqual(failed.returncode, 2, failed.stderr)
             self.assertIn("ODAQ blocked: invalid manifest or scoring failure", failed.stderr)
             self.assertEqual(set(root.iterdir()), inputs)
 
-            subprocess.run(command, env=dict(os.environ, ZIMT_ODAQ_DEVICE="cpu"), check=True)
+            subprocess.run(command, env=env, check=True)
+            self.assertFalse((root / "scores.calls.json").exists())
             self.assertEqual(json.loads((root / "scores.installed.json").read_bytes()), {
                 "schema": "installed-odaq-v1", "qualification": "UNMEASURED", "channels": 420,
                 "manifest_sha256": pin, "wheel_sha256": os.environ["ZIMT_WHEEL_SHA256"],
                 "device": "cpu", "predictions_sha256": hashlib.sha256(result.read_bytes()).hexdigest(),
             })
+
+    def test_launcher_observes_calls(self):
+        with TemporaryDirectory() as stage:
+            root = Path(stage)
+
+            command, _, pairs = launcher_fixture(root, distinct=True)
+            env = dict(os.environ, ZIMT_ODAQ_DEVICE="cpu", ZIMT_OBSERVE_CALLS="1")
+            subprocess.run(command, env=env, check=True)
+            calls = json.loads((root / "scores.calls.json").read_bytes())
+            rows = json.loads((root / "scores").read_bytes())["rows"]
+            # Compare the two exports from this run in public-call order.
+            batches = []
+            for n in (32, 31):
+                indices = (i for i, pair in enumerate(pairs) if pair["samples_per_channel"] == n)
+                batches.extend(batched(indices, 14))
+            for call, batch in zip(calls, batches, strict=True):
+                self.assertEqual(call, {
+                    "fs": 48_000, "dtype": "torch.float32",
+                    "preds": [pairs[i]["estimate_sha256"] for i in batch],
+                    "target": [pairs[i]["reference_sha256"] for i in batch],
+                    "distances": [rows[i]["distances"] for i in batch],
+                })
+                for left, right in call["distances"]:
+                    self.assertIsInstance(left, float)
+                    self.assertIsInstance(right, float)
 
 
 if __name__ == "__main__":

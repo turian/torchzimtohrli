@@ -2,9 +2,21 @@
 
 from collections import Counter
 from contextlib import contextmanager
+import hashlib
+import inspect
+import os
 from unittest.mock import patch
 
+import torch
 from torchzimtohrli import _api, functional
+
+
+def _stereo_hashes(batch):
+    """Hash each logical [channel, sample] row as contiguous little-endian binary32."""
+    if batch.dtype != torch.float32:
+        raise ValueError("expected binary32 ODAQ samples")
+    rows = batch.numpy(force=True).astype("<f4", order="C", copy=False)
+    return [hashlib.sha256(row).hexdigest() for row in rows]
 
 
 @contextmanager
@@ -22,6 +34,7 @@ def guard(device, pairs):
     ]
     forward, nsim = functional.zimtohrli, _api.nsim
     calls = channels = 0
+    records = [] if os.environ.get("ZIMT_OBSERVE_CALLS") == "1" else None
 
     def checked_forward(preds, target, *args, **kwargs):
         nonlocal calls, channels
@@ -29,6 +42,14 @@ def guard(device, pairs):
             raise ValueError("wrong ODAQ input device")
         if calls >= len(batches) or preds.shape != batches[calls] or target.shape != preds.shape:
             raise ValueError("unexpected ODAQ batch")
+        if records is not None:
+            fs = args[0] if args else kwargs.get("fs")
+            if not args and "fs" not in kwargs:
+                fs = inspect.signature(forward).parameters["fs"].default
+            record = {
+                "fs": fs, "dtype": str(preds.dtype),
+                "preds": _stereo_hashes(preds), "target": _stereo_hashes(target),
+            }
         lanes = preds.shape[0] * 2
         observations = 0
 
@@ -51,11 +72,14 @@ def guard(device, pairs):
             raise ValueError("expected one NSIM call per ODAQ forward")
         if values.device != preds.device or values.shape != preds.shape[:-1]:
             raise ValueError("wrong ODAQ output device or channel count")
+        if records is not None:
+            record["distances"] = values.tolist()
+            records.append(record)
         calls += 1
         channels += values.numel()
         return values
 
     with patch.object(functional, "zimtohrli", checked_forward):
-        yield
+        yield records
     if calls != len(batches) or channels != 420:
         raise ValueError("incomplete ODAQ forward coverage")
