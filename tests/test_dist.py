@@ -37,6 +37,15 @@ def write_modules(path, modules):
 
 
 class DistributionChecks(unittest.TestCase):
+    def test_release_archives_reject_private_classifiers(self):
+        public = b"Requires-Dist: torch>=2.14.1\nRequires-Dist: torchmetrics>=1.9\n\n"
+        for wheel, name in ((False, "PKG-INFO"), (True, f"{INFO}/METADATA")):
+            with self.subTest(archive=name):
+                private = b"Classifier: Private :: Do Not Upload\n" + public
+                with self.assertRaisesRegex(ValueError, "private distribution classifier"):
+                    _package_fields({name: private}, wheel=wheel)
+                _package_fields({name: public}, wheel=wheel)
+
     def test_public_floors_reject_restoring_either_cap_in_each_format(self):
         original = b"Requires-Dist: torch>=2.14.1\nRequires-Dist: torchmetrics>=1.9\n\n"
         for wheel, name in ((False, "PKG-INFO"), (True, f"{INFO}/METADATA")):

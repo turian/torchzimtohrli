@@ -23,7 +23,7 @@ step we also require that step to pass on the shared interpreter.
 The historical log reader reports step completion separately from the
 primary manifest. It cannot recover any discarded package bytes.
 
-The read-only check prints the run, attempt and digests per interpreter. Exit 0 means the hosted package rehearsal passed, 1 means a check failed, 2 means blocked and 3 means pending. For a publishable candidate, change the [private classifier](../pyproject.toml) and its [audit](../tools/check_dist.py) before building. Follow the [sdist → wheel build and offline examples](packaging.md). We [retain and restore](retain.md) one reviewed manifest, sdist and wheel.
+The read-only check prints the run, attempt and digests per interpreter. Exit 0 means the hosted package rehearsal passed, 1 means a check failed, 2 means blocked and 3 means pending. We [reject private classifiers](../tools/check_dist.py) in both archives. We keep the files private until separate publication approval. Follow the [sdist → wheel build and offline examples](packaging.md). We [retain and restore](retain.md) one reviewed manifest, sdist and wheel.
 We record the three digests and suite and policy pins on
 [T22](https://github.com/turian/torchzimtohrli/issues/25).
 
