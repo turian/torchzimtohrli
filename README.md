@@ -2,7 +2,7 @@
 
 **torchzimtohrli implements the Zimtohrli perceptual dissimilarity score in native PyTorch.**
 It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training).
-[verifyzimtohrli](https://github.com/turian/verifyzimtohrli) formally verifies the discrete alignment model.
+[verifyzimtohrli](https://github.com/turian/verifyzimtohrli) proves in Lean that the alignment rule resolves ties deterministically.
 
 ## Background
 
@@ -24,8 +24,8 @@ GPU-accelerated batch scoring nor PyTorch backpropagation.
 
 ## Our contribution
 
-- An NVIDIA L4 scored [32 eight-second stereo pairs in 1.31 seconds](#how-fast-is-scoring).
-  That gave 1.65× the throughput of four Google CPU workers. The CPU
+- An NVIDIA L4 scored [32 generated eight-second stereo pairs in 1.31 seconds](#how-fast-is-scoring).
+  That gave 1.65× the throughput of four Google CPU workers. Google’s CPU
   implementation was faster on smaller tested batches.
 - We [differentiate through the hearing model](https://github.com/turian/torchzimtohrli/blob/main/docs/backward.md)
   with the alignment fixed. One short gradient check passed on CPU and GPU.
@@ -101,7 +101,7 @@ we use stereo RMS.
 
 ## Inputs and limits
 
-We require identical shapes, dense float32 samples in [−1, 1], one device,
+We require identical shapes, dense float32 samples in [−1, 1], one CPU or CUDA device,
 48 kHz and nonempty axes. We reject nonfinite samples. We perform no
 resampling, amplitude correction, padding to match lengths or downmixing.
 We treat silence and short clips through the same filters. A single sample
