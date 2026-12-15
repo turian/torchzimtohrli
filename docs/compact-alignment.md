@@ -70,6 +70,22 @@ report the largest increase above the resident baseline, including
 warmup. This excludes the prefix check and subsequent result checks.
 These controls supply no waveform timing or speedup claim.
 
+## Memory and time on an L4
+
+We [measured the two layouts](https://github.com/turian/torchzimtohrli/issues/17#issuecomment-7732436634)
+with the same resident local costs and checked every prefix, path and
+length. We use the full grid as the latency baseline. The rolling
+buffers reduce extra device memory at a modest time cost. Both layouts
+still require the input grid. At 64 lanes and 681 frames it uses 226.45 MiB
+before either algorithm starts. The discrete walk retains no backward graph.
+
+| Lanes | Frames per axis | Full / rolling median ms | Full / rolling extra peak MiB |
+| ---: | ---: | ---: | ---: |
+| 32 | 171 | 175.8 / 188.5 | 7.56 / 0.51 |
+| 64 | 171 | 190.1 / 202.0 | 15.11 / 1.00 |
+| 32 | 681 | 696.2 / 760.7 | 115.67 / 2.01 |
+| 64 | 681 | 702.6 / 755.9 | 229.78 / 4.00 |
+
 ## A change of edge with the same path length
 
 We use [one-bin frame sequences](../tests/test_compact_alignment.py)

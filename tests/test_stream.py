@@ -1,10 +1,11 @@
-"""Check the throughput denominator independently of the CUDA timer."""
+"""Check stream timing units, preflight failures and complete CPU replay."""
 
+import json
 import math
 
 import pytest
 
-from benchmarks.stream import summarize
+from benchmarks.stream import main, summarize
 
 
 @pytest.mark.parametrize("batch", [16, 32])
@@ -18,3 +19,38 @@ def test_pair_time_counts_stereo_once_across_all_batches(batch):
 def test_reject_partial_or_invalid_timings(times):
     with pytest.raises(ValueError, match="three positive"):
         summarize(times, 16, 384_000)
+
+
+def test_unavailable_default_device_blocks_before_scoring(monkeypatch, capsys):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert main(["--batch", "16", "--samples", "256"]) == 2
+    record = json.loads(capsys.readouterr().out)
+    assert record["device"] == "cuda" and record["status"] == "BLOCKED"
+    assert record["reason"] == "CUDA unavailable" and "trials" not in record
+
+
+def test_short_stereo_stream_fails_without_gradients_then_replays_on_cpu(capsys):
+    import torch
+
+    args = ["--device", "cpu", "--batch", "16", "--samples", "256"]
+    with torch.no_grad():
+        assert main(args) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["status"] == "FAIL" and "gradients enabled" in failed["reason"]
+    assert "trials" not in failed
+
+    assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "MEASURED" and result["device"] == "cpu"
+    assert result["gpu"] is result["cuda"] is None
+    assert result["training"] and result["channels"] == 2 and result["group"] == 16
+    first, warm, trials = result["first"], result["warm"], result["trials"]
+    for key in ("inputs_sha256", "scores_sha256", "gradient_sha256"):
+        assert first[key] == warm[key]
+    assert len(trials) == 3 and len({r["inputs_sha256"] for r in [warm, *trials]}) == 4
+    for row in [first, warm, *trials]:
+        assert row["allocated"] is row["reserved"] is None
+        assert min(row["forward"], row["backward"], row["seconds"]) > 0
+    assert result["pairs_per_second"] == 48 / sum(t["seconds"] for t in trials)

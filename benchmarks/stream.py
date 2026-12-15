@@ -3,23 +3,33 @@
 import argparse
 import hashlib
 import json
+import math
 import runpy
+import sys
 import time
 from pathlib import Path
 
 
+class Unavailable(RuntimeError):
+    """The requested device cannot run this measurement."""
+
+
 def summarize(seconds, batch, samples):
     """Count a stereo pair once, including when the last group is short."""
-    import math
-
     if len(seconds) != 3 or not all(math.isfinite(t) and t > 0 for t in seconds):
         raise ValueError("expected three positive finite batch times")
     rate = batch * len(seconds) / sum(seconds)
     return dict(pairs_per_second=rate, audio_seconds_per_second=rate * samples / 48_000)
 
 
-def measure(batch, samples, training):
+def measure(batch, samples, training, device="cuda"):
     import torch
+
+    cuda = device == "cuda"
+    if cuda and not torch.cuda.is_available():
+        raise Unavailable("CUDA unavailable")
+    if training and (torch.is_inference_mode_enabled() or not torch.is_grad_enabled()):
+        raise ValueError("training requires gradients enabled before the long-input check")
     from torchzimtohrli.functional import zimtohrli
 
     generate = runpy.run_path(str(Path(__file__).with_name("measure.py")))["inputs"]
@@ -41,34 +51,41 @@ def measure(batch, samples, training):
         rows = slice(index * batch, (index + 1) * batch)
         scores, grads = [], []
         forward = backward = 0.0
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
+        if cuda:
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
         start = time.perf_counter()
         with torch.set_grad_enabled(training):
             for p, t in zip(preds[rows].split(group), target[rows].split(group), strict=True):
                 before = time.perf_counter()
-                x = p.cuda().requires_grad_(training)
-                score = zimtohrli(x, t.cuda(), fs=48_000)
+                x = (p.cuda() if cuda else p).requires_grad_(training)
+                score = zimtohrli(x, t.cuda() if cuda else t, fs=48_000)
                 scores.append(score.detach().cpu())
-                torch.cuda.synchronize()
+                if cuda:
+                    torch.cuda.synchronize()
                 middle = time.perf_counter()
                 forward += middle - before
                 if training:
                     (score.sum() / (2 * batch)).backward()
                     grads.append(x.grad.cpu())
-                    torch.cuda.synchronize()
+                    if cuda:
+                        torch.cuda.synchronize()
                     backward += time.perf_counter() - middle
                 del x, score
         values = torch.cat(scores)
         derivative = torch.cat(grads) if training else None
-        torch.cuda.synchronize()
+        if cuda:
+            torch.cuda.synchronize()
         elapsed = time.perf_counter() - start
+        times = (elapsed, forward, backward) if training else (elapsed, forward)
+        if not all(math.isfinite(t) and t > 0 for t in times):
+            raise ValueError("invalid stream timing")
         if values.shape != (batch, 2) or not values.isfinite().all():
             raise ValueError("invalid scores")
         record = dict(
             seconds=elapsed, forward=forward, backward=backward if training else None,
-            allocated=torch.cuda.max_memory_allocated(),
-            reserved=torch.cuda.max_memory_reserved(),
+            allocated=torch.cuda.max_memory_allocated() if cuda else None,
+            reserved=torch.cuda.max_memory_reserved() if cuda else None,
             scores_sha256=hashlib.sha256(values.numpy()).hexdigest(),
             inputs_sha256=hashlib.sha256(json.dumps(hashes[rows]).encode()).hexdigest(),
         )
@@ -80,23 +97,41 @@ def measure(batch, samples, training):
         return record
 
     first, warm = run(0), run(0)
-    for key in ("scores_sha256", "gradient_sha256"):
+    for key in ("inputs_sha256", "scores_sha256", "gradient_sha256"):
         if first.get(key) != warm.get(key):
             raise ValueError(f"changed {key} on replay")
     trials = [run(i) for i in range(1, 4)]
     if len({row["inputs_sha256"] for row in [warm, *trials]}) != 4:
         raise ValueError("reused batch")
     return dict(
+        status="MEASURED", device=device,
         batch=batch, channels=2, samples=samples, training=training, group=group,
-        torch=torch.__version__, cuda=torch.version.cuda, gpu=torch.cuda.get_device_name(),
+        torch=torch.__version__, cuda=torch.version.cuda if cuda else None,
+        gpu=torch.cuda.get_device_name() if cuda else None,
         first=first, warm=warm, trials=trials,
         **summarize([row["seconds"] for row in trials], batch, samples),
     )
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch", type=int, required=True, choices=(16, 32))
     parser.add_argument("--samples", type=int, required=True, choices=(256, 1137, 384000))
-    args = parser.parse_args()
-    print(json.dumps(measure(args.batch, args.samples, args.samples != 384000), allow_nan=False))
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    args = parser.parse_args(argv)
+    request = dict(vars(args), training=args.samples != 384000)
+    try:
+        result = measure(**request)
+        output = json.dumps(result, allow_nan=False)
+    except (Unavailable, ImportError) as exc:
+        print(json.dumps(dict(request, status="BLOCKED", reason=str(exc))))
+        return 2
+    except Exception as exc:
+        print(json.dumps(dict(request, status="FAIL", reason=str(exc) or type(exc).__name__)))
+        return 1
+    print(output)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

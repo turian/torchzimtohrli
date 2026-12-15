@@ -205,7 +205,7 @@ def main(argv=None):
     if args.warmup < 0 or args.repeats < 1:
         parser.error("require warmup >= 0 and repeats >= 1")
     report = dict(
-        vars(args),
+        {key: value for key, value in vars(args).items() if key != "workers"},
         schema="stages-v1",
         python=platform.python_version(),
         processor=measure.cpu_name(),
