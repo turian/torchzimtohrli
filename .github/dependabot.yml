@@ -1,0 +1,30 @@
+# Routine updates wait 14 days. Security proposals remain eligible immediately.
+# We review every change before merging, including updates to research tools.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Asia/Bangkok"
+    cooldown:
+      default-days: 14
+    groups:
+      github-actions-updates:
+        applies-to: version-updates
+        patterns: ["*"]
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Asia/Bangkok"
+    cooldown:
+      default-days: 14
+    groups:
+      uv-updates:
+        applies-to: version-updates
+        patterns: ["*"]
