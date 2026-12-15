@@ -1,19 +1,23 @@
 # torchzimtohrli
 
-We measure the raw [Zimtohrli](https://arxiv.org/abs/2509.26133v1) distance
-between a predicted waveform and an aligned reference. **Lower means closer.**
-Our PyTorch implementation follows the
-[TorchMetrics Audio interface](https://lightning.ai/docs/torchmetrics/stable/audio/perceptual_evaluation_speech_quality).
-We pass predictions first and keep time on the last axis.
+We implement Zimtohrli in PyTorch for batched audio evaluation and
+differentiation with respect to waveform samples.
 
-**Development preview.** We target
-[0.9.0](https://github.com/turian/torchzimtohrli/milestone/1).
-We track [independent verification](https://github.com/turian/verifyzimtohrli#what-we-have-tested)
-separately from the scorer. The release wheel still awaits qualification.
+- [Zimtohrli](https://arxiv.org/abs/2509.26133v1) estimates perceptual distance
+  between a prediction and a reference. Lower values indicate a closer match.
+- On [short clips](#inputs-and-limits), we differentiate through the auditory
+  model while holding the selected frame alignment fixed.
+- After warm-up, an NVIDIA L4 scored
+  [32 eight-second stereo pairs in 1.31 seconds](#how-fast-is-scoring).
+  Google’s CPU implementation was faster at 1, 14 and 16 pairs.
+
+**Development preview.** The [0.9.0](https://github.com/turian/torchzimtohrli/milestone/1) wheel still awaits
+[independent verification](https://github.com/turian/verifyzimtohrli#what-we-have-tested).
 
 ## Score a batch
 
-We can try the CPU example from a checkout with uv.
+We tested this CPU example with uv 0.13.10 on Linux x86-64.
+The lockfile also covers macOS arm64.
 
 ```sh
 git clone https://github.com/turian/torchzimtohrli.git
@@ -22,11 +26,13 @@ uv sync --locked
 uv run --locked python examples/tensors.py
 ```
 
-In our [tested preview](https://github.com/turian/torchzimtohrli/tree/18a34a932812e5e509243e17bcc9621a3bf7dce8)
-the identical pair scored zero and the changed pair scored about 0.00151.
+The identical pair scored zero and the changed pair scored about 0.00151.
 See [Python and Torch compatibility](https://github.com/turian/torchzimtohrli/blob/main/docs/packaging.md) and the
 [PyTorch advisory](https://github.com/pytorch/pytorch/security/advisories/GHSA-v32g-mr63-3j83)
 when choosing a runtime.
+
+We follow the [TorchMetrics Audio interface](https://lightning.ai/docs/torchmetrics/stable/audio/perceptual_evaluation_speech_quality).
+We pass predictions first and keep time on the last axis.
 
 ```python
 import torch

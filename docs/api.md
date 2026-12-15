@@ -83,9 +83,10 @@ the metric average. A rejected update leaves the sum and count unchanged.
 We raise `TypeError` for a non-tensor argument, unsupported tensor layout
 or dtype, a non-integer rate or a non-string reduction. We raise `ValueError`
 for an unsupported rate, reduction, shape, device, sample value or request
-size in the reference-first helpers. The TorchMetrics interface raises
-`RuntimeError` when the shapes differ or the metric is on a different
-device from the input pair. We check the reference samples before the estimate samples. A
+size in the reference-first helpers. Both `zimtohrli` and the metric raise
+`RuntimeError` for mismatched shapes and `ValueError` for an empty axis.
+The metric also raises `RuntimeError` if it is on a different device from
+the input pair. We check the reference samples before the estimate samples. A
 nonfinite channel result raises `FloatingPointError`. The helpers neither
 clip the inputs nor substitute a score for invalid data.
 
