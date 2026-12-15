@@ -9,7 +9,7 @@ import platform
 import re
 import struct
 import sys
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import NamedTuple
@@ -296,20 +296,35 @@ def measure(pairs, *, cpu_diagnostic=False, batches=None):
     }, completed
 
 
-@contextmanager
-def private_output(destination):
-    """Check availability before scoring and publish exclusively after success."""
+def staged_output(destination):
     try:
         destination.lstat()  # Includes dangling symlinks and preserves other I/O errors.
     except FileNotFoundError:
         pass
     else:
         raise FileExistsError("choose a new output file")
-    with NamedTemporaryFile(mode="w", dir=destination.parent) as stream:
-        yield stream
+    return NamedTemporaryFile(mode="w", dir=destination.parent)
+
+
+@contextmanager
+def private_output(destination, order_path=None):
+    """Publish the report last and undo our sidecar if the report link fails."""
+    with staged_output(destination) as stream, (
+        staged_output(order_path) if order_path is not None else nullcontext()
+    ) as order:
+        yield stream, order
         stream.flush()
-        # Another process may have claimed the name since the initial check.
-        os.link(stream.name, destination)
+        if order is not None:
+            order.flush()
+            os.link(order.name, order_path)
+        try:
+            os.link(stream.name, destination)
+        except OSError:
+            if order is not None:
+                with suppress(FileNotFoundError):
+                    if os.path.samestat(order_path.lstat(), os.fstat(order.fileno())):
+                        order_path.unlink()
+            raise
 
 
 def main(argv=None):
@@ -331,11 +346,8 @@ def main(argv=None):
     native_path = args.native or args.native_batches
     native = native_rows(read_json(native_path), pairs) if native_path else None
     batches = permuted_batches(pairs) if args.native_batches else None
-    receipt = (
-        private_output(Path(str(args.output) + ".batch-order.json"))
-        if batches is not None else nullcontext()
-    )
-    with private_output(args.output) as stream, receipt as order:
+    order_path = Path(str(args.output) + ".batch-order.json") if batches is not None else None
+    with private_output(args.output, order_path) as (stream, order):
         rows, environment, completed = measure(
             pairs, cpu_diagnostic=args.cpu_diagnostic, batches=batches
         )

@@ -203,21 +203,57 @@ def test_output_preflight_precedes_scoring(export, tmp_path, monkeypatch):
 def test_exclusive_publication_after_failure_and_race(tmp_path):
     output = tmp_path / "candidate.json"
     with pytest.raises(ValueError):
-        with replay.private_output(output) as stream:
+        with replay.private_output(output) as (stream, _):
             json.dump([1.0, float("nan")], stream, allow_nan=False)
     assert not list(tmp_path.iterdir())
     with pytest.raises(FileExistsError):
-        with replay.private_output(output) as stream:
+        with replay.private_output(output) as (stream, _):
             stream.write("in progress")
             assert not output.exists()
             output.write_bytes(b"winner")
     assert list(tmp_path.iterdir()) == [output]
     assert output.read_bytes() == b"winner"
     output.unlink()
-    with replay.private_output(output) as stream:
+    with replay.private_output(output) as (stream, _):
         stream.write("complete")
     assert output.read_bytes() == b"complete"
     assert output.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize("replace_order", [False, True])
+def test_batch_publication_rollback_and_retry(tmp_path, monkeypatch, replace_order):
+    output = tmp_path / "candidate.json"
+    receipt = tmp_path / "candidate.json.batch-order.json"
+    link = replay.os.link
+
+    def race(source, destination):
+        if destination == output:
+            assert receipt.read_bytes() == b"order"
+            if replace_order:
+                receipt.unlink()
+                receipt.write_bytes(b"other order")
+            output.write_bytes(b"winner")
+        link(source, destination)
+
+    def publish():
+        with replay.private_output(output, receipt) as (stream, order):
+            stream.write("report")
+            order.write("order")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(replay.os, "link", race)
+        with pytest.raises(FileExistsError):
+            publish()
+    if replace_order:
+        assert receipt.read_bytes() == b"other order"
+        receipt.unlink()
+    assert list(tmp_path.iterdir()) == [output]
+    assert output.read_bytes() == b"winner"
+
+    output.unlink()
+    publish()
+    assert output.read_bytes() == b"report"
+    assert receipt.read_bytes() == b"order"
 
 
 def test_public_cpu_replay(export, capsys):
