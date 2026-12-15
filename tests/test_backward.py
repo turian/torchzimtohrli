@@ -6,6 +6,7 @@ import torch
 from tools import probe_gradients
 from tools.probe_gradients import (
     STEPS,
+    assess_sweep,
     difference,
     difference_rows,
     gradient_at,
@@ -44,12 +45,62 @@ def test_centered_slope_hides_a_kink_or_a_wrong_unperturbed_score():
         check = one_sided_check(original, rows)
         assert check["extrapolated"] == 2 * kink
         assert verdict(original, rows) == ("UNRESOLVED" if kink else "AGREEMENT")
+        reasons = assess_sweep(original, rows)["directional_reasons"]
+        if kink:
+            assert reasons == [{
+                "gate": "one_sided", "h": STEPS[-1], "residual": 2 * kink, "budget": check["budget"]
+            }]
+        else:
+            assert reasons == []
 
     # Keep all perturbations fixed and corrupt only the original observation.
     stale = dict(original, distance=original["distance"] + 2**-10)
     assert verdict(stale, rows) == "UNRESOLVED"
     assert verdict(dict(original, distance=float("nan")), rows) == "NONFINITE"
     assert verdict(original, rows) == "AGREEMENT"
+
+
+def test_sweep_reports_each_bad_step_without_promoting_an_unresolved_mismatch():
+    center = {"distance": 0.5, "branch": {"scale": 1}, "strict": True}
+
+    def point(t):
+        return dict(center, distance=0.5 + t)
+
+    flat = [difference(h, center, center, 0) for h in STEPS]
+    report = assess_sweep(center, flat)
+    assert report["directional_verdict"] == "UNRESOLVED"
+    assert report["directional_reasons"] == [
+        {"gate": "resolution_floor", "h": r["h"], "slope": 0, "floor": 4 * r["budget"]}
+        for r in flat[-2:]
+    ]
+
+    rows = [difference(h, point(-h), point(h), 1) for h in STEPS]
+    assert assess_sweep(center, rows)["directional_reasons"] == []
+    # Replace both endpoints at the finest step with the same off-center score.
+    bad = [*rows[:-1], difference(STEPS[-1], point(-2**-15), point(-2**-15), 1)]
+    report = assess_sweep(center, bad)
+    assert report["directional_verdict"] == "UNRESOLVED"
+    reasons = report["directional_reasons"]
+    assert [r["gate"] for r in reasons] == [
+        "convergence", "one_sided", "resolution_floor", "projection"
+    ]
+    assert [r["residual"] for r in reasons if "residual" in r] == [-1, -0.25, 1]
+    assert all(r["h"] == STEPS[-1] for r in reasons)
+
+    # Keep all slopes fixed. A tie and a branch switch invalidate the calculus.
+    bad[0] = dict(bad[0], minus=dict(bad[0]["minus"], strict=False))
+    bad[-1] = dict(bad[-1], plus=dict(bad[-1]["plus"], branch={"scale": -1}))
+    report = assess_sweep(center, bad)
+    assert report["directional_verdict"] == "BRANCH_UNSTABLE"
+    assert [
+        (r["h"], r["side"], r["strict"], r["branch_changed"])
+        for r in report["directional_reasons"]
+    ] == [
+        (STEPS[0], "minus", False, False), (STEPS[-1], "plus", True, True)
+    ]
+    bad[1] = dict(bad[1], projection=float("inf"))
+    assert verdict(center, bad) == "NONFINITE"
+    assert verdict(center, rows) == "AGREEMENT"
 
 
 def test_matching_truncated_or_extended_paths_are_invalid():
@@ -60,9 +111,8 @@ def test_matching_truncated_or_extended_paths_are_invalid():
     assert not valid_path([[0, 0], [2, 1]], 3, 4)
 
 
-@pytest.mark.parametrize(
-    "field,samples", [("indices", 96), ("maxima", 96), ("margins", 96), ("indices", 1137)]
-)
+@pytest.mark.parametrize("field", ["indices", "maxima", "margins"])
+@pytest.mark.parametrize("samples", [96, 1137])
 def test_in_range_winner_and_margin_must_match_unscaled_bins(monkeypatch, field, samples):
     a, x = waveform_pair(samples)
     original = observe(a, x)
@@ -95,10 +145,12 @@ def test_seeded_direction_has_a_resolved_nonzero_response(gradient_device):
     assert report["direction_sha256"] == (
         "af9e0bca34fb027d42931072f757d030c5adb4db8548e2c66cd2b946b95aa3ff"
     )
-    assert report["directional_verdict"] == "AGREEMENT", report["steps"]
-    assert report["descent"]["decreased"], report["descent"]
     assert outcome(report)[0] == "PASS", outcome(report)
-    # Reversing the VJP preserves its norm and every forward decision.
+    assert report["directional_verdict"] == "AGREEMENT", report["steps"]
+    assert report["directional_reasons"] == []
+    assert report["descent"]["decreased"], report["descent"]
+    # This control alters recorded projections only. The midpoint test below
+    # disconnects an actual sample in the public scorer's graph.
     reversed_rows = [dict(row, projection=-row["projection"]) for row in report["steps"]]
     assert verdict(report["original"], reversed_rows) == "MISMATCH"
     assert verdict(report["original"], report["steps"]) == "AGREEMENT"
@@ -241,8 +293,16 @@ def test_same_device_repeatability_is_separate_from_cross_device_error():
     assert outcome(report) == ("BLOCKED", "CPU settings changed on cross-device replay")
     report["cpu"]["settings_after"] = cpu
     assert outcome(report)[0] == "PASS"
+    report["cuda"]["driver_versions"] = None
+    assert outcome(report) == ("BLOCKED", "CUDA driver version unavailable")
+    assert outcome(unresolved) == outcome(report)
     report["repeat"]["identical"] = False
     assert outcome(report) == ("BLOCKED", "same-device gradient changed on replay")
+    assert outcome(unresolved) == outcome(report)
+    assert outcome(dict(report, directional_verdict="MISMATCH")) == ("FAIL", "MISMATCH")
+    report["repeat"]["identical"] = True
+    report["cuda"]["driver_versions"] = ["control"]
+    assert outcome(report)[0] == "PASS"
 
 
 def test_public_vjp_stays_in_one_channel_across_batch_permutation_and_chunking(gradient_device):
@@ -350,4 +410,6 @@ def test_silence_is_a_tie_diagnostic(gradient_device):
     assert not result["strict"]
     assert result["branch"]["scale"] == 0
     assert torch.isfinite(g).all() and not g.count_nonzero()
-    assert verdict(result, difference_rows(x, x, torch.ones_like(x), g)) == "BRANCH_UNSTABLE"
+    report = assess_sweep(result, difference_rows(x, x, torch.ones_like(x), g))
+    assert report["directional_verdict"] == "BRANCH_UNSTABLE"
+    assert report["directional_reasons"][0]["side"] == "original"

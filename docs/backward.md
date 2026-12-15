@@ -35,6 +35,13 @@ this direction before evaluating the gradient. These synthetic development
 cases supply no held-out evidence. A resolved short control cannot clear
 an unresolved longer case.
 
+In the [reported CPU and L4 runs](https://github.com/turian/torchzimtohrli/issues/8#issuecomment-7730292674)
+the short sign sweep agreed on both devices. Both long sweeps remained
+unresolved. For example, on the L4 the fine gain slope was about 0.000427,
+below its resolution floor of 0.001962. The long sign sweep had a larger
+slope, but its one-sided residual was −0.003235 against a budget of
+0.002838. Both updates lowered the distance.
+
 For all three cases we use the same provisional
 thresholds of [directional-f32-v3](https://github.com/turian/verifyzimtohrli/blob/217f45e2ec3a92c26873258f1630d1dab09da94d/docs/gradient.md).
 For each step from 2⁻⁸ through 2⁻¹¹ we compare the distance slope with the
@@ -49,6 +56,22 @@ q(h) = (D(h) − 2D(0) + D(−h)) / h. For the finest step h we require
 |2q(h) − q(2h)| ≤ 2(2b(h) + b(2h)). This cancels the contribution from
 quadratic curvature. We report the four gaps in step order, the extrapolated
 gap and its budget under `one_sided`. Excess disagreement is `UNRESOLVED`.
+
+For each completed sweep we list the failed checks in `directional_reasons`.
+An empty list means the sweep agreed. We keep the overall verdict separate.
+
+| Gate | What we report |
+| --- | --- |
+| `nonfinite` | The step and affected fields. We stop before comparing branches. |
+| `branch` | The step and side, including the original at zero. For each affected perturbation we record whether the decision changed, whether the margins stayed strict and the distance change from the original. We withhold numerical slope comparisons. |
+| `convergence` | The fine slope minus the next coarser slope, both step sizes and the sum of their budgets. |
+| `one_sided` | The signed extrapolated gap at the finest step and its budget. |
+| `resolution_floor` | Each affected step, its slope and the floor that the absolute slope must exceed. |
+| `projection` | The projection minus the measured slope at each affected step and its budget. |
+
+If convergence, the one-sided check or resolution fails, we keep
+`UNRESOLVED` even when the projection also exceeds its budget. We report
+`MISMATCH` only when the finite differences resolve the derivative.
 
 For example, both ½ + t + 64t² and ½ + t + 64t² + |t|/8 give a centered
 slope of one at every step. The latter has one-sided slopes of ⅞ and 9⁄8
@@ -86,8 +109,12 @@ CPU and, when available, CUDA. We use the same steps and derivative budgets
 on both devices.
 
 - We run the complete `signs-96` probe, including conditioning, replay
-  and descent. Reversing the projected gradient preserves its magnitude
-  and all forward observations. We require `MISMATCH` for this control.
+  and descent. To test the report checker we reverse the sign of each
+  recorded projection and keep the computed gradient and all forward
+  observations intact. We require `MISMATCH` for this control.
+- On both one frame and three frames we separately alter the reported
+  winning index, maximum value and margin. On three frames we keep
+  the winning band but assign it to the first frame.
 - We divide the 96-sample estimate by eight and check its gain direction.
   Detaching the two pair scaling factors keeps the score and path unchanged
   and leaves a nonzero gradient. We require the slope check to reject that
@@ -147,7 +174,10 @@ a pass on any difference. Changes that revert between reads can escape
 this check.
 
 We compare the original gradient with `repeat` on the same device and
-require exact equality. In a CUDA run, `cpu` reports a separate gradient
+require exact equality. We check repeatability and CUDA driver availability
+before interpreting a blocked sweep. These prerequisites can block a pass
+while the sweep retains its own reasons. A known numerical failure still
+takes priority. In a CUDA run, `cpu` reports a separate gradient
 on the same input bytes with its own settings. We report its residual
 only on matching stable branches. A development pass gives no bound
 on that cross-device error.

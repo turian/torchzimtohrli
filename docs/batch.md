@@ -84,6 +84,13 @@ blocks the same-device repeat and fails the test.
 We leave `cross_device_error` as `UNMEASURED` even if both devices pass.
 We measure [CPU and CUDA differences](../tests/test_cuda.py) separately.
 
+When comparing [earlier chunk reports](https://github.com/turian/torchzimtohrli/issues/71),
+we read the former `threads` field as `settings.intraop_threads`.
+We also look under `settings` for the formerly top-level
+`deterministic_algorithms`, `deterministic_warn_only` and, on CUDA,
+`cudnn_deterministic` and `cudnn_benchmark`. A missing replay snapshot
+leaves the settings comparison unmeasured.
+
 ## Can a correct score hide a lost gradient?
 
 We use 565 samples so that one sample follows the cut at 564. We
@@ -104,8 +111,23 @@ the connection and require the first sample’s derivative to be closer
 to the unsplit result than with the fault. Both selected channels must
 retain the original nonzero derivative signs at sample zero.
 
-We run `uv run --locked pytest -q -rs tests/test_batch.py -k stereo_batch_gradient`
-on CPU and on CUDA when available. We use Torch’s default float32
+## Can a shared reference hide a gradient in the wrong row?
+
+We expand one stereo reference across two predictions with different
+gains. We differentiate one right-channel score with respect to both
+inputs and the shared reference. We compare those derivatives with the
+same 597-sample pair scored alone. We reverse the batch and split at
+sample 563, one sample before the first frame ends.
+
+As a control we exchange the two identical reference spectrograms before
+pair scaling. The scores, paths, prediction gradient and summed reference
+gradient all survive the swap. Only the reference gradient **before the
+sum** reveals the wrong row. We restore the original pairing and require
+exact zeros outside the selected row and channel on both inputs.
+
+We run `uv run --locked python -m pytest -q -rs tests/test_batch.py -k stereo_batch_gradient`
+on CPU and add `--offline --no-sync` before `python` on a staged CUDA
+worker. We use Torch’s default float32
 `assert_close` for the full gradient comparisons on each device.
 This checks [gradient routing](backward.md) on the selected path.
 Independent directional agreement and cross-device error remain separate.

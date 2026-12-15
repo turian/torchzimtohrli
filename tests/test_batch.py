@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tools.probe_gradients import replay_settings, waveform_pair
-from torchzimtohrli import _filterbank, distance, distance_batch
+from torchzimtohrli import _api, _filterbank, distance, distance_batch
 from torchzimtohrli._alignment import align
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import nsim
@@ -142,6 +142,61 @@ def test_stereo_batch_gradient_crosses_frame_cut(replay_device, monkeypatch):
     assert (broken != restored).any(dim=-1).nonzero().tolist() == [[2, 1]]
     first = (2, 1, 0)
     assert (broken[first] - unsplit[first]).abs() > (restored[first] - unsplit[first]).abs()
+
+
+def test_stereo_batch_gradient_before_shared_reference_sum(replay_device, monkeypatch):
+    a, x = (v.to(replay_device).requires_grad_() for v in waveform_pair(597))
+    score = distance(a, x)
+    da, dx = torch.autograd.grad(score, (a, x))
+    for g in (da, dx):
+        assert torch.isfinite(g).all() and g[:564].any() and g[564:].any()
+
+    shared = torch.stack((a.roll(7), a)).detach().requires_grad_()
+    pair = torch.stack((x.roll(13), x)).detach()
+    estimates = torch.stack((pair, pair / 4))
+
+    def read(order, *, split):
+        # Inspect each expanded row before ExpandBackward sums into shared.
+        target = shared.expand(2, -1, -1)
+        preds = estimates[order].requires_grad_()
+        if split:
+            trace = _diagnose(target, preds, chunk_size=563)
+            assert trace.lengths.tolist() == [2] * 4
+            assert trace.paths[:, :2].tolist() == [[[0, 0], [1, 1]]] * 4
+            scores = trace.distances
+        else:
+            scores = zimtohrli(preds, target)
+        row = order.index(0)
+        selected = scores[row, 1]
+        torch.testing.assert_close(selected, score, rtol=0, atol=_BATCH_ATOL)
+        ref, pred, total = torch.autograd.grad(selected, (target, preds, shared))
+        assert all(torch.isfinite(g).all() for g in (ref, pred, total))
+        assert pred.any(dim=-1).nonzero().tolist() == [[row, 1]]
+        assert torch.equal(total, ref.sum(0)) and not total[0].any()
+        torch.testing.assert_close(pred[row, 1], dx)
+        torch.testing.assert_close(total[1], da)
+        return ref, pred, total, scores.detach()
+
+    direct, _, _, scores = read([0, 1], split=False)
+    assert direct.any(dim=-1).nonzero().tolist() == [[0, 1]]
+    scale = _api.scale_pair
+
+    def wrong_owner(reference, estimate):
+        # Substitute the other example's equal, unscaled reference frames.
+        swapped = reference.roll(2, dims=0)
+        assert torch.equal(swapped, reference)
+        return scale(swapped, estimate)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_api, "scale_pair", wrong_owner)
+        broken, *unchanged = read([1, 0], split=True)
+    restored, *repeated = read([1, 0], split=True)
+    torch.testing.assert_close(unchanged, repeated, rtol=0, atol=0)
+    assert torch.equal(repeated[-1], scores.flip(0))
+    assert broken.any(dim=-1).nonzero().tolist() == [[0, 1]]
+    assert restored.any(dim=-1).nonzero().tolist() == [[1, 1]]
+    assert torch.equal(broken, restored.flip(0))
+    torch.testing.assert_close(restored, direct.flip(0))
 
 
 def _chunk_observations(trace):
