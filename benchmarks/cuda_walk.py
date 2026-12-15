@@ -5,19 +5,22 @@
 
 We separately time supplied local costs and resident synthetic frames. The
 frame experiment includes allocating and filling the binary64 local grid.
-Neither experiment measures the waveform scorer.
+We use finite interior deltas for CUDA fmin. Only unused borders contain NaNs.
+Times include the Python launch counter. Neither experiment measures the waveform scorer.
 """
 
 import argparse
 import json
 import statistics
 import time
+from contextlib import contextmanager
+from unittest.mock import patch
 
 import torch
 
+from torchzimtohrli import _cuda_fused
 from torchzimtohrli._alignment import _cuda_walk as cuda_walk
 from torchzimtohrli._alignment import align, alignment_trace
-from torchzimtohrli._cuda_fused import _kernels
 
 from .alignment_deltas import delta_pass
 from .compact_alignment import compact
@@ -48,17 +51,43 @@ def _check(expected, actual):
             raise RuntimeError(detail)
 
 
-def _time(fn, expected, repeats):
+@contextmanager
+def _expect_walks(expected):
+    """Count actual walk launches, including when a fallback returns identical paths."""
+    load = _cuda_fused._kernels
+    launches = 0
+
+    def observe(device, *, walk=False):
+        kernels = load(device, walk=walk)
+        if not walk:
+            return kernels
+        (kernel,) = kernels
+
+        def launch(**kwargs):
+            nonlocal launches
+            kernel(**kwargs)
+            launches += 1
+
+        return (launch,)
+
+    with patch.object(_cuda_fused, "_kernels", observe):
+        yield
+    if launches != expected:
+        raise RuntimeError(f"expected {expected} CUDA walk launches, observed {launches}")
+
+
+def _time(fn, expected, repeats, *, walks):
     device = expected[0].device
     samples, peaks = [], []
     for _ in range(repeats + 1):
         torch.cuda.synchronize(device)
         baseline = torch.cuda.memory_allocated(device)
         torch.cuda.reset_peak_memory_stats(device)
-        start = time.perf_counter()
-        actual = fn()
-        torch.cuda.synchronize(device)
-        samples.append(time.perf_counter() - start)
+        with _expect_walks(walks):
+            start = time.perf_counter()
+            actual = fn()
+            torch.cuda.synchronize(device)
+            samples.append(time.perf_counter() - start)
         peaks.append(torch.cuda.max_memory_allocated(device) - baseline)
         _check(expected, actual)
         del actual
@@ -79,7 +108,7 @@ def profile(batch, repeats):
     torch.cuda.synchronize(a.device)
     start = time.perf_counter()
     with torch.cuda.device(a.device):
-        _kernels(a.device, walk=True)
+        _cuda_fused._kernels(a.device, walk=True)
     compile_s = time.perf_counter() - start
     _check((*expected, trace.costs), cuda_walk(local, audit=True))
     _check(expected, compact(local))
@@ -91,8 +120,8 @@ def profile(batch, repeats):
             raise RuntimeError(f"changed powered deltas with {once=}")
     del grid
     supplied = {
-        "compact": _time(lambda: compact(local), expected, repeats),
-        "kernel": _time(lambda: cuda_walk(local)[:2], expected, repeats),
+        "compact": _time(lambda: compact(local), expected, repeats, walks=0),
+        "kernel": _time(lambda: cuda_walk(local)[:2], expected, repeats, walks=1),
     }
     del local
 
@@ -102,9 +131,9 @@ def profile(batch, repeats):
         return cuda_walk(grid)[:2]
 
     frames = {
-        "eager": _time(lambda: align(a, b), expected, repeats),
-        "kernel": _time(per_diagonal, expected, repeats),
-        "kernel_reverse_once": _time(lambda: align(a, b, fused=True), expected, repeats),
+        "eager": _time(lambda: align(a, b), expected, repeats, walks=0),
+        "kernel_reverse_per_diagonal": _time(per_diagonal, expected, repeats, walks=1),
+        "kernel_reverse_once": _time(lambda: align(a, b, fused=True), expected, repeats, walks=1),
     }
     return dict(
         shape=shape, seed=17, torch=torch.__version__, device=torch.cuda.get_device_name(),
@@ -112,7 +141,7 @@ def profile(batch, repeats):
         runtime=cuda_runtime_version(torch), deterministic=torch.are_deterministic_algorithms_enabled(),
         precision="float32 subtraction, binary64 costs, --fmad=false",
         synchronization="CUDA device before and after every call",
-        compile_load_s=compile_s, supplied_deltas=supplied, synthetic_frames=frames,
+        kernel_lookup_or_compile_load_s=compile_s, supplied_deltas=supplied, synthetic_frames=frames,
     )
 
 
