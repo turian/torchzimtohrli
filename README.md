@@ -9,7 +9,8 @@ We pass predictions first and keep time on the last axis.
 **Development preview.** We target
 [0.9.0](https://github.com/turian/torchzimtohrli/milestone/1).
 We have yet to qualify a wheel against the independent reference suite.
-We make no speed, CUDA parity or listening-quality claim.
+We report measured workloads below. Independent CPU/CUDA qualification and
+a production speed comparison are still open.
 
 ## Score a batch
 
@@ -99,12 +100,17 @@ We target the [pinned Google distance](https://github.com/google/zimtohrli/blob/
 We track the [optional MSR Challenge profile](https://github.com/turian/torchzimtohrli/issues/29) separately. Our
 [development guide](docs/omnibus.md) links the filter, alignment,
 [derivative checks](docs/backward.md) and [installation checks](docs/packaging.md).
-The [independent suite](https://github.com/turian/verifyzimtohrli) owns
-the fixtures and numerical policy. Our
-[release checklist](https://github.com/turian/torchzimtohrli/issues/12)
-requires the exact tested bytes, CPU and CUDA evidence, the real application
-and measured performance. A local gradient or a smaller distance establishes
-no improvement in listener preference.
+The [independent suite](https://github.com/turian/verifyzimtohrli) freezes
+the reference inputs and numerical policy. Our [release procedure](docs/release.md)
+explains how we qualify the wheel and sdist before publishing.
+
+| What we tested | Environment and input | Result |
+| --- | --- | --- |
+| Shared CI, installed distributions | GitHub-hosted Ubuntu 24.04 x86-64, CPU Torch 2.14.1+cpu, TorchMetrics 1.9.0. Main exercised CPython 3.12.16, 3.13.18, 3.14.10 and 3.15.2. | The wheel and sdist each passed their offline API tests and tensor/WAV examples. CUDA tests skip on CPU-only CI. [CI matrix and commands](docs/packaging.md) · [Four-job run](https://github.com/turian/torchzimtohrli/actions/runs/49512410871) |
+| CPU and CUDA forward comparison | Two CPU threads (CPU model unreported) and NVIDIA L4, capability 8.9, driver 620.70.06, CUDA 13.0, Torch 2.14.1+cu130. Synthetic float32 stereo batch at 48 kHz, shape `[14, 2, 384000]`. | All 28 channel paths agreed. Eighteen distances differed, with maximum absolute difference 2.98 × 10⁻⁷. [Device comparison](https://github.com/turian/torchzimtohrli/issues/22#issuecomment-7727599518) |
+| Waveform backward | Hosted CPU and NVIDIA L4, 48 kHz mono, 96 and 1,137 samples. L4 used CPython 3.13.18, Torch 2.14.1+cu130, CUDA 13.0 and driver 620.70.06. | The 96-sample sign direction passed on both. Both 1,137-sample directions remained unresolved on each device despite a decrease after one gradient step. [Directional checks](https://github.com/turian/torchzimtohrli/issues/8#issuecomment-7730292674) |
+| Forward timing outside CI | NVIDIA L4, driver 620.73.04, CUDA 13.0, Torch 2.14.1+cu130, two CPU threads. Same batch shape, synthetic audio, transfers included. | Median 53.778 s over three timed calls (2.083 stereo audio seconds/s). Matched production speedup and full-corpus CUDA parity remain unmeasured. [Timing and memory](https://github.com/turian/torchzimtohrli/issues/11#issuecomment-7727561933) · [CPU and L4 stage timings](https://github.com/turian/torchzimtohrli/issues/23#issuecomment-7728642972) |
+| ODAQ listening comparison | Hosted CPU, 210 full-length stereo trials, 194 distinct decoded pairs, 22 distinct decoded references. | An installed development build and pinned Google both scored all trials. The published study contributes no unseen confirmation set. [Protocol and counts](https://github.com/turian/verifyzimtohrli/issues/6#issuecomment-7726921328) |
 
 ## Citation and license
 
