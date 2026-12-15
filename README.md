@@ -108,7 +108,22 @@ no improvement in listener preference.
 
 ## Citation and license
 
-Cite [Joseph Turian’s torchzimtohrli](CITATION.cff) and the revision used in your work.
+We cite the [software](CITATION.cff) separately from the
+[Zimtohrli paper](https://arxiv.org/abs/2509.26133v1) and [Google reference](https://github.com/google/zimtohrli).
+For an exact revision, run `uv run --script tools/citation.py --bibtex`
+from the clean checkout used in the study.
+
+<!-- citation:start -->
+```bibtex
+@software{turian_torchzimtohrli,
+  author = {Turian, Joseph},
+  title = {{torchzimtohrli}},
+  version = {0.9.0},
+  note = {Development snapshot},
+  url = {https://github.com/turian/torchzimtohrli}
+}
+```
+<!-- citation:end -->
 
 We license our original code under [Apache-2.0](LICENSE). See the
 [third-party notices](THIRD_PARTY_NOTICES.md).
