@@ -1,0 +1,125 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["PyYAML==6.0.4"]
+# ///
+"""Check update policy offline, or query OSV for the public versions in this tree."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess
+import tomllib
+from urllib.request import Request, urlopen
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def inventory(root):
+    config = yaml.safe_load((root / ".github/dependabot.yml").read_bytes())
+    expected = {("github-actions", "/")}
+    packages, actions = set(), set()
+    if (root / "rust-toolchain.toml").exists():
+        expected.add(("rust-toolchain", "/"))
+    if (root / "pyproject.toml").exists():
+        expected.add(("uv", "/"))
+        project = tomllib.loads((root / "pyproject.toml").read_text())
+        require(project["tool"]["uv"]["exclude-newer"] == "14 days", "Check the uv cutoff")
+        require((root / "uv.lock").is_file(), "Missing uv.lock")
+        tools = [*project["build-system"]["requires"], "uv" + project["tool"]["uv"]["required-version"]]
+        for tool in tools:
+            name, version = tool.split("==")
+            packages.add(("PyPI", name.replace("_", "-"), version))
+
+    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode().split("\0")
+    for filename in filter(None, files):
+        path = root / filename
+        if path.name == "Cargo.toml":
+            manifest = tomllib.loads(path.read_text())
+            if manifest.get("dependencies"):
+                require(path.with_name("Cargo.lock").is_file(), f"Missing Cargo.lock for {filename}")
+        elif path.name in ("uv.lock", "Cargo.lock"):
+            for item in tomllib.loads(path.read_text())["package"]:
+                source = item.get("source", {})
+                if path.name == "Cargo.lock" and isinstance(source, str) and source.startswith("registry+"):
+                    directory = "/" if path.parent == root else "/" + path.parent.relative_to(root).as_posix()
+                    expected.add(("cargo", directory))
+                    packages.add(("crates.io", item["name"], item["version"]))
+                elif isinstance(source, dict) and "registry" in source:
+                    packages.add(("PyPI", item["name"], item["version"].split("+")[0]))
+        elif path.name in ("requirements.lock", "seabass.lock"):
+            rows = re.findall(r"(?m)^([\w.-]+)==([\w.+-]+)", path.read_text())
+            require(rows, f"No pinned versions in {filename}")
+            packages.update(("PyPI", name, v.split("+")[0]) for name, v in rows)
+        elif filename.startswith((".github/workflows/", ".github/actions/")) and path.suffix in (".yaml", ".yml"):
+            text = path.read_text()
+            workflow = yaml.safe_load(text)
+            jobs = list(workflow.get("jobs", {}).values()) + [workflow.get("runs", {})]
+            for step in [*jobs, *(s for job in jobs for s in job.get("steps", []))]:
+                ref = step.get("uses", "")
+                if not ref or ref.startswith("./"):
+                    continue
+                match = re.fullmatch(r"([\w.-]+/[\w.-]+)@([0-9a-f]{40})", ref)
+                require(match, f"Expected a pinned action in {filename}")
+                actions.add(match.groups())
+                if ref.startswith("astral-sh/setup-uv@"):
+                    packages.add(("PyPI", "uv", step["with"]["version"]))
+            packages.update(("PyPI", name.lower(), v) for name, v in re.findall(r"--with ([\w-]+)==([\w.]+)", text))
+        elif path.name in ("citation.py", "dependencies.py"):
+            header = path.read_text().split("# /// script\n", 1)[1].split("# ///", 1)[0]
+            inline = tomllib.loads("\n".join(line.removeprefix("# ") for line in header.splitlines()))
+            for spec in inline["dependencies"]:
+                name, version = spec.split("==")
+                packages.add(("PyPI", name.lower(), version))
+
+    updates = config["updates"]
+    actual = {(entry["package-ecosystem"], entry["directory"]) for entry in updates}
+    require(actual == expected and len(actual) == len(updates), f"Expected update coverage {sorted(expected)}")
+    for entry in updates:
+        require(entry.get("cooldown") == {"default-days": 14}, "Expected a 14-day cooldown")
+        require(entry["schedule"]["interval"] == "weekly", "Expected weekly proposals")
+        for group in entry.get("groups", {}).values():
+            require(group.get("applies-to") == "version-updates", "Keep security proposals separate")
+    require(packages and actions, "Empty dependency inventory")
+    require(len(actions) == len({repo for repo, _ in actions}), "Align action pins across workflows")
+    return packages, actions
+
+
+def audit(packages, actions):
+    # Map the immutable action commits to public release versions, ignoring inline comments.
+    for name, sha in sorted(actions):
+        tags = json.loads(subprocess.check_output(["gh", "api", f"repos/{name}/tags?per_page=100"]))
+        versions = {t["name"][1:] for t in tags if t["commit"]["sha"] == sha
+                    and re.fullmatch(r"v\d+\.\d+\.\d+", t["name"])}
+        require(len(versions) == 1, f"Check the release tag for {name}@{sha}")
+        packages.add(("GitHub Actions", name, versions.pop()))
+    rows = sorted(packages)
+    queries = [{"package": {"ecosystem": e, "name": n}, "version": v} for e, n, v in rows]
+    req = Request("https://api.osv.dev/v1/querybatch", json.dumps({"queries": queries}).encode(),
+                  {"Content-Type": "application/json"})
+    with urlopen(req, timeout=30) as response:
+        results = json.load(response)["results"]
+    require(isinstance(results, list) and len(results) == len(rows), "Incomplete OSV response")
+    for result in results:
+        require(isinstance(result, dict) and not result.keys() - {"vulns"}
+                and isinstance(result.get("vulns", []), list), "Unexpected or paginated OSV response")
+    findings = [{"package": row, "ids": [v["id"] for v in result["vulns"]]}
+                for row, result in zip(rows, results, strict=True) if result.get("vulns")]
+    print(json.dumps({"versions": len(rows), "matches": findings}, indent=2))
+    return bool(findings)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--audit", action="store_true", help="query GitHub tags and OSV")
+    args = parser.parse_args()
+    packages, actions = inventory(ROOT)
+    if args.audit:
+        raise SystemExit(int(audit(packages, actions)))
+    print(f"Update policy passed for {len(packages)} package versions and {len(actions)} action pins")
