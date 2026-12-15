@@ -49,6 +49,14 @@ def test_streamed_mean_weights_samples_and_resets():
 def test_prediction_gradients_survive_forward():
     preds, target = pairs()
     pred = preds[2].clone().requires_grad_()
+    # Both scores track gradients, but only the first copy connects to pred.
+    scores = zimtohrli(torch.stack((pred, pred.detach())), target[:2])
+    torch.testing.assert_close(scores[0], scores[1])
+    (control,) = torch.autograd.grad(scores[1], pred, retain_graph=True)
+    assert control.count_nonzero() == 0
+    (grad,) = torch.autograd.grad(scores[0], pred)
+    assert grad.isfinite().all() and grad.abs().max() > 0
+
     metric = Zimtohrli()
     value = metric(pred, target[2])
     value.backward()

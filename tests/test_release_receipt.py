@@ -36,6 +36,27 @@ class ReleaseReceiptTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "commit or interpreter"):
             release.check_manifest(log, "d" * 40, self.python)
 
+    def test_compatibility_receipt(self):
+        log = self.log(self.manifest())
+        receipt = release.check_manifest(log, self.ref, self.python)
+        row = {"commit": self.ref, "python": self.python, "torch": "2.15.0+cpu",
+               "manifest_sha256": log.split()[1].decode(), "wheel_sha256": "a" * 64,
+               "installed_tests": {"test_api": 1, "test_metric": 1, "test_wav": 1}}
+
+        def check(*rows):
+            data = "".join(f"2026-12-15T00:00:00Z INSTALLED_WHEEL {json.dumps(r)}\n" for r in rows)
+            return release.check_compatibility(data.encode(), self.ref, receipt)
+
+        self.assertEqual(check(row), row)
+        for rows in ((), (row, row)):
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                check(*rows)
+        for key, wrong in {"commit": "d" * 40, "python": "3.12.16", "torch": "2.14.1+cpu",
+                           "manifest_sha256": "b" * 64, "wheel_sha256": "b" * 64,
+                           "installed_tests": {}}.items():
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                check(row | {key: wrong})
+
     def test_omitted_distribution_and_skipped_tests(self):
         manifest = self.manifest()
         with self.assertRaisesRegex(ValueError, "wheel and sdist"):

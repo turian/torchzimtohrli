@@ -104,19 +104,26 @@ def test_no_overwrite_or_linked_directories(pair):
     assert marker.read_bytes() == b"keep"
 
 
-def test_recheck_copied_bytes_and_remove_partial_copy(pair, monkeypatch):
+@pytest.mark.parametrize("name", FILES)
+def test_recheck_copied_bytes_and_remove_partial_copy(pair, monkeypatch, name):
     source, pin = pair
     target = source.parent / "saved"
     copy = check_dist.shutil.copyfileobj
 
     def corrupt(src, dst):
         copy(src, dst)
-        dst.write(b"changed in transit")
+        if os.path.samefile(src.fileno(), source / name):
+            dst.write(b"changed in transit")
 
     with monkeypatch.context() as fault:
         fault.setattr(check_dist.shutil, "copyfileobj", corrupt)
-        with pytest.raises(ValueError, match="manifest SHA-256 mismatch"):
+        with pytest.raises(ValueError) as error:
             check_dist.copy_pair(source, target, pin)
+    expected = (
+        f"archive SHA-256 mismatch: {name}" if name in ARCHIVES else "manifest SHA-256 mismatch"
+    )
+    assert str(error.value) == expected
     assert not target.exists()
     check_dist.copy_pair(source, target, pin)
-    assert (target / "manifest.json").read_bytes() == (source / "manifest.json").read_bytes()
+    for member in FILES:
+        assert (target / member).read_bytes() == (source / member).read_bytes()
