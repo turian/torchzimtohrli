@@ -45,6 +45,31 @@ We use its expected distance of 0.000929296 and absolute tolerance of
 $10^{-7}$ for this example alone. Omitting pair scaling must fail the same
 comparison. This check leaves the choice of alignment untested.
 
+## Where must the stereo channels stay separate?
+
+We reconstruct three [V11 stereo pairs](https://github.com/turian/verifyzimtohrli/blob/4d513c1698c6a5a62cd514fd297da02dcbd2907c/docs/synthetic.md)
+and check their channel-major float32 bytes against the
+[pinned hashes](https://github.com/turian/verifyzimtohrli/blob/4d513c1698c6a5a62cd514fd297da02dcbd2907c/fixtures/synthetic/v1.json).
+Each channel has 3,948 samples, or seven complete frames. We use C for
+the 1,001.04 Hz tone and A and D for the two seeded noise sequences.
+
+| Pair | Reference | Estimate | Distinguishing property |
+| --- | --- | --- | --- |
+| `exchange-3948` | C, A | A, C | Averaging the two spectra gives the same input on both sides. |
+| `asymmetric-3948` | C, A | C, D | Only the right channel changes. |
+| `permuted-3948` | A, C | D, C | The two channel distances exchange positions. |
+
+In the [public batch test](../tests/test_stereo_nsim.py) we average left
+and right after loudness mapping and before pair scaling, then duplicate
+the result. We require the exchanged pair’s distances to decrease and the
+asymmetric pair to lose its channel contrast. After restoring the channels,
+we separately omit division by two inside the RMS reduction. We check
+that the channel distances stay fixed, the fold becomes the Euclidean norm
+and restoring the divisor recovers the original RMS. We run
+`uv run --locked python -m pytest -q tests/test_stereo_nsim.py`.
+These are regression inputs. They add zero listening-study pairs and
+establish no numerical budget against Google.
+
 ## Does a window error reach the waveform score?
 
 We pass the [96-sample waveform pair](../tools/probe_gradients.py) to

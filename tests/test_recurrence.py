@@ -25,6 +25,36 @@ def _dyadic():
     return bank._Coefficients(unit / 2, unit, 0 * unit, -unit, window, 1 - window)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_direct_loop_preserves_carry_and_gradient_across_rollover(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    wave = torch.linspace(-0.5, 0.5, 2 * 568, device=device).reshape(2, 568)
+    # Cut through the FIR lookahead and exercise a strided filterbank input.
+    signal = recurrence.drive(wave, chunk_size=16).T.contiguous().T.requires_grad_()
+    assert not difference(recurrence.drive(wave), signal)["changed"]
+    coeff = bank._coefficients(signal.device)
+    cuts = (1, 31, 563, 564, 565)
+    baseline = replay(recurrence.original, signal, coeff, cuts)
+
+    # Reversing the rotation conjugates the state but leaves all energies
+    # unchanged. A comparison of only the final frames would accept it.
+    with torch.no_grad():
+        reversed_step = coeff._replace(negative_sine=-coeff.negative_sine)
+        wrong = replay(bank._process, signal, reversed_step, cuts)
+        assert not difference(baseline[0], wrong[0])["changed"]
+        with pytest.raises(recurrence.measure.InvalidMeasurement, match="changed phase"):
+            recurrence.check_direct(baseline, wrong)
+
+    restored = replay(bank._process, signal, coeff, cuts)
+    recurrence.check_direct(baseline, restored)
+    before, after = [
+        torch.autograd.grad(frames[-1, 0, 63], signal)[0] for frames, _ in (baseline, restored)
+    ]
+    assert before[0, 0] != 0 and not before[1].count_nonzero()
+    assert not difference(before, after)["changed"]
+
+
 def test_supplied_coefficients_carry_across_partial_and_complete_blocks():
     signal = torch.zeros(2, 568)
     signal[0, 560], signal[1, 564] = 1, -1
@@ -103,6 +133,7 @@ def test_supplied_drive_records_drift_without_a_release_tolerance():
     signal[4, 562:566] = torch.tensor([0.5, -1.0, 1.0, -0.5])
     coeff = bank._coefficients(signal.device)
     direct = replay(bank._process, signal, coeff)
+    exact = recurrence.check_direct(replay(recurrence.original, signal, coeff), direct)
     candidate = replay(blocked, signal, coeff)
     cuts = (1, 31, 563, 565, 1127)
     split = replay(blocked, signal, coeff, cuts=cuts)
@@ -115,7 +146,7 @@ def test_supplied_drive_records_drift_without_a_release_tolerance():
         assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=root)
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
         report.update(
-            commit=commit, python=platform.python_version(),
+            commit=commit, python=platform.python_version(), original_vs_direct=exact,
             torch=torch.__version__, cpu_dispatch=torch.backends.cpu.get_cpu_capability(),
             threads=torch.get_num_threads(), cuts=cuts, drive_sha256=recurrence._hash(signal),
             coefficient_sha256=recurrence._hash(torch.cat(coeff)),
