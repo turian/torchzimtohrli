@@ -112,8 +112,9 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
     if wheel:
         validate_wheel(files)
     for name, source in embedded.items():
-        if files[name] != source.read_bytes():
-            raise ValueError(f"archive content differs from {source}")
+        with _regular_file(source, "source file") as stream:
+            if files[name] != stream.read():
+                raise ValueError(f"archive content differs from {source}")
     if not wheel and tomllib.loads(files["pyproject.toml"].decode()) != tomllib.loads(
         files["pyproject.toml.orig"].decode()
     ):
@@ -139,7 +140,7 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
         or SpecifierSet(fields["Requires-Python"]) != SpecifierSet(project["requires-python"])
         or len(fields.get_all("Requires-Dist", [])) != 2
         or set(map(Requirement, fields.get_all("Requires-Dist", [])))
-        != {Requirement("torch>=2.14.1,<2.15"), Requirement("torchmetrics>=1.9,<1.10")}
+        != {Requirement("torch>=2.14.1"), Requirement("torchmetrics>=1.9")}
     ):
         raise ValueError(f"invalid package metadata in {metadata}")
     return {
@@ -161,28 +162,58 @@ def _wheel_files(payload: bytes) -> dict[str, bytes]:
         for member in z.infolist():
             if member.is_dir():
                 continue
+            if stat.S_ISLNK(member.external_attr >> 16):
+                raise ValueError(f"linked wheel member {member.filename}")
             if member.filename in files:
                 raise ValueError(f"duplicate wheel member {member.filename}")
             files[member.filename] = z.read(member)
     return files
 
 
+def _archive_files(payload: bytes, *, wheel: bool) -> dict[str, bytes]:
+    if wheel:
+        return _wheel_files(payload)
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tar:
+        for member in tar:
+            if member.isdir():
+                continue
+            name = member.name.removeprefix(f"{PREFIX}/")
+            if not member.isfile() or name == member.name or name in files:
+                raise ValueError(f"invalid sdist member {member.name}")
+            files[name] = tar.extractfile(member).read()
+    return files
+
+
+def _module_hashes(files: dict[str, bytes], *, wheel: bool) -> dict[str, str]:
+    prefix = f"{NAME}/" if wheel else f"src/{NAME}/"
+    hashes = {
+        path.removeprefix(prefix): hashlib.sha256(data).hexdigest()
+        for path, data in files.items() if path.startswith(prefix)
+    }
+    if hashes.keys() != {f"{module}.py" for module in MODULES}:
+        raise ValueError("unexpected archive module inventory")
+    return hashes
+
+
+def _check_reviewed_modules(commit: str, artifacts: list[dict]) -> None:
+    """Anchor both declarations to the recorded Git objects before installing."""
+    for module in sorted(MODULES):
+        name = f"{module}.py"
+        blob = subprocess.check_output(
+            ["git", "cat-file", "blob", f"{commit}:src/{NAME}/{name}"], cwd=ROOT,
+        )
+        expected = hashlib.sha256(blob).hexdigest()
+        for row in artifacts:
+            if row["module_sha256"].get(name) != expected:
+                raise ValueError(f"{row['filename']} differs from reviewed source: {name}")
+
+
 def audit(archive: Path) -> dict:
     with _regular_file(archive, "archive") as stream:
         payload = stream.read()
     wheel = archive.suffix == ".whl"
-    if wheel:
-        files = _wheel_files(payload)
-    else:
-        files = {}
-        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tar:
-            for member in tar:
-                if member.isdir():
-                    continue
-                name = member.name.removeprefix(f"{PREFIX}/")
-                if not member.isfile() or name == member.name or name in files:
-                    raise ValueError(f"invalid sdist member {member.name}")
-                files[name] = tar.extractfile(member).read()
+    files = _archive_files(payload, wheel=wheel)
 
     citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
     metadata = validate(files, wheel=wheel, citation=citation)
@@ -202,16 +233,12 @@ def audit(archive: Path) -> dict:
                 raise
         else:
             raise AssertionError(f"{extra} passed the distribution allowlist")
-    package = NAME if wheel else f"src/{NAME}"
     return {
         "filename": archive.name,
         "metadata": metadata,
         "sha256": hashlib.sha256(payload).hexdigest(),
         "files": sorted(files),
-        "module_sha256": {
-            f"{module}.py": hashlib.sha256(files[f"{package}/{module}.py"]).hexdigest()
-            for module in sorted(MODULES)
-        },
+        "module_sha256": _module_hashes(files, wheel=wheel),
     }
 
 
@@ -409,9 +436,15 @@ def verify_manifest(path: Path, expected_sha256: str) -> None:
         raise ValueError("unexpected package name or version")
     for name, row in zip(ARCHIVES, rows, strict=True):
         with _regular_file(path.parent / name, "archive") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if digest != row["sha256"]:
+            payload = stream.read()
+        if hashlib.sha256(payload).hexdigest() != row["sha256"]:
             raise ValueError(f"archive SHA-256 mismatch: {name}")
+        # Reopen nothing by path. Inspect the same bytes whose digest we just checked.
+        is_wheel = name.endswith(".whl")
+        files = _archive_files(payload, wheel=is_wheel)
+        for module, actual in _module_hashes(files, wheel=is_wheel).items():
+            if row["module_sha256"][module] != actual:
+                raise ValueError(f"module SHA-256 mismatch: {name} {module}")
 
 
 def check_retrieval(dist: Path, digest: str) -> None:
@@ -453,6 +486,8 @@ def main() -> None:
         print("Verified wheel and sdist digests")
         return
 
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
+        raise ValueError("distribution audit requires a clean source checkout")
     dist = ROOT / "dist"
     artifacts = [dist / name for name in ARCHIVES]
     if set(dist.glob("*.whl")) | set(dist.glob("*.tar.gz")) != set(artifacts):
@@ -469,6 +504,7 @@ def main() -> None:
         "uv_lock_sha256": hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest(),
         "artifacts": [audit(path) for path in artifacts],
     }
+    _check_reviewed_modules(manifest["commit"], manifest["artifacts"])
     for path, receipt in zip(artifacts, manifest["artifacts"], strict=True):
         with tempfile.TemporaryDirectory() as directory:
             receipt["installed_tests"] = installed(path, Path(directory), receipt, manifest["commit"])

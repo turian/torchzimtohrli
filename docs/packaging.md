@@ -41,8 +41,28 @@ provides wheels through CPython 3.14. When installing our archives on
 3.15 outside the locked project, first install the matching Torch wheel
 from the CPU index. The source selection in uv does not travel in wheel
 metadata. We make no macOS or CUDA qualification claim from Linux CI.
-The [installation constraints](../pyproject.toml) allow compatible patch
-updates. We report test results only for the exact environment exercised.
+
+### Which Torch versions can we install?
+
+We publish `torch>=2.14.1` and `torchmetrics>=1.9`. The bounds on our
+[locked environment](../pyproject.toml) apply to development and replay.
+As in [TorchMetrics](https://github.com/Lightning-AI/torchmetrics/blob/1802f1d2798181cb3deca1fb9c406e0c1dcd4b52/setup.py#L46-L75),
+we let applications resolve newer dependencies. We would add an upper
+bound for a reproducible incompatibility and document the affected range.
+
+On CPython 3.13.18 we also install the built wheel in a separate Linux
+environment with Torch 2.15.0+cpu. We verify the [CPU wheel](https://download.pytorch.org/whl/cpu/torch/)
+by SHA-256, keep the other dependencies locked, check the resolved
+requirements and run the public API, metric and WAV tests outside the
+checkout. This covers one additional combination. It leaves the primary
+matrix and the provenance of previous runs unchanged.
+
+[PyTorch’s advisory](https://github.com/pytorch/pytorch/security/advisories/GHSA-v32g-mr63-3j83)
+affects untrusted checkpoint loading on 2.14.0 and 2.14.1 and lists
+2.15.0 as patched. We recommend using a patched release. Our tests score
+tensors and WAV files. They establish neither checkpoint safety nor
+numerical qualification of every newer release. We review lock updates
+and the two-week dependency cutoff separately from the public minima.
 
 For a small local consistency check we run `uv lock --check`. We run the
 following sequence on a clean CI worker with the requested interpreter.

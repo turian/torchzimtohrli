@@ -376,9 +376,9 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "torch", marker = "python_full_version < '3.15' and sys_platform != 'linux'", specifier = ">=2.14.1,<2.15" },
-    { name = "torch", marker = "python_full_version >= '3.15' or sys_platform == 'linux'", specifier = ">=2.14.1,<2.15", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "torchmetrics", specifier = ">=1.9,<1.10" },
+    { name = "torch", marker = "python_full_version < '3.15' and sys_platform != 'linux'", specifier = ">=2.14.1" },
+    { name = "torch", marker = "python_full_version >= '3.15' or sys_platform == 'linux'", specifier = ">=2.14.1", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "torchmetrics", specifier = ">=1.9" },
 ]
 
 [package.metadata.requires-dev]
