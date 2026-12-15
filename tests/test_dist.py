@@ -16,8 +16,8 @@ from unittest.mock import patch
 
 from tools.check_dist import (
     ARCHIVES, INFO, MODULES, NAME, PREFIX, SCHEMA, VERSION,
-    _change_tie, _check_reviewed_modules, _stage_archive, _wheel_files, check_retrieval,
-    validate_wheel, verify_manifest,
+    _change_tie, _check_reviewed_modules, _executed_tests, _package_fields, _stage_archive,
+    _wheel_files, check_retrieval, validate_wheel, verify_manifest,
 )
 
 
@@ -37,6 +37,42 @@ def write_modules(path, modules):
 
 
 class DistributionChecks(unittest.TestCase):
+    def test_public_floors_reject_restoring_either_cap_in_each_format(self):
+        original = b"Requires-Dist: torch>=2.14.1\nRequires-Dist: torchmetrics>=1.9\n\n"
+        for wheel, name in ((False, "PKG-INFO"), (True, f"{INFO}/METADATA")):
+            _package_fields({name: original}, wheel=wheel)
+            for minimum, cap in ((b"torch>=2.14.1", b",<2.15"), (b"torchmetrics>=1.9", b",<1.10")):
+                with self.subTest(archive=name, dependency=minimum):
+                    capped = original.replace(minimum, minimum + cap)
+                    with self.assertRaisesRegex(ValueError, "invalid public requirements"):
+                        _package_fields({name: capped}, wheel=wheel)
+                    _package_fields({name: original}, wheel=wheel)
+
+    def test_count_only_executed_installed_tests(self):
+        cases = (
+            '<testcase classname="test_api" name="mono"/>'
+            '<testcase classname="test_api.Batch" name="stereo"/>'
+            '<testcase classname="test_api" name="optional"><skipped/></testcase>'
+            '<testcase classname="test_metric" name="streamed"/>'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "results.xml"
+
+            def read(wav):
+                report.write_text(f"<testsuites><testsuite>{cases}{wav}</testsuite></testsuites>")
+                return _executed_tests(report)
+
+            valid = '<testcase classname="test_wav" name="pcm"/>'
+            expected = {"test_api": 2, "test_metric": 1, "test_wav": 1}
+            self.assertEqual(read(valid), expected)
+            for absent in ("", '<testcase classname="test_wav" name="pcm"><skipped/></testcase>'):
+                with self.assertRaisesRegex(ValueError, "no executed tests in test_wav"):
+                    read(absent)
+            for tag in ("failure", "error"):
+                with self.assertRaisesRegex(ValueError, "unsuccessful installed test"):
+                    read(f'<testcase classname="test_wav" name="pcm"><{tag}/></testcase>')
+            self.assertEqual(read(valid), expected)
+
     def test_distribution_inventory_matches_runtime_modules(self):
         package = Path(__file__).resolve().parents[1] / "src" / NAME
         self.assertEqual({path.stem for path in package.glob("*.py")}, MODULES)

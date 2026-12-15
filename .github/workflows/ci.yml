@@ -91,12 +91,14 @@ jobs:
           uv build --offline --no-build-isolation --python "$build_env/bin/python" \
             --wheel dist/*.tar.gz --out-dir dist
       - name: Check both clean installations and replay the alignment tie offline
+        id: archives
         run: |
           python_path="$(uv run --locked --offline python -Ic 'import sys; print(sys._base_executable)')"
           sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
             --no-new-privs env -i HOME="$HOME" PATH="$PATH" UV_PYTHON="$python_path" \
             UV_CACHE_DIR="$(uv cache dir)" UV_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             uv run --locked --offline --no-sync python -I tools/check_dist.py
+          echo "manifest=$(sha256sum dist/manifest.json | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Record the two public 31-sample CPU controls and cosine sensitivity
         env:
           TORCHZIMTOHRLI_CPU_WITNESS: "1"
@@ -107,6 +109,7 @@ jobs:
       - name: Exercise the installed wheel on Torch 2.15 CPU
         if: matrix.python == '3.13.18'
         env:
+          MANIFEST: ${{ steps.archives.outputs.manifest }}
           WHEEL: https://download-r2.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp313-cp313-manylinux_2_28_x86_64.whl
           SHA256: 0f6f69701b2d38ddc412364dfb92e2e13e74960d33fa3573b4930ced626e81c7
         run: |
@@ -118,9 +121,6 @@ jobs:
             --require-hashes "torch @ $WHEEL#sha256=$SHA256"
           uv --no-config pip install --python "$py" --offline --no-index dist/*.whl
           uv --no-config pip check --python "$py"
-          mkdir "$work/examples"
-          cp examples/score_wav.py "$work/examples/"
-          cp tests/test_{api,metric,wav}.py "$work"
           cd "$work"
           "$py" -I - <<'PYTHON'
           import sys
@@ -133,4 +133,8 @@ jobs:
           assert Path(torchzimtohrli.__file__).resolve().is_relative_to(sys.prefix)
           print(sys.version, torch.__version__, torchmetrics.__version__)
           PYTHON
-          "$py" -I -m pytest -q test_api.py test_metric.py test_wav.py
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+            --no-new-privs env -i HOME="$HOME" PATH="$PATH" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+            "$py" -I "$GITHUB_WORKSPACE/tools/check_dist.py" \
+              --verify-manifest "$GITHUB_WORKSPACE/dist/manifest.json" \
+              --expected-sha256 "$MANIFEST" --check-installed-wheel

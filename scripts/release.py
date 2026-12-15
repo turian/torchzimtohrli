@@ -17,22 +17,63 @@ PYTHONS = {
     "CPU on Python 3.15.2": "3.15.2",
 }
 BUILD = "Build source archive, then wheel from that archive"
+TORCH_215 = "Exercise the installed wheel on Torch 2.15 CPU"
+TIE_INSTALL = "Check both clean installations and replay the alignment tie offline"
 INSTALL = {
     "Check both clean installations without networking",
-    "Check both clean installations and replay the alignment tie offline",
+    TIE_INSTALL,
 }
 CPU_CONTROLS = {
     "Record the two public 31-sample CPU controls",
     "Record the two public 31-sample CPU controls and cosine sensitivity",
 }
-FILES = {"torchzimtohrli-0.9.0.tar.gz", "torchzimtohrli-0.9.0-py3-none-any.whl"}
+WHEEL = "torchzimtohrli-0.9.0-py3-none-any.whl"
+FILES = {"torchzimtohrli-0.9.0.tar.gz", WHEEL}
 
 
 def github(path):
     return subprocess.check_output(["gh", "api", f"repos/{REPO}/actions/{path}"])
 
 
-def check_manifest(log, ref, python):
+def check_installed_ties(lines, manifest):
+    """Bind the installed observations to the job's own archive pair."""
+    build = manifest["build"]
+    artifacts = {item["filename"]: item for item in manifest["artifacts"]}
+    expected = {("original", name) for name in FILES}
+    if build["python"] == PYTHONS["CPU compatibility"]:
+        expected.update({("changed", WHEEL), ("restored", WHEEL)})
+    seen = {}
+    for line in lines:
+        if not line.startswith("INSTALLED_TIE "):
+            continue
+        row = json.loads(line.removeprefix("INSTALLED_TIE "))
+        key = row["run"], row["archive_name"]
+        if key not in expected or key in seen:
+            raise ValueError(f"unexpected or duplicate installed replay: {key}")
+        item = artifacts[row["archive_name"]]
+        obs = row["observation"]
+        if (row["commit"], obs["schema"], obs["python"], obs["torch"], obs["module"],
+            obs["version"], obs["device"]) != (
+            manifest["commit"], "installed-tie-v1", build["python"], build["packages"]["torch"],
+            "torchzimtohrli/_alignment.py", "0.9.0", "cpu",
+        ):
+            raise ValueError(f"installed replay identity differs: {key}")
+        # Only the deliberately changed wheel should have two different digests.
+        changed = row["run"] == "changed"
+        for actual, original in (
+            (row["archive_sha256"], item["sha256"]),
+            (obs["module_sha256"], item["module_sha256"]["_alignment.py"]),
+        ):
+            if not re.fullmatch("[0-9a-f]{64}", actual) or (actual != original) != changed:
+                raise ValueError(f"installed replay digest mismatch: {key}")
+        seen[key] = obs
+    if seen.keys() != expected:
+        raise ValueError(f"missing installed replay: {sorted(expected - seen.keys())}")
+    if ("restored", WHEEL) in seen and seen["restored", WHEEL] != seen["original", WHEEL]:
+        raise ValueError("restored wheel observation differs")
+
+
+def check_manifest(log, ref, python, *, tie_replay=False):
     # The distribution checker prints a detached digest followed by indented JSON.
     lines = [line.partition(" ")[2] for line in log.decode().splitlines()]
     markers = [i for i, line in enumerate(lines) if re.fullmatch(r"[0-9a-f]{64}  manifest\.json", line)]
@@ -57,10 +98,14 @@ def check_manifest(log, ref, python):
             raise ValueError(f"missing installed tests for {item['filename']}")
         if not re.fullmatch("[0-9a-f]{64}", item["sha256"]):
             raise ValueError(f"invalid SHA-256 for {item['filename']}")
-    return {"manifest_sha256": digest, "archives": {i["filename"]: i["sha256"] for i in artifacts}}
+    if tie_replay:
+        check_installed_ties(lines, manifest)
+    return {"manifest_sha256": digest, "archives": {i["filename"]: i["sha256"] for i in artifacts},
+            "installed_tests": {i["filename"]: i["installed_tests"] for i in artifacts},
+            "installed_tie_checked": tie_replay}
 
 
-def installation_log(job):
+def installation_log(job, *, torch_215=False):
     """Require one successful step per check, including historical step names."""
     name = job["name"]
     if job["conclusion"] != "success":
@@ -80,6 +125,8 @@ def installation_log(job):
         required += ["Record the short and full directional checks",
                      "Check the software citation and update policy",
                      "Record CPU recurrence drift on the pinned diagnostic inputs"]
+        if torch_215:
+            required.append(TORCH_215)
     for label in required:
         passed({label})
     passed(CPU_CONTROLS)
@@ -103,13 +150,18 @@ def check_run(run, ref):
     if jobs["total_count"] != len(PYTHONS) or sorted(j["name"] for j in jobs["jobs"]) != sorted(PYTHONS):
         raise ValueError("incomplete or unexpected Python job matrix")
     receipts = {}
+    # Older workflows predate the 2.15 step. In the newer matrix GitHub lists
+    # it on every interpreter, with a skip expected outside the primary job.
+    torch_215 = any(step["name"] == TORCH_215 for job in jobs["jobs"] for step in job["steps"])
     with zipfile.ZipFile(io.BytesIO(github(attempt + "/logs"))) as logs:
         for job in jobs["jobs"]:
             name = job["name"]
-            entry = installation_log(job)
-            receipts[name] = check_manifest(logs.read(entry), ref, PYTHONS[name])
+            entry = installation_log(job, torch_215=torch_215)
+            receipts[name] = check_manifest(
+                logs.read(entry), ref, PYTHONS[name], tie_replay=entry.endswith(f"_{TIE_INSTALL}.txt"),
+            )
     print(json.dumps({"ref": ref, "run": run["html_url"], "attempt": run["run_attempt"],
-                      "package_checks": receipts}, indent=2))
+                      "torch_215_step_checked": torch_215, "package_checks": receipts}, indent=2))
     print("PASS hosted package rehearsal. Candidate retention, independent qualification and publication require separate evidence.")
     return 0
 
