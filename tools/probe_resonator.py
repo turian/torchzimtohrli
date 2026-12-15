@@ -100,10 +100,12 @@ def energy_observations(trace):
     band = change["band"]
     if (
         dropped["case"] != "delayed" or dropped["fault"] != "drop_carry"
-        or dropped["field"] != "observed_carry" or (dropped["step"], dropped["band"]) != (0, 0)
+        or dropped["field"] != "observed_carry"
+        or any(type(dropped[k]) is not int or dropped[k] != 0 for k in ("step", "band"))
         or dropped["observed"] != "00000000" or carry[2][0] == 0
         or dropped["predicted"] != delayed["observed_carry"][0]
-        or change["step"] != 1 or type(band) is not int or not 0 <= band < 128
+        or type(change["step"]) is not int or change["step"] != 1
+        or type(band) is not int or not 0 <= band < 128
         or change["predicted"] != delayed["observed_energy"][1][band]
         or change["predicted"] == change["observed"]
         or dropped["altered_frames_sha256"] == delayed["frames_sha256"]
@@ -137,7 +139,7 @@ def load_stage(stage):
         or control["altered_frames_sha256"] == trace["cases"][2]["frames_sha256"]
     ):
         raise ValueError("missing or ineffective linear control")
-    return decoded, energy_observations(trace)
+    return decoded, trace, smoke["filter_sha256"]
 
 
 def compare(decoded):
@@ -229,7 +231,7 @@ def _measure(field, expected, actual):
     }, first
 
 
-def measure_energy(decoded, observations):
+def measure_energy(decoded, observations, *, word_cases=None):
     import torch
     from torchzimtohrli import _filterbank as bank
 
@@ -258,21 +260,34 @@ def measure_energy(decoded, observations):
         split = torch.stack(emitted + block + bank._flush(final), dim=1)
         if not torch.equal(actual.view(torch.int32), split.view(torch.int32)):
             raise InvalidEnergy("frames", "tail_reset" if tail is reset else "split")
+    if word_cases is not None:
+        def words(row):
+            return [f"{x & 0xffffffff:08x}" for x in row.view(torch.int32).tolist()]
+
+        for (name, _, _), pair, overlap_row in zip(CASES, actual, state.current, strict=True):
+            word_cases.append({
+                "id": name, "frames": [words(row) for row in pair], "carry": words(overlap_row),
+            })
     return {**summary, **overlap}, {"frames": first, "carry": first_carry}
+
+
+def _publish(record, destination):
+    payload = json.dumps(record, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    # A hard link publishes the complete, closed file exclusively, even if a
+    # second writer claimed the destination or left a dangling symlink.
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete_on_close=False) as out:
+        os.fchmod(out.fileno(), 0o600)
+        if out.write(payload) != len(payload):
+            raise OSError("short diagnostic write")
+        out.close()
+        os.link(out.name, destination)
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _save_difference(difference, destination):
     if destination:
         try:
-            payload = json.dumps(difference, allow_nan=False).encode("utf-8")
-            # Publish only a complete, closed file. The hard link fails if the
-            # destination already exists, including a dangling symbolic link.
-            with tempfile.NamedTemporaryFile(dir=destination.parent, delete_on_close=False) as out:
-                os.fchmod(out.fileno(), 0o600)
-                if out.write(payload) != len(payload):
-                    raise OSError("short diagnostic write")
-                out.close()
-                os.link(out.name, destination)
+            _publish(difference, destination)
         except (OSError, TypeError, ValueError, RecursionError):
             print("WARN: could not save the private diagnostic")
 
@@ -290,25 +305,47 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", type=Path)
     parser.add_argument("--difference", type=Path, help="new private file for the first mismatch")
+    parser.add_argument("--energy-words", type=Path, help="new private file for the Rust recount")
     args = parser.parse_args(argv)
+    word_cases = [] if args.energy_words else None
     try:
-        decoded, observations = load_stage(args.stage)
+        if (
+            args.energy_words and args.difference
+            and args.difference.resolve() == args.energy_words.resolve()
+        ):
+            print("BLOCKED: private outputs need separate destinations")
+            return 2
+        decoded, trace, filter_sha256 = load_stage(args.stage)
         difference = compare(decoded)
         if difference:
             return report_failure(difference, args.difference)
-        summary, first = measure_energy(decoded, observations)
+        print("PASS: CPU resonator, 5 cases x 565 samples x 7 operands x 2 schedules")
+        summary, first = measure_energy(decoded, energy_observations(trace), word_cases=word_cases)
     except InvalidEnergy as error:
         field, mismatch = error.args
         return report_failure(
             {"schedule": "supplied", "field": field, "mismatch": mismatch}, args.difference
         )
-    except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError, ImportError):
-        print("BLOCKED: check the native filter stage, profile and Torch environment")
+    except (ValueError, TypeError, KeyError, IndexError, struct.error):
+        print("BLOCKED: invalid native filter stage or operands")
         return 2
-    print("PASS: CPU resonator, 5 cases x 565 samples x 7 operands x 2 schedules")
+    except (OSError, RuntimeError, ImportError):
+        print("BLOCKED: native stage or Torch environment unavailable")
+        return 2
+    if args.energy_words:
+        try:
+            digest = _publish({
+                "schema": "torch-supplied-energy-v1", "filter_sha256": filter_sha256,
+                "cases": word_cases,
+            }, args.energy_words)
+        except (OSError, TypeError, ValueError, RuntimeError):
+            print("BLOCKED: could not publish the private energy record")
+            return 2
     if any(first.values()):
         _save_difference({"status": "MEASURED", **first}, args.difference)
     print("CPU_FRAME_ENERGY", json.dumps(summary, allow_nan=False, separators=(",", ":")))
+    if args.energy_words:
+        print("CPU_ENERGY_SHA256", digest)
     return 0
 
 

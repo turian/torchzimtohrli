@@ -9,7 +9,7 @@ import platform
 import re
 import struct
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import NamedTuple
@@ -257,6 +257,7 @@ def measure(pairs, *, cpu_diagnostic=False, batches=None):
 
     # Preserve the original [C,T] public call for individual controls.
     calls = batches if batches is not None else [[i] for i in range(len(pairs))]
+    completed = []
     results = {}
     with torch.inference_mode():
         for indices in calls:
@@ -277,20 +278,22 @@ def measure(pairs, *, cpu_diagnostic=False, batches=None):
                 if index in results:
                     raise ValueError("duplicate replay pair")
                 results[index] = distances
+            if batches is not None:
+                completed.append({"shape": list(preds.shape), "indices": indices.copy()})
     rows = [
         {**channel, "distance": distance}
         for index, pair in enumerate(pairs)
         for channel, distance in zip(pair.channels, results[index], strict=True)
     ]
     if cpu_diagnostic:
-        return rows, cpu_settings()
+        return rows, cpu_settings(), completed
     package = Path(torchzimtohrli.__file__).parent
     return rows, {
         "module_sha256": {p.name: sha256(p.read_bytes()) for p in sorted(package.glob("*.py"))},
         "python": platform.python_version(), "torch": torch.__version__,
         "machine": platform.machine(), "cpu_dispatch": torch.backends.cpu.get_cpu_capability(),
         "threads": torch.get_num_threads(),
-    }
+    }, completed
 
 
 @contextmanager
@@ -319,7 +322,8 @@ def main(argv=None):
     mode.add_argument(
         "--native-batches", type=Path, metavar="FILE",
         help="compare native rows after rotating each exact [channels, samples] group by one "
-        "and scoring [batch, channels, samples] in a single call per group",
+        "and scoring [batch, channels, samples] in a single call per group. "
+        "Write the call order to OUTPUT.batch-order.json",
     )
     mode.add_argument("--cpu-diagnostic", action="store_true", help="replay only first-31 and final-31")
     args = parser.parse_args(argv)
@@ -327,8 +331,14 @@ def main(argv=None):
     native_path = args.native or args.native_batches
     native = native_rows(read_json(native_path), pairs) if native_path else None
     batches = permuted_batches(pairs) if args.native_batches else None
-    with private_output(args.output) as stream:
-        rows, environment = measure(pairs, cpu_diagnostic=args.cpu_diagnostic, batches=batches)
+    receipt = (
+        private_output(Path(str(args.output) + ".batch-order.json"))
+        if batches is not None else nullcontext()
+    )
+    with private_output(args.output) as stream, receipt as order:
+        rows, environment, completed = measure(
+            pairs, cpu_diagnostic=args.cpu_diagnostic, batches=batches
+        )
         if args.cpu_diagnostic:
             diagnostic = {
                 "schema": "torch-cpu-diagnostic-v1", "inventory_sha256": INVENTORY_SHA256,
@@ -346,8 +356,15 @@ def main(argv=None):
             "rows": rows, "comparison": comparison,
         }
         json.dump(report, stream, allow_nan=False)
+        if order is not None:
+            json.dump({
+                "schema": "torch-cpu-batch-order-v1",
+                "inventory_sha256": INVENTORY_SHA256,
+                "candidate_score_sha256": comparison["candidate_score_sha256"],
+                "calls": completed,
+            }, order, allow_nan=False)
     if batches is not None:
-        print("Permuted CPU batches", len(batches))
+        print("Permuted CPU batches", len(completed))
     print(f"CPU controls {len(pairs)} pairs, {len(rows)} channels, 0 benchmark pairs")
     print("Candidate score SHA-256", comparison["candidate_score_sha256"])
     print("Exact Google digest match", comparison["exact_digest_match"])

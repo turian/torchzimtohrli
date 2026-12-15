@@ -262,14 +262,36 @@ def test_native_batch_channel_order_and_recovery(tmp_path, monkeypatch, capsys):
     }))
     monkeypatch.setattr(replay, "GOOGLE_SHA256", replay.score_digest(native))
 
-    def run(name, mode="--native-batches"):
+    rotated = [
+        {"shape": [2, 1, 31], "indices": [4, 0]},
+        {"shape": [3, 2, 31], "indices": [2, 3, 1]},
+    ]
+
+    def run(name, mode="--native-batches", expected_calls=rotated):
         output = tmp_path / name
         replay.main([*map(str, export), str(output), mode, str(source)])
         report = json.loads(output.read_bytes())
         assert report["schema"] == "torch-cpu-controls-v1" and report["benchmark_pairs"] == 0
         assert (report["pairs"], report["channels"]) == (5, 8)
         assert report["comparison"] == replay.compare(report["rows"], native)
+        receipt = tmp_path / (name + ".batch-order.json")
+        if mode == "--native-batches":
+            assert receipt.stat().st_mode & 0o077 == 0
+            assert json.loads(receipt.read_bytes()) == {
+                "schema": "torch-cpu-batch-order-v1",
+                "inventory_sha256": replay.INVENTORY_SHA256,
+                "candidate_score_sha256": replay.score_digest(report["rows"]),
+                "calls": expected_calls,
+            }
+        else:
+            assert not receipt.exists()
         return report
+
+    blocked = tmp_path / "blocked.batch-order.json"
+    blocked.write_bytes(b"existing")
+    with pytest.raises(FileExistsError):
+        run("blocked")
+    assert blocked.read_bytes() == b"existing" and not (tmp_path / "blocked").exists()
 
     single = run("single", "--native")
     baseline = run("baseline")
@@ -278,6 +300,15 @@ def test_native_batch_channel_order_and_recovery(tmp_path, monkeypatch, capsys):
         # CPU words can drift. The two native controls have distinct score order.
         d = [row["distance"] for row in report["rows"]]
         assert max(d[0], d[1], d[4]) < min(d[2], d[3], d[5], d[6], d[7])
+
+    # Restored channel order alone cannot expose an omitted rotation.
+    with monkeypatch.context() as fault:
+        fault.setattr(replay, "permuted_batches", lambda pairs: [[0, 4], [1, 2, 3]])
+        unrotated = run("unrotated", expected_calls=[
+            {"shape": [2, 1, 31], "indices": [0, 4]},
+            {"shape": [3, 2, 31], "indices": [1, 2, 3]},
+        ])
+    assert unrotated["rows"] == baseline["rows"]
 
     score = functional.zimtohrli
     calls = []
