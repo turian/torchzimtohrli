@@ -1,19 +1,39 @@
 """Small metadata controls in addition to the archive and installation checks."""
 
 import hashlib
+import io
 import json
 import os
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 from tools.check_dist import (
-    ARCHIVES, INFO, MODULES, NAME, SCHEMA, VERSION,
-    _change_tie, _stage_archive, check_retrieval, validate_wheel, verify_manifest,
+    ARCHIVES, INFO, MODULES, NAME, PREFIX, SCHEMA, VERSION,
+    _change_tie, _check_reviewed_modules, _stage_archive, _wheel_files, check_retrieval,
+    validate_wheel, verify_manifest,
 )
+
+
+def write_modules(path, modules):
+    """Write actual package members for the standard-library retrieval check."""
+    if path.suffix == ".whl":
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, payload in modules.items():
+                archive.writestr(f"{NAME}/{name}", payload)
+    else:
+        with tarfile.open(path, "w:gz") as archive:
+            for name, payload in modules.items():
+                info = tarfile.TarInfo(f"{PREFIX}/src/{NAME}/{name}")
+                info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 class DistributionChecks(unittest.TestCase):
@@ -44,6 +64,15 @@ class DistributionChecks(unittest.TestCase):
                 validate_wheel(files | {record: invalid})
         with self.assertRaisesRegex(ValueError, "py3-none-any"):
             validate_wheel(files | {wheel: data.replace(b"py3", b"py2")})
+
+    def test_linked_wheel_member_is_not_source(self):
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            link = zipfile.ZipInfo(f"{NAME}/_cuda_fused.py")
+            link.external_attr = (stat.S_IFLNK | 0o777) << 16
+            archive.writestr(link, b"other.py")
+        with self.assertRaisesRegex(ValueError, "linked wheel member"):
+            _wheel_files(payload.getvalue())
 
     def test_manifest_pin_and_source_identity_before_retrieval(self):
         # No archives should be opened when the pin or the payload comparison fails.
@@ -95,9 +124,14 @@ class DistributionChecks(unittest.TestCase):
                 self.assertEqual(staged.read_bytes(), payload)
 
     def test_detached_cli_checks_pinned_identity_and_regular_files(self):
-        script = Path(__file__).resolve().parents[1] / "tools/check_dist.py"
+        checkout = Path(__file__).resolve().parents[1]
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
+        modules = {p.name: p.read_bytes() for p in (checkout / "src" / NAME).glob("*.py")}
+        digests = {name: hashlib.sha256(data).hexdigest() for name, data in modules.items()}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            script = root / "check_dist.py"
+            script.write_bytes((checkout / "tools/check_dist.py").read_bytes())
             stage = root / "stage"
             stage.mkdir()
             path = stage / "manifest.json"
@@ -105,13 +139,11 @@ class DistributionChecks(unittest.TestCase):
             linked.symlink_to(stage, target_is_directory=True)
             rows = []
             for name in ARCHIVES:
-                payload = name.encode()
-                (stage / name).write_bytes(payload)
                 rows.append({
                     "filename": name,
-                    "sha256": hashlib.sha256(payload).hexdigest(),
+                    "sha256": write_modules(stage / name, modules),
                     "metadata": {"name": NAME, "version": VERSION},
-                    "module_sha256": {f"{module}.py": "a" * 64 for module in MODULES},
+                    "module_sha256": digests.copy(),
                 })
 
             def write_manifest():
@@ -123,7 +155,7 @@ class DistributionChecks(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, "-I", "-S", script, "--verify-manifest", linked / path.name,
                      "--expected-sha256", digest],
-                    cwd=stage, capture_output=True, text=True, timeout=10,
+                    cwd=stage, env=os.environ | {"PATH": ""}, capture_output=True, text=True, timeout=10,
                 )
                 if error is None:
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -132,7 +164,30 @@ class DistributionChecks(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(error, result.stderr)
 
+            _check_reviewed_modules(commit, rows)
             check(write_manifest())
+            # Agreement between two declarations cannot authenticate the CUDA source.
+            cuda = "_cuda_fused.py"
+            changed = modules | {cuda: modules[cuda] + b"\n# changed\n"}
+            missing = {name: data for name, data in modules.items() if name != cuda}
+            for row in rows:
+                row["module_sha256"][cuda] = hashlib.sha256(changed[cuda]).hexdigest()
+            with self.assertRaisesRegex(ValueError, "differs from reviewed source: _cuda_fused"):
+                _check_reviewed_modules(commit, rows)
+            check(write_manifest(), "module SHA-256 mismatch")
+            for row in rows:
+                row["module_sha256"][cuda] = digests[cuda]
+            _check_reviewed_modules(commit, rows)
+            check(write_manifest())
+            # Keep whole-archive hashes current so only the member check can reject.
+            for row in rows:
+                archive = stage / row["filename"]
+                row["sha256"] = write_modules(archive, changed)
+                check(write_manifest(), f"module SHA-256 mismatch: {archive.name} {cuda}")
+                row["sha256"] = write_modules(archive, missing)
+                check(write_manifest(), "unexpected archive module inventory")
+                row["sha256"] = write_modules(archive, modules)
+                check(write_manifest())
             for field in ("name", "version"):
                 for row in rows:
                     row["metadata"][field] += ".changed"
@@ -141,9 +196,12 @@ class DistributionChecks(unittest.TestCase):
                     row["metadata"][field] = row["metadata"][field].removesuffix(".changed")
             for row in rows:
                 del row["module_sha256"]["metric.py"]
+            with self.assertRaisesRegex(ValueError, "differs from reviewed source: metric.py"):
+                _check_reviewed_modules(commit, rows)
             check(write_manifest(), "unexpected module inventory")
             for row in rows:
-                row["module_sha256"]["metric.py"] = "a" * 64
+                row["module_sha256"]["metric.py"] = digests["metric.py"]
+            _check_reviewed_modules(commit, rows)
             digest = write_manifest()
             check(digest)
             for flag in ("O_NOFOLLOW", "O_NONBLOCK"):
