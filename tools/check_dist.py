@@ -1,0 +1,189 @@
+"""Audit archives, then score outside the checkout with each clean installation."""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import tomllib
+import zipfile
+from email.parser import BytesParser
+from pathlib import Path
+from xml.etree import ElementTree
+
+from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
+
+ROOT = Path(__file__).resolve().parents[1]
+PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+NAME = "torchzimtohrli"
+VERSION = "0.9.0"
+PREFIX = f"{NAME}-{VERSION}"
+INFO = f"{PREFIX}.dist-info"
+MODULES = {
+    "__init__", "_alignment", "_api", "_filterbank", "_inputs", "_nsim",
+    "_perceptual", "_resonator", "functional", "metric",
+}
+LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
+
+
+def validate(files: dict[str, bytes], *, wheel: bool) -> None:
+    """Require an explicit inventory, including the original adapted source bytes."""
+    sources = {f"{NAME}/{module}.py" for module in MODULES}
+    embedded = {
+        (name if wheel else f"src/{name}"): ROOT / "src" / name for name in sources
+    }
+    for license_file in LICENSES:
+        key = f"{INFO}/licenses/{license_file}" if wheel else license_file
+        embedded[key] = ROOT / license_file
+
+    if wheel:
+        metadata = f"{INFO}/METADATA"
+        generated = {metadata, f"{INFO}/WHEEL", f"{INFO}/RECORD"}
+    else:
+        metadata = "PKG-INFO"
+        generated = {metadata, "pyproject.toml"}
+        embedded["pyproject.toml.orig"] = ROOT / "pyproject.toml"
+        embedded["README.md"] = ROOT / "README.md"
+
+    diff = files.keys() ^ (generated | embedded.keys())
+    if diff:
+        raise ValueError(f"unexpected or missing distribution files: {sorted(diff)}")
+    for name, source in embedded.items():
+        if files[name] != source.read_bytes():
+            raise ValueError(f"archive content differs from {source}")
+    if not wheel and tomllib.loads(files["pyproject.toml"].decode()) != tomllib.loads(
+        files["pyproject.toml.orig"].decode()
+    ):
+        raise ValueError("sdist build settings changed")
+
+    fields = BytesParser().parsebytes(files[metadata])
+    if (
+        fields["Name"] != NAME
+        or fields["Version"] != VERSION
+        or fields["License-Expression"] != "Apache-2.0"
+        or set(fields.get_all("License-File", [])) != LICENSES
+        or "Private :: Do Not Upload" not in fields.get_all("Classifier", [])
+        or SpecifierSet(fields["Requires-Python"]) != SpecifierSet(PROJECT["requires-python"])
+        or set(map(Requirement, fields.get_all("Requires-Dist", [])))
+        != {Requirement("torch>=2.14.1,<2.15"), Requirement("torchmetrics>=1.9,<1.10")}
+    ):
+        raise ValueError(f"invalid package metadata in {metadata}")
+
+
+def audit(archive: Path) -> dict:
+    files = {}
+    wheel = archive.suffix == ".whl"
+    if wheel:
+        with zipfile.ZipFile(archive) as z:
+            for member in z.infolist():
+                if member.is_dir():
+                    continue
+                if member.filename in files:
+                    raise ValueError(f"duplicate wheel member {member.filename}")
+                files[member.filename] = z.read(member)
+    else:
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in tar:
+                if member.isdir():
+                    continue
+                name = member.name.removeprefix(f"{PREFIX}/")
+                if not member.isfile() or name == member.name or name in files:
+                    raise ValueError(f"invalid sdist member {member.name}")
+                files[name] = tar.extractfile(member).read()
+
+    validate(files, wheel=wheel)
+    try:
+        validate(files | {"restricted.wav": b""}, wheel=wheel)
+    except ValueError as exc:
+        if "restricted.wav" not in str(exc):
+            raise
+    else:
+        raise AssertionError("a misplaced audio file passed the allowlist")
+    return {
+        "filename": archive.name,
+        "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "files": sorted(files),
+    }
+
+
+PROBE = """
+import importlib.metadata, importlib.util, sys, sysconfig
+from pathlib import Path
+if len(sys.argv) > 1:
+    sys.path.insert(0, sys.argv[1])
+path = Path(importlib.util.find_spec("torchzimtohrli").origin).resolve()
+expected = Path(sysconfig.get_path("purelib")) / "torchzimtohrli" / "__init__.py"
+if path != expected.resolve():
+    sys.exit("checkout shadow: " + str(path))
+import torch, torchmetrics, torchzimtohrli
+if importlib.metadata.version("torchzimtohrli") != "0.9.0":
+    sys.exit("installed version changed")
+print(path, sys.version, torch.__version__, torchmetrics.__version__)
+"""
+
+
+def installed(archive: Path, work: Path) -> None:
+    env = dict(os.environ, UV_PROJECT_ENVIRONMENT=str(work / ".venv"), UV_OFFLINE="1")
+    env.pop("VIRTUAL_ENV", None)
+    env.pop("PYTHONPATH", None)
+    python = work / ".venv/bin/python"
+
+    def uv(*args, **kwargs):
+        return subprocess.run(["uv", *args], cwd=work, env=env, check=True, **kwargs)
+
+    deps = ("sync", "--locked", "--project", ROOT, "--no-install-project", "--no-dev")
+    if archive.suffix == ".whl":
+        uv(*deps)
+        uv("pip", "install", "--python", python, "--no-deps", archive)
+    else:
+        uv(*deps, "--group", "build")
+        uv("pip", "install", "--python", python, "--no-deps", "--no-build-isolation", archive)
+        uv("pip", "uninstall", "--python", python, "uv-build")
+    uv("pip", "check", "--python", python)
+    run = ("run", "--locked", "--project", ROOT, "--no-sync", "python", "-I")
+    uv(*run, "-c", PROBE)
+    try:
+        uv(*run, "-c", PROBE, ROOT / "src", capture_output=True, text=True)
+    except subprocess.CalledProcessError as exc:
+        if f"checkout shadow: {ROOT / 'src'}" not in exc.stderr:
+            raise
+    else:
+        raise AssertionError("a checkout import passed the installation check")
+
+    # The example runs before we introduce any test dependencies.
+    shutil.copy(ROOT / "examples/tensors.py", work)
+    uv(*run, "tensors.py")
+    uv(*deps, "--inexact", "--group", "test")
+    uv(*run, "-c", PROBE)
+    for name in ("test_api.py", "test_metric.py"):
+        shutil.copy(ROOT / "tests" / name, work)
+    uv(*run, "-m", "pytest", "-q", "--junitxml=results.xml", "test_api.py", "test_metric.py")
+    cases = ElementTree.parse(work / "results.xml").findall(".//testcase")
+    for suite in ("test_api", "test_metric"):
+        if not any(c.get("classname", "").split(".")[0] == suite and c.find("skipped") is None for c in cases):
+            raise ValueError(f"no executed tests in {suite}")
+
+
+def main() -> None:
+    dist = ROOT / "dist"
+    artifacts = [dist / f"{PREFIX}.tar.gz", dist / f"{PREFIX}-py3-none-any.whl"]
+    if set(dist.glob("*.whl")) | set(dist.glob("*.tar.gz")) != set(artifacts):
+        raise ValueError("expected exactly one sdist and its wheel")
+    manifest = {
+        "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+        "uv_lock_sha256": hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest(),
+        "artifacts": [audit(path) for path in artifacts],
+    }
+    for path in artifacts:
+        with tempfile.TemporaryDirectory() as directory:
+            installed(path, Path(directory))
+    report = json.dumps(manifest, indent=2)
+    (dist / "manifest.json").write_text(report + "\n")
+    print(report)
+
+
+if __name__ == "__main__":
+    main()

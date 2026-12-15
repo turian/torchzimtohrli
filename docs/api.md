@@ -1,0 +1,115 @@
+# Reference-first channel distances
+
+For application code that needs explicit mono or stereo handling, we use
+`distance(reference, estimate)` or `distance_batch(reference, estimate)`.
+**The reference comes first in these two helpers.** For the TorchMetrics
+interface, we pass the estimate as `preds` and the reference as `target`.
+We keep these argument conventions separate because swapping the inputs
+can change the order of alignment decisions.
+
+```python
+import torch
+from torchzimtohrli import distance, distance_batch
+
+reference = torch.linspace(-0.75, 0.75, 96)
+estimate = reference.roll(13) * 0.5
+score = distance(reference, estimate, sample_rate=48000)
+pairs = torch.stack((reference, estimate))[:, None, :]
+channels = distance_batch(pairs, pairs.flip(0), reduction="none")
+assert score.shape == () and channels.shape == (2, 1)
+```
+
+## Shapes and units
+
+We require matching dense `torch.float32` tensors on one CPU or CUDA device.
+Each signal contains finite samples in [−1, 1] at 48 kHz. We accept strided
+views, including repeated references. We preserve the input values, channel
+order and connection to autograd. We leave decoding and any resampling to
+the caller.
+
+| Helper | Shape of both arguments | `reduction="none"` | `"mean"` or `"rms"` |
+| --- | --- | --- | --- |
+| `distance` | `[T]` | `[1]` | scalar |
+| `distance` | `[C,T]` | `[C]` | scalar |
+| `distance_batch` | `[B,C,T]` | `[B,C]` | `[B]` |
+
+Each axis must be nonempty and `C` must be 1 or 2. We interpret a matrix
+in `distance` as one multichannel signal. For a batch of mono signals we
+insert the channel dimension explicitly. All results are float32 tensors
+on the input device. Both `sample_rate=48000` and `reduction="mean"` are
+keyword-only defaults.
+
+We compute the [raw distance](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670)
+as one minus similarity on each channel. Smaller values mean closer
+signals under this metric. The channel fold is a wrapper policy.
+For channel distances 0.3 and 0.4 we get a mean of 0.35 and an RMS of
+about 0.35355. An unnormalized L2 norm would give 0.5. We keep the
+[publication interpretation and executable profiles](https://github.com/turian/verifyzimtohrli/issues/15)
+separate. We have yet to qualify the candidate against the two native
+builds. The raw number has no MOS calibration here.
+
+We process silence and sub-frame signals through the same stages as longer
+signals. With one sample the [rotators](filterbank.md) inject the drive
+after computing that sample's energy. Every one-sample signal therefore
+produces the same energy frame. For longer signals the last sample can
+affect earlier [FIR windows](resonator.md). We apply neither an identity
+shortcut nor a separate silence score. We reject empty tensors even though
+the pinned C++ distance method has a zero-frame fallback.
+
+## Errors and development limits
+
+We raise `TypeError` for a non-tensor argument, unsupported tensor layout
+or dtype, a non-integer rate or a non-string reduction. We raise `ValueError`
+for an unsupported rate, reduction, shape, device, sample value or request
+size. We check the reference samples before the estimate samples. A
+nonfinite channel result raises `FloatingPointError`. The helpers neither
+clip the inputs nor substitute a score for invalid data.
+
+We use provisional limits for this eager implementation. We allow up to
+384,000 samples per channel (eight seconds) and 64 channel pairs per call
+(`B*C`, counting a single pair as `B=1`). With gradients enabled and either
+input requiring a gradient, we additionally require `B*C*T <= 16,384`.
+For evaluation we can use `torch.no_grad()` when gradients are unnecessary.
+We reject a larger request before combining the signals. Averaging independent
+crop distances would change the filters, maxima, alignment and windows.
+
+The following storage estimates explain the limits. We write `L=B*C`
+and use `F` allocated frames per waveform.
+
+- The combined input and the drive each contain `2*L*T` float32 values.
+  At the forward limits each uses 187.5 MiB. The two unscaled spectra
+  together use `2*L*F*128*4` bytes, about 42.6 MiB at 681 frames.
+- The rolling alignment computes at most one diagonal of `L*F*128`
+  binary64 differences at once. A padded path can reserve `2*F-1`
+  positions per lane. Each float32 [NSIM](nsim.md) field at this capacity
+  occupies about 42.5 MiB at the forward limits.
+- Reverse mode can save operands for every sample even with chunked
+  evaluation. A single saved float32 field across both inputs and all
+  128 bands would use `2*L*T*128*4` bytes, or 16 MiB at the gradient
+  limit. The graph can retain multiple fields and operation metadata.
+
+These figures exclude additional temporaries, allocator overhead and other
+processes. Peak memory, throughput and device-specific numerical agreement
+remain [unmeasured for the release](https://github.com/turian/torchzimtohrli/issues/13).
+
+## Locating a batch disagreement
+
+We flatten the batch and channel axes in that order. Each lane keeps its
+own filter state, [pair scaling](perceptual.md) and ordered path. We hold
+the discrete route fixed during backward and gather connected features.
+A local derivative on that route gives no guarantee across route changes.
+
+For development we can call `torchzimtohrli._api._diagnose` on two
+`[B,C,T]` tensors. We inspect the reference lanes followed by the estimate
+lanes in `drive` and `energy`. For lane `i = b*C + c` we compare
+`reference[i]`, `estimate[i]`, `scaled_reference[i]`, `scaled_estimate[i]`,
+`paths[i, :lengths[i]]`, `similarity[i]` and `distances[b,c]` in order.
+The optional `chunk_size` changes how we feed both recurrences. We flush
+only once. Ordinary calls return only the requested distance tensor.
+
+We exercise [validation](../tests/test_inputs.py), the
+[installed helpers](../tests/test_api.py) and
+[batch independence](../tests/test_batch.py) offline. The supplied
+six-frame witness uses six valid path positions in one lane and seven in
+the other. We check that reusing the first lane's path changes the second
+similarity. These checks do not establish native corpus agreement.

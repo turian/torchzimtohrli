@@ -1,0 +1,133 @@
+"""Compare aligned operands with direct sums over explicit rectangles."""
+
+import math
+
+import pytest
+import torch
+
+from torchzimtohrli._nsim import nsim, reduce_channels
+
+
+def _scalar(a, b, path):
+    """Independent real-arithmetic calculation, without prefix sums or padding."""
+    rows, bins = len(path), len(a[0])
+    height, width = min(8, rows), min(5, bins)
+    cells = [(t, k) for t in range(rows) for k in range(bins)]
+
+    def window(field):
+        return {
+            (t, k): sum(
+                field[i, j]
+                for i in range(max(0, t - height + 1), t + 1)
+                for j in range(max(0, k - width + 1), k + 1)
+            ) / (width * height)
+            for t, k in cells
+        }
+
+    x = {(t, k): a[path[t][0]][k] for t, k in cells}
+    y = {(t, k): b[path[t][1]][k] for t, k in cells}
+    mx, my = window(x), window(y)
+    vx = window({c: (x[c] - mx[c]) ** 2 for c in cells})
+    vy = window({c: (y[c] - my[c]) ** 2 for c in cells})
+    cov = window({c: (x[c] - mx[c]) * (y[c] - my[c]) for c in cells})
+    scores = []
+    for c in cells:
+        intensity = (2 * math.sqrt(mx[c] * my[c]) + 26.426389124321354) / (
+            abs(mx[c]) + abs(my[c]) + 26.426389124321354
+        )
+        structure = (cov[c] + 1.9522719384622791) / (
+            math.sqrt(vx[c] * vy[c]) + 1.9522719384622791
+        )
+        scores.append(
+            intensity**1.0500187278772866
+            * max(0.6325126087671703, structure) ** 0.25808223975919764
+        )
+    return sum(scores) / len(scores), dict(mean_a=mx, mean_b=my, var_a=vx, var_b=vy, cov=cov)
+
+
+@pytest.mark.parametrize("rows,bins", [(1, 1), (7, 4), (8, 5), (9, 6), (13, 7)])
+def test_window_boundaries_and_repeated_frames(rows, bins):
+    a = [[float((i + 3 * k) % 8) for k in range(bins)] for i in range(rows)]
+    b = [[float((3 * i + k) % 11) for k in range(bins)] for i in range(rows)]
+    path = [(i, i if i < 2 else i - 1) for i in range(rows)]
+    expected, fields = _scalar(a, b, path)
+    trace = {}
+    result = nsim(
+        torch.tensor([a]), torch.tensor([b]), torch.tensor([path]), torch.tensor([rows]), trace=trace
+    )
+    for name, values in fields.items():
+        actual = trace[name][0]
+        wanted = torch.tensor(list(values.values())).reshape(rows, bins)
+        torch.testing.assert_close(actual, wanted, atol=2e-5, rtol=2e-6)
+    assert result.item() == pytest.approx(expected, abs=5e-7)
+
+
+def test_native_supplied_frame_example():
+    # Adapted from the NSIMTest at the pinned Google revision, Apache-2.0.
+    # Copyright 2025 The Zimtohrli Authors. All Rights Reserved.
+    a = torch.arange(25, dtype=torch.float32).reshape(1, 5, 5)
+    path = torch.arange(5).repeat(1, 2, 1).transpose(1, 2)
+    trace = {}
+    similarity = nsim(
+        a, a + 5, path, torch.tensor([5]), step_window=3, channel_window=3, trace=trace
+    )
+    # Both corners use a divisor of nine, even at the incomplete boundary.
+    assert trace["mean_b"][0, 0, 0].item() == pytest.approx(5 / 9)
+    assert trace["mean_a"][0, -1, -1].item() == pytest.approx(18)
+    assert similarity.item() == pytest.approx(0.97899121, abs=2e-7)
+
+
+def test_padding_has_no_observations_or_gradients():
+    a = torch.arange(108, dtype=torch.float32).reshape(2, 9, 6).remainder(13) + 1
+    b = a.flip(2).requires_grad_()
+    paths = torch.arange(9).repeat(2, 2, 1).transpose(1, 2)
+    paths[0, 3:] = -123  # Even invalid sentinel indices must be ignored.
+    lengths = torch.tensor([3, 9])
+    actual = nsim(a, b, paths, lengths)
+    for lane, length in enumerate((3, 9)):
+        index = slice(lane, lane + 1)
+        alone = nsim(a[index], b[index], paths[index, :length], lengths[index])
+        torch.testing.assert_close(actual[index], alone, atol=1e-7, rtol=0)
+    assert not torch.isclose(actual[0], nsim(a[:1], b[:1], paths[1:], lengths[1:])[0])
+    actual[0].backward()
+    assert torch.isfinite(b.grad).all()
+    assert b.grad[0, :3].count_nonzero() > 0
+    assert b.grad[0, 3:].count_nonzero() == 0
+    assert b.grad[1].count_nonzero() == 0
+
+
+def test_zero_moments_and_empty_paths():
+    a = torch.zeros(3, 1, 1, requires_grad=True)
+    b = torch.tensor([0.0, 10.0, 20.0]).reshape(3, 1, 1)
+    paths = torch.zeros((3, 1, 2), dtype=torch.long)
+    similarity = nsim(a, b, paths, torch.tensor([1, 1, 0]))
+    assert similarity[0] == 1
+    assert 0 < similarity[1] < 1
+    assert similarity[2] == 0
+    similarity.sum().backward()
+    assert torch.isfinite(a.grad).all()
+    assert a.grad[2].item() == 0
+    assert nsim(a, b, paths[:, :0], torch.zeros(3, dtype=torch.long)).count_nonzero() == 0
+
+
+def test_structure_floor():
+    a = torch.tensor([[[50.0], [0.0]]])
+    b = a.flip(1)
+    trace = {}
+    nsim(a, b, torch.tensor([[[0, 0], [1, 1]]]), torch.tensor([2]), trace=trace)
+    assert trace["structure_base"][0, 1, 0] < 0.6325126087671703
+    assert trace["structure"][0, 1, 0].item() == pytest.approx(
+        0.6325126087671703**0.25808223975919764
+    )
+
+
+def test_stereo_folds_and_zero_rms_backward():
+    distances = torch.tensor([[0.3, 0.4], [0.0, 0.0]], requires_grad=True)
+    assert reduce_channels(distances, "none") is distances
+    torch.testing.assert_close(reduce_channels(distances, "mean"), torch.tensor([0.35, 0.0]))
+    rms = reduce_channels(distances, "rms")
+    torch.testing.assert_close(rms, torch.tensor([0.5 / math.sqrt(2), 0.0]))
+    rms.sum().backward()
+    torch.testing.assert_close(distances.grad[1], torch.zeros(2))
+    with pytest.raises(ValueError, match="reduction"):
+        reduce_channels(distances, "sum")

@@ -1,0 +1,159 @@
+# Copyright 2025 The Zimtohrli Authors. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from google/zimtohrli bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94
+# cpp/zimt/zimtohrli.{h,cc}. We translate Resonator::Update and the two
+# ChunkedAnalyzer kernels to batched PyTorch and add optional state traces.
+"""Build the scalar drive for each independent lane of the rotator bank."""
+
+from collections.abc import Iterable, Iterator
+from itertools import chain
+from typing import NamedTuple
+
+import torch
+from torch import Tensor
+
+_MUL0 = 0.97018703367139569
+_MUL1 = -0.02209312182872265
+
+_RESONATOR = (
+    -0.0076247065632976318,  0.0039104155534537069,
+    0.0006684663662401936,   0.0071559704794996589,
+    -0.0027931528839390098,  0.0001368658992949717,
+    -0.0065802540559526824,  -0.006574266432654235,
+    0.0034740030608061525,   0.0030263702264320012,
+    -0.0029378401470635364,  0.0034368516858611412,
+    0.0020915727560313845,   -0.001541122014895714,
+    0.0033152434154573407,   0.0015489639154823477,
+    -0.012691890416423556,   -0.00027840484849307723,
+    -0.0010427818083574192,  -0.0087889956707155811,
+    -0.0066266333272295289,  -0.00080043637110705163,
+    -0.0072998536521213225,  0.0036816757141278035,
+    -0.00031555808271841742, 0.00099264355318687508,
+    -0.0012897138783731826,  0.0013771982014390573,
+    0.0070121198631592861,   -0.0016488166452599629,
+    -0.00727301918260589,    0.010964231292090421,
+)
+
+_LINEAR = (
+    -0.19947158175459692,   0.020092596724127186,    -0.065549345816240306,
+    0.059315467827374985,   0.24679907672434401,     -0.14582584331716622,
+    -0.083626881941168935,  0.31874018187263292,     0.22397287387339976,
+    0.036279108994617872,   -0.13919343535956649,    0.04950990842192754,
+    -0.027271514202057801,  -0.00099846257278084238, -0.10798654028268029,
+    -0.10489917207275569,   -0.095906755569884164,   -0.21168952706515187,
+    0.83249555081867532,    0.58484205043268755,     -0.21828800943250842,
+    0.080106893472851701,   0.93016317182367492,     -0.49663918345960828,
+    -1.6197347842868257,    -0.18383066061195377,    0.6236802270978099,
+    1.1976849288800944,     -0.70212522492743401,    0.90598962344860279,
+    -0.0018858573753579057, -0.41452533138089309,
+)
+
+_LOOKAHEAD = 31
+_DEFAULT_CHUNK = 2048
+
+
+class DriveTrace(NamedTuple):
+    """[lane, physical sample] values, with accumulators after each update."""
+
+    resonator_fir: Tensor
+    linear_fir: Tensor
+    acc0: Tensor
+    acc1: Tensor
+    drive: Tensor
+
+
+def _dot32(windows: Tensor, taps: Tensor) -> Tensor:
+    # Fix the reduction tree across batch sizes and chunk boundaries. The
+    # Highway implementation can use a different SIMD width or fused multiply-add.
+    products = windows * taps
+    lanes = products[..., :8] + products[..., 8:16]
+    lanes = lanes + products[..., 16:24]
+    lanes = lanes + products[..., 24:32]
+    lanes = lanes[..., :4] + lanes[..., 4:8]
+    lanes = lanes[..., :2] + lanes[..., 2:4]
+    return lanes[..., 0] + lanes[..., 1]
+
+
+def _resonate(excitation: Tensor, x: Tensor, y: Tensor) -> Iterator[tuple[Tensor, Tensor]]:
+    """Replay a supplied resonator FIR output, returning each post-update state."""
+    for u in excitation.unbind(dim=1):
+        x = _MUL0 * x + _MUL1 * y + u
+        y = y + x
+        yield x, y
+
+
+def _run(
+    chunks: Iterable[Tensor],
+    template: Tensor,
+    traces: list[DriveTrace] | None,
+) -> Tensor:
+    """Consume [lanes, time] chunks in order, with exactly one final flush."""
+    kernels = template.new_tensor((_RESONATOR, _LINEAR))
+    lanes = template.shape[0]
+    x = template.new_zeros((lanes,))
+    y = template.new_zeros((lanes,))
+    pending = template[:, :0]
+    outputs = []
+    for part in chain(chunks, (template.new_zeros((lanes, _LOOKAHEAD)),)):
+        samples = torch.cat((pending, part), dim=1)
+        if samples.shape[1] <= _LOOKAHEAD:
+            pending = samples
+            continue
+        windows = samples.unfold(1, _LOOKAHEAD + 1, 1)
+        pending = samples[:, -_LOOKAHEAD:]
+        excitation = _dot32(windows, kernels[0])
+        linear = _dot32(windows, kernels[1])
+
+        resonated = []
+        second = []
+        for x, y in _resonate(excitation, x, y):
+            resonated.append(x)
+            if traces is not None:
+                second.append(y)
+        acc0 = torch.stack(resonated, dim=1)
+        combined = acc0 + linear
+        outputs.append(combined)
+        if traces is not None:
+            traces.append(
+                DriveTrace(excitation, linear, acc0, torch.stack(second, 1), combined)
+            )
+    return torch.cat(outputs, dim=1)
+
+
+def _chunks(waveforms: Tensor, chunk_size: int | None) -> Iterable[Tensor]:
+    if chunk_size is None:
+        chunk_size = _DEFAULT_CHUNK
+    if type(chunk_size) is not int or chunk_size < 1:
+        raise ValueError("chunk_size must be a positive integer")
+    if waveforms.ndim != 2 or waveforms.numel() == 0:
+        raise ValueError("drive requires nonempty [lanes, samples] waveforms")
+    if waveforms.dtype != torch.float32:
+        raise TypeError("drive requires float32 waveforms")
+    return (
+        waveforms[:, start : start + chunk_size]
+        for start in range(0, waveforms.shape[1], chunk_size)
+    )
+
+
+def drive(waveforms: Tensor, *, chunk_size: int | None = None) -> Tensor:
+    """Return one combined drive sample per physical input sample in each lane."""
+    return _run(_chunks(waveforms, chunk_size), waveforms, None)
+
+
+def trace_drive(waveforms: Tensor, *, chunk_size: int | None = None) -> DriveTrace:
+    """Retain both FIRs and both states for diagnostic replay on short fixtures."""
+    blocks: list[DriveTrace] = []
+    combined = _run(_chunks(waveforms, chunk_size), waveforms, blocks)
+    trace = DriveTrace(
+        *(torch.cat([block[i] for block in blocks], dim=1) for i in range(4)),
+        combined,
+    )
+    # Time first, then operation, then lane. Keep this synchronization out of
+    # ordinary scoring, where inputs have already passed domain validation.
+    finite = torch.stack([torch.isfinite(field).T for field in trace], dim=1)
+    if not finite.all():
+        sample, stage, lane = (~finite).nonzero()[0].tolist()
+        raise FloatingPointError(
+            f"nonfinite {trace._fields[stage]} at sample {sample}, lane {lane}"
+        )
+    return trace

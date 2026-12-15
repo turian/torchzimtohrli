@@ -1,0 +1,155 @@
+"""Supplied-drive checks independent of the waveform front end."""
+
+import hashlib
+import math
+import struct
+
+import pytest
+import torch
+
+from torchzimtohrli import _filterbank
+from torchzimtohrli._filterbank import (
+    FREQUENCIES_HZ,
+    _coefficients,
+    _flush,
+    _initial_state,
+    _process,
+    frame_energy,
+)
+
+
+def test_frequency_table_and_derived_parameters():
+    # SHA-256 of the pinned C++ kFreq initializers serialized as LE float32.
+    expected = "5e8c8ed67ae7c23d844d514d098107f3df438490116668bb4a63168e39a2fd4b"
+    assert hashlib.sha256(struct.pack("<130f", *FREQUENCIES_HZ)).hexdigest() == expected
+
+    # Scalar predictions from the geometric-mean bandwidth formula. Round to
+    # binary32 at the C++ float operations. These are not native observations.
+    c = _coefficients(torch.device("cpu"))
+    for band, decay, gain, cosine, neg_sine in [
+        (0, 0.9978227615, 0.00134778209, 0.9999949336, -0.0031872713),
+        (63, 0.9784405231, 10.62498474, 0.9667060375, -0.2558895051),
+        (127, 0.8216806650, 6634.331055, -0.8428024054, -0.5382230878),
+    ]:
+        assert c.decay[band].item() == pytest.approx(decay, abs=1e-7)
+        assert c.gain[band].item() == pytest.approx(gain, rel=1e-5)
+        assert c.cosine[band].item() == pytest.approx(cosine, abs=1e-7)
+        assert c.negative_sine[band].item() == pytest.approx(neg_sine, abs=1e-7)
+
+
+def test_changed_center_frequency_is_local_to_three_bands(monkeypatch):
+    drive = torch.tensor([[1.0, 0.0]])
+    expected = frame_energy(drive)
+    altered = list(FREQUENCIES_HZ)
+    altered[64] += 20.0
+    with monkeypatch.context() as patch:
+        patch.setattr(_filterbank, "FREQUENCIES_HZ", tuple(altered))
+        changed = frame_energy(drive)
+    # The two neighboring geometric bandwidths also depend on this center.
+    assert (expected != changed)[0, 0].nonzero().flatten().tolist() == [62, 63, 64]
+    assert torch.equal(frame_energy(drive), expected)
+
+
+def test_complex_scalar_replay_and_reversed_update_witness():
+    values = [0.5, -0.125, 0.0, 0.0, -0.25, 0.5]
+    drive = torch.tensor([values])
+    coeff = _coefficients(drive.device)
+    state = _initial_state(drive, coeff)
+    # Independent scalar complex arithmetic for the 1976.84 Hz band.
+    w = 0.9784405231
+    phase = 10.62498474 + 0j
+    rotation = complex(0.9667060375, -0.2558895051)
+    first = second = third = 0j
+    current = pending = 0.0
+    for t, sample in enumerate(values):
+        # The mutation injects before forwarding to the second stage.
+        premature = w * third + (w * second + w * first + phase * sample)
+        first, second, third = (
+            w * first + phase * sample,
+            w * (second + first),
+            w * (third + second + first),
+        )
+        phase *= rotation
+        share = 1 / (1 + math.exp(8.0246040186567118 * (2 * (t + 0.5) / 564 - 1)))
+        energy = abs(third) ** 2
+        current += share * energy
+        pending += (1 - share) * energy
+
+        frames, state = _process(drive[:, t : t + 1], state, coeff)
+        assert not frames
+        for actual, expected in (
+            (state.phase, phase),
+            (state.first, first),
+            (state.second, second),
+            (state.third, third),
+        ):
+            observed = complex(*actual[:, 0, 63].tolist())
+            assert observed == pytest.approx(expected, rel=2e-6, abs=1e-7), t
+        assert state.current[0, 63].item() == pytest.approx(current, rel=3e-6)
+        # Subtraction from one magnifies roundoff near the start of the window.
+        assert state.pending[0, 63].item() == pytest.approx(pending, rel=5e-4)
+        if t == 0:
+            assert energy == 0 and abs(premature) ** 2 > 1
+    assert _flush(state)[0][0, 63].item() == pytest.approx(current + pending, rel=3e-6)
+
+
+def test_boundary_overlap_renormalization_and_reset_witness():
+    drive = torch.zeros(1, 565)
+    drive[0, 562] = 1.0
+    coeff = _coefficients(drive.device)
+    initial = _initial_state(drive, coeff)
+    # Only sample 563 contributes to the first frame. Its phasor was
+    # injected at 562 after the two downstream accumulators advanced.
+    _, before = _process(drive[:, :562], initial, coeff)
+    expected = before.phase[:, 0].square().sum(0) * coeff.decay.square()
+    frames, full = _process(drive[:, 562:564], before, coeff)
+    assert len(frames) == 1 and full.offset == 0 and not _flush(full)
+    torch.testing.assert_close(frames[0][0], expected * coeff.weight[-1], rtol=1e-6, atol=0)
+    torch.testing.assert_close(full.current[0], expected * coeff.complement[-1], rtol=1e-6, atol=0)
+    assert not torch.count_nonzero(full.pending)
+    torch.testing.assert_close(full.phase[:, 0].norm(dim=0), coeff.gain, rtol=5e-7, atol=0)
+
+    _, tail = _process(drive[:, 564:], full, coeff)
+    _, reset = _process(drive[:, 564:], initial, coeff)
+    assert torch.all(_flush(tail)[0] > full.current)
+    assert not torch.count_nonzero(_flush(reset)[0])
+    assert torch.equal(frame_energy(drive[:, :564]), frames[0][:, None])
+    assert torch.equal(frame_energy(drive), torch.stack([frames[0], _flush(tail)[0]], 1))
+
+
+def test_chunks_and_lane_independence():
+    # Off-center tone, silence, deterministic noise, and an isolated transient.
+    generator = torch.Generator().manual_seed(43)
+    drive = torch.zeros(4, 1129)
+    drive[0] = torch.sin(torch.arange(1129) * (math.tau * 440 / 48000))
+    drive[2] = torch.rand(1129, generator=generator) - 0.5
+    drive[3, 564] = -1
+    expected = frame_energy(drive, chunk_size=2000)
+    assert expected.shape == (4, 3, 128)
+    assert not torch.count_nonzero(expected[1])
+    assert not torch.count_nonzero(expected[3, 0])
+    assert torch.all(expected[3, 1] > 0)
+    for size in (1, 2, 7, 16, 31, 64, 564):
+        assert torch.equal(frame_energy(drive, chunk_size=size), expected), size
+    assert torch.equal(frame_energy(drive[[2, 0, 3, 1]]), expected[[2, 0, 3, 1]])
+    torch.testing.assert_close(frame_energy(drive[:1]), expected[:1])
+
+
+def test_last_sample_has_no_immediate_effect_and_gradient_crosses_a_split():
+    drive = torch.tensor([[0.25, 0.0], [0.0, -0.5]], requires_grad=True)
+    first_only = frame_energy(drive[:, :1])
+    assert not torch.count_nonzero(first_only)
+    assert not torch.count_nonzero(torch.autograd.grad(first_only.sum(), drive)[0])
+    energies = frame_energy(drive, chunk_size=1)
+    assert not torch.count_nonzero(energies[1])
+    (gradient,) = torch.autograd.grad(energies[0, 0, 63], drive)
+    # For an isolated first drive s, two samples give E = (s g w)^2.
+    assert gradient[0, 0].item() == pytest.approx(0.5 * (10.62498474 * 0.9784405231) ** 2)
+    assert gradient[0, 1] == 0
+    assert not torch.count_nonzero(gradient[1])
+
+
+@pytest.mark.parametrize("size", [0, -1, True, 1.5])
+def test_invalid_chunk_size(size):
+    with pytest.raises(ValueError, match="chunk_size"):
+        frame_energy(torch.zeros(1, 2), chunk_size=size)

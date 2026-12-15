@@ -1,0 +1,51 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(github.event_name == 'push' && '["3.13.18","3.12.16"]' || '["3.13.18"]') }}
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.8"
+          checksum: 5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Stage pinned Python and dependencies
+        run: |
+          uv python install "$UV_PYTHON"
+          uv sync --locked
+      - name: Test the source tree
+        run: uv run --locked --offline python -m pytest -q
+      - name: Build source archive, then wheel from that archive
+        run: |
+          test -z "$(git status --porcelain)"
+          uv build --offline --sdist
+          uv build --offline --wheel dist/*.tar.gz --out-dir dist
+      - name: Check both clean installations without networking
+        run: |
+          python_path="$(uv run --locked --offline python -Ic 'import sys; print(sys._base_executable)')"
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            --no-new-privs env -i HOME="$HOME" PATH="$PATH" UV_PYTHON="$python_path" \
+            UV_CACHE_DIR="$(uv cache dir)" UV_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+            uv run --locked --offline --no-sync python -I tools/check_dist.py
