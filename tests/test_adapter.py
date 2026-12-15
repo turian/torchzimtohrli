@@ -47,10 +47,14 @@ def test_worker_preserves_pairs_channels_and_both_rejection_reasons(tmp_path):
     e = _stage(tmp_path, "estimate", x, y * 2)
     pairs = _manifest(tmp_path, b, c, d, a, e)
     scores = tmp_path / "candidate.jsonl"
-    subprocess.run(
-        [sys.executable, worker.__file__, "--pairs", pairs, "--scores", scores],
+    replay = subprocess.run(
+        [sys.executable, worker.__file__, "--pairs", pairs, "--scores", scores, "--timings"],
+        stderr=subprocess.PIPE,
         check=True,
     )
+    (timing,) = (json.loads(line) for line in replay.stderr.splitlines() if line.startswith(b"{"))
+    assert set(timing) == {"torch_import_ns", "preflight_ns"}
+    assert all(isinstance(ns, int) and ns >= 0 for ns in timing.values())
     rows = _read(scores)
     assert [row["pair_key"] for row in rows] == ["right", "mono", "both", "left", "estimate"]
     assert {row["metric_name"] for row in rows} == {

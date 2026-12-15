@@ -14,7 +14,9 @@ from dataclasses import dataclass
 from importlib.metadata import version
 from itertools import batched
 from pathlib import Path
+from stat import S_ISREG
 from tempfile import TemporaryDirectory
+from time import perf_counter_ns
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -45,6 +47,13 @@ def _unique(entries: list[tuple[str, object]]) -> dict:
     return obj
 
 
+def _regular(path: Path) -> Path:
+    # Follow staged links, but avoid blocking on a pipe before reading.
+    if not S_ISREG(path.stat().st_mode):
+        raise ValueError(f"{path}: expected a regular file")
+    return path
+
+
 def read_manifest(path: Path, scores: Path) -> list[Pair]:
     """Keys are opaque. Reject ambiguous input before writing any results."""
     destination = scores.resolve()
@@ -52,7 +61,7 @@ def read_manifest(path: Path, scores: Path) -> list[Pair]:
         raise ValueError("scores would overwrite the manifest")
     pairs = []
     seen = set()
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(_regular(path).read_text(encoding="utf-8").splitlines(), 1):
         row = json.loads(line, object_pairs_hook=_unique)
         if not isinstance(row, dict) or row.keys() != FIELDS:
             raise ValueError(f"line {number}: invalid pair fields")
@@ -85,14 +94,14 @@ def _verify_inventory(pairs: list[Pair]) -> None:
             (pair.reference, pair.reference_hash), (pair.estimate, pair.estimate_hash),
         ):
             if path not in digests:
-                with path.open("rb") as stream:
+                with _regular(path).open("rb") as stream:
                     digests[path] = hashlib.file_digest(stream, "sha256").hexdigest()
             if digests[path] != expected:
                 raise ValueError(f"{path}: staged SHA-256 mismatch")
 
 
 def _verified_bytes(path: Path, digest: str) -> bytes:
-    data = path.read_bytes()
+    data = _regular(path).read_bytes()
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError(f"{path}: staged SHA-256 mismatch")
     return data
@@ -190,8 +199,14 @@ def _results(block: tuple[Pair, ...], device: str):
         yield _result(pair.key, outcomes[pair.key])
 
 
-def score_pairs(pairs: Path, scores: Path, *, device: str = "cpu", batch_size: int = 14) -> None:
+def score_pairs(
+    pairs: Path, scores: Path, *, device: str = "cpu", batch_size: int = 14,
+    timings: bool = False,
+) -> None:
+    start = perf_counter_ns()
     import torch
+
+    torch_import_ns = perf_counter_ns() - start
 
     if version("torchzimtohrli") != CANDIDATE:
         raise ValueError(f"this worker requires torchzimtohrli {CANDIDATE}")
@@ -199,7 +214,12 @@ def score_pairs(pairs: Path, scores: Path, *, device: str = "cpu", batch_size: i
         raise ValueError(f"unavailable device: {device}")
     if not 1 <= batch_size <= 32:
         raise ValueError("batch size must be in [1, 32]")
+    start = perf_counter_ns()
     manifest = read_manifest(pairs, scores)
+    if timings:
+        preflight_ns = perf_counter_ns() - start
+        report = {"torch_import_ns": torch_import_ns, "preflight_ns": preflight_ns}
+        print(json.dumps(report), file=sys.stderr)
     with TemporaryDirectory(dir=scores.parent) as temporary:
         result_path = Path(temporary) / "candidate.jsonl"
         with result_path.open("w", encoding="utf-8") as stream:
@@ -215,5 +235,11 @@ if __name__ == "__main__":
     parser.add_argument("--scores", type=Path, required=True)
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--batch-size", type=int, default=14)
+    parser.add_argument(
+        "--timings", action="store_true",
+        help="Report Torch import and manifest validation (including hashing) in ns on stderr",
+    )
     args = parser.parse_args()
-    score_pairs(args.pairs, args.scores, device=args.device, batch_size=args.batch_size)
+    score_pairs(
+        args.pairs, args.scores, device=args.device, batch_size=args.batch_size, timings=args.timings
+    )
