@@ -1,0 +1,178 @@
+# Copyright 2025 The Zimtohrli Authors. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from google/zimtohrli bca3c9c, cpp/zimt/zimtohrli.cc.
+# We reformulate the three accumulator updates as bounded prefix sums.
+"""Compare two time recurrences on an aligned excerpt of a staged ODAQ pair."""
+
+import argparse
+import hashlib
+import json
+import sys
+import time
+from pathlib import Path
+
+import torch
+
+from benchmarks import measure, odaq
+from torchzimtohrli import _filterbank as bank
+from torchzimtohrli._resonator import drive
+
+
+def blocked(samples, state, coeff, *, inject_early=False):
+    """Carry an unflushed state across blocks of at most 16 drive samples."""
+    frames = []
+    rotation = torch.complex(coeff.cosine, coeff.negative_sine)
+    phase, first, second, third, current, pending, offset = state
+    start = 0
+    while start < samples.size(1):
+        n = min(16, 564 - offset, samples.size(1) - start)
+        steps = torch.cat((torch.complex(*phase.unbind()), rotation.expand(n, -1)))
+        # Position zero is the incoming phasor. Position n is the next carry.
+        phases = torch.view_as_real(steps.cumprod(0)).movedim(-1, 1).unsqueeze(2)
+        phase = phases[-1]
+        powers = coeff.decay.expand(n, -1).cumprod(0)[:, None, None, :]
+        x = samples[:, start : start + n].T[:, None, :, None]
+        injections = phases[:-1] * x / powers
+        # Divide the state at step j by w**j to remove the decay. Only the
+        # previous first accumulator contributes to the next second one.
+        a = torch.cat((first[None], injections)).cumsum(0)
+        b = second + (a[1:] if inject_early else a[:-1]).cumsum(0)
+        c = third + b.cumsum(0)
+        first, second, third = (v[-1] * powers[-1] for v in (a, b, c))
+
+        energy = (c * powers).square().sum(1)
+        end = offset + n
+        current = current + (energy * coeff.weight[offset:end, None, None]).sum(0)
+        pending = pending + (energy * coeff.complement[offset:end, None, None]).sum(0)
+        start += n
+        offset = end
+        if offset == 564:
+            frames.append(current)
+            current, pending = pending, torch.zeros_like(pending)
+            phase = phase * (coeff.gain / phase.square().sum(0).sqrt())
+            offset = 0
+    return frames, bank._State(phase, first, second, third, current, pending, offset)
+
+
+def replay(process, samples, coeff, cuts=()):
+    """Return frame-major energies and the state just before the one final flush."""
+    state = bank._initial_state(samples, coeff)
+    frames, start = [], 0
+    for stop in (*cuts, samples.size(1)):
+        if not start < stop <= samples.size(1):
+            raise ValueError("cuts must be strictly increasing interior sample indices")
+        emitted, state = process(samples[:, start:stop], state, coeff)
+        frames.extend(emitted)
+        if len(frames) != stop // 564 or state.offset != stop % 564:
+            raise ValueError("incorrect frame count or phase of the overlap window")
+        start = stop
+    return torch.stack(frames + bank._flush(state)), state
+
+
+def difference(left, right):
+    if left.shape != right.shape or left.dtype != torch.float32 or right.dtype != left.dtype:
+        raise ValueError("mismatched binary32 operands")
+    a, b = left.cpu().contiguous(), right.cpu().contiguous()
+    if not (torch.isfinite(a).all() and torch.isfinite(b).all()):
+        raise FloatingPointError("nonfinite recurrence operand")
+    indices = (a.view(torch.int32) != b.view(torch.int32)).nonzero()
+    first = None
+    if len(indices):
+        i = tuple(indices[0].tolist())
+        first = {"index": i, "words": [
+            f"{v.view(torch.int32)[i].item() & 0xffffffff:08x}" for v in (a, b)
+        ]}
+    return {"changed": len(indices), "count": a.numel(), "first": first,
+            "max_abs": (a.double() - b.double()).abs().amax().item()}
+
+
+def compare(left, right):
+    frames, state = left
+    other, carry = right
+    if state.offset != carry.offset:
+        raise ValueError("carry offset mismatch")
+    return {"frames": difference(frames, other), **{
+        key: difference(getattr(state, key), getattr(carry, key)) for key in state._fields[:-1]
+    }}
+
+
+def _hash(tensor):
+    return hashlib.sha256(tensor.cpu().numpy().astype("<f4", copy=False).tobytes()).hexdigest()
+
+
+@torch.inference_mode()
+def trial(samples, coeff):
+    """One warmup and three resident forward calls per implementation."""
+    timings, outputs = {}, []
+    device = samples.device.type
+    for name, process in (("direct", bank._process), ("blocked", blocked)):
+        elapsed = []
+        for _ in range(4):
+            measure.synchronize(device)
+            if samples.is_cuda:
+                baseline = torch.cuda.memory_allocated()
+                torch.cuda.reset_peak_memory_stats()
+            start = time.perf_counter()
+            result = replay(process, samples, coeff)
+            measure.synchronize(device)
+            elapsed.append(time.perf_counter() - start)
+            if len(elapsed) == 1:
+                initial = result
+            elif any(r["changed"] for r in compare(initial, result).values()):
+                raise ValueError("same implementation changed on repeat")
+            del result
+        timings[name] = {"warmup_s": elapsed[0], "samples_s": elapsed[1:]}
+        if samples.is_cuda:
+            timings[name]["last_extra_peak_bytes"] = torch.cuda.max_memory_allocated() - baseline
+        outputs.append(initial)
+    cuts = (1, 31, 563, 565, 1127)
+    split = replay(blocked, samples, coeff, cuts)
+    return {
+        "timings": timings, "cuts": cuts, "direct_vs_blocked": compare(*outputs),
+        "blocked_vs_split": compare(outputs[1], split), "drive_sha256": _hash(samples),
+        "coefficient_sha256": {name: _hash(t) for name, t in coeff._asdict().items()},
+    }
+
+
+def excerpt(stage, manifest_sha256):
+    pair = odaq.inventory(stage, manifest_sha256)[0]
+    if sys.byteorder != "little" or pair["samples_per_channel"] < 48_000 + 1160:
+        raise ValueError("unsupported PCM or excerpt length")
+    parts = []
+    for role in ("reference", "estimate"):
+        raw = odaq._pcm(stage, pair, role, 1, "recurrence")
+        pcm = torch.frombuffer(bytearray(raw), dtype=torch.float32).view(2, -1)
+        if not (pcm.abs() <= 1).all():
+            raise ValueError("invalid PCM")
+        parts.append(pcm[:, 48_000 : 48_000 + 1160])
+    # Preserve all 31 real lookahead samples for the last tested drive word.
+    return drive(torch.cat(parts))[:, :1129].contiguous()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", type=Path)
+    parser.add_argument("manifest_sha256")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    args = parser.parse_args()
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.exit(2, "BLOCKED: CUDA unavailable\n")
+    try:
+        samples = excerpt(args.stage, args.manifest_sha256).to(args.device)
+    except (odaq._Blocked, OSError, ValueError):
+        parser.exit(2, "BLOCKED: could not verify the staged ODAQ excerpt\n")
+    report = trial(samples, bank._coefficients(samples.device))
+    report.update(
+        schema="recurrence-v1", manifest_sha256=args.manifest_sha256, row=1,
+        start_sample=48_000, shape=list(samples.shape), torch=torch.__version__,
+        device=torch.cuda.get_device_name() if samples.is_cuda else "cpu",
+        cpu_dispatch=torch.backends.cpu.get_cpu_capability(), threads=torch.get_num_threads(),
+        scorer_sha256=measure.scorer_digest(Path(bank.__file__).parent),
+        probe_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        speedup="UNMEASURED", native_agreement="UNMEASURED",
+    )
+    print(json.dumps(report, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

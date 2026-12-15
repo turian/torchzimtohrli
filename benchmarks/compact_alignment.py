@@ -14,12 +14,17 @@ _DISCOUNT = 0.90394786214451761
 _BORDER = torch.finfo(torch.float64).max
 
 
+def _capacity(rows, cols):
+    # A singleton axis puts the origin on the stopping edge.
+    return 1 if min(rows, cols) == 1 else rows + cols - 1
+
+
 def _start(local):
     if local.ndim != 3 or local.numel() == 0 or local.dtype != torch.float64:
         raise ValueError("expected nonempty binary64 [lanes, rows, cols] local costs")
     lanes, rows, cols = local.shape
     lane = torch.arange(lanes, device=local.device)
-    paths = lane.new_zeros((lanes, rows + cols - 1, 2))
+    paths = lane.new_zeros((lanes, _capacity(rows, cols), 2))
     return lane, paths, torch.ones_like(lane), torch.zeros_like(lane), torch.zeros_like(lane)
 
 
@@ -37,6 +42,8 @@ def full(local):
     _, rows, cols = local.shape
     grid = torch.full_like(local, _BORDER)
     grid[:, 0, 0] = 0
+    if path.size(1) == 1:
+        return path, length, grid
     for _, r, c in _diagonals(local):
         d = local[:, r, c]
         diag = grid[:, r - 1, c - 1] + _DISCOUNT * d
@@ -59,12 +66,14 @@ def compact(local, *, audit=None):
     """Recycle k-2 after reading its predecessors. Optional audit is for tests."""
     lane, path, length, i, j = _start(local)
     lanes, rows, cols = local.shape
-    recycled = local.new_full((lanes, rows), _BORDER)
-    previous = torch.full_like(recycled, _BORDER)
-    recycled[:, 0] = 0
     if audit is not None:
         audit.fill_(_BORDER)
         audit[:, 0, 0] = 0
+    if path.size(1) == 1:
+        return path, length
+    recycled = local.new_full((lanes, rows), _BORDER)
+    previous = torch.full_like(recycled, _BORDER)
+    recycled[:, 0] = 0
     for k, r, c in _diagonals(local):
         d = local[:, r, c]
         diag = recycled[:, r - 1] + _DISCOUNT * d
@@ -87,17 +96,19 @@ def compact(local, *, audit=None):
 
 
 def storage(lanes, rows, cols):
+    capacity = _capacity(rows, cols)
     return {
         "local": 8 * lanes * rows * cols,
         "full_prefix": 8 * lanes * rows * cols,
-        "compact_prefix": 16 * lanes * rows,
-        "path_and_length": 8 * lanes * (2 * (rows + cols - 1) + 1),
+        "compact_prefix": 0 if capacity == 1 else 16 * lanes * rows,
+        "path_and_length": 8 * lanes * (2 * capacity + 1),
     }
 
 
 def measure(local, repeats):
     gpu = local.is_cuda
     expected = full(local)[:2]
+    expected_bytes = storage(*local.shape)["path_and_length"]
     report = {}
     for fn in (full, compact):
         samples = []
@@ -115,9 +126,13 @@ def measure(local, repeats):
             samples.append(time.perf_counter() - start)
             if not all(torch.equal(x, y) for x, y in zip(actual, expected, strict=True)):
                 raise RuntimeError(f"{fn.__name__} changed a path or length")
+            retained = sum(t.untyped_storage().nbytes() for t in actual)
+            if retained != expected_bytes:
+                raise RuntimeError(f"{fn.__name__} retained unexpected path storage")
             del actual
         report[fn.__name__] = {
             "warmup_s": samples[0], "samples_s": samples[1:],
+            "path_and_length_bytes": retained,
             "median_s": statistics.median(samples[1:]),
             "extra_peak_cuda_bytes": torch.cuda.max_memory_allocated() - baseline if gpu else None,
         }
