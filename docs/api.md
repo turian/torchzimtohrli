@@ -33,8 +33,9 @@ For a controlled comparison the functional call accepts `backend="torch"`
 or `backend="cuda_fused"`. The latter requires CUDA and rejects active
 gradient tracking. We use the CUDA bindings shipped with the tested
 PyTorch 2.14.1+cu130 environment and its private module loader. We compile
-the three kernels together on first use per device and launch on the
-current stream. We propagate compilation and execution errors. No global
+the three front-end kernels together and the [alignment walk](alignment.md)
+separately, each on first use per device. We launch on the current stream
+and propagate compilation and execution errors. No global
 precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
 
@@ -102,8 +103,10 @@ and use `F` allocated frames per waveform.
 - The combined input and the drive each contain `2*L*T` float32 values.
   At the forward limits each uses 187.5 MiB. The two unscaled spectra
   together use `2*L*F*128*4` bytes, about 42.6 MiB at 681 frames.
-- The rolling alignment computes at most one diagonal of `L*F*128`
-  binary64 differences at once. A padded path can reserve `2*F-1`
+- We compute at most one diagonal of `L*F*128` binary64 differences at
+  once. The fused CUDA walk also stores `8*L*F*F` bytes of local costs
+  up to 226.45 MiB. We use the rolling PyTorch walk above this cap.
+  A padded path can reserve `2*F-1`
   positions per lane. Each float32 [NSIM](nsim.md) field at this capacity
   occupies about 42.5 MiB at the forward limits.
 - Reverse mode can save operands for every sample even with chunked

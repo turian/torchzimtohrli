@@ -5,6 +5,7 @@ import torch
 
 from benchmarks import alignment_deltas
 from benchmarks.compact_alignment import full
+from torchzimtohrli import _alignment
 from torchzimtohrli._alignment import alignment_trace
 from torchzimtohrli._nsim import nsim
 
@@ -32,14 +33,14 @@ def test_one_early_reversal_offset_breaks_the_axial_tie(monkeypatch):
     diagonal, down, right = expected.successors[0, 1].tolist()
     assert down == right < diagonal
     assert expected.paths[0, :4].tolist() == [[0, 0], [1, 1], [2, 1], [3, 1]]
-    original = alignment_deltas._reverse_start
+    original = _alignment._reverse_start
 
     def early(n, k, lo):
         # Shift just diagonal 3 from [1:3] to [0:2], still in bounds.
         return original(n, k, lo) - int(k == 3)
 
     with monkeypatch.context() as fault:
-        fault.setattr(alignment_deltas, "_reverse_start", early)
+        fault.setattr(_alignment, "_reverse_start", early)
         grid = torch.empty_like(expected.deltas)
         alignment_deltas.delta_pass(a, b, once=True, grid=grid)
         assert expected.deltas[0, 2, 1] == 0 and grid[0, 2, 1] == 1

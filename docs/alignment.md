@@ -37,12 +37,28 @@ only on shape. We never read a lane's position back to Python. We mask the
 unused path suffix in [NSIM](nsim.md) and preserve the continuous features
 for backward through the gathered coordinates.
 
-With $L$ lanes, $M$ reference rows, $N$ estimate rows and $D$ bins,
+In eager PyTorch, with $L$ lanes, $M$ reference rows, $N$ estimate rows and $D$ bins,
 we evaluate all $(M-1)(N-1)$ interior cells per lane. Three binary64
 diagonals need $24LM$ bytes. Our largest widened difference tensor needs
 at most $8LD\min(M,N)$ bytes. The padded coordinates need at most
 $16L(M+N-1)$ bytes. These bounds exclude input storage, other arithmetic
 temporaries, allocator overhead and the rest of the scorer.
+
+## CUDA inference
+
+For [fused scoring](api.md#automatic-execution) with equal lengths and
+128 bins, we reverse the active estimate frames once. We fill a binary64
+grid of local costs one diagonal at a time. One CUDA block per lane then
+computes the prefixes and walks forward, keeping three diagonals in
+34,728 bytes of shared memory per block. We disable multiply-add contraction
+so the discounted product rounds before the addition. We retain the same
+tie order and stop at the first edge.
+
+For $F$ frames we limit the grid to $LF^2 \leq 64 \times 681^2$ cells
+before allocation. The reversed copy uses $4L(F-1)D$ bytes. We keep the
+eager route for singleton grids, larger grids, gradient tracking and
+other layouts. For example, at 1,447 frames we can use the kernel for
+14 lanes and switch to the eager walk for 15.
 
 ## Checking the walk
 
@@ -68,7 +84,10 @@ about $3.85\times10^{-8}$. We deliberately round the interior prefix
 costs to binary32 before walking. That restores the tie and our transition
 check rejects the changed successor at $(1,1)$.
 
-We restrict this prototype to those two layouts. Torch reduction order and
+With `tests/test_cuda_walk.py` we compare every CUDA prefix on supplied
+costs, then check the path on supplied frames. We shift one reversal
+index to break an axial tie, check that the next coordinate changes in
+only one lane and restore the original path. Torch reduction order and
 power evaluation may differ from Highway's runtime SIMD dispatch. The small
 scalar checks cannot establish native path agreement, a speedup or a
 measured memory ceiling. Those require the [reference traces](https://github.com/turian/verifyzimtohrli/issues/7),

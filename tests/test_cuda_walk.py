@@ -1,12 +1,14 @@
-"""Require every prefix and path decision before timing the experimental walk."""
+"""Check the shipped CUDA walk against eager and scalar alignment."""
 
 import pytest
 import torch
 
-from benchmarks.cuda_walk import _check, cuda_walk
+from benchmarks.cuda_walk import _check
 from test_alignment import _prefix, _walk
 from test_cuda import _DeviceWatch
-from torchzimtohrli._alignment import alignment_trace
+from torchzimtohrli import _alignment
+from torchzimtohrli._alignment import _cuda_walk as cuda_walk
+from torchzimtohrli._alignment import align, alignment_trace
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 
@@ -30,6 +32,45 @@ def test_gate_rejects_changed_successor_with_equal_lengths_and_endpoints():
         cuda_walk(trace.deltas)
     with pytest.raises(ValueError, match="bounded walk"):
         cuda_walk(torch.zeros(1, 1448, 2, dtype=torch.float64))
+
+
+def test_walk_caps_grid_before_materializing_any_broadcast_view():
+    assert _alignment._fits_walk(64, 681, 681)
+    assert _alignment._fits_walk(14, 1447, 1447)
+    for shape in [(65, 2, 2), (64, 681, 682), (15, 1447, 1447)]:
+        with pytest.raises(ValueError, match="bounded walk"):
+            cuda_walk(torch.zeros(1, dtype=torch.float64).expand(shape))
+
+
+@cuda
+def test_fused_alignment_rejects_changed_axial_tie_and_recovers(monkeypatch):
+    a = torch.zeros((2, 4, 128), device="cuda")
+    b = torch.zeros_like(a)
+    a[0, 2:, 0] = 1
+    b[0, 1, 0] = 1
+    expected = align(a, b)
+    assert expected[0][0, :4].tolist() == [[0, 0], [1, 1], [2, 1], [3, 1]]
+    _check(expected, align(a, b, fused=True))
+    original = _alignment._reverse_start
+
+    def early(n, k, lo):
+        return original(n, k, lo) - int(k == 3)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(_alignment, "_reverse_start", early)
+        wrong, lengths = align(a, b, fused=True)
+        assert wrong[0, :4].tolist() == [[0, 0], [1, 1], [1, 2], [1, 3]]
+        assert torch.equal(lengths, expected[1]) and torch.equal(wrong[1], expected[0][1])
+        with pytest.raises(RuntimeError, match=r"path mismatch at \(0, 2, 0\)"):
+            _check(expected, (wrong, lengths))
+        # The fault must be unreachable in eager, gradient and other feature layouts.
+        _check(expected, align(a, b))
+        _check(expected, align(a.detach().requires_grad_(), b, fused=True))
+        _check(expected, align(a[..., :1], b[..., :1], fused=True))
+        # A one-cell shortfall must switch to rolling before the faulty reversal.
+        fault.setattr(_alignment, "_MAX_GRID_CELLS", 2 * 4 * 4 - 1)
+        _check(expected, align(a, b, fused=True))
+    _check(expected, align(a, b, fused=True))
 
 
 @cuda

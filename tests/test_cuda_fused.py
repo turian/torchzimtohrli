@@ -64,6 +64,8 @@ def test_frontend_boundaries_and_selected_paths(samples):
 
 
 def _compare_traces(fused, eager):
+    from torchzimtohrli._alignment import align
+
     _close(fused.drive, eager.drive)
     _close(fused.energy, eager.energy)
     _close(fused.scaled_reference, eager.scaled_reference)
@@ -72,6 +74,9 @@ def _compare_traces(fused, eager):
     b = scale_fingerprint(eager.reference, eager.estimate)
     assert torch.equal(a.indices, b.indices)
     assert torch.equal(a.branch, b.branch)
+    # Isolate the walk from any difference between the two front ends.
+    paths, lengths = align(fused.scaled_reference, fused.scaled_estimate)
+    assert torch.equal(fused.paths, paths) and torch.equal(fused.lengths, lengths)
     assert torch.equal(fused.lengths, eager.lengths)
     for lane, length in enumerate(eager.lengths.tolist()):
         assert torch.equal(fused.paths[lane, :length], eager.paths[lane, :length])
@@ -102,20 +107,27 @@ def test_public_stream_permutation_duplicates_and_scalar_cpu():
 
 @cuda
 def test_automatic_dispatch_preserves_gradients_and_explicit_controls(monkeypatch):
-    from torchzimtohrli import _cuda_fused
+    from torchzimtohrli import _alignment, _cuda_fused
 
     original = _cuda_fused.frontend
+    walk = _alignment._cuda_walk
     calls = []
+    grids = []
 
     def observe(pcm):
         calls.append(pcm.shape)
         return original(pcm)
 
+    def observe_walk(local):
+        grids.append(local.shape)
+        return walk(local)
+
     monkeypatch.setattr(_cuda_fused, "frontend", observe)
+    monkeypatch.setattr(_alignment, "_cuda_walk", observe_walk)
     preds, target = (x[0, 0].cuda() for x in _pair(4096))
     baseline = zimtohrli(preds, target, backend="torch")
     zimtohrli(preds[:-1], target[:-1])
-    assert not calls
+    assert not calls and not grids
     from test_cuda import _DeviceWatch
 
     # This call must use the fused front end. The device monitor catches
@@ -123,21 +135,21 @@ def test_automatic_dispatch_preserves_gradients_and_explicit_controls(monkeypatc
     before = preds.clone(), target.clone()
     with _DeviceWatch(preds.device) as watch:
         observed = zimtohrli(preds, target)
-    assert calls == [(2, 4096)]
+    assert calls == [(2, 4096)] and grids == [(1, 8, 8)]
     assert watch.scalar_reads <= 5 and observed.device == preds.device
     assert torch.equal(preds, before[0]) and torch.equal(target, before[1])
     _close(observed, baseline)
     with torch.inference_mode():
         _close(zimtohrli(preds, target), baseline)
-    assert len(calls) == 2
+    assert len(calls) == len(grids) == 2
     # Inspect the gradient-bearing score before any reduction or update.
     tracked = zimtohrli(preds.requires_grad_(), target)
-    assert tracked.requires_grad and len(calls) == 2
+    assert tracked.requires_grad and len(calls) == len(grids) == 2
     _close(tracked, baseline)
     monkeypatch.setattr(_cuda_fused, "available", lambda device: False)
     with torch.no_grad():
         _close(zimtohrli(preds, target), baseline)
-    assert len(calls) == 2
+    assert len(calls) == len(grids) == 2
 
 
 @cuda
