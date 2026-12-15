@@ -83,7 +83,9 @@ the metric average. A rejected update leaves the sum and count unchanged.
 We raise `TypeError` for a non-tensor argument, unsupported tensor layout
 or dtype, a non-integer rate or a non-string reduction. We raise `ValueError`
 for an unsupported rate, reduction, shape, device, sample value or request
-size. We check the reference samples before the estimate samples. A
+size in the reference-first helpers. The TorchMetrics interface raises
+`RuntimeError` when the shapes differ or the metric is on a different
+device from the input pair. We check the reference samples before the estimate samples. A
 nonfinite channel result raises `FloatingPointError`. The helpers neither
 clip the inputs nor substitute a score for invalid data.
 
@@ -95,7 +97,10 @@ full [ODAQ trials](benchmark.md) without increasing the maximum number
 of input samples. Longer clips increase the cost of alignment. We
 retain eight seconds for throughput measurements. With gradients enabled and either
 input requiring a gradient, we additionally require `B*C*T <= 16,384`.
-For evaluation we can use `torch.no_grad()` when gradients are unnecessary.
+For evaluation we can use `torch.no_grad()` with the functional API.
+The metric call `metric(preds, target)` enables gradients during validation
+even inside `torch.no_grad()`. We use `metric(preds.detach(), target.detach())`
+when we want to score longer inputs that carry gradients.
 We reject a larger request before combining the signals. Averaging independent
 crop distances would change the filters, maxima, alignment and windows.
 

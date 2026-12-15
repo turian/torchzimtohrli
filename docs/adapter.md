@@ -2,7 +2,7 @@
 
 We exercise the [candidate worker](../integrations/audio_factors/score_pairs.py)
 separately from both historical scorers. We target the
-[application protocol at 6de41a1](https://github.com/turian-2027/audio-factors/blob/6de41a16d526a97936abeb8dee538215abd675c3/metric_environments/zimtohrli/README.md).
+[private application protocol at 6de41a1](https://github.com/turian-2027/audio-factors/blob/6de41a16d526a97936abeb8dee538215abd675c3/metric_environments/zimtohrli/README.md).
 The pinned application registers two native builds. This third command is
 opt-in for an isolated replay. It leaves both registered columns unchanged.
 
