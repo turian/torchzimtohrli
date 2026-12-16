@@ -1,14 +1,33 @@
-# Releasing torchzimtohrli 0.9.0
+# Releasing torchzimtohrli
 
 ## Scope
 
 We rehearse privately. CI discards its archives. Public release needs a retained wheel and sdist, independent [V20 qualification](https://github.com/turian/verifyzimtohrli/issues/9) and owner approval on [T23](https://github.com/turian/torchzimtohrli/issues/12).
 
+## Coordinate the pair
+
+We follow the [shared release procedure](https://github.com/turian/verifyzimtohrli/blob/main/docs/release.md#coordinate-the-pair)
+for matching version tags, worker timing, evidence and approvals.
+The [publisher](../.github/workflows/publish.yml) requires the staged commit,
+the product tag and Torch main to agree. We land all changes before freezing
+the archives and keep main at that revision through the download check.
+
 ## Prepare
 
+We start in a clean checkout of the reviewed main commit with authenticated
+`gh`, jq, GNU sha256sum, Python 3.11 or later and uv. We set the variables
+once and keep them in the same shell throughout the checks.
+
 ```sh
-python3 scripts/release.py --ref "$SHA"                      # full main commit
-python3 scripts/release.py --ref "$SHA" --run "$RUN_ID"      # resume a specific CI run
+set -eu
+VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+TAG="v$VERSION"
+SDIST="torchzimtohrli-$VERSION.tar.gz"
+WHEEL="torchzimtohrli-$VERSION-py3-none-any.whl"
+SHA=$(git rev-parse HEAD)
+test "$SHA" = "$(gh api repos/turian/torchzimtohrli/git/ref/heads/main --jq .object.sha)"
+python3 scripts/release.py --ref "$SHA"
+# To resume instead, run python3 scripts/release.py --ref "$SHA" --run "$RUN_ID"
 ```
 
 We require one successful installation step and one successful 31-sample
@@ -26,6 +45,16 @@ primary manifest. It cannot recover any discarded package bytes.
 The read-only check prints the run, attempt and digests per interpreter. Exit 0 means the hosted package rehearsal passed, 1 means a check failed, 2 means blocked and 3 means pending. For a publishable candidate, change the [private classifier](../pyproject.toml) and its [audit](../tools/check_dist.py) before building. Follow the [sdist → wheel build and offline examples](packaging.md). We [retain and restore](retain.md) one reviewed manifest, sdist and wheel.
 We record the three digests and suite and policy pins on
 [T22](https://github.com/turian/torchzimtohrli/issues/25).
+
+On the approved build worker we follow the [retention procedure](retain.md)
+with independent private destinations. We check each digest from the freeze
+record on the restored copies. We stop on the first failure.
+
+```sh
+printf '%s  %s\n' "$MANIFEST_SHA256" "$RESTORED/manifest.json" | sha256sum --check --strict
+printf '%s  %s\n' "$SDIST_SHA256" "$RESTORED/$SDIST" | sha256sum --check --strict
+printf '%s  %s\n' "$WHEEL_SHA256" "$RESTORED/$WHEEL" | sha256sum --check --strict
+```
 
 ## Qualify the exact artifacts
 
@@ -46,7 +75,8 @@ and record run IDs, devices, verdicts and any missing evidence on T22.
   covering 194 distinct ordered PCM pairs and 22 references. We keep
   anchors and repeated trials, omit hidden references and compare all
   420 raw channel distances before stereo RMS. We report signed and
-  absolute Spearman correlations for the original and BSU ratings.
+  absolute Spearman correlations against the [pooled mean](https://github.com/turian/verifyzimtohrli/blob/main/docs/odaq.md#what-we-measure)
+  of 26 original and 16 BSU ratings per trial–file pair.
 * We run at least 64 separate diagnostic controls. We check stages and
   paths, demonstrate failures and restored passes, and repeat the
   short-window gradient checks and [downstream application replay](https://github.com/turian/verifyzimtohrli/issues/21).
@@ -58,12 +88,18 @@ We keep restricted inputs, predictions and private worker details out of public 
 
 ## Decide
 
-Reinstall the retained wheel and replay a reference pair. Stop on missing evidence. Record owner approval for these hashes on T23. Changed bytes or required policy restart qualification.
+We reinstall the retained wheel and replay a reference pair. We stop on
+missing evidence. We record owner approval for these hashes on
+[T23](https://github.com/turian/torchzimtohrli/issues/12). Changed bytes
+or required policy restart qualification. We link the
+[verifier runbook](https://github.com/turian/verifyzimtohrli/blob/main/docs/release.md)
+for the Lake and Cargo consumer checks. Only the Torch package goes to PyPI.
 
 ## Publish and verify
 
 We keep `make deploy` blocked. The [manual workflow](../.github/workflows/publish.yml)
-can publish **only 0.9.0**. We have no staging producer yet. Before dispatch we need
+can publish **only 0.9.0**. We still need the
+[approved archive handoff](https://github.com/turian/torchzimtohrli/issues/171). Before dispatch we need
 the [classifier change](https://github.com/turian/torchzimtohrli/pull/145),
 a frozen pair, the independent pass, T23 authorization and a
 [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
@@ -73,11 +109,10 @@ for `turian/torchzimtohrli`, workflow `publish.yml`, environment `pypi`.
    We keep the [private copy](retain.md) separate. A future successful push
    or manual workflow on `main` at the frozen commit must stage a single
    immutable Actions artifact containing exactly `manifest.json`,
-   `torchzimtohrli-0.9.0.tar.gz` and `torchzimtohrli-0.9.0-py3-none-any.whl`
+   `$SDIST` and `$WHEEL`
    at its root. We copy the original files unchanged and record the run,
    attempt and artifact ID on T22. We exclude private evidence.
-2. **Review the dispatch.** We select tag `v0.9.0` at the current tip of
-   `main`, supply `artifact_id` and take `manifest_sha256` independently from
+2. **Review the dispatch.** After the tag check below, we supply `artifact_id` and take `manifest_sha256` independently from
    T22. We compare the run summary with the authorized commit and all three
    hashes before approving the `pypi` deployment. We review the producer and
    V20 receipt ourselves. The workflow checks provenance and bytes but
@@ -92,7 +127,17 @@ for `turian/torchzimtohrli`, workflow `publish.yml`, environment `pypi`.
    We can [yank](https://docs.pypi.org/project-management/yanking/)
    a withdrawn release.
 
-We also download both files into a fresh directory with the reviewed
+Before dispatch we fetch the public tag and set `FROZEN_SHA` from the
+independent freeze record. In the product checkout we run
+
+```sh
+test "$SHA" = "$FROZEN_SHA"
+test "$(git cat-file -t "refs/tags/$TAG")" = tag
+test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$FROZEN_SHA"
+test "$(gh api repos/turian/torchzimtohrli/git/ref/heads/main --jq .object.sha)" = "$FROZEN_SHA"
+```
+
+After upload we download both files into a fresh directory with the reviewed
 manifest and repeat the manifest command above with `RESTORED` set to
 that directory. We finish outside both checkouts in an empty environment.
 We set `WHEEL_SHA256` from T22. We use copies of the [tensor](../examples/tensors.py) and
@@ -101,12 +146,21 @@ We set `WHEEL_SHA256` from T22. We use copies of the [tensor](../examples/tensor
 
 ```sh
 uv venv --python 3.13.18
-printf 'torchzimtohrli==0.9.0 --hash=sha256:%s\n' "$WHEEL_SHA256" > wheel.txt
+printf 'torchzimtohrli==%s --hash=sha256:%s\n' "$VERSION" "$WHEEL_SHA256" > wheel.txt
 uv --no-config --no-cache pip install --no-deps --only-binary :all: --require-hashes -r wheel.txt
-uv --no-config pip install torchzimtohrli==0.9.0
+uv --no-config pip install "torchzimtohrli==$VERSION"
 uv pip check
 .venv/bin/python -I tensors.py
 .venv/bin/python -I score_wav.py reference.wav prediction.wav
 ```
 
 We record the registry links, hashes, resolved versions and example results on T23.
+
+We check that the published GitHub Release names the reviewed tag.
+
+```sh
+gh release view "$TAG" --repo turian/torchzimtohrli --json url,tagName,isDraft |
+  jq -er --arg tag "$TAG" 'select(.tagName == $tag and .isDraft == false) | .url'
+```
+
+We check both links and the published hashes against the freeze record before closing T23.
