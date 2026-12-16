@@ -73,12 +73,16 @@ _NOISE = _noise_floor()
 
 def spectrogram_steps(num_samples: int) -> int:
     """Reproduce the allocation in Zimtohrli::SpectrogramSteps."""
+    if num_samples < 0:
+        raise ValueError("num_samples must be non-negative")
     product = _f32(_f32(num_samples) * _FRAME_RATE)
     return math.ceil(_f32(product / 48_000))
 
 
 def perceptual(energy: Tensor, num_samples: int) -> Tensor:
     """Map [lanes, emitted frames, 128] to the allocated spectrogram."""
+    if num_samples < 0:
+        raise ValueError("num_samples must be non-negative")
     emitted = (num_samples + _BLOCK - 1) // _BLOCK
     if energy.ndim != 3 or energy.shape[1:] != (emitted, 128):
         raise ValueError(f"expected {emitted} emitted frames with 128 bands")
@@ -96,20 +100,35 @@ def perceptual(energy: Tensor, num_samples: int) -> Tensor:
 
 def _maxima(reference: Tensor, estimate: Tensor) -> tuple[Tensor, Tensor]:
     """Return per-lane absolute maxima and first frame-major winners."""
-    a = reference.flatten(1).abs().max(dim=1)
-    b = estimate.flatten(1).abs().max(dim=1)
-    return torch.stack((a.values, b.values), 1), torch.stack((a.indices, b.indices), 1)
+    values, indices = [], []
+    for tensor in (reference, estimate):
+        flat = tensor.flatten(1).abs()
+        if flat.size(1) == 0:
+            values.append(flat.new_zeros((flat.size(0),)))
+            indices.append(
+                torch.zeros((flat.size(0),), dtype=torch.long, device=flat.device)
+            )
+        else:
+            peak = flat.max(dim=1)
+            values.append(peak.values)
+            indices.append(peak.indices)
+    return torch.stack(values, 1), torch.stack(indices, 1)
 
 
 def _factors(maxima: Tensor) -> Tensor:
     a, b = maxima.unbind(dim=1)
-    active = (a != b) & (a > 0) & (b > 0)
+    active = (a > 0) & (b > 0)
     # Make both operands valid *before* division so a zero in an inactive
-    # branch cannot contaminate backpropagation. C++ evaluates pow in double
+    # branch cannot contaminate backpropagation. Keep equal positive peaks
+    # connected with the midpoint exponent so forward stays 1.0 while backward
+    # stays inside the Clarke generalized Jacobian. C++ evaluates pow in double
     # precision, then converts each factor to float for RescaleSpectrogram.
     own = torch.where(active[:, None], maxima, 1.0).double()
     other = own.flip(1)
-    powers = torch.where(own > other, own.new_full((), _DOWN), _UP)
+    mid = 0.5 * (_DOWN + _UP)
+    powers = torch.where(
+        own > other, own.new_full((), _DOWN), torch.where(own < other, _UP, mid)
+    )
     return torch.pow(other / own, powers).float()
 
 
@@ -130,6 +149,13 @@ class ScaleFingerprint(NamedTuple):
     branch: Tensor
 
 
+def _runner_up(values: Tensor) -> Tensor:
+    flat = values.flatten(1).abs()
+    if flat.size(1) < 2:
+        return flat.new_zeros((flat.size(0),))
+    return flat.topk(2).values[:, 1]
+
+
 @torch.no_grad()
 def scale_fingerprint(reference: Tensor, estimate: Tensor) -> ScaleFingerprint:
     """Inspect the scaling decisions on unscaled spectrograms."""
@@ -137,7 +163,5 @@ def scale_fingerprint(reference: Tensor, estimate: Tensor) -> ScaleFingerprint:
     a, b = maxima.unbind(dim=1)
     active = (a > 0) & (b > 0)
     branch = torch.where(active, torch.sign(a - b), 0).to(torch.int8)
-    runners_up = torch.stack(
-        [x.flatten(1).abs().topk(2).values[:, 1] for x in (reference, estimate)], 1
-    )
+    runners_up = torch.stack([_runner_up(x) for x in (reference, estimate)], 1)
     return ScaleFingerprint(maxima, indices, maxima - runners_up, _factors(maxima), branch)
