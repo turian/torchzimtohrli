@@ -12,11 +12,13 @@ import gc
 import io
 import pickle
 import random
+import sys
 
 import pytest
 import torch
 
 import torchzimtohrli._api as api
+import torchzimtohrli.metric as metric_module
 from torchzimtohrli import Zimtohrli
 from torchzimtohrli.functional import zimtohrli
 
@@ -410,3 +412,238 @@ def test_interrupt_on_entering_restore_exit_is_atomic(use_forward, monkeypatch):
     gc.collect()
     assert torch.equal(metric.sum_distance, after[0])
     assert (metric.total.item(), metric.update_count) == after[1:]
+
+
+def _fast_stub_score(preds: torch.Tensor, target: torch.Tensor, fs: int = 48_000) -> torch.Tensor:
+    # Exercise a nested no_grad block like _api._score without the full DSP loop.
+    with torch.no_grad():
+        _ = preds.shape
+    return (preds - target).square().mean(dim=-1)
+
+
+def _trace_points(invoke, metric: Zimtohrli) -> list[tuple[str, str, int, str]]:
+    points: list[tuple[str, str, int, str]] = []
+
+    def record(frame, event, arg):
+        if event in ("call", "line", "return"):
+            filename = frame.f_code.co_filename.rsplit("/", 1)[-1]
+            points.append((filename, frame.f_code.co_name, frame.f_lineno, event))
+        return record
+
+    sys.settrace(record)
+    try:
+        invoke(metric)
+    finally:
+        sys.settrace(None)
+    return points
+
+
+@pytest.mark.parametrize("grad_enabled", [True, False], ids=["grad", "no_grad"])
+@pytest.mark.parametrize("mode", ["forward", "update", "forward_sync", "merge_state"])
+def test_interrupt_sweep_preserves_grad_mode_and_state(mode, grad_enabled, monkeypatch):
+    # Sweeping every trace point inside metric.py and torch's grad_mode.py
+    # (plus a 1-in-10 sample elsewhere) hits TorchMetrics' set_grad_enabled and
+    # no_grad transitions as well as the restore path.
+    # https://github.com/turian/torchzimtohrli/issues/224
+    monkeypatch.setattr(metric_module, "zimtohrli", _fast_stub_score)
+    preds = torch.tensor([0.2, -0.3])
+    target = torch.tensor([0.0, 0.1])
+    next_preds = torch.tensor([-0.4, 0.5])
+    next_target = torch.tensor([0.1, -0.2])
+    sync = mode == "forward_sync"
+
+    def make_metric() -> Zimtohrli:
+        metric = Zimtohrli(
+            dist_sync_on_step=sync,
+            distributed_available_fn=(lambda: True) if sync else None,
+            dist_sync_fn=(lambda value, group=None: [value]) if sync else None,
+        )
+        metric.update(preds, target)
+        metric.compute()
+        return metric
+
+    donor = make_metric()
+    if mode in ("forward", "forward_sync"):
+        invoke = lambda m: m(next_preds, next_target)  # noqa: E731
+        expected_delta = (float(_fast_stub_score(next_preds, next_target)), 1, 1)
+    elif mode == "update":
+        invoke = lambda m: m.update(next_preds, next_target)  # noqa: E731
+        expected_delta = (float(_fast_stub_score(next_preds, next_target)), 1, 1)
+    else:
+        invoke = lambda m: m.merge_state(donor)  # noqa: E731
+        expected_delta = (float(donor.sum_distance), int(donor.total), 0)
+
+    saved_grad = torch.is_grad_enabled()
+    try:
+        torch.set_grad_enabled(grad_enabled)
+        # Warm up any one-time lazy imports or caches before counting trace events.
+        invoke(make_metric())
+        probe = make_metric()
+        points = _trace_points(invoke, probe)
+        selected = [
+            index
+            for index, (filename, _, _, _) in enumerate(points, 1)
+            if filename in ("metric.py", "grad_mode.py") or index % 10 == 0
+        ]
+        assert selected
+        for stop in selected:
+            torch.set_grad_enabled(grad_enabled)
+            metric = make_metric()
+            before = _snapshot(metric)
+            seen = 0
+
+            def interrupt(frame, event, arg):
+                nonlocal seen
+                if event in ("call", "line", "return"):
+                    seen += 1
+                    if seen == stop:
+                        sys.settrace(None)
+                        raise KeyboardInterrupt
+                return interrupt
+
+            sys.settrace(interrupt)
+            raised = False
+            try:
+                invoke(metric)
+            except KeyboardInterrupt:
+                raised = True
+            finally:
+                sys.settrace(None)
+            assert raised, f"{mode}@{stop} ({points[stop - 1]}) swallowed KeyboardInterrupt"
+            assert torch.is_grad_enabled() == grad_enabled, (
+                f"{mode}@{stop} ({points[stop - 1]}) flipped grad mode"
+            )
+            gc.collect(0)
+            if metric.total.item() == before[1].item():
+                _assert_unchanged(metric, before)
+            else:
+                delta_sum, delta_total, delta_updates = expected_delta
+                assert metric.total.item() == before[1].item() + delta_total
+                assert metric.update_count == before[2] + delta_updates
+                torch.testing.assert_close(
+                    metric.sum_distance, before[0] + delta_sum, rtol=1e-6, atol=1e-6
+                )
+                assert not metric._enable_grad and not metric._is_synced
+                if isinstance(metric._forward_cache, torch.Tensor):
+                    assert not metric._forward_cache.requires_grad
+            # Verify the metric remains usable after the interrupted call.
+            if stop % 25 == 0:
+                before_followup = metric.total.item()
+                metric.update(preds, target)
+                assert metric.total.item() == before_followup + 1
+    finally:
+        torch.set_grad_enabled(saved_grad)
+
+
+@pytest.mark.parametrize("use_forward", [True, False], ids=["forward", "update"])
+def test_second_interrupt_uses_single_dict_restore(use_forward, monkeypatch):
+    # With a first interrupt in scoring and a second at every later trace point,
+    # single-assignment restoration keeps the unrestored window to <= 9 points
+    # and never leaves a half-restored mix of old and new state.
+    # https://github.com/turian/torchzimtohrli/issues/224
+    preds = torch.tensor([0.2, -0.3])
+    target = torch.tensor([0.0, 0.1])
+
+    def make_metric() -> Zimtohrli:
+        monkeypatch.setattr(metric_module, "zimtohrli", _fast_stub_score)
+        metric = Zimtohrli()
+        metric.update(preds, target)
+        metric.compute()
+        return metric
+
+    call = (lambda m: m(preds, target)) if use_forward else (lambda m: m.update(preds, target))
+    saved_grad = torch.is_grad_enabled()
+    try:
+        armed = False
+        unwind_points = []
+
+        def record(frame, event, arg):
+            if armed and event in ("call", "line", "return"):
+                unwind_points.append((frame.f_code.co_name, frame.f_lineno, event))
+            return record
+
+        def first_interrupt(*args, **kwargs):
+            nonlocal armed
+            armed = True
+            raise KeyboardInterrupt
+
+        probe = make_metric()
+        monkeypatch.setattr(metric_module, "zimtohrli", first_interrupt)
+        sys.settrace(record)
+        try:
+            call(probe)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sys.settrace(None)
+        assert unwind_points
+
+        unrestored = 0
+        for stop in range(1, len(unwind_points) + 1):
+            torch.set_grad_enabled(True)
+            metric = make_metric()
+            before = _snapshot(metric)
+            armed = False
+            seen = 0
+
+            def second_interrupt(frame, event, arg):
+                nonlocal seen
+                if armed and event in ("call", "line", "return"):
+                    seen += 1
+                    if seen == stop:
+                        sys.settrace(None)
+                        raise KeyboardInterrupt
+                return second_interrupt
+
+            monkeypatch.setattr(metric_module, "zimtohrli", first_interrupt)
+            sys.settrace(second_interrupt)
+            try:
+                call(metric)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                sys.settrace(None)
+
+            same_sum = torch.equal(metric.sum_distance, before[0])
+            same_total = torch.equal(metric.total, before[1])
+            same_count = metric.update_count == before[2]
+            same_cached = metric._computed is before[3] and metric._forward_cache is before[4]
+            if same_sum and same_total and same_count and same_cached:
+                _assert_unchanged(metric, before)
+            else:
+                unrestored += 1
+                # Forward's unrestored worst case is the temporary empty batch state;
+                # update's is the pre-update incremented count with old totals.
+                if use_forward:
+                    assert metric.total.item() == 0 and metric.update_count == 0
+                else:
+                    assert same_sum and same_total and metric.update_count == before[2] + 1
+        assert unrestored <= 9, (use_forward, unrestored, len(unwind_points))
+    finally:
+        torch.set_grad_enabled(saved_grad)
+
+
+@pytest.mark.parametrize("grad_enabled", [True, False], ids=["grad", "no_grad"])
+@pytest.mark.parametrize("use_forward", [True, False], ids=["forward", "update"])
+def test_generator_exit_restores_state_and_grad_mode(use_forward, grad_enabled, monkeypatch):
+    preds = torch.tensor([0.2, -0.3])
+    target = torch.tensor([0.0, 0.1])
+    monkeypatch.setattr(metric_module, "zimtohrli", _fast_stub_score)
+    metric = Zimtohrli()
+    metric.update(preds, target)
+    metric.compute()
+    before = _snapshot(metric)
+
+    def raise_gen_exit(*args, **kwargs):
+        raise GeneratorExit
+
+    monkeypatch.setattr(metric_module, "zimtohrli", raise_gen_exit)
+    saved_grad = torch.is_grad_enabled()
+    try:
+        torch.set_grad_enabled(grad_enabled)
+        with pytest.raises(GeneratorExit):
+            (metric if use_forward else metric.update)(preds, target)
+        assert torch.is_grad_enabled() == grad_enabled
+        _assert_unchanged(metric, before)
+    finally:
+        torch.set_grad_enabled(saved_grad)

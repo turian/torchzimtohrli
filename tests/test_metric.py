@@ -319,6 +319,9 @@ def test_scoring_exception_preserves_local_history_and_next_gradient(use_forward
     preds, target = pairs()
     metric = Zimtohrli(compute_on_cpu=True)
     batch = metric(preds[:2], target[:2])
+    forward_cache = metric._forward_cache
+    assert forward_cache is not None and torch.equal(forward_cache, batch)
+    assert not forward_cache.requires_grad
     cached = metric.compute()
     previous = metric.sum_distance.clone(), metric._cache
     call = metric if use_forward else metric.update
@@ -327,7 +330,7 @@ def test_scoring_exception_preserves_local_history_and_next_gradient(use_forward
             call(preds[2].as_subclass(Unscorable), target[2])
         assert not torch.is_grad_enabled()
     assert raised.value is failure
-    _check_recovery(metric, batch, cached, previous, preds, target)
+    _check_recovery(metric, forward_cache, cached, previous, preds, target)
 
 
 @pytest.mark.parametrize("on_step", [False, True])
@@ -351,6 +354,9 @@ def test_sync_callback_failure_restores_local_history_and_next_gradient(on_step)
         distributed_available_fn=lambda: True, dist_sync_fn=gather,
     )
     batch = metric(preds[:2], target[:2])
+    forward_cache = metric._forward_cache
+    assert forward_cache is not None and torch.equal(forward_cache, batch)
+    assert not forward_cache.requires_grad
     # For compute failure we need a cache miss to reach the callback.
     cached = metric.compute() if on_step else None
     previous = metric.sum_distance.clone(), metric._cache
@@ -363,7 +369,7 @@ def test_sync_callback_failure_restores_local_history_and_next_gradient(on_step)
     assert raised.value is failure
     assert seen == [metric.sum_distance.dtype, metric.total.dtype]
     failing = False
-    _check_recovery(metric, batch, cached, previous, preds, target)
+    _check_recovery(metric, forward_cache, cached, previous, preds, target)
 
 
 def test_inference_gradient_budget_precedes_flattening():
