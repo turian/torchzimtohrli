@@ -47,6 +47,20 @@ whether the score satisfies the metric axioms).
 **Development preview.** The [0.9.0](https://github.com/turian/torchzimtohrli/milestone/1) wheel still awaits
 [independent verification](https://github.com/turian/verifyzimtohrli#what-we-have-tested).
 
+### Known limitations of torchzimtohrli
+
+- **CPU scores can differ from Google’s.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
+  the development wheel returned 0.00958 on CPU. Google’s C++ scorer and
+  the same wheel on an A100 returned 0.01363.
+- **Backpropagation is limited to short clips.** With gradients enabled, we
+  accept [at most 16,384 samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
+  That allows 8,192 samples per channel for one stereo pair.
+  [Two 1,137-sample gradient checks](https://github.com/turian/torchzimtohrli/issues/8#issuecomment-7730292674)
+  remain unresolved on CPU and an L4.
+- **Google’s CPU scorer can be faster.** For [one generated eight-second stereo pair](https://github.com/turian/torchzimtohrli/issues/11#issuecomment-7734305783),
+  one Google CPU worker took 0.254 s and our L4 took 0.967 s. Four CPU
+  workers also beat the L4 at 14 and 16 pairs. The L4 was faster at 32.
+
 ## Score a batch
 
 We tested this CPU example with uv 0.13.10 on Linux x86-64.
