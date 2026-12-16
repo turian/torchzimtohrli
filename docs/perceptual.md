@@ -58,7 +58,10 @@ larger by (*s* / *l*)^0.5828284197882053. We round the exponents to
 binary32, compute the ratios and powers in binary64, then round the factors
 to binary32. For maxima 1 and 4 the two new maxima are approximately
 2.39836 and 1.78305. We leave equal maxima or a pair containing a zero
-maximum unchanged.
+maximum unchanged in the forward pass. At equal positive maxima we
+differentiate with the midpoint exponent between the downward and upward
+powers so the gradient stays inside the Clarke generalized Jacobian; pairs
+containing a zero maximum stay detached.
 
 We inspect `scale_fingerprint(reference, estimate)` on **unscaled** bins.
 The two columns give the reference and estimate maxima, first winning

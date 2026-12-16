@@ -206,9 +206,12 @@ def _shadow_similarity_distance(energy, samples, paths, lengths):
     out = []
     for lane, (a, b) in enumerate(zip(*bins.chunk(2))):
         ma, mb = a.abs().max(), b.abs().max()
-        if ma != mb:
-            a = a * (mb / ma) ** (_perceptual._DOWN if ma > mb else _perceptual._UP)
-            b = b * (ma / mb) ** (_perceptual._DOWN if mb > ma else _perceptual._UP)
+        if ma > 0 and mb > 0:
+            mid = 0.5 * (_perceptual._DOWN + _perceptual._UP)
+            pa = _perceptual._DOWN if ma > mb else (_perceptual._UP if ma < mb else mid)
+            pb = _perceptual._DOWN if mb > ma else (_perceptual._UP if mb < ma else mid)
+            a = a * (mb / ma) ** pa
+            b = b * (ma / mb) ** pb
         steps = int(lengths[lane])
         path = paths[lane, :steps]
         x, y = a[path[:, 0]], b[path[:, 1]]
