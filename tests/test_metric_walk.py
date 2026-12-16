@@ -215,10 +215,10 @@ def _step(name, metric, model, rng, gen, monkeypatch):
         assert metric.double() is metric and metric.float() is metric
         assert metric.sum_distance.dtype == dtype
     elif name == "set_dtype":
-        dtype = rng.choice((torch.float32, torch.float64))
+        dtype = rng.choice((torch.float16, torch.bfloat16, torch.float32, torch.float64))
         metric = metric.set_dtype(dtype)
-        assert metric.sum_distance.dtype == dtype
-        model.roundings += 1
+        assert metric.sum_distance.dtype == torch.float64
+        assert metric.total.dtype == torch.int64
     elif name == "to_cpu":
         metric = metric.to(torch.device("cpu"))
     else:
@@ -327,7 +327,7 @@ def test_interrupt_preserves_the_previous_state(use_forward, site, monkeypatch):
     assert len(scored) == (0 if site == "scoring" else 1)
     _assert_unchanged(metric, before)
     assert metric.compute() is cached
-    torch.testing.assert_close(cached, metric.sum_distance / metric.total, rtol=0, atol=0)
+    torch.testing.assert_close(cached, (metric.sum_distance / metric.total).float(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("failure", ["missing_state", "interrupt"])
