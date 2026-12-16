@@ -172,7 +172,20 @@ AMBIENT: dict[str, Callable[[], AbstractContextManager]] = {
     "no-grad": torch.no_grad,
     "inference-mode": torch.inference_mode,
     "enable-grad-inside-no-grad": lambda: _nested_grad(),
+    # A device-less factory would land on meta and fail, as on CUDA with CPU inputs.
+    "default-device-meta": lambda: torch.device("meta"),
+    "float32-matmul-medium": lambda: _matmul_precision("medium"),
 }
+
+
+@contextmanager
+def _matmul_precision(value: str) -> Iterator[None]:
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision(value)
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
 
 
 @contextmanager
@@ -189,6 +202,14 @@ def test_ambient_setting_leaves_the_score_bitwise_unchanged(name):
     assert _bits(scores) == BASELINE
 
 
+def test_default_device_catches_a_factory_without_a_device(monkeypatch):
+    # Negative control for default-device-meta: drop one explicit device.
+    arange = torch.arange
+    monkeypatch.setattr(torch, "arange", lambda *a, device=None, **k: arange(*a, **k))
+    with torch.device("meta"), pytest.raises((RuntimeError, NotImplementedError)):
+        _bits(_score())
+
+
 @pytest.mark.parametrize(
     ("baseline_threads", "test_threads"),
     [
@@ -201,8 +222,9 @@ def test_intra_op_thread_count_leaves_the_score_bitwise_unchanged(
     baseline_threads: int, test_threads: int
 ):
     # Compare each intra-op thread count against a different explicit baseline
-    # so no case repeats the host's default count. The four stereo examples
-    # produce 358,400 FIR tap products, above PyTorch's parallel grain size.
+    # so no case repeats the host's default count. Because _dot32 uses a fixed
+    # elementwise reduction tree, this characterizes thread-count invariance
+    # rather than exercising a thread-sensitive reduction.
     assert baseline_threads != test_threads
     with _threads(baseline_threads):
         baseline = _bits(_score())
