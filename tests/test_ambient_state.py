@@ -174,7 +174,20 @@ AMBIENT: dict[str, Callable[[], AbstractContextManager]] = {
     "no-grad": torch.no_grad,
     "inference-mode": torch.inference_mode,
     "enable-grad-inside-no-grad": lambda: _nested_grad(),
+    # A device-less factory would land on meta and fail, as on CUDA with CPU inputs.
+    "default-device-meta": lambda: torch.device("meta"),
+    "float32-matmul-medium": lambda: _matmul_precision("medium"),
 }
+
+
+@contextmanager
+def _matmul_precision(value: str) -> Iterator[None]:
+    previous = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision(value)
+    try:
+        yield
+    finally:
+        torch.set_float32_matmul_precision(previous)
 
 
 @contextmanager
@@ -189,6 +202,14 @@ def test_ambient_setting_leaves_the_score_bitwise_unchanged(name):
         scores = _score()
     assert scores.dtype == torch.float32
     assert _bits(scores) == BASELINE
+
+
+def test_default_device_catches_a_factory_without_a_device(monkeypatch):
+    # Negative control for default-device-meta: drop one explicit device.
+    arange = torch.arange
+    monkeypatch.setattr(torch, "arange", lambda *a, device=None, **k: arange(*a, **k))
+    with torch.device("meta"), pytest.raises((RuntimeError, NotImplementedError)):
+        _bits(_score())
 
 
 def test_flush_denormal_reaches_the_drive_but_not_the_score():
