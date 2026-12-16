@@ -38,7 +38,11 @@ also requires the complete waveform corpus and a named hardware record.
 CPU and CUDA parity on stress inputs, fused against eager kernels,
 gradients, repeatability, training-loop settings, metric state, memory,
 threads and validation. Each check prints one `CUDA_STRESS` JSON line.
-CPU CI skips the file. [`tools/modal_cuda.py`](../tools/modal_cuda.py) runs
+[`tests/test_cuda_loader.py`](../tests/test_cuda_loader.py) checks per-device
+SASS/CUBIN compilation (`--gpu-architecture=sm_XY` via `nvrtcGetCUBIN`) for
+both `frontend.cu` and `walk.cu`, plus driver-versus-NVRTC compatibility
+checks (`cuDriverGetVersion` against `nvrtcVersion`) and negative controls.
+CPU CI skips the CUDA-only tests. [`tools/modal_cuda.py`](../tools/modal_cuda.py) runs
 the tests of any commit in one ephemeral Modal sandbox (one A100-40GB, two
 CPU cores, 16 GiB, 300 seconds) on a digest-pinned PyTorch 2.14.1+cu130
 image. Without `--run` it only stages the commit.
