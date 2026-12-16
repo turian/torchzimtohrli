@@ -1,7 +1,6 @@
 """Stateful mean over independently scored waveforms."""
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from functools import wraps
 from typing import Any
 
@@ -19,6 +18,39 @@ except ModuleNotFoundError as exc:
     raise
 
 from .functional import _check_backend, _check_fs, _prepare_waveforms, zimtohrli
+
+
+class _RestoreOnError:
+    """Restore local metric state and grad mode if a call exits via an exception."""
+
+    __slots__ = ("_metric", "_previous", "_grad_enabled")
+
+    def __init__(self, metric: "Zimtohrli") -> None:
+        self._metric = metric
+        self._previous: dict[str, Any] = {}
+        self._grad_enabled = True
+
+    def __enter__(self) -> None:
+        # TorchMetrics 1.9 temporarily resets state and changes these flags
+        # during forward. Step synchronization can also update the global
+        # totals in place before scoring the batch a second time.
+        metric = self._metric
+        self._grad_enabled = torch.is_grad_enabled()
+        previous = metric._copy_state_dict()
+        for name in (
+            "_update_count", "_computed", "_forward_cache", "_enable_grad",
+            "_to_sync", "_should_unsync", "_is_synced", "_cache", "compute_on_cpu",
+        ):
+            previous[name] = getattr(metric, name)
+        self._previous = previous
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        # An interrupt on entry to __exit__ abandons this context instead of
+        # restoring; because restoration runs only here, later garbage
+        # collection never writes the old snapshot over newer state.
+        if exc_type is not None:
+            self._metric.__dict__.update(self._previous)
+            torch.set_grad_enabled(self._grad_enabled)
 
 
 class Zimtohrli(Metric):
@@ -82,33 +114,21 @@ class Zimtohrli(Metric):
         # TorchMetrics enables gradients for the batch even under no_grad().
         # A reshape that copies under inference mode loses requires_grad.
         # Validate all layouts under the same gradient budget.
-        with torch.inference_mode(False), torch.enable_grad():
-            _prepare_waveforms(preds, target, self.fs)
-        with self._restore_on_error():
-            return super().forward(preds, target)
-
-    @contextmanager
-    def _restore_on_error(self) -> Iterator[None]:
-        # TorchMetrics 1.9 temporarily resets state and changes these flags
-        # during forward. Step synchronization can also update the global
-        # totals in place before scoring the batch a second time.
-        previous = self._copy_state_dict()
-        for name in (
-            "_update_count", "_computed", "_forward_cache", "_enable_grad",
-            "_to_sync", "_should_unsync", "_is_synced", "_cache", "compute_on_cpu",
-        ):
-            previous[name] = getattr(self, name)
-        # An interrupt can arrive while forward holds only the batch state.
-        # An interrupt on entry to __exit__ abandons this generator instead.
-        # Closing it later must not write the old snapshot over newer state.
+        grad_enabled = torch.is_grad_enabled()
         try:
-            yield
-        except GeneratorExit:
-            raise
+            with torch.inference_mode(False), torch.enable_grad():
+                _prepare_waveforms(preds, target, self.fs)
         except BaseException:
-            for name, value in previous.items():
-                setattr(self, name, value)
+            torch.set_grad_enabled(grad_enabled)
             raise
+        with self._restore_on_error():
+            value = super().forward(preds, target)
+            if isinstance(self._forward_cache, Tensor):
+                self._forward_cache = self._forward_cache.detach()
+            return value
+
+    def _restore_on_error(self) -> _RestoreOnError:
+        return _RestoreOnError(self)
 
     # TorchMetrics 1.9 changes the totals on load and merge without
     # invalidating compute(). Nested modules also load through this hook.
