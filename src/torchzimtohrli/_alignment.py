@@ -71,7 +71,7 @@ def _fits_walk(lanes: int, rows: int, cols: int) -> bool:
 @torch.no_grad()
 def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, Tensor | None]:
     """Consume finite interior binary64 deltas. Borders are never read."""
-    from ._cuda_fused import _kernels
+    from ._cuda_fused import _kernels, available
 
     if not isinstance(audit, bool):
         raise TypeError("audit must be a bool")
@@ -82,6 +82,8 @@ def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, T
         raise ValueError("grid exceeds the bounded walk dimensions")
     if not local.is_cuda or local.layout != torch.strided:
         raise ValueError("expected strided CUDA costs")
+    if not available(local.device):
+        raise RuntimeError("cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch")
     with torch.cuda.device(local.device):
         local = local.resolve_neg().contiguous()
         paths = local.new_zeros((lanes, _capacity(rows, cols), 2), dtype=torch.long)
@@ -209,13 +211,14 @@ def align(reference: Tensor, estimate: Tensor, *, fused: bool = False) -> tuple[
     """Return padded long [L,P,2] paths and [L] valid lengths, including (0,0)."""
     _check(reference, estimate)
     if fused and reference.is_cuda and reference.shape == estimate.shape:
-        from ._cuda_fused import needs_grad
+        from ._cuda_fused import available, needs_grad
 
         lanes, frames, bins = reference.shape
         if (
             frames > 1 and bins == 128 and _fits_walk(lanes, frames, frames)
             and (lanes <= 28 or frames <= _CHECKPOINT_FRAMES)
             and not needs_grad(reference) and not needs_grad(estimate)
+            and available(reference.device)
         ):
             grid = reference.new_empty((lanes, frames, frames), dtype=torch.float64)
             _delta_pass(reference, estimate, once=True, grid=grid)

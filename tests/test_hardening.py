@@ -1,0 +1,536 @@
+"""Regression tests for metric state, pre-reshape validation, CUDA dispatch and provenance."""
+
+from __future__ import annotations
+
+import base64
+from contextlib import nullcontext
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import sysconfig
+from types import SimpleNamespace
+import venv
+import zipfile
+
+import numpy as np
+import pytest
+from scipy.io import wavfile
+import torch
+from torch.autograd import forward_ad
+
+from examples.batched_backward import backward_batch
+from integrations.audio_factors import score_pairs as worker
+from torchzimtohrli import Zimtohrli, _alignment, _cuda_fused, _filterbank, distance, distance_batch
+from torchzimtohrli.functional import zimtohrli
+
+
+def _pairs():
+    target = torch.linspace(-0.75, 0.75, 96)
+    preds = torch.stack([target, torch.zeros_like(target), target.roll(17)])
+    return preds, target.expand_as(preds)
+
+
+class _NoReshape(torch.Tensor):
+    def reshape(self, *args, **kwargs):
+        raise AssertionError("reshape must not materialize operands before validation")
+
+
+# 1. Pre-validation .reshape() allocation blowup (functional.py)
+
+
+def test_functional_rejects_expanded_views_without_reshape():
+    grad_preds = torch.zeros(1).expand(32, 2, 384_000).as_subclass(_NoReshape).requires_grad_()
+    plain = torch.zeros(1).expand(32, 2, 384_000).as_subclass(_NoReshape)
+    with pytest.raises(ValueError, match="autograd requires"):
+        zimtohrli(grad_preds, plain)
+
+    complex_view = torch.zeros(1, dtype=torch.complex128).expand(32, 2, 384_000).as_subclass(_NoReshape)
+    with pytest.raises(TypeError, match="dtype torch.float32"):
+        zimtohrli(complex_view, complex_view)
+
+    meta_view = torch.empty(1, device="meta").expand(32, 2, 384_000).as_subclass(_NoReshape)
+    with pytest.raises(ValueError, match="same device"):
+        zimtohrli(plain, meta_view)
+    with pytest.raises(ValueError, match="CPU or CUDA"):
+        zimtohrli(meta_view, meta_view)
+
+    nan_view = torch.tensor(float("nan")).expand(32, 2, 384_000).as_subclass(_NoReshape)
+    with pytest.raises(ValueError, match="finite samples"):
+        zimtohrli(nan_view, plain)
+
+    with torch.no_grad(), forward_ad.dual_level():
+        dual = (
+            forward_ad.make_dual(torch.zeros(1), torch.ones(1))
+            .expand(32, 2, 384_000)
+            .as_subclass(_NoReshape)
+        )
+        with pytest.raises(ValueError, match="autograd requires"):
+            zimtohrli(dual, plain)
+
+
+# 2. Zimtohrli BaseException recovery (metric.py)
+
+
+@pytest.mark.parametrize("use_forward", [False, True])
+def test_keyboard_interrupt_restores_metric_state_and_grad_flag(use_forward):
+    interrupt = KeyboardInterrupt("interrupted during scoring")
+
+    class _InterruptOnFlatten(torch.Tensor):
+        def flatten(self, *args, **kwargs):
+            raise interrupt
+
+    preds, target = _pairs()
+    metric = Zimtohrli()
+    metric.update(preds[:2], target[:2])
+    cached = metric.compute()
+    previous_sum = metric.sum_distance.clone()
+    call = metric if use_forward else metric.update
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        call(preds[2].as_subclass(_InterruptOnFlatten), target[2])
+    assert raised.value is interrupt
+    assert metric.update_count == 1
+    assert metric.total.item() == 2
+    torch.testing.assert_close(metric.sum_distance, previous_sum, rtol=0, atol=0)
+    assert metric._computed is cached
+    assert metric._enable_grad is False
+
+    # A subsequent update() with requires_grad=True must not attach autograd to sum_distance.
+    tracked = preds[2].clone().requires_grad_()
+    metric.update(tracked, target[2])
+    assert metric.sum_distance.requires_grad is False
+    assert metric.update_count == 2 and metric.total.item() == 3
+    torch.testing.assert_close(metric.compute(), zimtohrli(preds, target).mean())
+
+
+def test_keyboard_interrupt_during_compute_sync_restores_state():
+    interrupt = KeyboardInterrupt("interrupted during gather")
+    failing = False
+
+    def gather(value, group):
+        if failing and not value.is_floating_point():
+            raise interrupt
+        return [value]
+
+    preds, target = _pairs()
+    metric = Zimtohrli(distributed_available_fn=lambda: True, dist_sync_fn=gather)
+    metric.update(preds[:2], target[:2])
+    previous_sum = metric.sum_distance.clone()
+    failing = True
+    with pytest.raises(KeyboardInterrupt) as raised:
+        metric.compute()
+    assert raised.value is interrupt
+    assert metric.update_count == 1 and metric.total.item() == 2
+    torch.testing.assert_close(metric.sum_distance, previous_sum, rtol=0, atol=0)
+    assert metric._cache is None
+    assert metric._enable_grad is False
+    failing = False
+    torch.testing.assert_close(metric.compute(), (previous_sum / 2).to(torch.float32))
+
+
+# 3. Forward-mode AD leakage, inference_mode pollution, and float64 accumulator (metric.py)
+
+
+@pytest.mark.parametrize("use_forward", [False, True])
+def test_forward_ad_does_not_leak_tangents_into_metric_state(use_forward):
+    preds, target = _pairs()
+    metric = Zimtohrli()
+    call = metric if use_forward else metric.update
+
+    with forward_ad.dual_level():
+        dual_preds = forward_ad.make_dual(preds[1:], torch.ones_like(preds[1:]))
+        batch_val = call(dual_preds, target[1:])
+        assert forward_ad.unpack_dual(metric.sum_distance).tangent is None
+        if use_forward:
+            tangent = forward_ad.unpack_dual(batch_val).tangent
+            assert tangent is not None and torch.isfinite(tangent)
+        metric.update(preds[:1], target[:1])
+        mean = metric.compute()
+        assert forward_ad.unpack_dual(mean).tangent is None
+        torch.testing.assert_close(mean, zimtohrli(preds, target).mean())
+
+
+@pytest.mark.parametrize("use_forward", [False, True])
+@pytest.mark.parametrize("sync_on_step", [False, True])
+def test_inference_mode_leaves_non_inference_metric_state(use_forward, sync_on_step):
+    preds, target = _pairs()
+    metric = Zimtohrli(dist_sync_on_step=sync_on_step)
+    call = metric if use_forward else metric.update
+
+    with torch.inference_mode():
+        call(preds[:2], target[:2])
+    assert not metric.sum_distance.is_inference()
+    assert not metric.total.is_inference()
+    # In-place updates (as in distributed reductions or merges) must succeed outside inference_mode.
+    metric.sum_distance.add_(0.0)
+    metric.total.add_(0)
+
+    with torch.inference_mode():
+        metric.reset()
+    assert not metric.sum_distance.is_inference()
+    assert not metric.total.is_inference()
+    metric.sum_distance.add_(0.0)
+    metric.total.add_(0)
+
+
+def test_float64_accumulator_preserves_small_updates_past_5000():
+    target = torch.linspace(-0.75, 0.75, 96)
+    preds = target.clone()
+    preds[48] += 0.1
+    small = zimtohrli(preds, target).item()
+    assert 0 < small < 2e-4
+
+    metric = Zimtohrli()
+    assert metric.sum_distance.dtype == torch.float64
+    metric.sum_distance.fill_(5000.0)
+    metric.total.fill_(5000)
+    metric.update(preds, target)
+    assert metric.sum_distance.item() > 5000.0
+    assert metric.compute().dtype == torch.float32
+
+
+# 4. Forward-mode AD budget guard (_inputs.py)
+
+
+def test_forward_ad_respects_grad_lane_sample_limit():
+    x = torch.zeros(16_385)
+    with torch.no_grad(), forward_ad.dual_level():
+        dual = forward_ad.make_dual(x, torch.ones_like(x))
+        with pytest.raises(ValueError, match="autograd requires"):
+            distance(dual, x)
+        with pytest.raises(ValueError, match="autograd requires"):
+            distance(x, dual)
+        with pytest.raises(ValueError, match="autograd requires"):
+            distance_batch(dual[None, None], x[None, None])
+        with pytest.raises(ValueError, match="autograd requires"):
+            zimtohrli(dual, x)
+        with pytest.raises(ValueError, match="autograd requires"):
+            zimtohrli(x, dual)
+
+    with pytest.raises(ValueError, match="autograd requires"):
+        torch.func.jvp(lambda p: zimtohrli(p, x), (x,), (torch.ones_like(x),))
+
+
+# 5. _cuda_fused device normalization, resolve_neg(), and align(..., fused=True) availability
+
+
+def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch):
+    current = 0
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+
+    assert _cuda_fused._normalize_device(torch.device("cuda")) == torch.device("cuda", 0)
+    assert _cuda_fused._normalize_device(torch.device("cuda", 2)) == torch.device("cuda", 2)
+    assert _cuda_fused._normalize_device(torch.device("cpu")) == torch.device("cpu")
+
+    current = 1
+    assert _cuda_fused._normalize_device(torch.device("cuda")) == torch.device("cuda", 1)
+
+    # Verify available() does not reuse a stale unindexed cuda:0 cache entry after switching devices.
+    class _MissingLib(RuntimeError):
+        pass
+
+    nvrtc = SimpleNamespace(
+        nvrtcGetSupportedArchs=lambda: (0, [89]),
+        nvrtcCreateProgram=pytest.fail, nvrtcCompileProgram=pytest.fail,
+        nvrtcGetPTXSize=pytest.fail, nvrtcGetPTX=pytest.fail, nvrtcDestroyProgram=pytest.fail,
+    )
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability",
+        lambda device: (8, 9) if device.index == 0 else (7, 0),
+    )
+    monkeypatch.setitem(sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=_MissingLib))
+    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc))
+    monkeypatch.setitem(sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=pytest.fail))
+    _cuda_fused.available.cache_clear()
+    try:
+        current = 0
+        assert _cuda_fused.available(torch.device("cuda")) is True
+        current = 1
+        assert _cuda_fused.available(torch.device("cuda")) is False
+    finally:
+        _cuda_fused.available.cache_clear()
+
+    # Verify _kernels() does not return stale cuda:0 handles after switching current device.
+    loaded_devices = []
+
+    def fake_load_module(ptx, names):
+        loaded_devices.append(current)
+        return {name: f"{name}@cuda:{current}" for name in names}
+
+    nvrtc_compile = SimpleNamespace(
+        nvrtcCreateProgram=lambda *args: (0, object()),
+        nvrtcCompileProgram=lambda *args: (0,),
+        nvrtcGetPTXSize=lambda prog: (0, 4),
+        nvrtcGetPTX=lambda prog, buf: (0,),
+        nvrtcDestroyProgram=lambda prog: (0,),
+    )
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc_compile))
+    monkeypatch.setitem(
+        sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=fake_load_module)
+    )
+    _cuda_fused._kernels.cache_clear()
+    try:
+        current = 0
+        k0 = _cuda_fused._kernels(torch.device("cuda"))
+        current = 1
+        k1 = _cuda_fused._kernels(torch.device("cuda"))
+        assert k0 != k1
+        assert loaded_devices == [0, 1]
+    finally:
+        _cuda_fused._kernels.cache_clear()
+
+
+def test_cuda_fused_frontend_resolves_neg_views(monkeypatch):
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+        @property
+        def device(self) -> torch.device:
+            return torch.device("cuda", 0)
+
+        def new_tensor(self, data, *args, **kwargs):
+            return torch.tensor(data, dtype=self.dtype).as_subclass(_FakeCudaTensor)
+
+        def new_empty(self, *size, **kwargs):
+            return torch.empty(*size, dtype=kwargs.get("dtype", self.dtype)).as_subclass(_FakeCudaTensor)
+
+        def resolve_neg(self):
+            return super().resolve_neg().as_subclass(_FakeCudaTensor)
+
+    base = torch.ones((2, 32), dtype=torch.float32)
+    neg = base._neg_view().as_subclass(_FakeCudaTensor)
+    assert neg.is_contiguous() and neg.is_neg()
+
+    captured = []
+
+    def fake_fir(*, grid, block, args):
+        captured.append(args[0])
+
+    def noop_kernel(*, grid, block, args):
+        pass
+
+    coeff = tuple(
+        torch.zeros(length, dtype=torch.float32).as_subclass(_FakeCudaTensor)
+        for length in (128, 128, 128, 128, 564, 564)
+    )
+    monkeypatch.setattr(_cuda_fused, "available", lambda device: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(_filterbank, "_coefficients", lambda device: coeff)
+    monkeypatch.setattr(_cuda_fused, "_kernels", lambda device: (fake_fir, noop_kernel, noop_kernel))
+
+    _cuda_fused.frontend(neg)
+    assert len(captured) == 1
+    assert not captured[0].is_neg()
+    torch.testing.assert_close(captured[0].as_subclass(torch.Tensor), -base)
+
+
+def test_align_fused_checks_availability_before_cuda_walk(monkeypatch):
+    class _FakeCudaSpec(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+        @property
+        def device(self) -> torch.device:
+            return torch.device("cuda", 0)
+
+        def new_empty(self, *size, **kwargs):
+            return torch.empty(*size, dtype=kwargs.get("dtype", self.dtype)).as_subclass(_FakeCudaSpec)
+
+        def new_zeros(self, *size, **kwargs):
+            return torch.zeros(*size, dtype=kwargs.get("dtype", self.dtype)).as_subclass(_FakeCudaSpec)
+
+    a = torch.zeros((2, 4, 128), dtype=torch.float32)
+    b = a.clone()
+    a[0, 2:, 0] = 1.0
+    b[0, 1, 0] = 1.0
+    expected_paths, expected_lengths = _alignment.align(a, b)
+
+    monkeypatch.setattr(_cuda_fused, "available", lambda device: False)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", None)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+
+    # Replace _rolling temporarily only to observe fallback on CPU backing tensors.
+    called_rolling = []
+    real_rolling = _alignment._rolling
+
+    def observe_rolling(ref, est, grids=None):
+        called_rolling.append(True)
+        return real_rolling(ref.as_subclass(torch.Tensor), est.as_subclass(torch.Tensor), grids)
+
+    monkeypatch.setattr(_alignment, "_rolling", observe_rolling)
+
+    paths, lengths = _alignment.align(
+        a.as_subclass(_FakeCudaSpec), b.as_subclass(_FakeCudaSpec), fused=True
+    )
+    assert called_rolling == [True]
+    assert torch.equal(paths, expected_paths)
+    assert torch.equal(lengths, expected_lengths)
+
+    # Direct _cuda_walk with unavailable bindings must raise a clear RuntimeError, not ModuleNotFoundError.
+    local = torch.zeros((2, 4, 4), dtype=torch.float64).as_subclass(_FakeCudaSpec)
+    with pytest.raises(RuntimeError, match="compatible CUDA bindings"):
+        _alignment._cuda_walk(local)
+
+
+# 6a. tools/verification/verify_wheel.py provenance checks and dynamic paths/version
+
+
+def _record_line(path: str, data: bytes) -> str:
+    digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+    return f"{path},sha256={digest},{len(data)}\n"
+
+
+def _make_fake_venv(tmp_path: Path, version: str, archive_info: dict):
+    env_dir = tmp_path / "venv"
+    venv.EnvBuilder(symlinks=True, with_pip=False).create(env_dir)
+    name = "torchzimtohrli"
+    dist_info = f"{name}-{version}.dist-info"
+    init_bytes = b'"""test wheel."""\n'
+    meta_bytes = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n".encode()
+    wheel_meta = b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    entries = {
+        f"{name}/__init__.py": init_bytes,
+        f"{dist_info}/METADATA": meta_bytes,
+        f"{dist_info}/WHEEL": wheel_meta,
+    }
+    record_path = f"{dist_info}/RECORD"
+    record_text = "".join(_record_line(k, v) for k, v in entries.items()) + f"{record_path},,\n"
+    entries[record_path] = record_text.encode()
+
+    wheel_path = env_dir / f"{name}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(wheel_path, "w") as archive:
+        for member, payload in entries.items():
+            archive.writestr(member, payload)
+    pin = hashlib.sha256(wheel_path.read_bytes()).hexdigest()
+
+    purelib = Path(
+        sysconfig.get_path("purelib", vars={"base": str(env_dir), "platbase": str(env_dir)})
+    )
+    for member, payload in entries.items():
+        target = purelib / member
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+    direct_url = purelib / dist_info / "direct_url.json"
+    direct_url.write_text(json.dumps({"url": wheel_path.as_uri(), "archive_info": archive_info}))
+    return env_dir, pin, direct_url, wheel_path
+
+
+def test_verify_wheel_rejects_empty_archive_info_and_supports_dynamic_version(tmp_path):
+    script = Path(__file__).resolve().parents[1] / "tools/verification/verify_wheel.py"
+    env_dir, pin, direct_url, wheel_path = _make_fake_venv(
+        tmp_path, "0.9.1", {"hashes": {"sha256": "placeholder"}}
+    )
+    python = env_dir / "bin/python"
+
+    def run_check(archive_info):
+        direct_url.write_text(json.dumps({"url": wheel_path.as_uri(), "archive_info": archive_info}))
+        return subprocess.run(
+            [str(python), "-IB", str(script), "--check-only"],
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "VIRTUAL_ENV": str(env_dir),
+                "ZIMT_WHEEL_SHA256": pin,
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    for valid in (
+        {"hashes": {"sha256": pin}},
+        {"hash": f"sha256={pin}"},
+        {"hash": f"sha256={pin}", "hashes": {"sha256": pin}},
+    ):
+        res = run_check(valid)
+        assert res.returncode == 0, res.stderr
+
+    for invalid in (
+        {},
+        {"hashes": {}},
+        {"hashes": {"md5": "0" * 32}},
+        {"hashes": "not-a-dict"},
+        {"hash": f"sha256={pin}", "hashes": {}},
+        {"hash": "sha256=" + "0" * 64, "hashes": {"sha256": pin}},
+    ):
+        res = run_check(invalid)
+        assert res.returncode == 2, f"expected failure for {invalid!r}, got stdout={res.stdout!r}"
+        assert res.stderr == "wrong recorded digest\n"
+
+
+# 6b. integrations/audio_factors/score_pairs.py validation and JSONL parsing
+
+
+def _stage_wav(folder: Path, name: str, samples: np.ndarray) -> tuple[Path, str]:
+    path = folder / f"{name}.wav"
+    wavfile.write(path, 48_000, samples)
+    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_score_pairs_rejects_bool_and_float_batch_size_eagerly(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "read_manifest", lambda *args, **kwargs: pytest.fail("read_manifest called"))
+    pairs = tmp_path / "pairs.jsonl"
+    scores = tmp_path / "scores.jsonl"
+    for bad in (True, False, 1.5):
+        with pytest.raises(TypeError, match="integer"):
+            worker.score_pairs(pairs, scores, batch_size=bad)
+
+
+def test_score_pairs_rejects_directory_or_missing_parent_before_hashing(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "read_manifest", lambda *args, **kwargs: pytest.fail("read_manifest called"))
+    monkeypatch.setattr(worker, "_verify_inventory", lambda *args, **kwargs: pytest.fail("inventory hashed"))
+    pairs = tmp_path / "pairs.jsonl"
+
+    with pytest.raises(ValueError, match="directory"):
+        worker.score_pairs(pairs, tmp_path)
+
+    linked_dir = tmp_path / "dir_link"
+    linked_dir.symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="directory"):
+        worker.score_pairs(pairs, linked_dir)
+
+    missing_parent = tmp_path / "no_such_dir" / "scores.jsonl"
+    with pytest.raises(ValueError, match="parent"):
+        worker.score_pairs(pairs, missing_parent)
+
+
+def test_read_manifest_preserves_unicode_line_separators_in_jsonl(tmp_path):
+    samples = np.zeros(33, dtype=np.float32)
+    wav, digest = _stage_wav(tmp_path, "clip", samples)
+    key = "a\u2028b\u2029c\x85d"
+    row = {
+        "pair_key": key,
+        "item_key": "item\u2028one",
+        "role": "role\u2029x",
+        "reference_path": str(wav),
+        "reference_sha256": digest,
+        "output_path": str(wav),
+        "output_sha256": digest,
+    }
+    manifest = tmp_path / "pairs.jsonl"
+    manifest.write_bytes((json.dumps(row, ensure_ascii=False) + "\r\n").encode("utf-8"))
+    scores = tmp_path / "scores.jsonl"
+
+    (parsed,) = worker.read_manifest(manifest, scores)
+    assert parsed.key == key
+
+
+# 6c. examples/batched_backward.py grad-enabled guard
+
+
+@pytest.mark.parametrize("context", [torch.no_grad, torch.inference_mode])
+def test_backward_batch_rejects_disabled_grad_before_scoring(monkeypatch, context):
+    import examples.batched_backward as mod
+
+    monkeypatch.setattr(mod, "zimtohrli", lambda *args, **kwargs: pytest.fail("zimtohrli called"))
+    target = torch.zeros(16, 2, 32)
+    preds = target.clone().requires_grad_()
+    with context(), pytest.raises(RuntimeError, match="grad"):
+        backward_batch(preds, target)

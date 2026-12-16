@@ -31,10 +31,26 @@ class Zimtohrli(Metric):
         super().__init__(**kwargs)
         _check_fs(fs)
         self.fs = fs
-        # A reduced-precision default can round away entire float32 updates.
-        dtype = torch.promote_types(torch.get_default_dtype(), torch.float32)
-        self.add_state("sum_distance", default=torch.tensor(0.0, dtype=dtype), dist_reduce_fx="sum")
-        self.add_state("total", default=torch.tensor(0), dist_reduce_fx="sum")
+        # Accumulate in binary64 so large totals do not round away small updates,
+        # and keep state tensors outside inference mode even if constructed inside it.
+        with torch.inference_mode(False):
+            self.add_state(
+                "sum_distance", default=torch.tensor(0.0, dtype=torch.float64), dist_reduce_fx="sum"
+            )
+            self.add_state("total", default=torch.tensor(0, dtype=torch.long), dist_reduce_fx="sum")
+
+    def _copy_state_dict(self) -> dict[str, Any]:
+        with torch.inference_mode(False), torch.no_grad():
+            return super()._copy_state_dict()
+
+    def _detach_state(self) -> None:
+        with torch.inference_mode(False), torch.no_grad():
+            self.sum_distance = self.sum_distance.detach().clone()
+            self.total = self.total.detach().clone()
+
+    def reset(self) -> None:
+        with torch.inference_mode(False):
+            super().reset()
 
     def _check_metric_device(self, preds: Tensor, target: Tensor) -> None:
         # Leave non-tensors and mismatched pairs to the functional validator.
@@ -58,7 +74,9 @@ class Zimtohrli(Metric):
         with torch.inference_mode(False), torch.enable_grad():
             _prepare_waveforms(preds, target, self.fs)
         with self._restore_on_error():
-            return super().forward(preds, target)
+            result = super().forward(preds, target)
+            self._detach_state()
+            return result
 
     @contextmanager
     def _restore_on_error(self) -> Iterator[None]:
@@ -73,7 +91,7 @@ class Zimtohrli(Metric):
             previous[name] = getattr(self, name)
         try:
             yield
-        except Exception:
+        except BaseException:
             for name, value in previous.items():
                 setattr(self, name, value)
             raise
@@ -87,6 +105,7 @@ class Zimtohrli(Metric):
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
         self._computed = None
         super().merge_state(incoming_state)
+        self._detach_state()
 
     def _wrap_compute(self, compute: Callable) -> Callable:
         synced = super()._wrap_compute(compute)
@@ -112,7 +131,7 @@ class Zimtohrli(Metric):
             previous = self.update_count, self._computed
             try:
                 counted(*args, **kwargs)
-            except Exception:
+            except BaseException:
                 self._update_count, self._computed = previous
                 raise
 
@@ -122,11 +141,20 @@ class Zimtohrli(Metric):
         """Accumulate a sum and count without retaining the individual results."""
         self._check_metric_device(preds, target)
         values = zimtohrli(preds, target, self.fs)
-        # A prior inference-mode forward can leave inference tensors in state.
-        # Compute both replacements before changing either running total.
-        new_sum = (self.sum_distance + values.sum()).to(self.sum_distance)
-        self.sum_distance, self.total = new_sum, self.total + values.numel()
+        batch_sum = values.sum(dtype=self.sum_distance.dtype)
+        count = values.numel()
+        if self._enable_grad:
+            # Forward call: preserve reverse/forward AD for batch compute() only.
+            new_sum = self.sum_distance + batch_sum
+            self.sum_distance, self.total = new_sum, self.total + count
+        else:
+            # Strip reverse/forward AD and inference mode from persistent state.
+            # Compute both replacements before changing either running total.
+            with torch.inference_mode(False), torch.no_grad():
+                new_sum = (self.sum_distance.detach() + batch_sum.detach()).clone()
+                new_total = (self.total.detach() + count).clone()
+            self.sum_distance, self.total = new_sum, new_total
 
     def compute(self) -> Tensor:
         """Return the global mean, or NaN when no waveforms have been observed."""
-        return self.sum_distance / self.total
+        return (self.sum_distance / self.total).to(torch.float32)

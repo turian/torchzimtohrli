@@ -54,14 +54,31 @@ def _regular(path: Path) -> Path:
     return path
 
 
+def _jsonl_lines(text: str) -> list[str]:
+    if not text:
+        return []
+    if text.endswith("\n"):
+        text = text[:-1]
+    return [line.removesuffix("\r") for line in text.split("\n")]
+
+
+def _check_scores_path(scores: Path) -> None:
+    if scores.is_dir():
+        raise ValueError(f"{scores}: scores path must not be a directory")
+    if not scores.parent.is_dir():
+        raise ValueError(f"{scores.parent}: scores parent must be an existing directory")
+
+
 def read_manifest(path: Path, scores: Path) -> list[Pair]:
     """Keys are opaque. Reject ambiguous input before writing any results."""
+    _check_scores_path(scores)
     destination = scores.resolve()
     if destination == path.resolve():
         raise ValueError("scores would overwrite the manifest")
     pairs = []
     seen = set()
-    for number, line in enumerate(_regular(path).read_text(encoding="utf-8").splitlines(), 1):
+    raw = _regular(path).read_bytes().decode("utf-8")
+    for number, line in enumerate(_jsonl_lines(raw), 1):
         row = json.loads(line, object_pairs_hook=_unique)
         if not isinstance(row, dict) or row.keys() != FIELDS:
             raise ValueError(f"line {number}: invalid pair fields")
@@ -212,8 +229,11 @@ def score_pairs(
         raise ValueError(f"this worker requires torchzimtohrli {CANDIDATE}")
     if device not in ("cpu", "cuda") or (device == "cuda" and not torch.cuda.is_available()):
         raise ValueError(f"unavailable device: {device}")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int):
+        raise TypeError("batch size must be an integer")
     if not 1 <= batch_size <= 32:
         raise ValueError("batch size must be in [1, 32]")
+    _check_scores_path(scores)
     start = perf_counter_ns()
     manifest = read_manifest(pairs, scores)
     if timings:

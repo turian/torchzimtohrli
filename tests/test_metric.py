@@ -210,7 +210,7 @@ def test_rejected_batches_preserve_count_mean_and_recovery(use_forward):
     # A one-sample clip counts even when its score is zero.
     call(sample, torch.zeros_like(sample))
     assert metric.update_count == 3 and metric.total.item() == 4
-    torch.testing.assert_close(metric.compute(), previous_sum / 4, rtol=0, atol=1e-6)
+    torch.testing.assert_close(metric.compute(), (previous_sum / 4).float(), rtol=0, atol=1e-6)
 
 
 def test_rejected_gradient_budget_preserves_state_even_inside_no_grad():
@@ -295,7 +295,7 @@ def _check_recovery(metric, batch, cached, previous, preds, target):
     assert metric._cache is previous_cache and not metric._is_synced
     assert metric._to_sync == metric.sync_on_compute and metric._should_unsync
     assert metric.compute_on_cpu and not metric._enable_grad
-    torch.testing.assert_close(metric.compute(), previous_sum / 2)
+    torch.testing.assert_close(metric.compute(), (previous_sum / 2).float())
 
     prediction = preds[2].clone().requires_grad_()
     score = metric(prediction, target[2])

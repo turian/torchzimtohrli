@@ -46,6 +46,36 @@ def _check_samples(name: str, signal: Tensor) -> None:
         raise ValueError(f"{name} samples must lie in [-1, 1]")
 
 
+def _needs_grad(signal: Tensor) -> bool:
+    return (torch.is_grad_enabled() and signal.requires_grad) or (
+        torch.autograd.forward_ad.unpack_dual(signal).tangent is not None
+    )
+
+
+def _check_pair(reference: Tensor, estimate: Tensor) -> tuple[int, int]:
+    """Validate dtype, device, extent, grad budget and sample bounds without reshaping."""
+    for name, signal in (("reference", reference), ("estimate", estimate)):
+        if signal.dtype != torch.float32:
+            raise TypeError(f"{name} must have dtype torch.float32")
+    if reference.device != estimate.device:
+        raise ValueError("reference and estimate must be on the same device")
+    if reference.device.type not in ("cpu", "cuda"):
+        raise ValueError("waveforms must be on CPU or CUDA")
+
+    samples = reference.shape[-1]
+    lanes = reference.numel() // samples
+    check_extent(lanes, samples)
+    if (
+        (_needs_grad(reference) or _needs_grad(estimate))
+        and reference.numel() > _MAX_GRAD_LANE_SAMPLES
+    ):
+        raise ValueError(f"autograd requires B*C*T <= {_MAX_GRAD_LANE_SAMPLES}")
+
+    _check_samples("reference", reference)
+    _check_samples("estimate", estimate)
+    return lanes, samples
+
+
 def prepare_pair(
     reference: Tensor,
     estimate: Tensor,
@@ -68,23 +98,7 @@ def prepare_pair(
     _layout("estimate", estimate, batched)
     if reference.shape != estimate.shape:
         raise ValueError("reference and estimate must have identical shapes")
-    if reference.device != estimate.device:
-        raise ValueError("reference and estimate must be on the same device")
-    if reference.device.type not in ("cpu", "cuda"):
-        raise ValueError("waveforms must be on CPU or CUDA")
-
-    samples = reference.shape[-1]
-    lanes = reference.numel() // samples
-    check_extent(lanes, samples)
-    if (
-        torch.is_grad_enabled()
-        and (reference.requires_grad or estimate.requires_grad)
-        and reference.numel() > _MAX_GRAD_LANE_SAMPLES
-    ):
-        raise ValueError(f"autograd requires B*C*T <= {_MAX_GRAD_LANE_SAMPLES}")
-
-    _check_samples("reference", reference)
-    _check_samples("estimate", estimate)
+    lanes, samples = _check_pair(reference, estimate)
     if batched:
         return reference, estimate
     return reference.view(1, lanes, samples), estimate.view(1, lanes, samples)

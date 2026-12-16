@@ -4,7 +4,7 @@ import torch
 from torch import Tensor
 
 from ._api import _score
-from ._inputs import check_extent, prepare_pair
+from ._inputs import _check_pair
 
 
 def _check_fs(fs: int) -> None:
@@ -47,17 +47,10 @@ def _prepare_waveforms(preds: Tensor, target: Tensor, fs: int) -> tuple[Tensor, 
             raise ValueError(f"{name} must have nonempty shape (..., time)")
     if preds.shape != target.shape:
         raise RuntimeError("preds (estimate) and target (reference) must have the same shape")
-    samples = preds.shape[-1]
     try:
-        # Bound possible materialization of noncontiguous inputs before reshape.
-        check_extent(preds.numel() // samples, samples)
-        return prepare_pair(
-            reference=target.reshape(-1, 1, samples),
-            estimate=preds.reshape(-1, 1, samples),
-            batched=True,
-            sample_rate=fs,
-            reduction="none",
-        )
+        # Validate dtype, device, extent, gradient budget and sample bounds before reshape.
+        _, samples = _check_pair(target, preds)
+        return target.reshape(-1, 1, samples), preds.reshape(-1, 1, samples)
     except (TypeError, ValueError) as error:
         # Preserve the original object, including any specialized constructor.
         roles = "target = reference, preds = estimate"
