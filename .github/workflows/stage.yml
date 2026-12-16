@@ -1,0 +1,52 @@
+name: Stage approved torchzimtohrli 0.9.0 release assets
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_sha256:
+        description: Independently reviewed manifest SHA-256 from the candidate freeze
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  stage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Download only the three already public release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$GITHUB_REPOSITORY" = turian/torchzimtohrli
+          test "$GITHUB_REF" = refs/heads/main
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh api "$repo/commits/refs/tags/v0.9.0" --jq .sha)" = "$GITHUB_SHA"
+          gh release view v0.9.0 --repo "$GITHUB_REPOSITORY" --json tagName,isDraft |
+            jq -e '.tagName == "v0.9.0" and .isDraft == false'
+          gh release download v0.9.0 --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/approved" \
+            --pattern manifest.json --pattern torchzimtohrli-0.9.0.tar.gz \
+            --pattern torchzimtohrli-0.9.0-py3-none-any.whl
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          checksum: bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
+          enable-cache: false
+      - name: Recheck the approved originals against the independent freeze
+        env:
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          uv run --locked --offline --no-sync --python /usr/bin/python3 -m scripts.stage \
+            "$RUNNER_TEMP/approved" "$GITHUB_SHA" "$MANIFEST_SHA256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: torchzimtohrli-0.9.0-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/approved/
+          if-no-files-found: error
+          retention-days: 1
