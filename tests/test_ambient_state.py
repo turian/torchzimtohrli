@@ -1,0 +1,271 @@
+"""Process-wide settings neither change a CPU score nor change after scoring."""
+
+import json
+import subprocess
+import sys
+import warnings
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, contextmanager
+
+import pytest
+import torch
+
+from torchzimtohrli import distance, distance_batch
+from torchzimtohrli._resonator import drive
+from torchzimtohrli.functional import zimtohrli
+
+_T = 700  # One complete 564-sample frame and one partial frame.
+
+
+def _pair() -> tuple[torch.Tensor, torch.Tensor]:
+    """Four stereo examples, including inputs whose drive is subnormal."""
+    g = torch.Generator().manual_seed(198)
+    t = torch.arange(_T, dtype=torch.float32)
+    noise = torch.rand(2, _T, generator=g) * 2 - 1
+    tone = 0.5 * torch.sin(2 * torch.pi * 997 * t / 48_000)
+    tiny = torch.zeros(2, _T)
+    tiny[:, 40] = 2.0**-120  # The FIR taps scale this impulse below 2**-126.
+    loud = torch.zeros(2, _T)
+    loud[0, 0] = loud[1, -1] = 1.0
+    reference = torch.stack((noise, tone.expand(2, -1), tiny, loud))
+    estimate = torch.stack(
+        (
+            (noise + 0.05 * torch.randn(2, _T, generator=g)).clamp(-1, 1),
+            torch.stack((tone.roll(7), 0.8 * tone)),
+            torch.zeros(2, _T),
+            0.5 * loud,
+        )
+    )
+    return reference, estimate
+
+
+REFERENCE, ESTIMATE = _pair()
+
+
+def _score() -> torch.Tensor:
+    return distance_batch(REFERENCE, ESTIMATE, reduction="none")
+
+
+def _bits(values: torch.Tensor) -> list[int]:
+    return values.detach().contiguous().view(torch.int32).flatten().tolist()
+
+
+BASELINE = _bits(_score())
+
+
+def _settings() -> dict[str, object]:
+    return {
+        "default_dtype": torch.get_default_dtype(),
+        "threads": torch.get_num_threads(),
+        "interop_threads": torch.get_num_interop_threads(),
+        "deterministic": torch.are_deterministic_algorithms_enabled(),
+        "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
+        "grad": torch.is_grad_enabled(),
+        "inference": torch.is_inference_mode_enabled(),
+        "autocast_cpu": torch.is_autocast_enabled("cpu"),
+        "autocast_cpu_dtype": torch.get_autocast_dtype("cpu"),
+        "rng": torch.get_rng_state(),
+        "warning_filters": list(warnings.filters),
+    }
+
+
+def _same_settings(before: dict[str, object], after: dict[str, object]) -> None:
+    assert before.keys() == after.keys()
+    for key, value in before.items():
+        other = after[key]
+        same = torch.equal(value, other) if isinstance(value, torch.Tensor) else value == other
+        assert same, f"{key} changed from {value!r} to {other!r}"
+
+
+@pytest.fixture(autouse=True)
+def _restore_process_settings() -> Iterator[None]:
+    """Fail on leaked settings and restore them so later tests are unaffected."""
+    before = _settings()
+    try:
+        yield
+    finally:
+        after = _settings()
+        torch.set_default_dtype(before["default_dtype"])
+        torch.set_num_threads(before["threads"])
+        torch.use_deterministic_algorithms(
+            before["deterministic"], warn_only=before["deterministic_warn_only"]
+        )
+        torch.set_flush_denormal(False)
+        torch.set_rng_state(before["rng"])
+        warnings.filters[:] = before["warning_filters"]
+        _same_settings(before, after)
+
+
+@contextmanager
+def _default_dtype(dtype: torch.dtype) -> Iterator[None]:
+    previous = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        assert torch.tensor(0.5).dtype == dtype
+        yield
+    finally:
+        torch.set_default_dtype(previous)
+
+
+@contextmanager
+def _threads(count: int) -> Iterator[None]:
+    previous = torch.get_num_threads()
+    torch.set_num_threads(count)
+    try:
+        assert torch.get_num_threads() == count
+        yield
+    finally:
+        torch.set_num_threads(previous)
+
+
+@contextmanager
+def _deterministic() -> Iterator[None]:
+    previous = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=warn_only)
+
+
+AMBIENT: dict[str, Callable[[], AbstractContextManager]] = {
+    "default-float64": lambda: _default_dtype(torch.float64),
+    "default-float16": lambda: _default_dtype(torch.float16),
+    "default-bfloat16": lambda: _default_dtype(torch.bfloat16),
+    "one-thread": lambda: _threads(1),
+    "four-threads": lambda: _threads(4),
+    "deterministic": _deterministic,
+    "autocast-cpu-bfloat16": lambda: torch.autocast("cpu", dtype=torch.bfloat16),
+    "autocast-cpu-float16": lambda: torch.autocast("cpu", dtype=torch.float16),
+    "no-grad": torch.no_grad,
+    "inference-mode": torch.inference_mode,
+    "enable-grad-inside-no-grad": lambda: _nested_grad(),
+}
+
+
+@contextmanager
+def _nested_grad() -> Iterator[None]:
+    with torch.no_grad(), torch.enable_grad():
+        yield
+
+
+@pytest.mark.parametrize("name", AMBIENT)
+def test_ambient_setting_leaves_the_score_bitwise_unchanged(name):
+    with AMBIENT[name]():
+        scores = _score()
+    assert scores.dtype == torch.float32
+    assert _bits(scores) == BASELINE
+
+
+def test_flush_denormal_reaches_the_drive_but_not_the_score():
+    # Show that the setting is active on this CPU and changes an operand.
+    tiny = REFERENCE[2, :1]
+    with torch.no_grad():
+        exact = drive(tiny)
+        assert torch.set_flush_denormal(True), "flush-denormal is unsupported here"
+        try:
+            flushed = drive(tiny)
+            scores = _score()
+        finally:
+            torch.set_flush_denormal(False)
+    smallest = torch.finfo(torch.float32).smallest_normal
+    assert ((exact != 0) & (exact.abs() < smallest)).any()
+    assert not torch.equal(exact, flushed)
+    assert _bits(scores) == BASELINE
+
+
+def test_inference_tensors_and_parameters_score_like_plain_inputs():
+    with torch.inference_mode():
+        reference, estimate = REFERENCE.clone(), ESTIMATE.clone()
+    assert reference.is_inference()
+    assert _bits(distance_batch(reference, estimate, reduction="none")) == BASELINE
+    parameter = torch.nn.Parameter(ESTIMATE.clone())
+    with torch.no_grad(), torch.enable_grad():
+        scores = distance_batch(REFERENCE, parameter, reduction="none")
+    assert scores.requires_grad and _bits(scores) == BASELINE
+    # An inference-mode estimate can still pair with a reference that needs
+    # a gradient. The same object on both sides scores zero with a zero gradient.
+    leaf = REFERENCE.clone().requires_grad_()
+    scores = distance_batch(leaf, estimate, reduction="none")
+    scores.sum().backward()
+    assert _bits(scores) == BASELINE and torch.isfinite(leaf.grad).all()
+    same = REFERENCE[:1].clone().requires_grad_()
+    distance_batch(same, same).sum().backward()
+    assert same.grad.eq(0).all()
+
+
+def test_scoring_leaves_process_settings_unchanged():
+    # The autouse fixture compares every setting after each test. Here we
+    # also check the warnings raised and the state between three entry points.
+    before = _settings()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _score()
+        distance(REFERENCE[0], ESTIMATE[0])
+        zimtohrli(ESTIMATE[1:].clone().requires_grad_(), REFERENCE[1:]).sum().backward()
+    assert [str(w.message) for w in caught] == []
+    _same_settings(before, _settings())
+
+
+_SUBPROCESS = r"""
+import json, sys, warnings
+import torch
+torch.set_num_interop_threads(1)
+
+def snapshot():
+    return {
+        "dtype": str(torch.get_default_dtype()),
+        "threads": torch.get_num_threads(),
+        "interop": torch.get_num_interop_threads(),
+        "rng": torch.get_rng_state().tolist(),
+        "filters": repr(warnings.filters),
+        "grad": torch.is_grad_enabled(),
+    }
+
+before = snapshot()
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    import torchzimtohrli, torchzimtohrli.functional, torchzimtohrli.metric
+after_import = snapshot()
+reference, estimate = (torch.tensor(v) for v in json.loads(sys.stdin.read()))
+scores = torchzimtohrli.distance_batch(reference, estimate, reduction="none")
+print(json.dumps({
+    "import": before == after_import,
+    "warnings": [str(w.message) for w in caught],
+    "score": after_import == snapshot(),
+    "interop": torch.get_num_interop_threads(),
+    "bits": scores.contiguous().view(torch.int32).flatten().tolist(),
+}))
+"""
+
+
+def test_import_and_one_interop_thread_in_a_fresh_interpreter():
+    # Interop threads can be set only before parallel work, so we use a new
+    # process. We also record any warning raised while importing the package.
+    payload = json.dumps([REFERENCE.tolist(), ESTIMATE.tolist()])
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", _SUBPROCESS],
+        input=payload, capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["import"] and report["score"] and report["interop"] == 1
+    assert report["warnings"] == []
+    assert report["bits"] == BASELINE
+
+
+def test_thread_pool_calls_match_serial_calls_bitwise():
+    g = torch.Generator().manual_seed(5)
+    pairs = []
+    for _ in range(8):
+        reference = torch.rand(3, 400, generator=g) * 2 - 1
+        estimate = (reference + 0.1 * torch.randn(3, 400, generator=g)).clamp(-1, 1)
+        pairs.append((estimate, reference))
+    serial = [_bits(zimtohrli(*pair)) for pair in pairs]
+    # A swapped or shared result would be visible: every call differs.
+    assert len({tuple(bits) for bits in serial}) == len(pairs)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        parallel = list(pool.map(lambda pair: _bits(zimtohrli(*pair)), pairs * 2))
+    assert parallel == serial * 2
