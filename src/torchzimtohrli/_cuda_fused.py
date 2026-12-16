@@ -172,6 +172,7 @@ def available(device: torch.device) -> bool:
 
 
 available.cache_clear = _available_cached.cache_clear
+available.cache_info = _available_cached.cache_info
 
 
 def _compile(nvrtc, program, flags):
@@ -238,6 +239,7 @@ def _kernels(device: torch.device, *, walk: bool = False):
 
 
 _kernels.cache_clear = _kernels_cached.cache_clear
+_kernels.cache_info = _kernels_cached.cache_info
 
 
 def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
