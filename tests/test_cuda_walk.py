@@ -76,8 +76,12 @@ def test_fused_alignment_rejects_changed_axial_tie_and_recovers(monkeypatch):
         _check(expected, align(a, b))
         _check(expected, align(a.detach().requires_grad_(), b, fused=True))
         _check(expected, align(a[..., :1], b[..., :1], fused=True))
-        # A one-cell shortfall must switch to rolling before the faulty reversal.
+        # A one-cell batch shortfall splits across bounded walks; a single-lane
+        # shortfall must switch to rolling before the faulty reversal.
         fault.setattr(_alignment, "_MAX_GRID_CELLS", 2 * 4 * 4 - 1)
+        chunked_wrong, chunked_lengths = align(a, b, fused=True)
+        assert torch.equal(chunked_wrong, wrong) and torch.equal(chunked_lengths, lengths)
+        fault.setattr(_alignment, "_MAX_GRID_CELLS", 4 * 4 - 1)
         _check(expected, align(a, b, fused=True))
     _check(expected, align(a, b, fused=True))
 
