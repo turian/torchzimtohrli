@@ -82,9 +82,9 @@ def _restore(before: dict[str, object]) -> None:
     """Restore every setting in a snapshot except inference mode and inter-op threads.
 
     Inference mode is only a context manager, and Torch fixes the inter-op
-    thread count after the first parallel work. This file changes both only
-    inside context managers or a subprocess. Flush-denormal cannot be read,
-    so we restore its default, off.
+    thread count after the first parallel work. This file changes inference
+    mode only inside context managers and never changes inter-op threads.
+    Flush-denormal cannot be read, so we restore its default, off.
     """
     torch.set_default_dtype(before["default_dtype"])
     torch.set_num_threads(before["threads"])
@@ -166,8 +166,6 @@ AMBIENT: dict[str, Callable[[], AbstractContextManager]] = {
     "default-float64": lambda: _default_dtype(torch.float64),
     "default-float16": lambda: _default_dtype(torch.float16),
     "default-bfloat16": lambda: _default_dtype(torch.bfloat16),
-    "one-thread": lambda: _threads(1),
-    "four-threads": lambda: _threads(4),
     "deterministic": _deterministic,
     "autocast-cpu-bfloat16": lambda: torch.autocast("cpu", dtype=torch.bfloat16),
     "autocast-cpu-float16": lambda: torch.autocast("cpu", dtype=torch.float16),
@@ -210,6 +208,30 @@ def test_default_device_catches_a_factory_without_a_device(monkeypatch):
     monkeypatch.setattr(torch, "arange", lambda *a, device=None, **k: arange(*a, **k))
     with torch.device("meta"), pytest.raises((RuntimeError, NotImplementedError)):
         _bits(_score())
+
+
+@pytest.mark.parametrize(
+    ("baseline_threads", "test_threads"),
+    [
+        pytest.param(2, 1, id="one-thread-vs-two"),
+        pytest.param(4, 2, id="two-threads-vs-four"),
+        pytest.param(1, 4, id="four-threads-vs-one"),
+    ],
+)
+def test_intra_op_thread_count_leaves_the_score_bitwise_unchanged(
+    baseline_threads: int, test_threads: int
+):
+    # Compare each intra-op thread count against a different explicit baseline
+    # so no case repeats the host's default count. Because _dot32 uses a fixed
+    # elementwise reduction tree, this characterizes thread-count invariance
+    # rather than exercising a thread-sensitive reduction.
+    assert baseline_threads != test_threads
+    with _threads(baseline_threads):
+        baseline = _bits(_score())
+    with _threads(test_threads):
+        scores = _score()
+    assert scores.dtype == torch.float32
+    assert _bits(scores) == baseline
 
 
 def test_flush_denormal_reaches_the_drive_but_not_the_score():
@@ -267,16 +289,20 @@ def test_scoring_leaves_process_settings_unchanged():
 _SUBPROCESS = r"""
 import json, sys, warnings
 import torch
-torch.set_num_interop_threads(1)
 
 def snapshot():
     return {
-        "dtype": str(torch.get_default_dtype()),
+        "default_dtype": str(torch.get_default_dtype()),
         "threads": torch.get_num_threads(),
-        "interop": torch.get_num_interop_threads(),
-        "rng": torch.get_rng_state().tolist(),
-        "filters": repr(warnings.filters),
+        "interop_threads": torch.get_num_interop_threads(),
+        "deterministic": torch.are_deterministic_algorithms_enabled(),
+        "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
         "grad": torch.is_grad_enabled(),
+        "inference": torch.is_inference_mode_enabled(),
+        "autocast_cpu": torch.is_autocast_enabled("cpu"),
+        "autocast_cpu_dtype": str(torch.get_autocast_dtype("cpu")),
+        "rng": torch.get_rng_state().tolist(),
+        "warning_filters": repr(warnings.filters),
     }
 
 before = snapshot()
@@ -286,19 +312,23 @@ with warnings.catch_warnings(record=True) as caught:
 after_import = snapshot()
 reference, estimate = (torch.tensor(v) for v in json.loads(sys.stdin.read()))
 scores = torchzimtohrli.distance_batch(reference, estimate, reduction="none")
+after_score = snapshot()
 print(json.dumps({
-    "import": before == after_import,
+    "keys": sorted(before),
+    "import_diff": [k for k in before if before[k] != after_import[k]],
+    "score_diff": [k for k in after_import if after_import[k] != after_score[k]],
     "warnings": [str(w.message) for w in caught],
-    "score": after_import == snapshot(),
-    "interop": torch.get_num_interop_threads(),
     "bits": scores.contiguous().view(torch.int32).flatten().tolist(),
 }))
 """
 
 
-def test_import_and_one_interop_thread_in_a_fresh_interpreter():
-    # Interop threads can be set only before parallel work, so we use a new
-    # process. We also record any warning raised while importing the package.
+def test_import_and_scoring_in_a_fresh_interpreter():
+    # A fresh isolated interpreter observes import-time warnings and ambient
+    # mutations across all 11 settings in _settings(): default_dtype, threads,
+    # interop_threads, deterministic, deterministic_warn_only, grad, inference,
+    # autocast_cpu, autocast_cpu_dtype, rng and warning_filters. We do not
+    # vary interop_threads because the scorer schedules no inter-op work.
     payload = json.dumps([REFERENCE.tolist(), ESTIMATE.tolist()])
     result = subprocess.run(
         [sys.executable, "-I", "-c", _SUBPROCESS],
@@ -306,7 +336,9 @@ def test_import_and_one_interop_thread_in_a_fresh_interpreter():
     )
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
-    assert report["import"] and report["score"] and report["interop"] == 1
+    assert report["keys"] == sorted(_settings())
+    assert report["import_diff"] == []
+    assert report["score_diff"] == []
     assert report["warnings"] == []
     assert report["bits"] == BASELINE
 
