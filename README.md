@@ -44,8 +44,8 @@ and executable tests to find discrepancies between the paper,
 Google’s reference code, and common-sense assumptions (such as
 whether the score satisfies the metric axioms).
 
-**Development preview.** The [0.9.0](https://github.com/turian/torchzimtohrli/milestone/1) wheel still awaits
-[independent verification](https://github.com/turian/verifyzimtohrli#what-we-have-tested).
+[Verification results for 0.9.0](https://github.com/turian/verifyzimtohrli/issues/9)
+identify the tested wheel, reference builds and devices.
 
 ### Known limitations of torchzimtohrli
 
@@ -214,8 +214,8 @@ We track the [optional MSR Challenge profile](https://github.com/turian/torchzim
 [development guide](https://github.com/turian/torchzimtohrli/blob/main/docs/omnibus.md) links the filter, alignment,
 [derivative checks](https://github.com/turian/torchzimtohrli/blob/main/docs/backward.md) and [installation checks](https://github.com/turian/torchzimtohrli/blob/main/docs/packaging.md).
 We report [installed checks, CPU and A100 comparisons, and gradient limits](https://github.com/turian/verifyzimtohrli#what-we-have-tested)
-in the companion verifier. The [numerical budgets](https://github.com/turian/verifyzimtohrli/blob/main/docs/budgets.md)
-still need approval before [release qualification](https://github.com/turian/torchzimtohrli/blob/main/docs/release.md).
+in the companion verifier. We describe the [numerical budgets](https://github.com/turian/verifyzimtohrli/blob/main/docs/budgets.md)
+and [release qualification](https://github.com/turian/torchzimtohrli/blob/main/docs/release.md).
 We have not measured listener preference or training benefit.
 
 ## Citation and license
@@ -231,7 +231,7 @@ from the clean checkout used in the study.
   author = {Turian, Joseph},
   title = {{torchzimtohrli}},
   version = {0.9.0},
-  note = {Development snapshot},
+  year = {2026},
   url = {https://github.com/turian/torchzimtohrli}
 }
 ```
