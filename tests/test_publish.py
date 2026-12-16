@@ -5,10 +5,13 @@ import io
 import json
 import subprocess
 import tarfile
+import tempfile
 import unittest
 import zipfile
+from pathlib import Path
 
 from scripts.publish import verify_pair
+from scripts.stage import check_stage
 from tools import check_dist as dist
 
 
@@ -59,6 +62,32 @@ def candidate(*, private=None, commit=COMMIT, corrupt=None, extra=False, changed
 
 
 class Promotion(unittest.TestCase):
+    def test_stage_originals_for_preflight(self):
+        bundle, pin, hashes = candidate()
+        with tempfile.TemporaryDirectory() as directory, zipfile.ZipFile(bundle) as originals:
+            root = Path(directory)
+            originals.extractall(root)
+            self.assertEqual(check_stage(root, pin, COMMIT), hashes)
+            handoff = io.BytesIO()
+            with zipfile.ZipFile(handoff, "w") as artifact:
+                for path in root.iterdir():
+                    self.assertEqual(path.read_bytes(), originals.read(path.name))
+                    artifact.write(path, path.name)
+            self.assertEqual(verify_pair(handoff, pin, COMMIT), hashes)
+
+            with self.assertRaisesRegex(ValueError, "checkout differs"):
+                check_stage(root, pin, "0" * 40)
+            with self.assertRaisesRegex(ValueError, "manifest SHA-256"):
+                check_stage(root, "0" * 64, COMMIT)
+            for name in dist.ARCHIVES:
+                (root / name).write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "archive SHA-256"):
+                    check_stage(root, pin, COMMIT)
+                (root / name).write_bytes(originals.read(name))
+            (root / "private.log").touch()
+            with self.assertRaisesRegex(ValueError, "expected only"):
+                check_stage(root, pin, COMMIT)
+
     def test_only_the_reviewed_pair(self):
         bundle, pin, hashes = candidate()
         self.assertEqual(verify_pair(bundle, pin, COMMIT), hashes)
