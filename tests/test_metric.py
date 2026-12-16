@@ -46,6 +46,43 @@ def test_streamed_mean_weights_samples_and_resets():
     torch.testing.assert_close(metric.compute(), values[1])
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_small_updates_survive_a_large_first_distance(dtype):
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(dtype)
+        metric = Zimtohrli()
+    finally:
+        torch.set_default_dtype(previous)
+
+    # One dropout followed by a much smaller, positive distortion.
+    target = torch.tensor([0.5, -0.5] + [0.0] * 10).repeat(8)
+    preds = torch.stack([torch.zeros_like(target), target * 1.125])
+    scores = zimtohrli(preds, target.expand_as(preds))
+    assert 0 < scores[1] < scores[0]
+    metric.update(preds[0], target)
+    before = metric.sum_distance.item()
+    metric.update(preds[1], target)
+    assert metric.sum_distance.item() > before
+    torch.testing.assert_close(metric.compute(), scores.mean(), atol=0, rtol=1e-6)
+
+
+def test_update_after_inference_forward():
+    preds, target = pairs()
+    scores = zimtohrli(preds, target)
+    metric = Zimtohrli()
+    with torch.inference_mode():
+        metric(preds[0], target[0])
+        metric.compute()
+    metric.update(preds[1], target[1])
+    torch.testing.assert_close(metric.compute(), scores[:2].mean())
+    last = preds[2].requires_grad_()
+    metric(last, target[2]).backward()
+    assert last.grad is not None and torch.isfinite(last.grad).all()
+    assert metric.update_count == metric.total.item() == 3
+    torch.testing.assert_close(metric.compute(), scores.mean())
+
+
 def test_prediction_gradients_survive_forward():
     preds, target = pairs()
     pred = preds[2].clone().requires_grad_()
@@ -327,3 +364,33 @@ def test_sync_callback_failure_restores_local_history_and_next_gradient(on_step)
     assert seen == [metric.sum_distance.dtype, metric.total.dtype]
     failing = False
     _check_recovery(metric, batch, cached, previous, preds, target)
+
+
+def test_inference_gradient_budget_precedes_flattening():
+    metric = Zimtohrli()
+    expanded = torch.zeros(2, 257).expand(32, -1, -1).requires_grad_()
+    dense = expanded.contiguous()
+    with torch.inference_mode():
+        for preds in (dense, expanded):
+            with pytest.raises(ValueError, match="autograd requires"):
+                metric(preds, dense.detach())
+        assert metric.total.item() == 0
+        assert metric(expanded.detach(), dense.detach()).item() == 0
+
+
+@pytest.mark.parametrize("operation", ["load", "merge"])
+def test_state_transfer_invalidates_cached_mean(operation):
+    preds, target = pairs()
+    donor, receiver = Zimtohrli(), Zimtohrli()
+    donor.persistent(True)
+    receiver.persistent(True)
+    donor.update(preds[1], target[1])
+    receiver.update(target[:2], target[:2])
+    assert receiver.compute().item() == 0 < donor.compute().item()
+    if operation == "load":
+        receiver.load_state_dict(donor.state_dict())
+        expected = donor.compute()
+    else:
+        receiver.merge_state(donor)
+        expected = donor.compute() / 3
+    torch.testing.assert_close(receiver.compute(), expected)
