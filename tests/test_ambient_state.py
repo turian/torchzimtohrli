@@ -78,23 +78,55 @@ def _same_settings(before: dict[str, object], after: dict[str, object]) -> None:
         assert same, f"{key} changed from {value!r} to {other!r}"
 
 
+def _restore(before: dict[str, object]) -> None:
+    """Restore every setting in a snapshot except inference mode and inter-op threads.
+
+    Inference mode is only a context manager, and Torch fixes the inter-op
+    thread count after the first parallel work. This file changes both only
+    inside context managers or a subprocess. Flush-denormal cannot be read,
+    so we restore its default, off.
+    """
+    torch.set_default_dtype(before["default_dtype"])
+    torch.set_num_threads(before["threads"])
+    torch.use_deterministic_algorithms(
+        before["deterministic"], warn_only=before["deterministic_warn_only"]
+    )
+    torch.set_grad_enabled(before["grad"])
+    torch.set_autocast_enabled("cpu", before["autocast_cpu"])
+    torch.set_autocast_dtype("cpu", before["autocast_cpu_dtype"])
+    torch.set_flush_denormal(False)
+    torch.set_rng_state(before["rng"])
+    warnings.filters[:] = before["warning_filters"]
+
+
 @pytest.fixture(autouse=True)
 def _restore_process_settings() -> Iterator[None]:
-    """Fail on leaked settings and restore them so later tests are unaffected."""
+    """Fail on a leaked setting after restoring the snapshot, as _restore describes."""
     before = _settings()
     try:
         yield
     finally:
         after = _settings()
-        torch.set_default_dtype(before["default_dtype"])
-        torch.set_num_threads(before["threads"])
-        torch.use_deterministic_algorithms(
-            before["deterministic"], warn_only=before["deterministic_warn_only"]
-        )
-        torch.set_flush_denormal(False)
-        torch.set_rng_state(before["rng"])
-        warnings.filters[:] = before["warning_filters"]
+        _restore(before)
         _same_settings(before, after)
+
+
+def test_restore_undoes_imperative_changes_to_every_restorable_setting():
+    before = _settings()
+    torch.set_default_dtype(torch.float64)
+    torch.set_num_threads(before["threads"] + 1)
+    torch.use_deterministic_algorithms(not before["deterministic"], warn_only=True)
+    torch.set_grad_enabled(not before["grad"])
+    torch.set_autocast_enabled("cpu", not before["autocast_cpu"])
+    torch.set_autocast_dtype("cpu", torch.float16)
+    torch.rand(1)
+    warnings.simplefilter("error")
+    changed = _settings()
+    for key in before.keys() - {"inference", "interop_threads"}:
+        with pytest.raises(AssertionError, match=key):
+            _same_settings({key: before[key]}, {key: changed[key]})
+    _restore(before)
+    _same_settings(before, _settings())
 
 
 @contextmanager
@@ -161,8 +193,9 @@ def test_ambient_setting_leaves_the_score_bitwise_unchanged(name):
 
 def test_flush_denormal_reaches_the_drive_but_not_the_score():
     # Show that the setting is active on this CPU and changes an operand.
+    # The flag is per thread, so we score on the calling thread only.
     tiny = REFERENCE[2, :1]
-    with torch.no_grad():
+    with _threads(1), torch.no_grad():
         exact = drive(tiny)
         assert torch.set_flush_denormal(True), "flush-denormal is unsupported here"
         try:
@@ -192,8 +225,9 @@ def test_inference_tensors_and_parameters_score_like_plain_inputs():
     scores.sum().backward()
     assert _bits(scores) == BASELINE and torch.isfinite(leaf.grad).all()
     same = REFERENCE[:1].clone().requires_grad_()
-    distance_batch(same, same).sum().backward()
-    assert same.grad.eq(0).all()
+    zero = distance_batch(same, same)
+    zero.sum().backward()
+    assert zero.eq(0).all() and same.grad.eq(0).all()
 
 
 def test_scoring_leaves_process_settings_unchanged():

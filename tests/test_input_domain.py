@@ -56,7 +56,12 @@ def _kinds() -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
 
     return {
         "transposed": (REFERENCE.T.contiguous().T, ESTIMATE.T.contiguous().T),
-        "flipped": (REFERENCE.flip(-1).contiguous().flip(-1), ESTIMATE.flip(-1)),
+        # Torch has no negative strides, so flip copies. We use an offset,
+        # interleaved column view of a time-major buffer instead.
+        "interleaved-offset-columns": (
+            torch.cat((ESTIMATE.T, REFERENCE.T), dim=1)[:, 2:4].T,
+            torch.cat((REFERENCE.T, ESTIMATE.T), dim=1)[:, 2:4].T,
+        ),
         "expanded-stride-0": (REFERENCE[:1].expand(2, -1), ESTIMATE),
         "same-object": (REFERENCE, REFERENCE),
         "partial-overlap": (joined[:, :300], joined[:, 7:307]),
@@ -108,7 +113,9 @@ def test_unsupported_kind_raises_type_error_in_validation(kind, call):
     estimate = _rejected_kinds()[kind]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        with pytest.raises(TypeError):
+        # A MaskedTensor fails inside Torch dispatch during sample validation.
+        message = "aminmax" if kind == "masked" else "dense strided tensor|dtype torch.float32"
+        with pytest.raises(TypeError, match=message):
             CALLS[call](REFERENCE, estimate)
 
 
@@ -191,7 +198,7 @@ def test_every_length_through_the_lookahead_and_beyond():
         assert (torch.isfinite(scores) & (scores >= 0) & (scores <= 1)).all(), samples
 
 
-def test_impulse_at_every_offset_within_a_frame():
+def test_impulse_at_64_of_564_offsets_within_a_frame():
     # 64 offsets spread over one hop, in the second frame of a 1,200-sample clip.
     offsets = torch.linspace(_HOP, 2 * _HOP - 1, 64).round().long()
     reference = torch.zeros(64, 1, 1200)
