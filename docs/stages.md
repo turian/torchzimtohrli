@@ -1,7 +1,7 @@
 # Which parts of the forward call take time?
 
 We run the [synthetic workload](benchmark.md) through the installed functional
-API once, then replay its operations in order on the same inputs. We require
+API once, then replay the eager PyTorch stages in order on the same inputs. We require
 every warmup and measured replay to reproduce every public channel distance
 exactly. On an authorized worker with a pinned CUDA installation we run
 

@@ -10,10 +10,11 @@ We adapted the [Google Zimtohrli algorithms and parameter tables](https://github
 from `zimtohrli.h` and `zimtohrli.cc` under the
 [upstream Apache-2.0 license](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/LICENSE).
 We translated the FIR filters, resonator, rotators, loudness and scaling,
-alignment and similarity into batched differentiable PyTorch operations.
+alignment and similarity into batched PyTorch operations.
 Our changes include explicit lane dimensions, a rolling cost grid and
-masked path padding. We also adapted the FIR, resonator and rotator stages
-into forward CUDA kernels. We include no Google binary or third-party recording.
+masked path padding. We also adapted the FIR, resonator, rotator and
+alignment-walk stages into forward CUDA kernels. We include no Google binary
+or third-party recording.
 
 ## Interfaces and dependencies
 

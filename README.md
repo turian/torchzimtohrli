@@ -1,8 +1,8 @@
 # torchzimtohrli
 
 **torchzimtohrli implements the Zimtohrli perceptual dissimilarity score in native PyTorch.**
-It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training),
-with key algorithmic properties formally verified by [verifyzimtohrli](https://github.com/turian/verifyzimtohrli).
+It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training).
+[verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
 ## Background
 
@@ -190,7 +190,7 @@ beating four Google workers at this width. We also report
 [an earlier run and the timing procedure](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#automatic-cuda-forward-scoring).
 
 We use the same call on CPU and CUDA. On supported CUDA installations
-we compile the forward filters on first use for at least 4,096 samples.
+we compile the forward CUDA kernels on first use for at least 4,096 samples.
 We keep the PyTorch operations for smaller inputs and when tracking
 gradients. See [backend selection](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#automatic-execution).
 

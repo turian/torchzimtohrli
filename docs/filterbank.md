@@ -65,15 +65,18 @@ $(2gw)^2(1+9w^2)$ and $(gw)^2$. An early correction quarters the first
 energy. A late correction quadruples the second. This deliberate perturbation
 tests the timing of the correction and says nothing about natural drift.
 
-We restrict this prototype to a direct scalar check and an eager lane
-and band vectorization. The sample order remains serial. With $L$
+This module implements the eager lane-and-band PyTorch path. Eligible forward
+calls of at least 4,096 samples on supported CUDA can use an optional
+[fused kernel](api.md#automatic-execution). Automatic selection falls back to
+the eager path when tracking gradients, chunking or running on unsupported setups.
+The sample order remains serial. With $L$
 lanes we carry eight arrays of $128L$ floats for the accumulators and
 overlap, plus one shared phase pair per band. This excludes temporaries,
 input, output and autograd history. The backward graph grows with the
 number of samples even when we split the input.
 
-Native state residuals, fusion and device differences, long-run drift,
-throughput and peak memory remain unmeasured. We need
-[controlled native inputs](https://github.com/turian/verifyzimtohrli/issues/5)
-and a [matched baseline](https://github.com/turian/torchzimtohrli/issues/15)
-before choosing a production strategy or claiming a speedup.
+These stage tests do not measure native state residuals, fusion or device
+differences, long-run drift, throughput or peak memory. We still need a
+[native state control](https://github.com/turian/verifyzimtohrli/issues/5). We report
+[measured CPU drift](recurrence.md#measured-cpu-drift) and
+[forward timings](streaming.md#automatic-cuda-forward-scoring).
