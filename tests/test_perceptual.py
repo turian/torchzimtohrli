@@ -84,6 +84,25 @@ def test_loudness_floor_slope_changes_and_single_band_perturbation():
     assert (mapped[1] != mapped[0]).nonzero().tolist() == [[1, 92]]
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_log_rounding_preserves_peak_tie_and_next_step(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+
+    # Winning energies from delay-5077, then one binary32 step above the
+    # second energy. Google scales only the last pair. The final scores
+    # alone miss a spurious rescale when the two peaks should tie.
+    energy = torch.zeros(3, 1, 128, device=device)
+    energy[:, 0, 92] = torch.tensor(
+        [10770685362176, 10770688507904, 10770689556480], device=device
+    )
+    bins = perceptual(energy, 564)
+    trace = scale_fingerprint(bins[:1].expand(2, -1, -1), bins[1:])
+    assert trace.branch.tolist() == [0, -1]
+    assert trace.factors[0].tolist() == [1.0, 1.0]
+    assert trace.factors[1, 1] < 1.0
+
+
 def test_directional_scaling_and_winner_coordinates():
     # Fourfold gap. The smaller maximum grows by 4^0.631... and the larger
     # shrinks by (1/4)^0.582... . Neither maximum equals the other afterward.
