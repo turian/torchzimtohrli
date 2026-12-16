@@ -327,7 +327,7 @@ def test_interrupt_preserves_the_previous_state(use_forward, site, monkeypatch):
     assert len(scored) == (0 if site == "scoring" else 1)
     _assert_unchanged(metric, before)
     assert metric.compute() is cached
-    torch.testing.assert_close(cached, metric.sum_distance / metric.total, rtol=0, atol=0)
+    torch.testing.assert_close(cached, (metric.sum_distance / metric.total).float(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("failure", ["missing_state", "interrupt"])

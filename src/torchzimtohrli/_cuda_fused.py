@@ -128,7 +128,10 @@ def _probe_available(device: torch.device) -> bool:
     """Check compiler and launcher availability without compiling a kernel."""
     if torch.version.cuda is None or device.type != "cuda":
         return False
-    device = _normalize_device(device)
+    if device.index is None:
+        if not torch.cuda.is_available():
+            return False
+        device = _normalize_device(device)
     try:
         from cuda.pathfinder import DynamicLibNotFoundError
     except (ImportError, OSError):
@@ -161,7 +164,11 @@ def available(device: torch.device) -> bool:
     """Check compiler and launcher availability without compiling a kernel."""
     if torch.version.cuda is None or device.type != "cuda":
         return False
-    return _available_cached(_normalize_device(device))
+    if device.index is None:
+        if not torch.cuda.is_available():
+            return False
+        device = _normalize_device(device)
+    return _available_cached(device)
 
 
 available.cache_clear = _available_cached.cache_clear

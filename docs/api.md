@@ -97,14 +97,17 @@ We use provisional limits for both implementations. We allow up to
 accept up to 816,000 samples each (17 seconds). This accommodates the
 full [ODAQ trials](benchmark.md) without increasing the maximum number
 of input samples. Longer clips increase the cost of alignment. We
-retain eight seconds for throughput measurements. With gradients enabled and either
-input requiring a gradient, we additionally require `B*C*T <= 16,384`.
-For evaluation we can use `torch.no_grad()` with the functional API.
+retain eight seconds for throughput measurements. When gradients are enabled and
+either input requires a reverse-mode gradient (`requires_grad`), or when either
+input carries a forward-mode AD tangent in any grad mode (including under
+`torch.no_grad()` and `torch.func.jvp`), we additionally require `B*C*T <= 16,384`.
+For reverse-mode evaluation we can use `torch.no_grad()` with the functional API;
+forward-mode tangents must be detached or unwrapped before scoring longer inputs.
 The metric call `metric(preds, target)` enables gradients during validation
 even inside `torch.no_grad()`. We use `metric(preds.detach(), target.detach())`
-when we want to score longer inputs that carry gradients.
-We reject a larger request before combining the signals. Averaging independent
-crop distances would change the filters, maxima, alignment and windows.
+when we want to score longer inputs that carry gradients or tangents.
+We reject a larger request before reshaping or combining the signals. Averaging
+independent crop distances would change the filters, maxima, alignment and windows.
 
 The following storage estimates explain the limits. We write `L=B*C`
 and use `F` allocated frames per waveform.
@@ -129,7 +132,10 @@ remain [unmeasured for the release](https://github.com/turian/torchzimtohrli/iss
 
 ## Recovering the running mean
 
-With `Zimtohrli` we count a batch only after scoring succeeds. Each call to
+With `Zimtohrli` we accumulate `sum_distance` in `torch.float64` regardless of
+the global default dtype so large totals do not round away small scores, while
+`compute()` and `forward()` return `torch.float32` means. We count a batch only
+after scoring succeeds. Each call to
 `metric.update(preds, target)`, `metric(preds, target)` or
 `metric.merge_state(...)` is all-or-nothing. If it raises, including
 through a `KeyboardInterrupt`, it either takes full effect or leaves the
@@ -140,7 +146,9 @@ A second interrupt that arrives during the restoration can leave it
 incomplete. `load_state_dict` replaces each state it finds without this
 protection. We can correct the input and continue when the device and
 process remain usable. A new forward call keeps its own gradient path.
-We never backpropagate through earlier batches.
+We never backpropagate through earlier batches, and we keep persistent
+metric state detached from reverse-mode graphs, forward-mode tangents and
+`torch.inference_mode()`.
 
 Automatic synchronization can fail separately during `metric.compute()`
 or a forward call with `dist_sync_on_step=True`. We restore the local

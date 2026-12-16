@@ -238,6 +238,15 @@ def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch
         nvrtcGetPTXSize=pytest.fail, nvrtcGetPTX=pytest.fail, nvrtcDestroyProgram=pytest.fail,
     )
     monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            torch.cuda, "current_device", lambda: pytest.fail("current_device called without CUDA")
+        )
+        _cuda_fused.available.cache_clear()
+        assert _cuda_fused.available(torch.device("cuda")) is False
+        assert _cuda_fused.available.__wrapped__(torch.device("cuda")) is False
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(
         torch.cuda, "get_device_capability",
         lambda device: (8, 9) if device.index == 0 else (7, 0),
@@ -501,7 +510,7 @@ def test_score_pairs_rejects_bool_and_float_batch_size_eagerly(tmp_path, monkeyp
 
 
 def test_score_pairs_rejects_directory_or_missing_parent_before_hashing(tmp_path, monkeypatch):
-    monkeypatch.setattr(worker, "read_manifest", lambda *args, **kwargs: pytest.fail("read_manifest called"))
+    monkeypatch.setattr(worker, "_regular", lambda *args, **kwargs: pytest.fail("manifest read"))
     monkeypatch.setattr(worker, "_verify_inventory", lambda *args, **kwargs: pytest.fail("inventory hashed"))
     pairs = tmp_path / "pairs.jsonl"
 
@@ -537,6 +546,15 @@ def test_read_manifest_preserves_unicode_line_separators_in_jsonl(tmp_path):
 
     (parsed,) = worker.read_manifest(manifest, scores)
     assert parsed.key == key
+
+    # Bare CR line endings continue to split records while Unicode separators stay intact.
+    row2 = dict(row, pair_key="second\u2028key")
+    cr_manifest = tmp_path / "pairs_cr.jsonl"
+    cr_manifest.write_bytes(
+        (json.dumps(row, ensure_ascii=False) + "\r" + json.dumps(row2, ensure_ascii=False) + "\r").encode("utf-8")
+    )
+    parsed_cr = worker.read_manifest(cr_manifest, scores)
+    assert [item.key for item in parsed_cr] == [key, "second\u2028key"]
 
 
 # 6c. examples/batched_backward.py grad-enabled guard

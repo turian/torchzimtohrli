@@ -57,9 +57,12 @@ def _regular(path: Path) -> Path:
 def _jsonl_lines(text: str) -> list[str]:
     if not text:
         return []
-    if text.endswith("\n"):
-        text = text[:-1]
-    return [line.removesuffix("\r") for line in text.split("\n")]
+    # Translate CR/CRLF/LF like universal newlines without splitting on Unicode
+    # line separators (\u2028, \u2029, \x85, etc.), which are valid in JSON strings.
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    return normalized.split("\n")
 
 
 def _check_scores_path(scores: Path) -> None:
@@ -233,7 +236,6 @@ def score_pairs(
         raise TypeError("batch size must be an integer")
     if not 1 <= batch_size <= 32:
         raise ValueError("batch size must be in [1, 32]")
-    _check_scores_path(scores)
     start = perf_counter_ns()
     manifest = read_manifest(pairs, scores)
     if timings:
