@@ -140,6 +140,9 @@ These are shape calculations. We measure `forward_ns` per call and read
 the process peak resident set in bytes immediately before and after the
 call on Linux and macOS. These peaks include Python, imports, file loading
 and prior batches. An unchanged peak can hide allocations below an earlier
-high-water mark. The counters give no GPU memory measurement. We keep the
-whole-trial results separate from [eight-second timings](benchmark.md) and
+high-water mark. These host counters give no GPU memory measurement. When
+we record resources, each batch also includes `cuda_peak_allocated_bytes`
+for PyTorch’s CUDA allocator peak including the resident input tensors
+(`null` on CPU). We keep the whole-trial results separate from
+[eight-second timings](benchmark.md) and
 [independent CPU qualification](https://github.com/turian/torchzimtohrli/issues/21).
