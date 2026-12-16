@@ -308,9 +308,9 @@ def test_gradients_match_cpu_on_the_known_gradient_findings(case):
     assert torch.isfinite(g_dev).all()
     assert _route(reference, estimate, "cpu") == _route(reference, estimate, DEVICE)
     assert same_zeros
-    # Development threshold chosen after the A100 run (worst 1.2e-6 relative);
-    # no gradient budget is preregistered. A halved gradient fails it.
-    assert gap <= 1e-3 * scale
+    # The repo's development closeness for device comparisons (test_cuda_fused._close,
+    # docs/streaming.md); it sets no release budget. A halved gradient fails it.
+    torch.testing.assert_close(g_dev, g_cpu, atol=1e-6, rtol=1e-5)
     assert abs(d_cpu - d_dev) <= ATOL
 
 
@@ -525,8 +525,11 @@ def test_out_of_memory_releases_memory_and_leaves_the_metric_intact():
 @torch.no_grad()
 @pytest.mark.parametrize("lanes,frames", [(8, 681), (28, 682)])
 def test_walk_peak_memory_matches_the_documented_grid(lanes, frames):
-    # C8. docs/api.md: the fused walk stores 8*L*F*F bytes, plus one diagonal
-    # of L*F*128 binary64 differences and the reversed float32 estimate.
+    # C8. docs/api.md: the fused walk stores the 8*L*F*F-byte grid. During
+    # _delta_pass the reversed float32 estimate, one float32 diagonal of
+    # differences and its binary64 copy are live together, 16*L*(F-1)*128
+    # bytes above the grid. We bound the peak by the grid plus two binary64
+    # and one float32 L*F*128 diagonals and 1 MiB; an extra grid copy fails.
     g = torch.Generator(device="cuda").manual_seed(lanes)
     a, b = torch.rand(2, lanes, frames, 128, device="cuda", generator=g)
     _alignment.align(a[:1, :2], b[:1, :2], fused=True)  # Load the kernel first.

@@ -1,10 +1,15 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["modal==1.7.0"]
+# ///
 """Run the tests of one public commit on a rented GPU, one attempt per invocation.
 
 Modal (default): one ephemeral sandbox, one A100-40GB (or ``--gpu none``),
 at most two CPU cores, 16 GiB and 300 seconds, always terminated. Hugging Face
 Jobs (``--platform hf``): one job on ``--flavor`` with a ten-minute timeout.
 Without ``--run`` we only stage and print the plan. Arguments after ``--``
-replace the default pytest selection. See docs/cuda-alignment.md.
+replace the default pytest selection. Run with ``uv run --script``.
+See docs/cuda-alignment.md.
 """
 
 import argparse
@@ -112,8 +117,13 @@ def main():
     if "--" in argv:
         argv, tests = argv[: argv.index("--")], argv[argv.index("--") + 1 :]
     args = parser.parse_args(argv)
+    if not re.fullmatch("[0-9a-f]{40}", args.commit):
+        parser.error("--commit must be a full 40-character lowercase commit")
     if not all(re.fullmatch(r"TORCHZIMTOHRLI_[A-Z_]+=[\w.-]*", e) for e in args.env):
         parser.error("--env accepts only TORCHZIMTOHRLI_NAME=value switches")
+    gpu = args.platform == "hf" or args.gpu != "none"
+    if gpu and any(e.startswith("TORCHZIMTOHRLI_STRESS_DEVICE=") for e in args.env):
+        parser.error("a GPU run needs no TORCHZIMTOHRLI_STRESS_DEVICE; use --gpu none for a dry run")
     args.exports = "".join(f"export {e}; " for e in args.env)
     tests = tests or list(TESTS)
     if args.platform == "hf":

@@ -45,14 +45,14 @@ image. Without `--run` it only stages the commit.
 
 ```sh
 git fetch origin pull/219/head   # any commit present locally
-python tools/modal_cuda.py --commit "$(git rev-parse FETCH_HEAD)" --run
-python tools/modal_cuda.py --commit "$sha" --gpu none --run   # CPU dry run
-python tools/modal_cuda.py --commit "$sha" --platform hf --flavor t4-small --run
+uv run --script tools/modal_cuda.py --commit "$(git rev-parse FETCH_HEAD)" --run
+uv run --script tools/modal_cuda.py --commit "$sha" --gpu none --run   # CPU dry run
+uv run --script tools/modal_cuda.py --commit "$sha" --platform hf --flavor t4-small --run
 ```
 
 Arguments after `--` replace the default selection of CUDA test files;
-`--env TORCHZIMTOHRLI_FULL_CUDA=1` passes an opt-in switch. We run the
-launcher with a Python that has the Modal client (1.7.0 tested). Each
+`--env TORCHZIMTOHRLI_FULL_CUDA=1` passes an opt-in switch. The script
+header pins the Modal client to 1.7.0, and `make check-deps` scans it. Each
 invocation is one metered attempt, so we record its app or job ID, exit
 status and the printed environment line with the result. The Hugging Face
 route downloads the pushed public commit. The
