@@ -43,9 +43,15 @@ class _Coefficients(NamedTuple):
     complement: Tensor
 
 
+def _sqrt_f32(value: Tensor) -> Tensor:
+    # Some CPU vector kernels miss the SSE2 square root by one float32 step.
+    # Keep the input arithmetic in float32 and round back before the next op.
+    return value.double().sqrt().float()
+
+
 def _coefficients(device: torch.device) -> _Coefficients:
     hz = torch.tensor(FREQUENCIES_HZ, device=device, dtype=torch.float32)
-    boundaries = (hz[1:] * hz[:-1]).sqrt()
+    boundaries = _sqrt_f32(hz[1:] * hz[:-1])
     bandwidth = boundaries[1:] - boundaries[:-1]
     center = hz[1:-1]
     # The original pow and scale square root use double precision. The
@@ -117,7 +123,7 @@ def _process(
             frames.append(current)
             current, pending = pending, torch.zeros_like(pending)
             offset = 0
-            norm = (new_real.square() + new_imag.square()).sqrt()
+            norm = _sqrt_f32(new_real.square() + new_imag.square())
             phase = phase * (gain / norm)
 
     return frames, _State(phase, first, second, third, current, pending, offset)

@@ -45,7 +45,7 @@ def original(chunk, state, coeff):
             frames.append(current)
             current, pending = pending, torch.zeros_like(pending)
             offset = 0
-            norm = (new_real * new_real + new_imag * new_imag).sqrt()
+            norm = (new_real * new_real + new_imag * new_imag).double().sqrt().float()
             phase = phase * (gain / norm)
 
     return frames, bank._State(phase, first, second, third, current, pending, offset)
