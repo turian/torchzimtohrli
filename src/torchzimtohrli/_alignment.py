@@ -68,6 +68,62 @@ def _fits_walk(lanes: int, rows: int, cols: int) -> bool:
     )
 
 
+def _walk_chunks(lanes: int, frames: int) -> tuple[int, ...]:
+    """Split legal fused-walk lanes into balanced bounded chunks, or return ()."""
+    if (
+        lanes <= 0 or lanes > 64 or frames <= 1 or frames > _MAX_FRAMES
+        or (lanes > 28 and frames > _CHECKPOINT_FRAMES)
+    ):
+        return ()
+    max_lanes = _MAX_GRID_CELLS // (frames * frames)
+    if max_lanes < 1:
+        return ()
+    if lanes <= max_lanes:
+        return (lanes,)
+    chunks = (lanes + max_lanes - 1) // max_lanes
+    base, extra = divmod(lanes, chunks)
+    return (base + 1,) * extra + (base,) * (chunks - extra)
+
+
+def _fused_chunks(reference: Tensor, estimate: Tensor, *, fused: bool) -> tuple[int, ...]:
+    if not (fused and reference.is_cuda and reference.shape == estimate.shape):
+        return ()
+    lanes, frames, bins = reference.shape
+    if bins != 128:
+        return ()
+    chunks = _walk_chunks(lanes, frames)
+    if not chunks:
+        return ()
+    from ._cuda_fused import available, needs_grad
+
+    if needs_grad(reference) or needs_grad(estimate) or not available(reference.device):
+        return ()
+    return chunks
+
+
+def _chunked_walk(
+    reference: Tensor, estimate: Tensor, chunks: tuple[int, ...]
+) -> tuple[Tensor, Tensor]:
+    lanes, frames, _ = reference.shape
+    if len(chunks) == 1:
+        grid = reference.new_empty((lanes, frames, frames), dtype=torch.float64)
+        _delta_pass(reference, estimate, once=True, grid=grid)
+        return _cuda_walk(grid)[:2]
+    paths = reference.new_empty((lanes, _capacity(frames, frames), 2), dtype=torch.long)
+    lengths = reference.new_empty((lanes,), dtype=torch.long)
+    start = 0
+    for size in chunks:
+        stop = start + size
+        grid = reference.new_empty((size, frames, frames), dtype=torch.float64)
+        _delta_pass(reference[start:stop], estimate[start:stop], once=True, grid=grid)
+        chunk_paths, chunk_lengths, _ = _cuda_walk(grid)
+        del grid
+        paths[start:stop] = chunk_paths
+        lengths[start:stop] = chunk_lengths
+        start = stop
+    return paths, lengths
+
+
 @torch.no_grad()
 def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, Tensor | None]:
     """Consume finite interior binary64 deltas. Borders are never read."""
@@ -210,19 +266,9 @@ def _rolling(
 def align(reference: Tensor, estimate: Tensor, *, fused: bool = False) -> tuple[Tensor, Tensor]:
     """Return padded long [L,P,2] paths and [L] valid lengths, including (0,0)."""
     _check(reference, estimate)
-    if fused and reference.is_cuda and reference.shape == estimate.shape:
-        from ._cuda_fused import available, needs_grad
-
-        lanes, frames, bins = reference.shape
-        if (
-            frames > 1 and bins == 128 and _fits_walk(lanes, frames, frames)
-            and (lanes <= 28 or frames <= _CHECKPOINT_FRAMES)
-            and not needs_grad(reference) and not needs_grad(estimate)
-            and available(reference.device)
-        ):
-            grid = reference.new_empty((lanes, frames, frames), dtype=torch.float64)
-            _delta_pass(reference, estimate, once=True, grid=grid)
-            return _cuda_walk(grid)[:2]
+    chunks = _fused_chunks(reference, estimate, fused=fused)
+    if chunks:
+        return _chunked_walk(reference, estimate, chunks)
     return _rolling(reference, estimate)
 
 

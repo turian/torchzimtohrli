@@ -130,9 +130,12 @@ and use `F` allocated frames per waveform.
   At the forward limits each uses 187.5 MiB. The two unscaled spectra
   together use `2*L*F*128*4` bytes, about 42.6 MiB at 681 frames.
 - We compute at most one diagonal of `L*F*128` binary64 differences at
-  once. The fused CUDA walk also stores `8*L*F*F` bytes of local costs
-  up to 226.45 MiB. We use the rolling PyTorch walk above this cap.
-  A padded path can reserve `2*F-1`
+  once. The fused CUDA walk also stores `8*L_c*F*F` bytes of local costs
+  per launch up to 226.45 MiB. For up to 28 lanes above this cap, we
+  split the lanes into bounded balanced chunks of `L_c` lanes and release
+  each grid before the next chunk. We keep the rolling PyTorch walk for
+  inputs above 28 lanes beyond 681 frames, for gradient tracking and for
+  other layouts. A padded path can reserve `2*F-1`
   positions per lane. Each float32 [NSIM](nsim.md) field at this capacity
   occupies about 42.5 MiB at the forward limits.
 - Reverse mode can save operands for every sample even with chunked
