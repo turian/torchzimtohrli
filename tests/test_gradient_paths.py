@@ -2,6 +2,8 @@
 
 import gc
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -84,8 +86,8 @@ def _estimate_gradient(call, reference, estimate):
     return torch.autograd.grad(call(reference, e), e)[0]
 
 
-def test_gradient_is_bitwise_equal_across_entry_points_positions_and_threads():
-    # BP10, BP17: every public route to one channel returns the same bits.
+def test_gradient_is_bitwise_equal_across_entry_points_and_positions():
+    # BP10: every public route to one channel returns the same bits.
     a, x = waveform_pair(1137)
     noise = torch.linspace(-0.5, 0.5, 1137).roll(400)
     expected = _estimate_gradient(distance, a, x)
@@ -100,12 +102,35 @@ def test_gradient_is_bitwise_equal_across_entry_points_positions_and_threads():
     }
     for name, call in routes.items():
         assert torch.equal(_estimate_gradient(call, a, x), expected), name
-    threads = torch.get_num_threads()
+
+
+@contextmanager
+def _threads(count: int) -> Iterator[None]:
+    # As in tests/test_ambient_state.py. CI sets OMP_NUM_THREADS=1, so each
+    # side sets its own count explicitly.
+    previous = torch.get_num_threads()
+    torch.set_num_threads(count)
     try:
-        torch.set_num_threads(1)
-        assert torch.equal(_estimate_gradient(distance, a, x), expected)
+        assert torch.get_num_threads() == count
+        yield
     finally:
-        torch.set_num_threads(threads)
+        torch.set_num_threads(previous)
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_gradient_is_bitwise_equal_at_one_and_four_threads(fault):
+    # BP17: the same call returns the same gradient bits at 1 and 4 threads.
+    a, x = waveform_pair(1137)
+    with _threads(1):
+        single = _estimate_gradient(distance, a, x)
+    with _threads(4):
+        e = x.clone().requires_grad_()
+        if fault:
+            # Perturb only the four-thread side by one part in 2^20.
+            e.register_hook(lambda g: g * (1 + 2**-20))
+        (parallel,) = torch.autograd.grad(distance(a, e), e)
+    assert single.count_nonzero() > 1000
+    assert torch.equal(single, parallel) != fault
 
 
 def test_chunked_replay_keeps_scores_but_not_gradient_bits():
@@ -129,9 +154,15 @@ def test_reference_gradient_is_the_swapped_estimate_gradient(monkeypatch, fault)
     a = torch.rand(4, 1, 1200, generator=gen) * 1.6 - 0.8
     x = torch.stack([a[0] / 2, a[1].roll(200, -1), a[2].flip(-1), a[3] ** 3])
     if fault:
+        # Detach only the estimate's scaling factor. Every score is unchanged,
+        # but each call now differentiates its two inputs differently.
         factors = _perceptual._factors
-        bias = torch.tensor([1.0, 1 + 2**-10])
-        monkeypatch.setattr(_perceptual, "_factors", lambda maxima: factors(maxima) * bias)
+
+        def estimate_detached(maxima):
+            f = factors(maxima)
+            return torch.stack((f[:, 0], f[:, 1].detach()), dim=1)
+
+        monkeypatch.setattr(_perceptual, "_factors", estimate_detached)
 
     def partials(reference, estimate):
         r, e = reference.clone().requires_grad_(), estimate.clone().requires_grad_()
@@ -140,7 +171,8 @@ def test_reference_gradient_is_the_swapped_estimate_gradient(monkeypatch, fault)
 
     forward, g_ref, g_est = partials(a, x)
     swapped, s_ref, s_est = partials(x, a)
-    symmetric = torch.equal(forward, swapped) and torch.equal(g_ref, s_est) and torch.equal(g_est, s_ref)
+    assert torch.equal(forward, swapped)
+    symmetric = torch.equal(g_ref, s_est) and torch.equal(g_est, s_ref)
     assert symmetric != fault
     if not fault:
         # Both inputs differentiable gives the same bits as one at a time.
@@ -153,11 +185,11 @@ def test_reference_gradient_is_the_swapped_estimate_gradient(monkeypatch, fault)
         assert same == 0 and torch.isfinite(g).all() and not g.count_nonzero()
 
 
-def _families():
+def _families(lengths):
     # One batch per length: lanes are independent, and anomaly mode costs
     # per graph node rather than per lane.
     gen = torch.Generator().manual_seed(3)
-    for n in (1, 33, 565):
+    for n in lengths:
         noise = (torch.rand(n, generator=gen) * 2 - 1) / 2
         zero = torch.zeros(n)
         impulse = torch.zeros(n)
@@ -172,9 +204,9 @@ def _families():
         yield n, *(torch.stack(side)[:, None].expand(-1, 2, -1) for side in zip(*pairs))
 
 
-def _anomalies(reduction):
+def _anomalies(reduction, lengths=(1, 33, 565)):
     failures = []
-    for n, a, x in _families():
+    for n, a, x in _families(lengths):
         r, e = a.clone().requires_grad_(), x.clone().requires_grad_()
         try:
             with torch.autograd.set_detect_anomaly(True, check_nan=True):
@@ -187,18 +219,18 @@ def _anomalies(reduction):
     return failures
 
 
-@pytest.mark.parametrize("reduction", ["mean", "rms"])
-def test_backward_creates_no_nan_on_edge_families(reduction):
+def test_backward_creates_no_nan_on_edge_families():
     # BP5: anomaly mode raises when any backward node returns a NaN, even
-    # when a later mask would hide it from the final gradient.
-    assert _anomalies(reduction) == []
+    # when a later mask would hide it from the final gradient. RMS reaches
+    # every _sqrt site; the mean reduction repeats the per-channel graph.
+    assert _anomalies("rms") == []
 
 
 def test_unmasked_square_root_is_caught_by_anomaly_mode(monkeypatch):
     # Negative control: sqrt at an exact zero RMS gives inf * 0 in backward.
     monkeypatch.setattr(_nsim, "_sqrt", torch.sqrt)
-    failures = _anomalies("rms")
-    assert [n for n, _ in failures] == [1, 33, 565]
+    failures = _anomalies("rms", lengths=(33,))
+    assert [n for n, _ in failures] == [33]
     assert all("nan" in reason.lower() for _, reason in failures)
 
 
@@ -238,7 +270,15 @@ def test_vmap_gives_per_example_gradients():
     a, x = waveform_pair(96)
     reference = torch.stack([a, x])
     estimate = torch.stack([x, a / 2])
-    per_example = torch.func.vmap(torch.func.grad(lambda e, r: distance(r, e)))(estimate, reference)
+    try:
+        per_example = torch.func.vmap(torch.func.grad(lambda e, r: distance(r, e)))(
+            estimate, reference
+        )
+    except RuntimeError as error:
+        # Only the reported failure counts as expected. Any other error fails.
+        if "data-dependent control flow" not in str(error):
+            raise AssertionError(f"unexpected vmap failure: {error}") from error
+        raise
     e = estimate[:, None].clone().requires_grad_()
     (expected,) = torch.autograd.grad(distance_batch(reference[:, None], e).sum(), e)
     assert torch.equal(per_example, expected[:, 0])

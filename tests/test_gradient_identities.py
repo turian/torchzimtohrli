@@ -1,8 +1,12 @@
 """Derivative identities and float64 shadows that resolve below a float32 secant.
 
 A centered float32 difference rarely resolves the slope of a short clip. We
-compare autograd with itself across modes and with independent float64
-replays of the documented recurrences and similarity, which resolve it.
+compare autograd with itself across modes and with float64 shadows. The
+shadows repeat the product's update order and import its coefficients and
+constants, so they bound float32 precision and show that derivatives flow.
+They do not check the recurrence, the coefficients or the similarity
+themselves, and an error shared with the product would pass. Each bound lies
+between the observed error and the error of its fault case; none is derived.
 """
 
 import pytest
@@ -27,12 +31,18 @@ def _dot(gradients, tangents):
     return sum(float(g.double() @ t.double()) for g, t in zip(gradients, tangents))
 
 
-@pytest.mark.parametrize("fault", [False, True])
-def test_forward_mode_matches_reverse_mode_on_both_inputs(fault):
-    # BP7: <grad, v> from reverse mode equals the forward-mode tangent.
+@pytest.fixture(scope="module")
+def forward_mode():
     a, x = waveform_pair(600)
     tangents = (_signs(600, 1), _signs(600, 2))
     _, jvp = torch.func.jvp(lambda r, e: distance(r, e), (a, x), tangents)
+    return a, x, tangents, jvp
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_forward_mode_matches_reverse_mode_on_both_inputs(forward_mode, fault):
+    # BP7: <grad, v> from reverse mode equals the forward-mode tangent.
+    a, x, tangents, jvp = forward_mode
     r, e = a.clone().requires_grad_(), x.clone().requires_grad_()
     if fault:
         # Corrupt only the reverse-mode estimate gradient by 2^-8.
@@ -70,23 +80,57 @@ def test_double_backward_matches_a_difference_of_gradients(monkeypatch):
     assert _hvp_residual(a, x, v) > 0.5
 
 
-@pytest.mark.parametrize("case", ["pair", "silent-estimate"])
-def test_hessian_is_symmetric_and_forward_over_reverse_agrees(case):
+class _SkewedRoot(torch.autograd.Function):
+    """A square root whose forward-mode derivative alone is 1% too large."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(values):
+        return values.sqrt()
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.save_for_backward(output)
+        ctx.save_for_forward(output)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (root,) = ctx.saved_tensors
+        return grad / (2 * root)
+
+    @staticmethod
+    def jvp(ctx, tangent):
+        (root,) = ctx.saved_tensors
+        return tangent / (2 * root) * 1.01
+
+
+def _skewed_sqrt(values):
+    zero = values == 0
+    return _SkewedRoot.apply(values.masked_fill(zero, 1)).masked_fill(zero, 0)
+
+
+@pytest.mark.parametrize("case", ["pair", "silent-estimate", "fault"])
+def test_hessian_is_symmetric_and_forward_over_reverse_agrees(monkeypatch, case):
+    # BP8, BP18. Observed 1e-6 of the largest entry on macOS arm64; the
+    # fault leaves reverse mode intact and moves forward-over-reverse by 2e-2.
     a, x = waveform_pair(48)
     if case == "silent-estimate":
         x = torch.zeros_like(x)
+    if case == "fault":
+        monkeypatch.setattr(_nsim, "_sqrt", _skewed_sqrt)
     f = lambda e: distance(a, e)  # noqa: E731
     reverse = torch.func.jacrev(torch.func.jacrev(f))(x)
     mixed = torch.func.jacfwd(torch.func.jacrev(f))(x)
     scale = reverse.abs().amax()
     assert torch.isfinite(reverse).all() and torch.isfinite(mixed).all() and scale > 0
     assert (reverse - reverse.T).abs().amax() <= 1e-4 * scale
-    assert (reverse - mixed).abs().amax() <= 1e-4 * scale
+    assert ((reverse - mixed).abs().amax() <= 1e-4 * scale) != (case == "fault")
     # The off-diagonal coupling is large enough for the symmetry check to bind.
     assert (reverse - reverse.tril()).abs().amax() > 1e-2 * scale
 
 
-# BZ10: an independent float64 replay of the documented recurrences.
+# BZ10: a float64 replay in the product's update order, with its coefficients.
 def _shadow_drive(w):
     window = torch.cat([w, w.new_zeros(31)]).unfold(0, 32, 1)
     excitation = window @ w.new_tensor(_resonator._RESONATOR)
@@ -153,7 +197,8 @@ def test_front_end_gradient_tracks_a_float64_shadow(monkeypatch):
 
 
 def _shadow_similarity_distance(energy, samples, paths, lengths):
-    # Fixed route, float64 loudness, pair scaling and NSIM from docs/nsim.md.
+    # Fixed route, float64 loudness, pair scaling and NSIM following
+    # docs/nsim.md, with the product's constants and window order.
     allocated = _perceptual.spectrogram_steps(samples)
     noise, gain = (energy.new_tensor(v) for v in (_perceptual._NOISE, _perceptual._GAIN))
     bins = (energy[:, :allocated] + noise).log() * gain
@@ -185,20 +230,26 @@ def _shadow_similarity_distance(energy, samples, paths, lengths):
     return torch.stack(out)
 
 
-@pytest.mark.parametrize("fault", [False, True])
+@pytest.mark.parametrize("fault", ["none", "sqrt", "scaling"])
 def test_back_end_gradient_tracks_a_float64_shadow(monkeypatch, fault):
     # BP6 on the loudness, scaling and similarity stages with the route fixed.
-    # Observed relative error 3e-6 on macOS arm64 for both lanes.
+    # Observed on macOS arm64: relative error 3e-6 over each lane, 6e-5 at
+    # the four peak cells. Both faults keep every score.
     gen = torch.Generator().manual_seed(5)
     n = 2400
     ref = torch.rand(2, n, generator=gen) * 1.6 - 0.8
     est = torch.stack([ref[0] * 0.5 + 0.05 * (torch.rand(n, generator=gen) - 0.5), ref[1].roll(700)])
     with torch.no_grad():
         energy = _filterbank.frame_energy(_resonator.drive(torch.cat([ref, est])))
-    if fault:
-        # A masked square root that also drops its derivative keeps every score.
+        bins = _perceptual.perceptual(energy, n)
+    assert bins.shape[1] <= energy.shape[1]
+    if fault == "sqrt":
+        # A masked square root that also drops its derivative.
         root = _nsim._sqrt
         monkeypatch.setattr(_nsim, "_sqrt", lambda values: root(values).detach())
+    elif fault == "scaling":
+        factors = _perceptual._factors
+        monkeypatch.setattr(_perceptual, "_factors", lambda maxima: factors(maxima).detach())
     e32 = energy.clone().requires_grad_()
     a, b = _perceptual.scale_pair(*_perceptual.perceptual(e32, n).chunk(2))
     with torch.no_grad():
@@ -213,4 +264,19 @@ def test_back_end_gradient_tracks_a_float64_shadow(monkeypatch, fault):
         (g32,) = torch.autograd.grad(actual[lane], e32, retain_graph=True)
         (g64,) = torch.autograd.grad(expected[lane], e64, retain_graph=True)
         errors.append(float((g32.double() - g64).norm() / g64.norm()))
-    assert (max(errors) < 1e-4) != fault, errors
+    # The pair-scaling derivative reaches the waveform only through each
+    # side's peak cell and is far below the lane-norm resolution. We compare
+    # the gradient at the four peak cells, where it dominates.
+    (g32,) = torch.autograd.grad(actual.sum(), e32)
+    (g64,) = torch.autograd.grad(expected.sum(), e64)
+    peaks = bins.flatten(1).abs().argmax(dim=1, keepdim=True)
+    at32, at64 = (g[:, : bins.shape[1]].flatten(1).gather(1, peaks).double() for g in (g32, g64))
+    peak = float(((at32 - at64).abs() / at64.abs()).amax())
+    lanes_agree, peaks_agree = max(errors) < 1e-4, peak < 1e-3
+    if fault == "none":
+        assert lanes_agree and peaks_agree, (errors, peak)
+    elif fault == "sqrt":
+        assert not lanes_agree, errors
+    else:
+        # The lane norms cannot see this fault. The peak cells move by 100%.
+        assert lanes_agree and not peaks_agree, (errors, peak)
