@@ -104,9 +104,11 @@ def _routes_batch(references: torch.Tensor, estimates: torch.Tensor) -> list[lis
 
 
 # Secant steps whose decrease is at least 10 binary32 spacings of
-# 1 - similarity (2**-24): 1% is only 2 spacings for noise/att3 and tones/att3
-# and 9 spacings for noise/snr20, whereas 10% is 13 to 83 spacings (912 for
-# chirp/att12) and chirp/att12 is 118 spacings at 1%.
+# 1 - similarity (2**-24): at 1%, noise/att3, tones/att3 and noise/snr20
+# decrease by only 2, 2 and 9 spacings on macOS arm64 (1, 2 and 8 on Linux
+# x86-64), whereas at 10% they decrease by 13, 26 and 83 spacings (13, 26
+# and 82 on Linux x86-64), and chirp/att12 decreases by 118 spacings at 1%
+# and 912 (911 on Linux x86-64) at 10%.
 _BP1_SPECS = (
     ("noise-att3", noise, "att3", (0.1,)),
     ("noise-snr20", noise, "snr20", (0.1,)),
@@ -119,6 +121,9 @@ _BP1_SPECS = (
 def _bp1_cache() -> dict[
     str, tuple[torch.Tensor, torch.Tensor, float, torch.Tensor, dict[float, float]]
 ]:
+    # Batch through distance_batch (single-pair distance is exercised by
+    # _clipped_tone and the short-input tests). Four 4,096-sample clips reach
+    # the 16,384 B*C*T autograd limit; a fifth case would need a second batch.
     references = torch.stack([make() for _, make, _, _ in _BP1_SPECS])
     estimates = torch.stack(
         [degrade(references[i], family) for i, (_, _, family, _) in enumerate(_BP1_SPECS)]
@@ -184,7 +189,8 @@ def test_scaling_term_carries_the_descent_sign_for_an_attenuated_tone(monkeypatc
         return values.detach(), indices
 
     monkeypatch.setattr(_perceptual, "_maxima", detached)
-    _, without = gradient(reference, estimate)
+    _, without_batch = _gradient_batch(reference[None], estimate[None])
+    without = without_batch[0]
     assert g.double() @ v < 0 < without.double() @ v
     # The two gradients differ only in frame 0 plus the 31-sample FIR lookahead
     # that feeds the maximal cell.
@@ -192,12 +198,16 @@ def test_scaling_term_carries_the_descent_sign_for_an_attenuated_tone(monkeypatc
     assert changed.max() < 564 + 31
 
 
-@pytest.fixture(scope="module")
-def _clipped_tone_cache() -> tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]:
+def _clipped_tone() -> tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]:
     reference = tones()
     estimate = degrade(reference, "clip")
     d0, g = gradient(reference, estimate)
     return reference.detach(), estimate.detach(), d0, g.detach()
+
+
+@pytest.fixture(scope="module")
+def _clipped_tone_cache() -> tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]:
+    return _clipped_tone()
 
 
 @pytest.fixture
@@ -257,9 +267,10 @@ def test_estimate_frames_after_the_first_edge_stop_get_no_gradient():
     # BP4 characterization, https://github.com/turian/torchzimtohrli/issues/217.
     # The estimate leads by two frames, so the route reaches the last
     # reference frame first and never visits estimate frames 6 and 7. Every
-    # sample that feeds only those frames has an exactly zero derivative: a
-    # small tail scaling leaves the distance unchanged, whereas doubling the
-    # tail moves the maximum and route and raises the distance.
+    # sample that feeds only those frames has an exactly zero derivative:
+    # zeroing the unread tail leaves the distance unchanged, whereas zeroing
+    # the preceding read frame changes it and doubling the tail moves the
+    # maximum and route and raises the distance.
     reference, estimate = _advanced_noise(1.0)
     louder = _advanced_noise(2.0)[1]
     assert torch.equal(louder[:2968], estimate[:2968])
@@ -277,12 +288,20 @@ def test_estimate_frames_after_the_first_edge_stop_get_no_gradient():
     assert torch.count_nonzero(g[:first_unread]) == first_unread
     assert torch.count_nonzero(g[first_unread:]) == 0
 
-    # Local invariance: scaling the unread tail by 1.001 leaves the distance
-    # bitwise unchanged, establishing zero as the true local derivative.
-    perturbed = estimate.clone()
-    perturbed[first_unread:] = (perturbed[first_unread:] * 1.001).clamp(-1, 1)
-    assert not torch.equal(perturbed[first_unread:], estimate[first_unread:])
-    assert score(reference, perturbed) == d0
+    # Zeroing the unread tail leaves the distance bitwise unchanged, whereas
+    # zeroing the 564 read samples just before it changes the distance
+    # (positive control). This shows the distance does not depend on the tail
+    # over this range; the exact zero from autograd is the structural evidence.
+    zeroed_tail = estimate.clone()
+    zeroed_tail[first_unread:] = 0
+    assert not torch.equal(zeroed_tail[first_unread:], estimate[first_unread:])
+    zeroed_read = estimate.clone()
+    zeroed_read[first_unread - 564 : first_unread] = 0
+    d_zeroed_tail, d_zeroed_read = _score_batch(
+        refs, torch.stack((zeroed_tail, zeroed_read))
+    )
+    assert d_zeroed_tail == d0
+    assert d_zeroed_read != d0
 
     assert d_louder > 1.2 * d0
     # Doubling the tail moves the estimate maximum into frame 6 and extends the
@@ -318,6 +337,7 @@ _TENTH_DB_NAMES = ("noise", "tones", "chirp")
 
 @pytest.fixture(scope="module")
 def _tenth_db_cache() -> dict[str, tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]]:
+    # Batch the three BZ2 cases through distance_batch to keep CI time low.
     references = torch.stack((noise(), tones(), chirp()))
     estimates = references * 10 ** (-0.1 / 20)
     distances, grads = _gradient_batch(references, estimates)
