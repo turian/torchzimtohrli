@@ -2,7 +2,7 @@
 
 We compare the [sample loop](../src/torchzimtohrli/_filterbank.py) and a
 [16-sample prototype](../benchmarks/recurrence.py) with the same six
-coefficient tensors. We also time the [original sample loop](https://github.com/turian/torchzimtohrli/blob/28d4adfa007c2724af8b46ee39d71267cd45f1c0/src/torchzimtohrli/_filterbank.py#L83-L115).
+coefficient tensors. We also time the [earlier loop layout](https://github.com/turian/torchzimtohrli/blob/28d4adfa007c2724af8b46ee39d71267cd45f1c0/src/torchzimtohrli/_filterbank.py#L83-L115).
 We limit each method to one warmup and three measured calls. We keep the sample loop
 in the development package while [reference replay](https://github.com/turian/verifyzimtohrli/issues/5)
 and [accuracy and performance evidence](https://github.com/turian/torchzimtohrli/issues/16)
@@ -10,8 +10,8 @@ remain open.
 
 We negate the sine vector and add the drive's singleton dimension
 once per chunk. For 384,000 samples split at 564, each operation runs
-681 times. We preserve the order of every arithmetic update. We compare
-the original and current loop word for word, including the phase, all
+681 times. We use the same phase arithmetic in both loop layouts. We compare
+the two layouts word for word, including the phase, all
 three complex accumulators, both overlaps and the emitted frames.
 We compare whole and chunked resonator drives before replaying a strided
 input. Reversing rotation preserves energy but fails the phase check.
@@ -79,7 +79,7 @@ the final flush. Each 564-sample window contains 35 groups of 16 and a
 last group of four. We observe the state at those existing group boundaries.
 Splitting at 563 would change the prefix sums we want to measure.
 
-At each checkpoint we require the frozen and current sample loops to agree
+At each checkpoint we require both sample loops to agree
 word for word. We report the current loop's differences from the blocked
 prototype for phase, three accumulators and both overlaps. We check that
 observation preserves the emitted frames and final state of each loop.

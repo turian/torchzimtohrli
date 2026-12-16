@@ -25,6 +25,80 @@ def replay_device(request):
     return torch.device("cuda", torch.cuda.current_device())
 
 
+# Google static SSE2, https://github.com/turian/verifyzimtohrli/issues/216
+# Both paths use the original A,B coordinates. D advances both, A or B just one.
+@pytest.mark.parametrize(
+    "case, samples, winners, peak, expected, paths",
+    [
+        (
+            "short", 2287, [604, 604], 42.8996467590332,
+            [0.001284182071685791, 0.0017243027687072754],
+            ("DABBAB", "DBDAB"),
+        ),
+        (
+            "first", 2820, [604, 604], 43.483951568603516,
+            [0.0014246702194213867, 0.0019120573997497559],
+            ("DABBAB", "DBDAB"),
+        ),
+        (
+            "sparse", 5640, [604, 732], 45.9315299987793,
+            [0.01363062858581543, 0.009583771228790283],
+            ("DAABBBDDABAABA", "DBDDDDABAABA"),
+        ),
+        (
+            "sync", 13536, [1884, 1884], 45.9315299987793,
+            [0.020786285400390625, 0.027715086936950684],
+            ("DAAAAAAAAAAAABBBBBBBBBBBBDABABABABABABABABA", "DBDDDDDDDDDDDADABABABABABABABABA"),
+        ),
+        (
+            "train", 13536, [1884, 2012], 45.9315299987793,
+            [0.02017199993133545, 0.027736544609069824],
+            ("DAAAAAAAAAAAABBBBBBBBBBBBBDABABABABABABABAB", "DBDDDDDDDDDDDDDABABABABABABABAB"),
+        ),
+    ],
+    ids=["short", "first", "sparse", "sync", "train"],
+)
+def test_equal_peaks_preserve_directional_tie(
+    replay_device, case, samples, winners, peak, expected, paths
+):
+    wave = torch.zeros(2, samples, dtype=torch.float32)
+    a, b = wave
+    a[564] = b[1128] = 2**-21
+    if case == "short":
+        a.view(torch.int32)[2202] = 0x3ED96EF8
+        b[2286] = 1
+    elif case == "first":
+        a[2202] = 0.5
+        b.view(torch.int32)[2512] = 0x3F2C1860
+    elif case == "sparse":
+        a[2287] = a[3270] = b[2851] = 1
+    else:
+        a[7927] = b[7927 if case == "sync" else 8491] = 1
+        a[15 * 564 + 31 :: 564] = 0.25
+
+    wave = wave.to(replay_device)
+    a, b = wave
+    swapped = wave.flip(0)
+    trace = _diagnose(wave[:, None], swapped[:, None])
+    peaks = trace.reference.flatten(1).max(dim=1)
+    assert peaks.indices.tolist() == winners
+    assert peaks.values.tolist() == [peak] * 2
+    assert torch.equal(trace.scaled_reference, trace.reference)
+    assert torch.equal(trace.scaled_estimate, trace.estimate)
+    # A wrong step can leave the reverse score unchanged.
+    moves = {(1, 1): "D", (1, 0): "A", (0, 1): "B"}
+    for lane, length in enumerate(trace.lengths.tolist()):
+        path = trace.paths[lane, :length]
+        if lane:
+            path = path.flip(1)
+        assert path[0].tolist() == [0, 0]
+        assert "".join(moves[tuple(step)] for step in path.diff(dim=0).tolist()) == paths[lane]
+    assert trace.distances.flatten().tolist() == expected
+    assert [zimtohrli(b, a).item(), zimtohrli(a, b).item()] == expected
+    assert zimtohrli(swapped, wave).tolist() == expected
+    assert zimtohrli(wave, swapped).tolist() == expected[::-1]
+
+
 @pytest.mark.parametrize("batch", [1, 2, 8, 14])
 @pytest.mark.parametrize("channels", [1, 2])
 def test_noncontiguous_batch_against_individual_calls(batch, channels):

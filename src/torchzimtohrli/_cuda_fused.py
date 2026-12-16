@@ -91,8 +91,9 @@ extern "C" __global__ void bank(
             i3 = __fmaf_rn(i3, a, i2);
             r1 = __fmaf_rn(re, sample, dr);
             i1 = __fmaf_rn(im, sample, di);
-            float next_re = __fmaf_rn(co, re, -ns * im);
-            im = __fmaf_rn(co, im, ns * re);
+            // --fmad=false preserves the separate phase products as in _process.
+            float next_re = co * re - ns * im;
+            im = co * im + ns * re;
             re = next_re;
             float power = __fmaf_rn(r3, r3, i3 * i3);
             current = __fmaf_rn(weight[t], power, current);
@@ -102,7 +103,7 @@ extern "C" __global__ void bank(
             count == 564 ? current : current + pending;
         current = pending;
         pending = 0;
-        float scale = gain[k] / sqrtf(__fmaf_rn(re, re, im * im));
+        float scale = gain[k] / sqrtf(re * re + im * im);
         re *= scale;
         im *= scale;
     }
@@ -191,7 +192,7 @@ def _kernels(device: torch.device, *, walk: bool = False):
             names = ["fir", "resonate", "bank"]
         program = _checked(nvrtc.nvrtcCreateProgram(source.encode(), filename, 0, [], []))
         try:
-            # Contraction is explicit above. Keep ordinary FIR multiplies separate.
+            # Keep the FIR and phase products separate. Other FMAs are explicit.
             flags = [f"--gpu-architecture=compute_{major}{minor}".encode(), b"--fmad=false"]
             _compile(nvrtc, program, flags)
             size = _checked(nvrtc.nvrtcGetPTXSize(program))

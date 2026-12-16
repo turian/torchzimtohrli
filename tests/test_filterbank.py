@@ -51,6 +51,33 @@ def test_rotation_words_from_binary32_angles(device):
     assert rotations.cosine.tolist() == [f32(math.cos(x)) for x in angles]
     assert rotations.negative_sine.tolist() == [f32(-math.sin(x)) for x in angles]
 
+    # CalculateBandwidthInHz rounds the product and root before subtraction.
+    hz = list(map(f32, FREQUENCIES_HZ))
+    edges = [f32(math.sqrt(f32(a * b))) for a, b in zip(hz, hz[1:])]
+    widths = [f32(b - a) for a, b in zip(edges, edges[1:])]
+    assert rotations.decay.tolist() == [
+        f32(0.9996073584827937 ** (w * 0.73227703638356523)) for w in widths
+    ]
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_phase_rounds_each_product_before_adding(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    drive = torch.zeros(1, 2256, device=device)
+    coeff = _coefficients(drive.device)
+    state = _initial_state(drive, coeff)
+    # Scalar binary32 replay in band 92. The second rotation distinguishes
+    # fused multiplication, the second block also distinguishes a fused norm.
+    _, state = _process(drive[:, :2], state, coeff)
+    assert state.phase[:, 0, 92].tolist() == [14.271240234375, -213.86756896972656]
+    _, state = _process(drive[:, 2:1128], state, coeff)
+    assert state.phase[:, 0, 92].tolist() == [212.81517028808594, -25.547992706298828]
+    # Google static SSE2 after the fourth normalization. The input to
+    # sqrt is 45944.13671875 and the nearest float32 root is 214.34584045410156.
+    _, state = _process(drive[:, 1128:], state, coeff)
+    assert state.phase[:, 0, 92].tolist() == [208.25299072265625, -50.731521606445312]
+
 
 def test_changed_center_frequency_is_local_to_three_bands(monkeypatch):
     drive = torch.tensor([[1.0, 0.0]])

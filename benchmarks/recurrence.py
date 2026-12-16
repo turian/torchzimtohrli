@@ -19,7 +19,7 @@ from torchzimtohrli._resonator import drive
 
 
 def original(chunk, state, coeff):
-    """Frozen _process from 28d4adf, before moving work out of the sample loop."""
+    """Loop layout from 28d4adf with the same separate phase products as _process."""
     phase, first, second, third, current, pending, offset = state
     decay, gain, cosine, negative_sine, weight, complement = coeff
     frames = []
@@ -32,8 +32,8 @@ def original(chunk, state, coeff):
         first = torch.addcmul(decayed, phase, sample[:, None])
 
         real, imag = phase.unbind()
-        new_real = torch.addcmul(-negative_sine * imag, cosine, real)
-        new_imag = torch.addcmul(negative_sine * real, cosine, imag)
+        new_real = cosine * real + (-negative_sine) * imag
+        new_imag = cosine * imag + negative_sine * real
         phase = torch.stack((new_real, new_imag))
 
         x, y = third.unbind()
@@ -45,7 +45,7 @@ def original(chunk, state, coeff):
             frames.append(current)
             current, pending = pending, torch.zeros_like(pending)
             offset = 0
-            norm = torch.addcmul(new_imag * new_imag, new_real, new_real).sqrt()
+            norm = (new_real * new_real + new_imag * new_imag).double().sqrt().float()
             phase = phase * (gain / norm)
 
     return frames, bank._State(phase, first, second, third, current, pending, offset)

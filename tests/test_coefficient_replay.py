@@ -64,7 +64,7 @@ def _terms(device):
     # on each device. The replay itself consumes the package's coefficients.
     hz = torch.tensor(bank.FREQUENCIES_HZ, device=device, dtype=torch.float32)
     product = hz[1:] * hz[:-1]
-    edges = product.sqrt()
+    edges = product.double().sqrt().float()
     position = torch.arange(564, device=device, dtype=torch.float32) + 0.5
     exponent = 8.0246040186567118 * ((2.0 / 564) * position - 1.0)
     return {
