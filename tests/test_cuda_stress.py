@@ -308,6 +308,9 @@ def test_gradients_match_cpu_on_the_known_gradient_findings(case):
     assert torch.isfinite(g_dev).all()
     assert _route(reference, estimate, "cpu") == _route(reference, estimate, DEVICE)
     assert same_zeros
+    # Development threshold chosen after the A100 run (worst 1.2e-6 relative);
+    # no gradient budget is preregistered. A halved gradient fails it.
+    assert gap <= 1e-3 * scale
     assert abs(d_cpu - d_dev) <= ATOL
 
 
