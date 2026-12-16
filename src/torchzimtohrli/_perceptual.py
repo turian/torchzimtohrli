@@ -127,7 +127,9 @@ def _factors(maxima: Tensor) -> Tensor:
     other = own.flip(1)
     mid = 0.5 * (_DOWN + _UP)
     powers = torch.where(
-        own > other, own.new_full((), _DOWN), torch.where(own < other, _UP, mid)
+        own > other,
+        own.new_full((), _DOWN),
+        torch.where(own < other, own.new_full((), _UP), own.new_full((), mid)),
     )
     return torch.pow(other / own, powers).float()
 
