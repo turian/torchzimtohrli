@@ -57,12 +57,13 @@ tie order and stop at the first edge.
 For $F$ frames we limit each walk grid to $L_c F^2 \leq 64 \times 681^2$
 cells before allocation. When a legal batch of $L$ lanes exceeds that
 per-launch budget but a single lane still fits, we split the lanes into
-the fewest balanced chunks $L_c$ that satisfy the same cap, release each
-grid before the next chunk, and concatenate the paths and lengths. The
-reversed copy uses $4L_c(F-1)D$ bytes per chunk. We keep the eager route
-for singleton grids, larger single-lane grids, inputs above 28 lanes
-beyond 681 frames, gradient tracking and other layouts. For example, at
-1,030 or 1,447 frames we split 28 lanes into two 14-lane CUDA walks.
+the fewest balanced chunks of at most $L_c$ lanes that satisfy the same
+cap, release each grid before the next chunk, and concatenate the paths
+and lengths. The reversed copy uses $4L_c(F-1)D$ bytes per chunk. We keep
+the eager route for singleton grids, larger single-lane grids, inputs
+above 28 lanes beyond 681 frames, gradient tracking and other layouts.
+For example, at 1,030 or 1,447 frames we split 28 lanes into two 14-lane
+CUDA walks.
 
 ## Checking the walk
 
