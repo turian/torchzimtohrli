@@ -1,11 +1,30 @@
-"""TEMPORARY measurement for one CI run. It asserts nothing about time."""
+"""TEMPORARY measurement for CI runs. It asserts nothing about time."""
 
+import platform
 import time
 import warnings
+from pathlib import Path
 
 import torch
 
 from torchzimtohrli import distance_batch
+from torchzimtohrli._filterbank import frame_energy
+from torchzimtohrli._resonator import drive
+
+
+def _cpu_model() -> str:
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor()
+
+
+def _subnormal_share(values: torch.Tensor) -> float:
+    tiny = torch.finfo(torch.float32).smallest_normal
+    return ((values != 0) & (values.abs() < tiny)).float().mean().item()
 
 
 def test_report_impulse_and_noise_cpu_time():
@@ -13,7 +32,8 @@ def test_report_impulse_and_noise_cpu_time():
     impulse = torch.zeros(lanes, 1, samples)
     impulse[:, 0, 0] = 1.0
     noise = torch.rand(lanes, 1, samples, generator=torch.Generator().manual_seed(3)) * 2 - 1
-    seconds: dict[tuple[str, bool], list[float]] = {}
+    seconds: dict[str, list[float]] = {}
+    shares = {}
     for _ in range(2):
         for flush in (False, True):
             for name, x in (("impulse", impulse), ("noise", noise)):
@@ -21,20 +41,29 @@ def test_report_impulse_and_noise_cpu_time():
                 try:
                     with torch.no_grad():
                         start = time.process_time()
+                        signal = drive(x[:, 0])
+                        mid = time.process_time()
+                        energy = frame_energy(signal)
+                        end = time.process_time()
                         distance_batch(x, 0.5 * x)
-                        elapsed = time.process_time() - start
+                        total = time.process_time() - end
                 finally:
                     torch.set_flush_denormal(False)
-                seconds.setdefault((name, flush), []).append(elapsed)
-    report = {f"{name}/flush={flush}": [round(s, 3) for s in v] for (name, flush), v in seconds.items()}
+                key = f"{name}/flush={flush}"
+                for stage, value in (("drive", mid - start), ("energy", end - mid), ("score", total)):
+                    seconds.setdefault(f"{key}/{stage}", []).append(round(value, 3))
+                shares[key] = (_subnormal_share(signal), _subnormal_share(energy))
     ratios = {
-        flush: min(seconds[("impulse", flush)]) / min(seconds[("noise", flush)])
+        f"{stage}/flush={flush}": min(seconds[f"impulse/flush={flush}/{stage}"])
+        / min(seconds[f"noise/flush={flush}/{stage}"])
         for flush in (False, True)
+        for stage in ("drive", "energy", "score")
     }
     warnings.warn(
-        f"G3 denormal probe: flush supported={supported}, threads={torch.get_num_threads()}, "
-        f"cpu={torch.backends.cpu.get_cpu_capability()}, seconds={report}, "
-        f"impulse/noise ratio without flush={ratios[False]:.3f}, with flush={ratios[True]:.3f}",
+        f"G3 denormal probe: model={_cpu_model()!r}, flush supported={supported}, "
+        f"threads={torch.get_num_threads()}, cpu={torch.backends.cpu.get_cpu_capability()}, "
+        f"torch={torch.__version__}, seconds={seconds}, subnormal shares (drive, energy)={shares}, "
+        f"impulse/noise ratios={ {k: round(v, 3) for k, v in ratios.items()} }",
         UserWarning,
         stacklevel=1,
     )
