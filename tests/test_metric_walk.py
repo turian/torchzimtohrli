@@ -8,6 +8,7 @@ per-waveform distances come from the functional API on the same tensors.
 
 import contextlib
 import copy
+import gc
 import io
 import pickle
 import random
@@ -267,15 +268,25 @@ class Interruptible(Zimtohrli):
     """
 
     armed: str | None = None
+    inside_update = False
 
     def update(self, preds, target):
-        super().update(preds, target)
+        self.inside_update = True
+        try:
+            super().update(preds, target)
+        finally:
+            self.inside_update = False
         if self.armed == "after_update":
             self.armed = None
             raise KeyboardInterrupt
 
     def __setattr__(self, name, value):
-        if name == "total" and self.armed == "between_stores":
+        # Forward also stores total in reset(), so we wait for update's store.
+        # "next_total_store" fires on any store, for example during a merge.
+        if name == "total" and (
+            (self.armed == "between_stores" and self.inside_update)
+            or self.armed == "next_total_store"
+        ):
             self.armed = None
             raise KeyboardInterrupt
         super().__setattr__(name, value)
@@ -294,16 +305,26 @@ def test_interrupt_preserves_the_previous_state(use_forward, site, monkeypatch):
     cached = metric.compute()
     before = _snapshot(metric)
 
+    scored = []
+
     def interrupt(*args, **kwargs):
         raise KeyboardInterrupt
 
+    def counted(*args, **kwargs):
+        scored.append(1)
+        return nsim(*args, **kwargs)
+
+    nsim = api.nsim
     if site == "scoring":
         monkeypatch.setattr(api, "nsim", interrupt)
     else:
+        monkeypatch.setattr(api, "nsim", counted)
         metric.armed = site
     with pytest.raises(KeyboardInterrupt):
         (metric if use_forward else metric.update)(target, target.roll(5, -1))
     assert metric.armed is None
+    # The two later sites fire after the batch has been scored.
+    assert len(scored) == (0 if site == "scoring" else 1)
     _assert_unchanged(metric, before)
     assert metric.compute() is cached
     torch.testing.assert_close(cached, metric.sum_distance / metric.total, rtol=0, atol=0)
@@ -323,8 +344,69 @@ def test_failed_merge_preserves_the_previous_state(failure):
         incoming, error = {"sum_distance": donor.sum_distance}, ValueError
     else:
         incoming, error = donor.metric_state, KeyboardInterrupt
-        metric.armed = "between_stores"
+        metric.armed = "next_total_store"
     with pytest.raises(error):
         metric.merge_state(incoming)
     _assert_unchanged(metric, before)
     assert metric.compute() is cached
+
+
+def test_an_abandoned_restore_context_changes_nothing():
+    # An interrupt can leave a restore context entered but never exited.
+    # Releasing it later must not write its old snapshot back.
+    gen = torch.Generator().manual_seed(0)
+    target = torch.rand(2, 96, generator=gen) * 1.6 - 0.8
+    metric = Zimtohrli()
+    context = metric._restore_on_error()
+    context.__enter__()
+    metric.update(0.5 * target, target)
+    context = None
+    gc.collect()
+    assert metric.total.item() == 2 and metric.update_count == 1
+
+
+@pytest.mark.parametrize("use_forward", [False, True], ids=["update", "forward"])
+def test_interrupt_on_entering_restore_exit_is_atomic(use_forward, monkeypatch):
+    # A pending signal handler runs when __exit__ is entered, before it can
+    # restore. The innermost restore context is then abandoned, and the
+    # traceback keeps it alive until the caller drops the exception.
+    gen = torch.Generator().manual_seed(0)
+    target = torch.rand(4, 96, generator=gen) * 1.6 - 0.8
+    metric = Zimtohrli()
+    metric.update(0.5 * target[:2], target[:2])
+    restore = Zimtohrli._restore_on_error
+    pending = [True]
+
+    class InterruptedExit:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __enter__(self):
+            return self.inner.__enter__()
+
+        def __exit__(self, *exc):
+            if pending:
+                pending.clear()
+                raise KeyboardInterrupt
+            return self.inner.__exit__(*exc)
+
+    def interrupted(self):
+        return InterruptedExit(restore(self))
+
+    monkeypatch.setattr(Zimtohrli, "_restore_on_error", interrupted)
+    kept = None
+    try:
+        (metric if use_forward else metric.update)(target[:3], target[:3].roll(5, -1))
+    except KeyboardInterrupt as error:
+        kept = error
+    monkeypatch.undo()
+    assert kept is not None and not pending
+    # Update has finished and commits. Forward's outer context rolls back.
+    expected = (2, 1) if use_forward else (5, 2)
+    assert (metric.total.item(), metric.update_count) == expected
+    metric.update(target, target)
+    after = metric.sum_distance.clone(), metric.total.item(), metric.update_count
+    kept = None
+    gc.collect()
+    assert torch.equal(metric.sum_distance, after[0])
+    assert (metric.total.item(), metric.update_count) == after[1:]

@@ -72,8 +72,12 @@ class Zimtohrli(Metric):
         ):
             previous[name] = getattr(self, name)
         # An interrupt can arrive while forward holds only the batch state.
+        # An interrupt on entry to __exit__ abandons this generator instead.
+        # Closing it later must not write the old snapshot over newer state.
         try:
             yield
+        except GeneratorExit:
+            raise
         except BaseException:
             for name, value in previous.items():
                 setattr(self, name, value)

@@ -129,12 +129,14 @@ remain [unmeasured for the release](https://github.com/turian/torchzimtohrli/iss
 
 ## Recovering the running mean
 
-With `Zimtohrli` we count a batch only after scoring succeeds. If
+With `Zimtohrli` we count a batch only after scoring succeeds. Each call to
 `metric.update(preds, target)`, `metric(preds, target)` or
-`metric.merge_state(...)` raises, including through a `KeyboardInterrupt`
-at any point in the call, we restore the previous local sum, waveform count,
-successful update count and cached results before propagating the exception.
-A second interrupt that arrives during this restoration can leave it
+`metric.merge_state(...)` is all-or-nothing. If it raises, including
+through a `KeyboardInterrupt`, it either takes full effect or leaves the
+previous local sum, waveform count, successful update count and cached
+results, and the exception still propagates. An interrupt that arrives
+after the state is committed still raises, with the batch already counted.
+A second interrupt that arrives during the restoration can leave it
 incomplete. `load_state_dict` replaces each state it finds without this
 protection. We can correct the input and continue when the device and
 process remain usable. A new forward call keeps its own gradient path.
