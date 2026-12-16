@@ -29,9 +29,10 @@ share this selection. We use ordinary PyTorch on CPU, for smaller clips,
 for explicit chunking and while tracking reverse or forward derivatives.
 We never move a waveform to the CPU to select an implementation.
 
-For a controlled comparison the functional call accepts `backend="torch"`
-or `backend="cuda_fused"`. The latter requires CUDA and rejects active
-gradient tracking. We use the CUDA bindings shipped with the tested
+For a controlled comparison both `zimtohrli` and `Zimtohrli` accept
+keyword-only `backend="auto"`, `backend="torch"` or `backend="cuda_fused"`
+(validated eagerly on `Zimtohrli(..., backend=...)`). The latter requires CUDA
+and rejects active gradient tracking. We use the CUDA bindings shipped with the tested
 PyTorch 2.14.1+cu130 environment and its private module loader. We compile
 the three front-end kernels together and the [alignment walk](alignment.md)
 separately, each on first use per device. We launch on the current stream
@@ -100,12 +101,15 @@ of input samples. Longer clips increase the cost of alignment. We
 retain eight seconds for throughput measurements. When gradients are enabled and
 either input requires a reverse-mode gradient (`requires_grad`), or when either
 input carries a forward-mode AD tangent in any grad mode (including under
-`torch.no_grad()` and `torch.func.jvp`), we additionally require `B*C*T <= 16,384`.
-For reverse-mode evaluation we can use `torch.no_grad()` with the functional API;
+`torch.no_grad()`, `torch.inference_mode()` and `torch.func.jvp`), we additionally
+require `B*C*T <= 16,384`. For reverse-mode evaluation we can use
+`torch.no_grad()` or `torch.inference_mode()` with the functional API;
 forward-mode tangents must be detached or unwrapped before scoring longer inputs.
 The metric call `metric(preds, target)` enables gradients during validation
-even inside `torch.no_grad()`. We use `metric(preds.detach(), target.detach())`
-when we want to score longer inputs that carry gradients or tangents.
+even inside `torch.no_grad()` or `torch.inference_mode()`, so every layout
+obeys the same gradient budget. We use `metric(preds.detach(), target.detach())`
+or `metric.update(...)` when we want to score longer inputs that carry
+reverse-mode gradients (detaching tangents for forward mode as well).
 We reject a larger request before reshaping or combining the signals. Averaging
 independent crop distances would change the filters, maxima, alignment and windows.
 
@@ -158,6 +162,48 @@ second field. They establish no recovery guarantee for other ranks, an
 interrupted collective, a failed device or manual `sync()` calls. After
 a real collective failure we need a working process group and a consistent
 checkpoint across ranks before resuming.
+
+## Mixed precision, collections and distributed training
+
+`Zimtohrli` accumulates `sum_distance` in `torch.float64` and counts waveforms
+in `torch.int64` `total`, while `compute()` returns a `torch.float32` scalar on
+the metric's device. Direct or parent module casts (`.half()`, `.bfloat16()`,
+`.float()`, `.double()`, `.type(...)`, `.to(dtype=...)`, combined
+`.to(device=..., dtype=...)` and `set_dtype(...)`) preserve `float64`
+`sum_distance`, `int64` `total` and `float32` cached results while honoring
+device moves. This prevents `float16` overflow past 65,504, `float32`
+under-resolution of small updates on large sums and loss of exact integer counts
+past `2**24`. Waveform inputs still must be dense `torch.float32` tensors; under
+`torch.amp.autocast`, we pass `.float()` predictions and targets and the metric
+retains `float64` accumulation, `float32` results and finite gradients.
+
+We can group `Zimtohrli` inside `torchmetrics.MetricCollection` (for example
+`MetricCollection({"zimtohrli": Zimtohrli()})`) for `forward`, `update`,
+`compute`, `reset` and `clone`; casts applied to the collection preserve the
+same `float64` and `int64` state dtypes.
+
+In distributed training we keep `Zimtohrli` outside
+`torch.nn.parallel.DistributedDataParallel` (DDP) as a separate per-rank metric
+on each rank's device. DDP defaults to `broadcast_buffers=True`, which
+broadcasts registered PyTorch buffers from rank 0 on every forward pass and
+would overwrite rank-local buffer state on modules that store running totals in
+buffers; calling a metric inside a DDP-wrapped `forward` can also couple metric
+updates to DDP hooks or activation checkpointing. Although `Zimtohrli` holds its
+accumulators in TorchMetrics state rather than registered PyTorch buffers
+(`named_buffers()` is empty), keeping the metric outside DDP lets each rank
+update locally on its own batch and lets TorchMetrics reduce `sum_distance` and
+`total` across ranks with `dist_reduce_fx="sum"` at `compute()` (or on each step
+with `dist_sync_on_step=True`). Because both the sum and waveform count are
+summed independently before dividing, the synchronized mean matches the
+concatenated single-rank reference even when per-rank batch sizes differ.
+
+Our [mixed-precision and distributed checks](../tests/test_metric_distributed.py)
+exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype
+moves, CPU `bfloat16` autocast, `MetricCollection`, `reset()` followed by an
+active nonidentity stereo batch, and two-rank CPU `gloo` synchronization with
+unequal per-rank batch sizes for both `dist_sync_on_step=False` and
+`dist_sync_on_step=True`. Multi-GPU `nccl` synchronization and cross-device
+`merge_state` remain unmeasured here.
 
 ## Locating a batch disagreement
 

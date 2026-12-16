@@ -14,6 +14,13 @@ def _check_fs(fs: int) -> None:
         raise ValueError("fs must be 48000 Hz")
 
 
+def _check_backend(backend: str) -> None:
+    if not isinstance(backend, str):
+        raise TypeError("backend must be a string")
+    if backend not in ("auto", "torch", "cuda_fused"):
+        raise ValueError("backend must be 'auto', 'torch' or 'cuda_fused'")
+
+
 def zimtohrli(
     preds: Tensor, target: Tensor, fs: int = 48_000, *, backend: str = "auto"
 ) -> Tensor:
@@ -30,8 +37,7 @@ def zimtohrli(
     "torch". Explicit "cuda_fused" requires CUDA and rejects gradient tracking.
     Kernels compile once per device on first use.
     """
-    if not isinstance(backend, str):
-        raise TypeError("backend must be a string")
+    _check_backend(backend)
     reference, estimate = _prepare_waveforms(preds, target, fs)
     values, _ = _score(reference, estimate, backend=backend)
     return values.reshape(preds.shape[:-1])

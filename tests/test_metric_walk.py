@@ -215,10 +215,10 @@ def _step(name, metric, model, rng, gen, monkeypatch):
         assert metric.double() is metric and metric.float() is metric
         assert metric.sum_distance.dtype == dtype
     elif name == "set_dtype":
-        dtype = rng.choice((torch.float32, torch.float64))
+        dtype = rng.choice((torch.float16, torch.bfloat16, torch.float32, torch.float64))
         metric = metric.set_dtype(dtype)
-        assert metric.sum_distance.dtype == dtype
-        model.roundings += 1
+        assert metric.sum_distance.dtype == torch.float64
+        assert metric.total.dtype == torch.int64
     elif name == "to_cpu":
         metric = metric.to(torch.device("cpu"))
     else:

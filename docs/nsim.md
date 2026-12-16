@@ -120,8 +120,12 @@ spacing, which rounds up and increases the mean by $2^{-19}$. In a
 neighboring lane with only eight valid steps, the ninth position stays
 masked in both runs.
 
-We use a zero gradient convention at a zero square-root argument, including
-zero RMS. This keeps inactive entries finite. It supplies no evidence of
-differentiability at a branch boundary. SIMD fused operations, powers and
-reduction order can change rounding. We still require native traces and
-frozen tolerances for [numerical qualification](https://github.com/turian/torchzimtohrli/issues/21).
+We use a zero gradient convention for nonpositive square-root arguments,
+including zero RMS. This keeps inactive entries and negative direct-call
+arguments finite without claiming differentiability at a branch boundary.
+Forward trailing sums keep Google's sequential float32 prefix-sum order,
+while reverse-mode and forward-mode differentiation evaluate a direct local
+window sum so distant frames cannot cancel or poison earlier gradients.
+SIMD fused operations, powers and reduction order can change rounding. We
+still require native traces and frozen tolerances for
+[numerical qualification](https://github.com/turian/torchzimtohrli/issues/21).

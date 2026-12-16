@@ -9,7 +9,7 @@ import torch
 from torch import Tensor
 from torchmetrics import Metric
 
-from .functional import _check_fs, _prepare_waveforms, zimtohrli
+from .functional import _check_backend, _check_fs, _prepare_waveforms, zimtohrli
 
 
 class Zimtohrli(Metric):
@@ -18,7 +18,9 @@ class Zimtohrli(Metric):
     Call with (preds, target) for the current batch mean. Use compute() for
     the accumulated mean and reset() to clear it. Move the metric to the
     inputs' device before use. Each leading index counts as one waveform.
-    Gradients through forward are local to the selected alignment.
+    Gradients through forward are local to the selected alignment. Running
+    totals stay in float64 (sum) and int64 (count) across module dtype
+    conversions, while compute() returns float32.
     """
 
     full_state_update = False
@@ -27,17 +29,34 @@ class Zimtohrli(Metric):
     sum_distance: Tensor
     total: Tensor
 
-    def __init__(self, fs: int = 48_000, **kwargs: Any) -> None:
+    def __init__(self, fs: int = 48_000, *, backend: str = "auto", **kwargs: Any) -> None:
         super().__init__(**kwargs)
         _check_fs(fs)
+        _check_backend(backend)
         self.fs = fs
-        # Accumulate in binary64 so large totals do not round away small updates,
+        self.backend = backend
+        # Keep full-precision accumulation even under reduced default or model dtypes,
         # and keep state tensors outside inference mode even if constructed inside it.
         with torch.inference_mode(False):
             self.add_state(
                 "sum_distance", default=torch.tensor(0.0, dtype=torch.float64), dist_reduce_fx="sum"
             )
-            self.add_state("total", default=torch.tensor(0, dtype=torch.long), dist_reduce_fx="sum")
+            self.add_state("total", default=torch.tensor(0, dtype=torch.int64), dist_reduce_fx="sum")
+        self._dtype = torch.float64
+
+    def _apply(self, fn: Callable, *args: Any, **kwargs: Any) -> Any:
+        # Preserve float64 sum_distance, int64 total, and float32 cached outputs
+        # across direct, parent, .to(dtype=...), .type(...), and set_dtype(...)
+        # casts while still honoring device moves.
+        def convert(tensor: Tensor) -> Tensor:
+            converted = fn(tensor)
+            if converted.dtype != tensor.dtype:
+                return tensor if converted.device == tensor.device else tensor.to(device=converted.device)
+            return converted
+
+        out = super()._apply(convert, *args, **kwargs)
+        out._dtype = out.sum_distance.dtype
+        return out
 
     def _copy_state_dict(self) -> dict[str, Any]:
         with torch.inference_mode(False), torch.no_grad():
@@ -146,21 +165,21 @@ class Zimtohrli(Metric):
     def update(self, preds: Tensor, target: Tensor) -> None:
         """Accumulate a sum and count without retaining the individual results."""
         self._check_metric_device(preds, target)
-        values = zimtohrli(preds, target, self.fs)
+        values = zimtohrli(preds, target, self.fs, backend=self.backend)
         batch_sum = values.sum(dtype=self.sum_distance.dtype)
         count = values.numel()
         if self._enable_grad:
             # Forward call: preserve reverse/forward AD for batch compute() only.
-            new_sum = self.sum_distance + batch_sum
+            new_sum = (self.sum_distance + batch_sum).to(self.sum_distance)
             self.sum_distance, self.total = new_sum, self.total + count
         else:
             # Strip reverse/forward AD and inference mode from persistent state.
             # Compute both replacements before changing either running total.
             with torch.inference_mode(False), torch.no_grad():
-                new_sum = (self.sum_distance.detach() + batch_sum.detach()).clone()
+                new_sum = (self.sum_distance.detach() + batch_sum.detach()).to(self.sum_distance).clone()
                 new_total = (self.total.detach() + count).clone()
             self.sum_distance, self.total = new_sum, new_total
 
     def compute(self) -> Tensor:
-        """Return the global mean, or NaN when no waveforms have been observed."""
+        """Return the global mean as float32, or NaN when no waveforms have been observed."""
         return (self.sum_distance / self.total).to(torch.float32)

@@ -394,3 +394,38 @@ def test_state_transfer_invalidates_cached_mean(operation):
         receiver.merge_state(donor)
         expected = donor.compute() / 3
     torch.testing.assert_close(receiver.compute(), expected)
+
+
+def test_metric_backend_validation_and_forwarding(monkeypatch):
+    preds, target = pairs()
+    assert Zimtohrli().backend == "auto"
+    with pytest.raises(TypeError):
+        Zimtohrli(48_000, "torch")
+    with pytest.raises(TypeError, match="backend"):
+        Zimtohrli(backend=True)
+    with pytest.raises(ValueError, match="backend"):
+        Zimtohrli(backend="invalid")
+
+    metric = Zimtohrli(backend="torch")
+    assert metric.backend == "torch"
+    seen = []
+    real_zimtohrli = zimtohrli
+
+    def spy(p, t, fs=48_000, *, backend="auto"):
+        seen.append(backend)
+        return real_zimtohrli(p, t, fs, backend=backend)
+
+    monkeypatch.setattr("torchzimtohrli.metric.zimtohrli", spy)
+    batch = metric(preds[:2], target[:2])
+    metric.update(preds[2:], target[2:])
+    assert seen == ["torch", "torch"]
+    torch.testing.assert_close(batch, real_zimtohrli(preds[:2], target[:2], backend="torch").mean())
+    torch.testing.assert_close(metric.compute(), real_zimtohrli(preds, target, backend="torch").mean())
+    assert metric.clone().backend == "torch"
+
+    monkeypatch.undo()
+    fused = Zimtohrli(backend="cuda_fused")
+    assert fused.backend == "cuda_fused"
+    with pytest.raises(ValueError, match="CUDA waveforms"):
+        fused.update(preds[:1], target[:1])
+    assert fused.total.item() == 0 and fused.update_count == 0
