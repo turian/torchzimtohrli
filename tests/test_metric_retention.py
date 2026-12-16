@@ -22,11 +22,12 @@ def _pair(seed: int) -> tuple[torch.Tensor, torch.Tensor]:
 def _forward(metric: Zimtohrli, seed: int) -> tuple[weakref.ref, weakref.ref]:
     preds, target = _pair(seed)
     value = metric(preds, target)
-    assert value.requires_grad
+    if not value.requires_grad:
+        raise TypeError("expected a differentiable forward value")
     return weakref.ref(value), weakref.ref(preds)
 
 
-@pytest.mark.xfail(strict=True, reason=RETENTION)
+@pytest.mark.xfail(strict=True, reason=RETENTION, raises=AssertionError)
 def test_dropping_the_forward_value_releases_its_graph():
     metric = Zimtohrli()
     value, preds = _forward(metric, 0)
@@ -35,21 +36,17 @@ def test_dropping_the_forward_value_releases_its_graph():
 
 
 def test_forward_graph_is_released_by_the_next_forward_or_reset():
-    # Retention is bounded to the most recent forward call, so repeated
-    # calls do not accumulate graphs. update() and compute() keep it.
+    # Retention, if any, is bounded to the most recent forward call, so
+    # repeated calls do not accumulate graphs. We assert only releases, so
+    # this control holds both now and after the retention issue is fixed.
     metric = Zimtohrli()
     first = _forward(metric, 0)
-    gc.collect()
-    assert first[0]() is metric._forward_cache and first[1]() is not None
     preds, target = _pair(1)
     metric.update(preds.detach(), target)
     metric.compute()
-    gc.collect()
-    assert first[1]() is not None
     later = [_forward(metric, seed) for seed in range(2, 6)]
     gc.collect()
     assert all(ref() is None for pair in (first, *later[:-1]) for ref in pair)
-    assert later[-1][1]() is not None
     metric.reset()
     gc.collect()
     assert later[-1][0]() is None and later[-1][1]() is None
@@ -76,9 +73,9 @@ def test_copy_controls_after_forward(prepare):
         metric.reset()
         other = metric.clone()
     else:
-        # Pickle stores the cached value as a new leaf instead of failing.
+        # Pickle stores any cached graph value as a new leaf instead of failing.
         metric(preds, target)
         other = pickle.loads(pickle.dumps(metric))
-        assert other._forward_cache.is_leaf and other._forward_cache.requires_grad
+        assert other._forward_cache.is_leaf
     assert other.update_count == metric.update_count
     assert torch.equal(other.sum_distance, metric.sum_distance)

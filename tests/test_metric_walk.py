@@ -190,13 +190,14 @@ def _step(name, metric, model, rng, gen, monkeypatch):
         assert other.sum_distance.data_ptr() != metric.sum_distance.data_ptr()
         metric = other
     elif name == "load_state_dict":
-        receiver = _fresh()
-        if rng.random() < 0.5:
+        receiver, updated = _fresh(), rng.random() < 0.5
+        if updated:
             receiver.update(preds, target)
             receiver.compute()
         receiver.load_state_dict(metric.state_dict())
-        # TorchMetrics transfers the states but not the receiver's update count.
-        model.updates = receiver.update_count
+        # TorchMetrics transfers the states but keeps the receiver's own
+        # update count: one if we updated it above, otherwise none.
+        model.updates = int(updated)
         metric = receiver
     elif name == "merge_state":
         donor, donated = _fresh(), Accumulator()
@@ -257,23 +258,73 @@ def test_random_walk_matches_plain_accumulator(seed, monkeypatch):
                   model.roundings + 1)
 
 
-@pytest.mark.parametrize("use_forward", [False, True])
-def test_interrupt_during_scoring_preserves_running_totals(use_forward, monkeypatch):
-    # The shortest walk witness: one update, then an interrupted call. Forward
-    # had already replaced the running totals with an empty batch state.
+class Interruptible(Zimtohrli):
+    """Raise KeyboardInterrupt once at a chosen point after scoring.
+
+    A pending signal handler runs at the next Python call, so an interrupt
+    can arrive after the totals change: between the two stores in update,
+    or after update returns inside the TorchMetrics wrapper.
+    """
+
+    armed: str | None = None
+
+    def update(self, preds, target):
+        super().update(preds, target)
+        if self.armed == "after_update":
+            self.armed = None
+            raise KeyboardInterrupt
+
+    def __setattr__(self, name, value):
+        if name == "total" and self.armed == "between_stores":
+            self.armed = None
+            raise KeyboardInterrupt
+        super().__setattr__(name, value)
+
+
+@pytest.mark.parametrize("site", ["scoring", "between_stores", "after_update"])
+@pytest.mark.parametrize("use_forward", [False, True], ids=["update", "forward"])
+def test_interrupt_preserves_the_previous_state(use_forward, site, monkeypatch):
+    # An interrupt anywhere in the call leaves the state before the call:
+    # totals, update count and the cached mean, which stays consistent.
     # https://github.com/turian/torchzimtohrli/issues/205
     gen = torch.Generator().manual_seed(0)
-    target = torch.rand(2, 96, generator=gen) * 1.6 - 0.8
-    metric = Zimtohrli()
-    metric.update(0.5 * target, target)
+    target = torch.rand(3, 96, generator=gen) * 1.6 - 0.8
+    metric = Interruptible()
+    metric.update(0.5 * target[:2], target[:2])
     cached = metric.compute()
     before = _snapshot(metric)
 
     def interrupt(*args, **kwargs):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(api, "nsim", interrupt)
+    if site == "scoring":
+        monkeypatch.setattr(api, "nsim", interrupt)
+    else:
+        metric.armed = site
     with pytest.raises(KeyboardInterrupt):
-        (metric if use_forward else metric.update)(0.5 * target, target)
+        (metric if use_forward else metric.update)(target, target.roll(5, -1))
+    assert metric.armed is None
+    _assert_unchanged(metric, before)
+    assert metric.compute() is cached
+    torch.testing.assert_close(cached, metric.sum_distance / metric.total, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("failure", ["missing_state", "interrupt"])
+def test_failed_merge_preserves_the_previous_state(failure):
+    gen = torch.Generator().manual_seed(0)
+    target = torch.rand(2, 96, generator=gen) * 1.6 - 0.8
+    metric, donor = Interruptible(), Zimtohrli()
+    metric.update(0.5 * target, target)
+    donor.update(target, target.roll(5, -1))
+    cached = metric.compute()
+    before = _snapshot(metric)
+    if failure == "missing_state":
+        # TorchMetrics adds sum_distance before it finds total missing.
+        incoming, error = {"sum_distance": donor.sum_distance}, ValueError
+    else:
+        incoming, error = donor.metric_state, KeyboardInterrupt
+        metric.armed = "between_stores"
+    with pytest.raises(error):
+        metric.merge_state(incoming)
     _assert_unchanged(metric, before)
     assert metric.compute() is cached

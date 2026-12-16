@@ -119,7 +119,7 @@ def test_reductions_and_shapes_for_one_and_two_channels():
     _exact(distance(reference[0], estimate[0], reduction="rms"), mono)
 
 
-def test_public_calls_agree_with_their_argument_roles():
+def test_public_calls_agree_on_the_same_pair():
     # zimtohrli is prediction-first. distance and distance_batch are reference-first.
     reference, estimate = _signals(4)
     r, e = reference.reshape(2, 2, -1), estimate.reshape(2, 2, -1)

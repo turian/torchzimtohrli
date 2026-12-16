@@ -86,8 +86,11 @@ class Zimtohrli(Metric):
         super()._load_from_state_dict(*args, **kwargs)
 
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
-        self._computed = None
-        super().merge_state(incoming_state)
+        # TorchMetrics adds one state at a time, so a missing state or an
+        # interrupt could otherwise leave a partial merge.
+        with self._restore_on_error():
+            self._computed = None
+            super().merge_state(incoming_state)
 
     def _wrap_compute(self, compute: Callable) -> Callable:
         synced = super()._wrap_compute(compute)
@@ -110,12 +113,10 @@ class Zimtohrli(Metric):
 
         @wraps(update)
         def checked(*args: Any, **kwargs: Any) -> None:
-            previous = self.update_count, self._computed
-            try:
+            # An interrupt can arrive after update has replaced the totals,
+            # so we restore the totals together with the count and cache.
+            with self._restore_on_error():
                 counted(*args, **kwargs)
-            except BaseException:
-                self._update_count, self._computed = previous
-                raise
 
         return checked
 
