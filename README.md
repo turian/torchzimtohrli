@@ -8,33 +8,32 @@ with the alignment model’s tie-breaking rule formally verified using [verifyzi
 
 [Zimtohrli](https://github.com/google/zimtohrli)
 ([Alakuijala et al., 2025](https://arxiv.org/abs/2509.26133v1))
-estimates how different two recordings sound.
+estimates perceptual dissimilarity between two audio recordings.
 
-Google’s Python interface scores one pair at a time. It supports neither
-GPU-accelerated batch scoring nor PyTorch backpropagation.
+[Google’s Python interface](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/pyohrli.py#L47-L62)
+scores one pair at a time. It lacks GPU-accelerated batch scoring and
+backpropagation in PyTorch.
 
-- Zimtohrli models how the ear responds to each waveform and aligns those
-  responses in time. It returns one minus their similarity. Lower scores
-  indicate a closer match.
-- The authors reported a [Pearson correlation of 0.95](https://arxiv.org/pdf/2509.26133#page=4)
-  with listener ratings on their music coding benchmark.
-- [Google’s Python interface](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/pyohrli.py#L47-L62)
-  converts waveforms to NumPy arrays before calling C++. PyTorch cannot
-  track gradients through that conversion.
+- Lower Zimtohrli scores indicate greater perceptual similarity.
+- Zimtohrli aligns auditory representations of the two recordings in time
+  and computes one minus their similarity.
+- On a music coding benchmark, Alakuijala et al. reported a
+  [Pearson correlation of 0.95](https://arxiv.org/pdf/2509.26133#page=4)
+  between Zimtohrli predictions and listener ratings.
 
 ## Our contribution
 
-- An NVIDIA L4 scored [32 generated eight-second stereo pairs in 1.31 seconds](#how-fast-is-scoring).
-  That gave 1.65× the throughput of four Google CPU workers. Google’s CPU
-  implementation was faster on smaller tested batches.
-- We [differentiate through the hearing model](https://github.com/turian/torchzimtohrli/blob/main/docs/backward.md)
-  with the alignment fixed. One short gradient check passed on CPU and GPU.
-  Two longer checks remain unresolved.
-- We found [two counterexamples](https://github.com/turian/verifyzimtohrli/issues/150#issuecomment-7743245580)
-  to Google’s documented equivalence between batch and streaming analysis.
-  We also [proved in Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md)
-  that the alignment model selects a unique path on every nonempty finite
-  rectangular grid of ranked costs.
+- On an NVIDIA L4, torchzimtohrli scored 32 generated eight-second stereo
+  pairs at [1.65× the throughput](#how-fast-is-scoring) of four CPU workers
+  running Google’s implementation. The CPU was faster on smaller tested batches.
+- With alignment fixed, [waveform gradients](https://github.com/turian/torchzimtohrli/blob/main/docs/backward.md)
+  passed a 96-sample directional derivative check on CPU and GPU.
+  Two 1,137-sample checks remain unresolved.
+- Google’s batch and streaming implementations of Zimtohrli differed by
+  one frame at [two input lengths](https://github.com/turian/verifyzimtohrli/issues/150#issuecomment-7743245580).
+- We [proved in Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md)
+  that the Zimtohrli alignment model selects a unique path on every
+  nonempty finite rectangular grid of ranked costs.
 
 **Development preview.** The [0.9.0](https://github.com/turian/torchzimtohrli/milestone/1) wheel still awaits
 [independent verification](https://github.com/turian/verifyzimtohrli#what-we-have-tested).
