@@ -297,8 +297,14 @@ def test_zero_and_tied_maxima_are_identity_with_finite_backward():
     assert torch.equal(a, reference)
     assert torch.equal(b, estimate)
     (a.sum() + b.sum()).backward()
-    assert torch.equal(reference.grad, torch.ones_like(reference))
-    assert torch.equal(estimate.grad, torch.ones_like(estimate))
+    assert torch.isfinite(reference.grad).all() and torch.isfinite(estimate.grad).all()
+    for lane in (0, 1, 3):
+        assert torch.equal(reference.grad[lane], torch.ones_like(reference[lane]))
+        assert torch.equal(estimate.grad[lane], torch.ones_like(estimate[lane]))
+    # Equal positive maxima keep the scale factors connected at the Clarke midpoint.
+    mid = 0.5 * (_perceptual._DOWN + _perceptual._UP)
+    torch.testing.assert_close(reference.grad[2], torch.tensor([[1.0 - 0.5 * mid, 1.0]]))
+    torch.testing.assert_close(estimate.grad[2], torch.tensor([[1.0, 1.0 + 0.5 * mid]]))
 
 
 def test_reference_scale_gradient_depends_on_estimate_winner():
