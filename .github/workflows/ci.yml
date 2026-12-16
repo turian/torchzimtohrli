@@ -35,8 +35,8 @@ jobs:
       - name: Stage pinned Python and dependencies
         run: |
           uv python install "$UV_PYTHON"
-          uv sync --locked
-          uv run --locked --offline python -I - <<'PYTHON'
+          uv sync --locked --extra metrics
+          uv run --locked --offline --no-sync python -I - <<'PYTHON'
           import os
           import platform
           from importlib.metadata import version
@@ -71,8 +71,28 @@ jobs:
           uv run --no-build --with fastjsonschema==2.22.3 --script tools/citation.py --check --schema "$RUNNER_TEMP/cff.json"
           UV_OFFLINE=1 make cite | grep -F "/tree/$(git rev-parse HEAD)"
           UV_OFFLINE=1 make check-deps
+      - name: Test the source tree without TorchMetrics
+        run: |
+          torch_only="$RUNNER_TEMP/torch-only"
+          UV_PROJECT_ENVIRONMENT="$torch_only" uv sync --locked --offline --no-extra metrics
+          "$torch_only/bin/python" -I - <<'PYTHON'
+          import importlib.util
+          if importlib.util.find_spec("torchmetrics") is not None:
+              raise SystemExit("torchmetrics must not be installed in the Torch-only environment")
+          import torchzimtohrli
+          from torchzimtohrli import distance, distance_batch, zimtohrli
+          assert callable(distance) and callable(distance_batch) and callable(zimtohrli)
+          try:
+              _ = torchzimtohrli.Zimtohrli
+          except ModuleNotFoundError as exc:
+              if exc.name != "torchmetrics" or "torchzimtohrli[metrics]" not in str(exc):
+                  raise SystemExit(f"unexpected Zimtohrli error: {exc!r}")
+          else:
+              raise SystemExit("expected ModuleNotFoundError for torchzimtohrli.Zimtohrli")
+          PYTHON
+          "$torch_only/bin/python" -m pytest -q
       - name: Test the source tree
-        run: uv run --locked --offline python -m pytest -q
+        run: uv run --locked --offline --no-sync python -m pytest -q
       - name: Record CPU recurrence drift on the pinned diagnostic inputs
         if: matrix.python == '3.13.18'
         env:
@@ -94,7 +114,7 @@ jobs:
         id: archives
         shell: bash
         run: |
-          python_path="$(uv run --locked --offline python -Ic 'import sys; print(sys._base_executable)')"
+          python_path="$(uv run --locked --offline --no-sync python -Ic 'import sys; print(sys._base_executable)')"
           sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
             --no-new-privs env -i HOME="$HOME" PATH="$PATH" UV_PYTHON="$python_path" \
             UV_CACHE_DIR="$(uv cache dir)" UV_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
@@ -116,7 +136,7 @@ jobs:
         run: |
           work="$RUNNER_TEMP/torch-compat"
           export UV_PROJECT_ENVIRONMENT="$work/venv"
-          uv sync --locked --offline --no-install-project
+          uv sync --locked --offline --no-install-project --extra metrics
           py="$UV_PROJECT_ENVIRONMENT/bin/python"
           uv --no-config pip install --python "$py" --no-index --no-deps \
             --require-hashes "torch @ $WHEEL#sha256=$SHA256"
@@ -126,13 +146,16 @@ jobs:
           "$py" -I - <<'PYTHON'
           import sys
           from pathlib import Path
-          import torch, torchmetrics, torchzimtohrli
+          import torch, torchzimtohrli
 
+          assert "torchmetrics" not in sys.modules
+          import torchmetrics
+          from torchzimtohrli import Zimtohrli
           assert sys.version_info[:3] == (3, 13, 18)
           assert torch.__version__ == "2.15.0+cpu"
           assert torchmetrics.__version__ == "1.9.0"
           assert Path(torchzimtohrli.__file__).resolve().is_relative_to(sys.prefix)
-          print(sys.version, torch.__version__, torchmetrics.__version__)
+          print(sys.version, torch.__version__, torchmetrics.__version__, Zimtohrli.__name__)
           PYTHON
           sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
             --no-new-privs env -i HOME="$HOME" PATH="$PATH" OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \

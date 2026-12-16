@@ -1,20 +1,21 @@
 """Gradient isolation, path equivalence, finiteness and the autograd contract."""
 
 import gc
+import importlib.util
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 
 import pytest
 import torch
-from torchmetrics import Metric
 
 from tools.probe_gradients import waveform_pair
-from torchzimtohrli import Zimtohrli, _nsim, _perceptual, distance, distance_batch
+from torchzimtohrli import _nsim, _perceptual, distance, distance_batch
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._inputs import prepare_pair
 from torchzimtohrli.functional import zimtohrli
 
+HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
 VMAP = "https://github.com/turian/torchzimtohrli/issues/218"
 
 
@@ -94,12 +95,15 @@ def test_gradient_is_bitwise_equal_across_entry_points_and_positions():
     assert expected.count_nonzero() > 1000
     routes = {
         "functional": lambda r, e: zimtohrli(preds=e, target=r),
-        "metric": lambda r, e: Zimtohrli()(e, r),
         "stereo-mean": lambda r, e: 2 * distance(torch.stack([r, noise]), torch.stack([e, noise / 2])),
         "second-row": lambda r, e: distance_batch(
             torch.stack([noise, r])[:, None], torch.stack([noise / 3, e])[:, None]
         )[1],
     }
+    if HAS_TORCHMETRICS:
+        from torchzimtohrli import Zimtohrli
+
+        routes["metric"] = lambda r, e: Zimtohrli()(e, r)
     for name, call in routes.items():
         assert torch.equal(_estimate_gradient(call, a, x), expected), name
 
@@ -284,9 +288,13 @@ def test_vmap_gives_per_example_gradients():
     assert torch.equal(per_example, expected[:, 0])
 
 
+@pytest.mark.skipif(not HAS_TORCHMETRICS, reason="requires torchzimtohrli[metrics]")
 @pytest.mark.parametrize("fault", [False, True])
 @pytest.mark.parametrize("dist_sync_on_step", [False, True])
 def test_metric_running_state_never_joins_the_graph(monkeypatch, dist_sync_on_step, fault):
+    from torchmetrics import Metric
+    from torchzimtohrli import Zimtohrli
+
     # BP12, BZ7: TorchMetrics detaches its copy of the global state, merges
     # the batch under no_grad (reduce path) or updates the global state with
     # gradients disabled (full path). The batch value alone stays connected.

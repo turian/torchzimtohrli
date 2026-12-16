@@ -63,14 +63,22 @@ identify the tested wheel, reference builds and devices.
 
 ## Score a batch
 
+We require only PyTorch for the functional scorers (`zimtohrli`, `distance` and
+`distance_batch`). The stateful `Zimtohrli` class uses TorchMetrics and is an
+optional extra: install `pip install "torchzimtohrli[metrics]"` to import it.
+For 0.9.x users who import `Zimtohrli`, this is a packaging change: `torchmetrics`
+is no longer installed by default, `Zimtohrli` is imported lazily, and accessing
+it without the `metrics` extra raises `ModuleNotFoundError` naming
+`torchzimtohrli[metrics]`. See [the changelog](https://github.com/turian/torchzimtohrli/blob/main/CHANGELOG.md).
+
 We tested this CPU example with uv 0.13.10 on Linux x86-64.
 The lockfile also covers macOS arm64.
 
 ```sh
 git clone https://github.com/turian/torchzimtohrli.git
 cd torchzimtohrli
-uv sync --locked
-uv run --locked python examples/tensors.py
+uv sync --locked --extra metrics
+uv run --locked --no-sync python examples/tensors.py
 ```
 
 The identical pair scored zero and the changed pair scored about 0.00151.
@@ -78,7 +86,8 @@ See [Python and Torch compatibility](https://github.com/turian/torchzimtohrli/bl
 [PyTorch advisory](https://github.com/pytorch/pytorch/security/advisories/GHSA-v32g-mr63-3j83)
 when choosing a runtime.
 
-We follow the [TorchMetrics Audio interface](https://lightning.ai/docs/torchmetrics/stable/audio/perceptual_evaluation_speech_quality).
+We follow the [TorchMetrics Audio interface](https://lightning.ai/docs/torchmetrics/stable/audio/perceptual_evaluation_speech_quality)
+for the optional `Zimtohrli` class (`pip install "torchzimtohrli[metrics]"`).
 We pass predictions first and keep time on the last axis.
 
 ```python

@@ -2,6 +2,9 @@
 
 import pytest
 import torch
+
+pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
+
 from torchmetrics import Metric
 
 from torchzimtohrli import Zimtohrli, distance, distance_batch

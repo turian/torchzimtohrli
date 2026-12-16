@@ -7,7 +7,16 @@ from typing import Any
 
 import torch
 from torch import Tensor
-from torchmetrics import Metric
+
+try:
+    from torchmetrics import Metric
+except ModuleNotFoundError as exc:
+    if exc.name == "torchmetrics" or (exc.name is not None and exc.name.startswith("torchmetrics.")):
+        raise ModuleNotFoundError(
+            "Zimtohrli requires the optional 'metrics' extra: pip install 'torchzimtohrli[metrics]'",
+            name="torchmetrics",
+        ) from exc
+    raise
 
 from .functional import _check_backend, _check_fs, _prepare_waveforms, zimtohrli
 

@@ -3,6 +3,7 @@
 import base64
 from contextlib import nullcontext
 import csv
+from email.parser import BytesHeaderParser
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -10,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import sys
 import sysconfig
@@ -52,12 +54,29 @@ def record_entry(path, data):
 
 # Bind both RECORDs to the pinned archive, including the installed module bytes.
 record = f"{name}-0.9.0.dist-info/RECORD"
+metadata = f"{name}-0.9.0.dist-info/METADATA"
 with zipfile.ZipFile(wheel) as archive:
     rows = csv.reader(io.StringIO(archive.read(record).decode()))
     expected = [record_entry(path, archive.read(path))
                 for path in archive.namelist() if path != record and not path.endswith("/")]
     if sorted(rows) != sorted(expected + [[record, "", ""]]):
         reject("wrong wheel RECORD")
+    fields = BytesHeaderParser().parsebytes(archive.read(metadata))
+    reqs = [value.strip() for value in fields.get_all("Requires-Dist", [])]
+    if (
+        fields.defects
+        or fields.get_all("Provides-Extra", []) != ["metrics"]
+        or len(reqs) != 2
+        or not any(re.fullmatch(r"torch\s*>=\s*2\.14\.1", r) for r in reqs)
+        or not any(
+            re.fullmatch(
+                r"""torchmetrics\s*>=\s*1\.9\s*;\s*(?:extra\s*==\s*['"]metrics['"]|\(\s*extra\s*==\s*['"]metrics['"]\s*\))""",
+                r,
+            )
+            for r in reqs
+        )
+    ):
+        reject("wrong wheel METADATA requirements")
 installed = csv.reader(io.StringIO(dist.read_text("RECORD")))
 modules = [row for row in expected if row[0].startswith(name + "/")]
 if sorted(row for row in installed if row[0].startswith(name + "/")) != sorted(modules):

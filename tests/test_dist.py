@@ -38,7 +38,11 @@ def write_modules(path, modules):
 
 class DistributionChecks(unittest.TestCase):
     def test_release_archives_reject_private_classifiers(self):
-        public = b"Requires-Dist: torch>=2.14.1\nRequires-Dist: torchmetrics>=1.9\n\n"
+        public = (
+            b"Provides-Extra: metrics\n"
+            b"Requires-Dist: torch>=2.14.1\n"
+            b'Requires-Dist: torchmetrics>=1.9; extra == "metrics"\n\n'
+        )
         for wheel, name in ((False, "PKG-INFO"), (True, f"{INFO}/METADATA")):
             with self.subTest(archive=name):
                 private = b"Classifier: Private :: Do Not Upload\n" + public
@@ -46,8 +50,12 @@ class DistributionChecks(unittest.TestCase):
                     _package_fields({name: private}, wheel=wheel)
                 _package_fields({name: public}, wheel=wheel)
 
-    def test_public_floors_reject_restoring_either_cap_in_each_format(self):
-        original = b"Requires-Dist: torch>=2.14.1\nRequires-Dist: torchmetrics>=1.9\n\n"
+    def test_public_floors_reject_caps_and_unconditional_torchmetrics_in_each_format(self):
+        original = (
+            b"Provides-Extra: metrics\n"
+            b"Requires-Dist: torch>=2.14.1\n"
+            b"Requires-Dist: torchmetrics>=1.9 ; extra == 'metrics'\n\n"
+        )
         for wheel, name in ((False, "PKG-INFO"), (True, f"{INFO}/METADATA")):
             _package_fields({name: original}, wheel=wheel)
             for minimum, cap in ((b"torch>=2.14.1", b",<2.15"), (b"torchmetrics>=1.9", b",<1.10")):
@@ -56,6 +64,14 @@ class DistributionChecks(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "invalid public requirements"):
                         _package_fields({name: capped}, wheel=wheel)
                     _package_fields({name: original}, wheel=wheel)
+            with self.subTest(archive=name, fault="unconditional-torchmetrics"):
+                unconditional = original.replace(b" ; extra == 'metrics'", b"")
+                with self.assertRaisesRegex(ValueError, "invalid public requirements"):
+                    _package_fields({name: unconditional}, wheel=wheel)
+            with self.subTest(archive=name, fault="missing-provides-extra"):
+                no_extra = original.replace(b"Provides-Extra: metrics\n", b"")
+                with self.assertRaisesRegex(ValueError, "invalid optional extras"):
+                    _package_fields({name: no_extra}, wheel=wheel)
 
     def test_count_only_executed_installed_tests(self):
         cases = (

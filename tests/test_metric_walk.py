@@ -16,6 +16,8 @@ import random
 import pytest
 import torch
 
+pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
+
 import torchzimtohrli._api as api
 from torchzimtohrli import Zimtohrli
 from torchzimtohrli.functional import zimtohrli

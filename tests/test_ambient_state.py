@@ -265,7 +265,7 @@ def test_scoring_leaves_process_settings_unchanged():
 
 
 _SUBPROCESS = r"""
-import json, sys, warnings
+import importlib.util, json, sys, warnings
 import torch
 torch.set_num_interop_threads(1)
 
@@ -282,7 +282,9 @@ def snapshot():
 before = snapshot()
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always")
-    import torchzimtohrli, torchzimtohrli.functional, torchzimtohrli.metric
+    import torchzimtohrli, torchzimtohrli.functional
+    if importlib.util.find_spec("torchmetrics") is not None:
+        import torchzimtohrli.metric
 after_import = snapshot()
 reference, estimate = (torch.tensor(v) for v in json.loads(sys.stdin.read()))
 scores = torchzimtohrli.distance_batch(reference, estimate, reduction="none")

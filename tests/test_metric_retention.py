@@ -8,6 +8,8 @@ import weakref
 import pytest
 import torch
 
+pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
+
 from torchzimtohrli import Zimtohrli
 
 RETENTION = "https://github.com/turian/torchzimtohrli/issues/206"
