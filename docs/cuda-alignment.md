@@ -31,3 +31,30 @@ we copy the results back for an independent row-major replay and require
 exact ordered paths and lengths. These checks cover supplied frames only.
 The [CUDA qualification](https://github.com/turian/torchzimtohrli/issues/22)
 also requires the complete waveform corpus and a named hardware record.
+
+## Rerunning the CUDA stress battery
+
+[`tests/test_cuda_stress.py`](../tests/test_cuda_stress.py) checks dispatch,
+CPU and CUDA parity on stress inputs, fused against eager kernels,
+gradients, repeatability, training-loop settings, metric state, memory,
+threads and validation. Each check prints one `CUDA_STRESS` JSON line.
+CPU CI skips the file. [`tools/modal_cuda.py`](../tools/modal_cuda.py) runs
+the tests of any commit in one ephemeral Modal sandbox (one A100-40GB, two
+CPU cores, 16 GiB, 300 seconds) on a digest-pinned PyTorch 2.14.1+cu130
+image. Without `--run` it only stages the commit.
+
+```sh
+git fetch origin pull/219/head   # any commit present locally
+uv run --script tools/modal_cuda.py --commit "$(git rev-parse FETCH_HEAD)" --run
+uv run --script tools/modal_cuda.py --commit "$sha" --gpu none --run   # CPU dry run
+uv run --script tools/modal_cuda.py --commit "$sha" --platform hf --flavor t4-small --run
+```
+
+Arguments after `--` replace the default selection of CUDA test files;
+`--env TORCHZIMTOHRLI_FULL_CUDA=1` passes an opt-in switch. The script
+header pins the Modal client to 1.7.0, and `make check-deps` scans it. Each
+invocation is one metered attempt, so we record its app or job ID, exit
+status and the printed environment line with the result. The Hugging Face
+route downloads the pushed public commit. The
+[CUDA stress catalog](https://github.com/turian/torchzimtohrli/issues/229)
+holds the measured receipts.
