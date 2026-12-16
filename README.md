@@ -10,34 +10,39 @@ with key algorithmic properties formally verified by [verifyzimtohrli](https://g
 ([Alakuijala et al., 2025](https://arxiv.org/abs/2509.26133v1))
 estimates perceptual dissimilarity between two audio recordings.
 
-- Lower Zimtohrli scores indicate greater perceptual similarity.
-- Zimtohrli aligns auditory representations of the two recordings in time
-  and computes one minus their similarity.
-- On a music coding benchmark, Alakuijala et al. reported a
-  [Pearson correlation of 0.95](https://arxiv.org/pdf/2509.26133#page=4)
-  between Zimtohrli predictions and listener ratings.
+- Lower Zimtohrli distances indicate greater perceptual similarity.
+- Zimtohrli aligns auditory representations of the two recordings in time.
+  The [C++ scorer](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670) returns one minus their similarity.
+- On the SQAM-POP-MUSIC benchmark, Alakuijala et al. reported a
+  [Pearson correlation of 0.95](https://arxiv.org/pdf/2509.26133v1#page=4)
+  between Zimtohrli similarity and listener ratings.
 
 **However,** [Google’s official C++ reference implementation](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.h#L498-L535)
-scores one pair per call. It lacks GPU-accelerated batch scoring and
-backpropagation in PyTorch. We found no published formal verification
-of its scoring code.
+offers neither GPU-accelerated batch scoring nor backpropagation in PyTorch.
+We found no published formal verification of Google’s specification or reference code.
+
+[verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the published model and Google’s implementation.
+
+- Removing a single-sample pulse at 25% of full scale [gave a distance of exactly zero](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502).
+  Alignment skipped the only frame that changed.
+- Three waveforms [violated the triangle inequality](https://github.com/turian/verifyzimtohrli/pull/213).
+- Swapping two waveforms [changed Google’s distance from 0.01363 to 0.00958](https://github.com/turian/torchzimtohrli/issues/180).
 
 ## Our contribution
 
-- On an NVIDIA L4, torchzimtohrli scored 32 generated eight-second stereo
-  pairs at [1.65× the throughput](#how-fast-is-scoring) of four CPU workers
-  running Google’s implementation. The CPU was faster on smaller tested batches.
-- With alignment fixed, [waveform gradients](https://github.com/turian/torchzimtohrli/blob/main/docs/backward.md)
-  passed a 96-sample directional derivative check on CPU and GPU.
-  Two 1,137-sample checks remain unresolved.
-- In [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/blob/main/docs/profiles.md#clock-and-tail-probes),
-  we predicted and [confirmed two counterexamples](https://github.com/turian/verifyzimtohrli/issues/150#issuecomment-7743245580)
-  to [Google’s equivalence claim](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.h#L241-L259).
-  Whole-signal and streaming analyses differed by one frame in each case.
-- We [proved in Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md)
-  that Zimtohrli’s alignment model selects a unique path on any nonempty
-  finite rectangular grid of ranked costs. The path stops when it reaches
-  the last row or column.
+On an NVIDIA L4, torchzimtohrli scored 32 generated eight-second stereo pairs
+at [1.65× the throughput](#how-fast-is-scoring) of four CPU workers running
+Google’s implementation. The CPU workers were faster at 14 and 16 pairs.
+
+A [96-sample gradient check](https://github.com/turian/torchzimtohrli/blob/main/docs/backward.md)
+passed on CPU and GPU with alignment fixed. Two longer checks remain
+unresolved.
+
+In [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) we
+use [Lean proofs](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md)
+and executable tests to find discrepancies between the paper,
+Google’s reference code, and common-sense assumptions (such as
+whether the score satisfies the metric axioms).
 
 **Development preview.** The [0.9.0](https://github.com/turian/torchzimtohrli/milestone/1) wheel still awaits
 [independent verification](https://github.com/turian/verifyzimtohrli#what-we-have-tested).
