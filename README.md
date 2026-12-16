@@ -2,7 +2,7 @@
 
 **torchzimtohrli implements the Zimtohrli perceptual dissimilarity score in native PyTorch.**
 It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training),
-with the alignment model’s tie-breaking rule formally verified using [verifyzimtohrli](https://github.com/turian/verifyzimtohrli).
+with key algorithmic properties formally verified by [verifyzimtohrli](https://github.com/turian/verifyzimtohrli).
 
 ## Background
 
@@ -10,16 +10,17 @@ with the alignment model’s tie-breaking rule formally verified using [verifyzi
 ([Alakuijala et al., 2025](https://arxiv.org/abs/2509.26133v1))
 estimates perceptual dissimilarity between two audio recordings.
 
-[Google’s Python interface](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/pyohrli.py#L47-L62)
-scores one pair at a time. It lacks GPU-accelerated batch scoring and
-backpropagation in PyTorch.
-
 - Lower Zimtohrli scores indicate greater perceptual similarity.
 - Zimtohrli aligns auditory representations of the two recordings in time
   and computes one minus their similarity.
 - On a music coding benchmark, Alakuijala et al. reported a
   [Pearson correlation of 0.95](https://arxiv.org/pdf/2509.26133#page=4)
   between Zimtohrli predictions and listener ratings.
+
+**However,** [Google’s official C++ reference implementation](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.h#L498-L535)
+scores one pair per call. It lacks GPU-accelerated batch scoring and
+backpropagation in PyTorch. We found no published formal verification
+of its scoring code.
 
 ## Our contribution
 
@@ -29,11 +30,14 @@ backpropagation in PyTorch.
 - With alignment fixed, [waveform gradients](https://github.com/turian/torchzimtohrli/blob/main/docs/backward.md)
   passed a 96-sample directional derivative check on CPU and GPU.
   Two 1,137-sample checks remain unresolved.
-- Google’s batch and streaming implementations of Zimtohrli differed by
-  one frame at [two input lengths](https://github.com/turian/verifyzimtohrli/issues/150#issuecomment-7743245580).
+- In [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/blob/main/docs/profiles.md#clock-and-tail-probes),
+  we predicted and [confirmed two counterexamples](https://github.com/turian/verifyzimtohrli/issues/150#issuecomment-7743245580)
+  to [Google’s equivalence claim](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.h#L241-L259).
+  Whole-signal and streaming analyses differed by one frame in each case.
 - We [proved in Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md)
-  that the Zimtohrli alignment model selects a unique path on every
-  nonempty finite rectangular grid of ranked costs.
+  that Zimtohrli’s alignment model selects a unique path on any nonempty
+  finite rectangular grid of ranked costs. The path stops when it reaches
+  the last row or column.
 
 **Development preview.** The [0.9.0](https://github.com/turian/torchzimtohrli/milestone/1) wheel still awaits
 [independent verification](https://github.com/turian/verifyzimtohrli#what-we-have-tested).
