@@ -49,9 +49,9 @@ whether the score satisfies the metric axioms).
 
 ### Known limitations of torchzimtohrli
 
-- **CPU scores can differ from Google’s.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
-  the development wheel returned 0.00958 on CPU. Google’s C++ scorer and
-  the same wheel on an A100 returned 0.01363.
+- **Rounding can change the alignment.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
+  an earlier CPU build returned 0.00958 where Google returned 0.01363.
+  Our regression checks Google’s scores and paths in both argument orders.
 - **Backpropagation is limited to short clips.** With gradients enabled, we
   accept [at most 16,384 samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
   That allows 8,192 samples per channel for one stereo pair.
