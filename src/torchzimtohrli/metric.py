@@ -8,7 +8,7 @@ import torch
 from torch import Tensor
 from torchmetrics import Metric
 
-from .functional import _check_fs, _prepare_waveforms, zimtohrli
+from .functional import _check_backend, _check_fs, _prepare_waveforms, zimtohrli
 
 
 class _RestoreOnError:
@@ -50,7 +50,9 @@ class Zimtohrli(Metric):
     Call with (preds, target) for the current batch mean. Use compute() for
     the accumulated mean and reset() to clear it. Move the metric to the
     inputs' device before use. Each leading index counts as one waveform.
-    Gradients through forward are local to the selected alignment.
+    Gradients through forward are local to the selected alignment. Running
+    totals stay in float64 (sum) and int64 (count) across module dtype
+    conversions, while compute() returns float32.
     """
 
     full_state_update = False
@@ -59,14 +61,30 @@ class Zimtohrli(Metric):
     sum_distance: Tensor
     total: Tensor
 
-    def __init__(self, fs: int = 48_000, **kwargs: Any) -> None:
+    def __init__(self, fs: int = 48_000, *, backend: str = "auto", **kwargs: Any) -> None:
         super().__init__(**kwargs)
         _check_fs(fs)
+        _check_backend(backend)
         self.fs = fs
-        # A reduced-precision default can round away entire float32 updates.
-        dtype = torch.promote_types(torch.get_default_dtype(), torch.float32)
-        self.add_state("sum_distance", default=torch.tensor(0.0, dtype=dtype), dist_reduce_fx="sum")
-        self.add_state("total", default=torch.tensor(0), dist_reduce_fx="sum")
+        self.backend = backend
+        # Keep full-precision accumulation even under reduced default or model dtypes.
+        self.add_state("sum_distance", default=torch.tensor(0.0, dtype=torch.float64), dist_reduce_fx="sum")
+        self.add_state("total", default=torch.tensor(0, dtype=torch.int64), dist_reduce_fx="sum")
+        self._dtype = torch.float64
+
+    def _apply(self, fn: Callable, *args: Any, **kwargs: Any) -> Any:
+        # Preserve float64 sum_distance, int64 total, and float32 cached outputs
+        # across direct, parent, .to(dtype=...), .type(...), and set_dtype(...)
+        # casts while still honoring device moves.
+        def convert(tensor: Tensor) -> Tensor:
+            converted = fn(tensor)
+            if converted.dtype != tensor.dtype:
+                return tensor if converted.device == tensor.device else tensor.to(device=converted.device)
+            return converted
+
+        out = super()._apply(convert, *args, **kwargs)
+        out._dtype = out.sum_distance.dtype
+        return out
 
     def _check_metric_device(self, preds: Tensor, target: Tensor) -> None:
         # Leave non-tensors and mismatched pairs to the functional validator.
@@ -147,12 +165,12 @@ class Zimtohrli(Metric):
     def update(self, preds: Tensor, target: Tensor) -> None:
         """Accumulate a sum and count without retaining the individual results."""
         self._check_metric_device(preds, target)
-        values = zimtohrli(preds, target, self.fs)
+        values = zimtohrli(preds, target, self.fs, backend=self.backend)
         # A prior inference-mode forward can leave inference tensors in state.
         # Compute both replacements before changing either running total.
-        new_sum = (self.sum_distance + values.sum()).to(self.sum_distance)
+        new_sum = (self.sum_distance + values.sum(dtype=self.sum_distance.dtype)).to(self.sum_distance)
         self.sum_distance, self.total = new_sum, self.total + values.numel()
 
     def compute(self) -> Tensor:
-        """Return the global mean, or NaN when no waveforms have been observed."""
-        return self.sum_distance / self.total
+        """Return the global mean as float32, or NaN when no waveforms have been observed."""
+        return (self.sum_distance / self.total).to(torch.float32)

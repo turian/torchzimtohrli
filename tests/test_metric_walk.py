@@ -217,10 +217,10 @@ def _step(name, metric, model, rng, gen, monkeypatch):
         assert metric.double() is metric and metric.float() is metric
         assert metric.sum_distance.dtype == dtype
     elif name == "set_dtype":
-        dtype = rng.choice((torch.float32, torch.float64))
+        dtype = rng.choice((torch.float16, torch.bfloat16, torch.float32, torch.float64))
         metric = metric.set_dtype(dtype)
-        assert metric.sum_distance.dtype == dtype
-        model.roundings += 1
+        assert metric.sum_distance.dtype == torch.float64
+        assert metric.total.dtype == torch.int64
     elif name == "to_cpu":
         metric = metric.to(torch.device("cpu"))
     else:
@@ -329,7 +329,7 @@ def test_interrupt_preserves_the_previous_state(use_forward, site, monkeypatch):
     assert len(scored) == (0 if site == "scoring" else 1)
     _assert_unchanged(metric, before)
     assert metric.compute() is cached
-    torch.testing.assert_close(cached, metric.sum_distance / metric.total, rtol=0, atol=0)
+    torch.testing.assert_close(cached, (metric.sum_distance / metric.total).float(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("failure", ["missing_state", "interrupt"])
@@ -414,7 +414,9 @@ def test_interrupt_on_entering_restore_exit_is_atomic(use_forward, monkeypatch):
     assert (metric.total.item(), metric.update_count) == after[1:]
 
 
-def _fast_stub_score(preds: torch.Tensor, target: torch.Tensor, fs: int = 48_000) -> torch.Tensor:
+def _fast_stub_score(
+    preds: torch.Tensor, target: torch.Tensor, fs: int = 48_000, **kwargs
+) -> torch.Tensor:
     # Exercise a nested no_grad block like _api._score without the full DSP loop.
     with torch.no_grad():
         _ = preds.shape

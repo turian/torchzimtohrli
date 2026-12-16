@@ -4,6 +4,7 @@
 # (WindowMean and NSIMImpl) for differentiable, padded PyTorch batches.
 """Similarity on a supplied alignment, followed by optional channel pooling."""
 
+import math
 from itertools import accumulate
 
 import torch
@@ -12,23 +13,79 @@ from torch import Tensor
 STRUCTURE_FLOOR = 0.6325126087671703
 
 
+def _window_sum(values: Tensor, width: int, dim: int, *, leading: bool) -> Tensor:
+    size = values.size(dim)
+    if size == 0:
+        return values.clone()
+    if width <= 0:
+        return values * 0
+    window = min(width, size)
+    if window == 1:
+        return values.clone()
+    pad_shape = list(values.shape)
+    pad_shape[dim] = window - 1
+    zeros = values.new_zeros(pad_shape)
+    padded = (
+        torch.cat((values, zeros), dim=dim)
+        if leading
+        else torch.cat((zeros, values), dim=dim)
+    )
+    return padded.unfold(dim, window, 1).sum(dim=-1)
+
+
+class _TrailingSum(torch.autograd.Function):
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(values: Tensor, width: int, dim: int) -> Tensor:
+        # Keep the left-to-right float32 addition order of WindowMean. A scan
+        # that widens or reassociates additions changes the prefix differences.
+        prefix = torch.stack(tuple(accumulate(values.unbind(dim))), dim=dim)
+        if width >= values.size(dim):
+            return prefix
+        head = prefix.narrow(dim, 0, width)
+        tail = prefix.narrow(dim, width, values.size(dim) - width)
+        past = prefix.narrow(dim, 0, values.size(dim) - width)
+        return torch.cat((head, tail - past), dim=dim)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output) -> None:
+        _, width, dim = inputs
+        ctx.width = width
+        ctx.dim = dim
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor) -> tuple[Tensor, None, None]:
+        # Differentiate strictly over the local window so large or non-finite
+        # gradients at causally disconnected frames cannot cancel or poison.
+        return _window_sum(grad_output, ctx.width, ctx.dim, leading=True), None, None
+
+    @staticmethod
+    def jvp(
+        ctx, grad_values: Tensor | None, _grad_width: None, _grad_dim: None
+    ) -> Tensor | None:
+        if grad_values is None:
+            return None
+        return _window_sum(grad_values, ctx.width, ctx.dim, leading=False)
+
+
 def _trailing_sum(values: Tensor, width: int, dim: int) -> Tensor:
-    # Keep the left-to-right float32 addition order of WindowMean. A scan
-    # that widens or reassociates additions changes the prefix differences.
-    prefix = torch.stack(tuple(accumulate(values.unbind(dim))), dim=dim)
-    if width >= values.size(dim):
-        return prefix
-    head = prefix.narrow(dim, 0, width)
-    tail = prefix.narrow(dim, width, values.size(dim) - width)
-    past = prefix.narrow(dim, 0, values.size(dim) - width)
-    return torch.cat((head, tail - past), dim=dim)
+    if width < 0:
+        raise ValueError("width must be non-negative")
+    dim = dim + values.ndim if dim < 0 else dim
+    if values.size(dim) == 0:
+        return values.clone()
+    if width == 0:
+        return values * 0
+    return _TrailingSum.apply(values, width, dim)
 
 
 def _sqrt(values: Tensor) -> Tensor:
-    # Choose a zero gradient at zero. Mask the argument before
-    # sqrt so padding and silent cells cannot create 0 * inf in backward.
-    zero = values == 0
-    return values.masked_fill(zero, 1).sqrt().masked_fill(zero, 0)
+    # Choose a zero gradient on nonpositive inputs. Mask the argument before
+    # sqrt so padding, silent cells, and negative products cannot create NaN
+    # or 0 * inf in backward.
+    nonpositive = values <= 0
+    return values.masked_fill(nonpositive, 1).sqrt().masked_fill(nonpositive, 0)
 
 
 def nsim(
@@ -48,8 +105,15 @@ def nsim(
     """
     lanes, steps, _ = paths.shape
     bins = reference.size(-1)
+    if step_window < 0 or channel_window < 0:
+        raise ValueError("step_window and channel_window must be non-negative")
+    if ((lengths < 0) | (lengths > steps)).any():
+        raise ValueError("lengths must be between 0 and the path length")
     if not steps or not bins or not step_window or not channel_window:
-        return reference.new_zeros((lanes,))
+        return (
+            reference[:, :0, :0].sum(dim=(1, 2))
+            + estimate[:, :0, :0].sum(dim=(1, 2))
+        )
 
     valid = (torch.arange(steps, device=paths.device) < lengths[:, None])[..., None]
     indices = paths.masked_fill(~valid, 0)
@@ -80,7 +144,7 @@ def nsim(
     # Google widens each factor before multiplying, then narrows the quotient
     # to float before clamping the similarity. The caller computes 1 - NSIM.
     products = (intensity.double() * structure.double()).masked_fill(~valid, 0)
-    count = (lengths.clamp_min(1) * bins).to(reference.dtype)
+    count = lengths.clamp_min(1).to(products.dtype) * bins
     pre_clamp = (products.sum(dim=(1, 2)) / count).to(reference.dtype)
     if trace is not None:
         trace.update(
@@ -108,5 +172,30 @@ def reduce_channels(distances: Tensor, reduction: str) -> Tensor:
     if reduction == "mean":
         return distances.mean(dim=1)
     if reduction == "rms":
-        return _sqrt(distances.square().mean(dim=1))
+        channels = distances.size(1)
+        if channels == 0:
+            return distances[:, :0].sum(dim=1)
+        peak = (
+            torch.autograd.forward_ad.unpack_dual(distances)
+            .primal.detach()
+            .abs()
+            .amax(dim=1, keepdim=True)
+        )
+        finfo = torch.finfo(distances.dtype)
+        low = math.sqrt(finfo.tiny * channels) * 16.0
+        high = math.sqrt(finfo.max / channels) / 16.0
+        need_scale = torch.isfinite(peak) & (peak > 0) & ((peak < low) | (peak > high))
+        if not need_scale.any():
+            return _sqrt(distances.square().mean(dim=1))
+        scale = torch.where(need_scale, peak, peak.new_ones(()))
+        wide = torch.promote_types(distances.dtype, torch.float64)
+        scaled = distances.to(wide) / scale.to(wide)
+        safe = (_sqrt(scaled.square().mean(dim=1)) * scale.squeeze(1).to(wide)).to(
+            distances.dtype
+        )
+        if need_scale.all():
+            return safe
+        raw_in = torch.where(need_scale, distances.new_zeros(()), distances)
+        raw = _sqrt(raw_in.square().mean(dim=1))
+        return torch.where(need_scale.squeeze(1), safe, raw)
     raise ValueError("reduction must be 'mean', 'rms' or 'none'")
