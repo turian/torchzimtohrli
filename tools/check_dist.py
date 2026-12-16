@@ -82,11 +82,13 @@ def validate_wheel(files: dict[str, bytes]) -> None:
 
 
 def _package_fields(files: dict[str, bytes], *, wheel: bool):
-    """Check the public floors independently of the development lock."""
+    """Check public package metadata independently of the development lock."""
     from packaging.requirements import Requirement
 
     name = f"{INFO}/METADATA" if wheel else "PKG-INFO"
     fields = BytesParser().parsebytes(files[name])
+    if any(value.startswith("Private ::") for value in fields.get_all("Classifier", [])):
+        raise ValueError(f"private distribution classifier in {name}")
     requirements = fields.get_all("Requires-Dist", [])
     if len(requirements) != 2 or set(map(Requirement, requirements)) != {
         Requirement("torch>=2.14.1"), Requirement("torchmetrics>=1.9"),
@@ -150,7 +152,6 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
         or fields.get_all("Maintainer") != ["Joseph Turian"]
         or fields.get_all("License-Expression") != ["Apache-2.0"]
         or set(fields.get_all("License-File", [])) != LICENSES
-        or "Private :: Do Not Upload" not in fields.get_all("Classifier", [])
         or len(fields.get_all("Requires-Python", [])) != 1
         or SpecifierSet(fields["Requires-Python"]) != SpecifierSet(project["requires-python"])
     ):
