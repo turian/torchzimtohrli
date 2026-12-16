@@ -53,8 +53,9 @@ class Zimtohrli(Metric):
         """Reject invalid inputs before TorchMetrics resets the running totals."""
         self._check_metric_device(preds, target)
         # TorchMetrics enables gradients for the batch even under no_grad().
-        # Apply the same sample budget here. Only forward repeats validation.
-        with torch.enable_grad():
+        # A reshape that copies under inference mode loses requires_grad.
+        # Validate all layouts under the same gradient budget.
+        with torch.inference_mode(False), torch.enable_grad():
             _prepare_waveforms(preds, target, self.fs)
         with self._restore_on_error():
             return super().forward(preds, target)
@@ -76,6 +77,16 @@ class Zimtohrli(Metric):
             for name, value in previous.items():
                 setattr(self, name, value)
             raise
+
+    # TorchMetrics 1.9 changes the totals on load and merge without
+    # invalidating compute(). Nested modules also load through this hook.
+    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
+        self._computed = None
+        super()._load_from_state_dict(*args, **kwargs)
+
+    def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
+        self._computed = None
+        super().merge_state(incoming_state)
 
     def _wrap_compute(self, compute: Callable) -> Callable:
         synced = super()._wrap_compute(compute)
@@ -111,8 +122,10 @@ class Zimtohrli(Metric):
         """Accumulate a sum and count without retaining the individual results."""
         self._check_metric_device(preds, target)
         values = zimtohrli(preds, target, self.fs)
-        self.sum_distance += values.sum()
-        self.total += values.numel()
+        # A prior inference-mode forward can leave inference tensors in state.
+        # Compute both replacements before changing either running total.
+        new_sum = (self.sum_distance + values.sum()).to(self.sum_distance)
+        self.sum_distance, self.total = new_sum, self.total + values.numel()
 
     def compute(self) -> Tensor:
         """Return the global mean, or NaN when no waveforms have been observed."""
