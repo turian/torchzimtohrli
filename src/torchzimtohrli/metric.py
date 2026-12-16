@@ -31,7 +31,9 @@ class Zimtohrli(Metric):
         super().__init__(**kwargs)
         _check_fs(fs)
         self.fs = fs
-        self.add_state("sum_distance", default=torch.tensor(0.0), dist_reduce_fx="sum")
+        # A reduced-precision default can round away entire float32 updates.
+        dtype = torch.promote_types(torch.get_default_dtype(), torch.float32)
+        self.add_state("sum_distance", default=torch.tensor(0.0, dtype=dtype), dist_reduce_fx="sum")
         self.add_state("total", default=torch.tensor(0), dist_reduce_fx="sum")
 
     def _check_metric_device(self, preds: Tensor, target: Tensor) -> None:

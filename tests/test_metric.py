@@ -46,6 +46,27 @@ def test_streamed_mean_weights_samples_and_resets():
     torch.testing.assert_close(metric.compute(), values[1])
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_small_updates_survive_a_large_first_distance(dtype):
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(dtype)
+        metric = Zimtohrli()
+    finally:
+        torch.set_default_dtype(previous)
+
+    # One dropout followed by a much smaller, positive distortion.
+    target = torch.tensor([0.5, -0.5] + [0.0] * 10).repeat(8)
+    preds = torch.stack([torch.zeros_like(target), target * 1.125])
+    scores = zimtohrli(preds, target.expand_as(preds))
+    assert 0 < scores[1] < scores[0]
+    metric.update(preds[0], target)
+    before = metric.sum_distance.item()
+    metric.update(preds[1], target)
+    assert metric.sum_distance.item() > before
+    torch.testing.assert_close(metric.compute(), scores.mean(), atol=0, rtol=1e-6)
+
+
 def test_prediction_gradients_survive_forward():
     preds, target = pairs()
     pred = preds[2].clone().requires_grad_()
