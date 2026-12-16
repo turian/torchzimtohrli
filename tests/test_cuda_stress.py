@@ -567,7 +567,8 @@ def both(repeats):
     [t.join() for t in threads]
 both(1)
 first = [o[0] for o in out]
-compiles = _cuda_fused._kernels.cache_info().misses
+info = getattr(_cuda_fused._kernels, "cache_info", None)
+compiles = info().misses if callable(info) else None
 serial = [zimtohrli(*p).cpu() for p in pairs]
 out[:] = [[], []]
 both(20)
