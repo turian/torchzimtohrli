@@ -106,10 +106,8 @@ def _subnormals(x):
     return int(((x != 0) & (x.abs() < torch.finfo(torch.float32).smallest_normal)).sum())
 
 
-@torch.no_grad()
-def test_cpu_and_device_agree_on_stress_fixtures():
-    # C2. Decisions exactly, distances within the development threshold.
-    names, reference, estimate = _stack()
+def _parity(check, names, reference, estimate):
+    """Return the fixtures whose decisions differ or whose distance gap exceeds ATOL."""
     cpu = _diagnose(reference, estimate)
     with _watch() as seen:
         dev = _diagnose(reference.to(DEVICE), estimate.to(DEVICE))
@@ -119,16 +117,43 @@ def test_cpu_and_device_agree_on_stress_fixtures():
         n, m = left[3], right[3]
         same = left[:2] == right[:2] and n == m and left[2][:n] == right[2][:m]
         gap = abs(cpu.distances[lane, 0].item() - dev.distances[lane, 0].item())
-        _emit("C2-parity", fixture=name, cpu=cpu.distances[lane, 0].item(),
+        _emit(check, fixture=name, cpu=cpu.distances[lane, 0].item(),
               other=dev.distances[lane, 0].item(), gap=gap, decisions_equal=same,
               scale=[left[:2], right[:2]], route_length=[n, m],
               subnormal_drive=[_subnormals(cpu.drive[lane]), _subnormals(dev.drive[lane])])
         if not same or gap > ATOL:
             failures.append(name)
-    _emit("C2-backend", **seen)
+    _emit(check + "-backend", **seen)
     if FUSED:
         assert seen == {"frontend": 1, "walk": 1}
-    assert not failures
+    return failures
+
+
+@torch.no_grad()
+def test_cpu_and_device_agree_on_stress_fixtures():
+    # C2. Decisions exactly, distances within the development threshold.
+    assert not _parity("C2-parity", *_stack())
+
+
+@torch.no_grad()
+def test_delay_sweep_decisions_agree_across_devices():
+    # C2 at 96,000 samples (171 frames): delays around hops and the delay-5077
+    # case of issue 189, on a gated noise burst and on tones plus a chirp.
+    g = torch.Generator().manual_seed(189)
+    t = torch.arange(96_000, dtype=torch.float64) / 48_000
+    gate = (torch.sin(2 * torch.pi * 1.5 * t) > 0).float()
+    burst = (0.3 * torch.randn(96_000, generator=g) * gate).clamp(-1, 1)
+    tonal = (0.2 * torch.sin(2 * torch.pi * 440 * t) + 0.2 * torch.sin(
+        2 * torch.pi * (200 + 2000 * t) * t)).float() * gate
+    delays = [1, 7, 31, 282, 563, 564, 565, 1128, 2047, 4096, 5077, 9000]
+    names, reference, estimate = [], [], []
+    for family, x in (("burst", burst), ("tonal", tonal)):
+        for d in delays:
+            names.append(f"{family}-delay-{d}")
+            reference.append(x)
+            estimate.append(torch.cat((torch.zeros(d), x[:-d])))
+    assert not _parity("C2-delay", names, torch.stack(reference)[:, None],
+                       torch.stack(estimate)[:, None])
 
 
 @torch.no_grad()
