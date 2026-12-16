@@ -423,7 +423,9 @@ def _make_fake_venv(tmp_path: Path, version: str, archive_info: dict):
     return env_dir, pin, direct_url, wheel_path
 
 
-def test_verify_wheel_rejects_empty_archive_info_and_supports_dynamic_version(tmp_path):
+def test_verify_wheel_provenance_checks_and_dynamic_version(tmp_path):
+    from tools.verification import verify_wheel
+
     script = Path(__file__).resolve().parents[1] / "tools/verification/verify_wheel.py"
     env_dir, pin, direct_url, wheel_path = _make_fake_venv(
         tmp_path, "0.9.1", {"hashes": {"sha256": "placeholder"}}
@@ -445,6 +447,7 @@ def test_verify_wheel_rejects_empty_archive_info_and_supports_dynamic_version(tm
         )
 
     for valid in (
+        {},  # uv writes archive_info={} for local file:// wheels; verified on disk against pin.
         {"hashes": {"sha256": pin}},
         {"hash": f"sha256={pin}"},
         {"hash": f"sha256={pin}", "hashes": {"sha256": pin}},
@@ -453,7 +456,8 @@ def test_verify_wheel_rejects_empty_archive_info_and_supports_dynamic_version(tm
         assert res.returncode == 0, res.stderr
 
     for invalid in (
-        {},
+        None,
+        {"unexpected": True},
         {"hashes": {}},
         {"hashes": {"md5": "0" * 32}},
         {"hashes": "not-a-dict"},
@@ -463,6 +467,19 @@ def test_verify_wheel_rejects_empty_archive_info_and_supports_dynamic_version(tm
         res = run_check(invalid)
         assert res.returncode == 2, f"expected failure for {invalid!r}, got stdout={res.stdout!r}"
         assert res.stderr == "wrong recorded digest\n"
+
+    # Empty archive_info={} must still reject non-file:// URLs, wrong pins, or symlink targets.
+    assert verify_wheel._recorded_sha256_matches({}, pin, url=wheel_path.as_uri(), wheel=wheel_path)
+    assert not verify_wheel._recorded_sha256_matches(
+        {}, pin, url="https://example.com/torchzimtohrli-0.9.1-py3-none-any.whl", wheel=wheel_path
+    )
+    assert not verify_wheel._recorded_sha256_matches(
+        {}, "0" * 64, url=wheel_path.as_uri(), wheel=wheel_path
+    )
+    assert not verify_wheel._recorded_sha256_matches({}, pin)
+    linked = tmp_path / "linked.whl"
+    linked.symlink_to(wheel_path)
+    assert not verify_wheel._recorded_sha256_matches({}, pin, url=linked.as_uri(), wheel=linked)
 
 
 # 6b. integrations/audio_factors/score_pairs.py validation and JSONL parsing

@@ -13,20 +13,49 @@ from pathlib import Path
 import runpy
 import sys
 import sysconfig
+import urllib.parse
+import urllib.request
 import zipfile
+
 
 def reject(reason):
     print(reason, file=sys.stderr)
     raise SystemExit(2)
 
 
-def _recorded_sha256_matches(info, pin):
+def _file_url_matches_pin(url, expected_wheel, pin):
+    if not isinstance(url, str):
+        return False
+    parsed = urllib.parse.urlparse(url)
+    if (
+        parsed.scheme != "file"
+        or parsed.netloc not in ("", "localhost")
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    target = Path(urllib.request.url2pathname(parsed.path))
+    if target.is_symlink() or not target.is_file():
+        return False
+    if target.resolve() != expected_wheel.resolve():
+        return False
+    with target.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == pin
+
+
+def _recorded_sha256_matches(info, pin, *, url=None, wheel=None):
     if not isinstance(info, dict):
         return False
     has_hash = "hash" in info
     has_hashes = "hashes" in info
     if not has_hash and not has_hashes:
-        return False
+        # uv writes empty archive_info={} for local file:// wheel installs.
+        # Allow it only when no unknown keys are present and the file:// wheel
+        # target on disk matches expected_wheel and pin.
+        if info or wheel is None:
+            return False
+        return _file_url_matches_pin(url, wheel, pin)
     if has_hash and info["hash"] != "sha256=" + pin:
         return False
     if has_hashes:
@@ -76,7 +105,7 @@ def main():
         reject("wrong wheel origin")
     if digest != pin:
         reject("wrong wheel digest")
-    if not _recorded_sha256_matches(info, pin):
+    if not _recorded_sha256_matches(info, pin, url=origin.get("url"), wheel=wheel):
         reject("wrong recorded digest")
 
     # Bind both RECORDs to the pinned archive, including the installed module bytes.
