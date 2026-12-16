@@ -71,9 +71,10 @@ class Zimtohrli(Metric):
             "_to_sync", "_should_unsync", "_is_synced", "_cache", "compute_on_cpu",
         ):
             previous[name] = getattr(self, name)
+        # An interrupt can arrive while forward holds only the batch state.
         try:
             yield
-        except Exception:
+        except BaseException:
             for name, value in previous.items():
                 setattr(self, name, value)
             raise
@@ -112,7 +113,7 @@ class Zimtohrli(Metric):
             previous = self.update_count, self._computed
             try:
                 counted(*args, **kwargs)
-            except Exception:
+            except BaseException:
                 self._update_count, self._computed = previous
                 raise
 

@@ -131,8 +131,9 @@ remain [unmeasured for the release](https://github.com/turian/torchzimtohrli/iss
 
 With `Zimtohrli` we count a batch only after scoring succeeds. If validation
 or scoring raises during `metric.update(preds, target)` or
-`metric(preds, target)`, we retain the previous local sum, waveform count,
-successful update count and cached results. We can correct the input and
+`metric(preds, target)`, including a `KeyboardInterrupt`, we retain the
+previous local sum, waveform count, successful update count and cached
+results. We can correct the input and
 continue when the device and process remain usable. A new forward call
 keeps its own gradient path. We never backpropagate through earlier batches.
 
