@@ -1,8 +1,8 @@
 # torchzimtohrli
 
 **torchzimtohrli implements the Zimtohrli perceptual dissimilarity score in native PyTorch.**
-It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training).
-[verifyzimtohrli](https://github.com/turian/verifyzimtohrli) proves in Lean that the alignment rule resolves ties deterministically.
+It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training),
+with the alignment model’s tie-breaking rule formally verified using [verifyzimtohrli](https://github.com/turian/verifyzimtohrli).
 
 ## Background
 
