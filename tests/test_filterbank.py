@@ -52,6 +52,21 @@ def test_rotation_words_from_binary32_angles(device):
     assert rotations.negative_sine.tolist() == [f32(-math.sin(x)) for x in angles]
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_phase_rounds_each_product_before_adding(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    drive = torch.zeros(1, 1128, device=device)
+    coeff = _coefficients(drive.device)
+    state = _initial_state(drive, coeff)
+    # Scalar binary32 replay in band 92. The second rotation distinguishes
+    # fused multiplication, the second block also distinguishes a fused norm.
+    _, state = _process(drive[:, :2], state, coeff)
+    assert state.phase[:, 0, 92].tolist() == [14.271240234375, -213.86756896972656]
+    _, state = _process(drive[:, 2:], state, coeff)
+    assert state.phase[:, 0, 92].tolist() == [212.81517028808594, -25.547992706298828]
+
+
 def test_changed_center_frequency_is_local_to_three_bands(monkeypatch):
     drive = torch.tensor([[1.0, 0.0]])
     expected = frame_energy(drive)

@@ -25,6 +25,29 @@ def replay_device(request):
     return torch.device("cuda", torch.cuda.current_device())
 
 
+def test_equal_peaks_preserve_directional_tie(replay_device):
+    # Pinned Google SSE2, https://github.com/turian/torchzimtohrli/issues/180
+    wave = torch.zeros(2, 5640, device=replay_device, dtype=torch.float32)
+    a, b = wave
+    a[564] = b[1128] = 2**-21
+    a[2287] = a[3270] = b[2851] = 1
+    swapped = wave.flip(0)
+    trace = _diagnose(wave[:, None], swapped[:, None])
+    peaks = trace.reference.flatten(1).max(dim=1)
+    assert peaks.indices.tolist() == [4 * 128 + 92, 5 * 128 + 92]
+    assert peaks.values.tolist() == [45.931529998779297] * 2
+    assert torch.equal(trace.scaled_reference, trace.reference)
+    assert torch.equal(trace.scaled_estimate, trace.estimate)
+    # Both walks must advance the reference at the axial tie, even when
+    # changing this step would leave the reverse score unchanged.
+    assert trace.paths[:, :3].tolist() == [[[0, 0], [1, 1], [2, 1]]] * 2
+    expected = [0.01363062858581543, 0.009583771228790283]
+    assert trace.distances.flatten().tolist() == expected
+    assert [zimtohrli(b, a).item(), zimtohrli(a, b).item()] == expected
+    assert zimtohrli(swapped, wave).tolist() == expected
+    assert zimtohrli(wave, swapped).tolist() == expected[::-1]
+
+
 @pytest.mark.parametrize("batch", [1, 2, 8, 14])
 @pytest.mark.parametrize("channels", [1, 2])
 def test_noncontiguous_batch_against_individual_calls(batch, channels):

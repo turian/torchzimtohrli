@@ -102,8 +102,10 @@ def _process(
         first = torch.addcmul(decayed, phase, sample)
 
         real, imag = phase.unbind()
-        new_real = torch.addcmul(sine * imag, cosine, real)
-        new_imag = torch.addcmul(negative_sine * real, cosine, imag)
+        # Match SSE2 rounding throughout the shared phase recurrence, including
+        # its norm. Contracting a product with the add can break a peak tie.
+        new_real = cosine * real + sine * imag
+        new_imag = cosine * imag + negative_sine * real
         phase = torch.stack((new_real, new_imag))
 
         x, y = third.unbind()
@@ -115,7 +117,7 @@ def _process(
             frames.append(current)
             current, pending = pending, torch.zeros_like(pending)
             offset = 0
-            norm = torch.addcmul(new_imag * new_imag, new_real, new_real).sqrt()
+            norm = (new_real.square() + new_imag.square()).sqrt()
             phase = phase * (gain / norm)
 
     return frames, _State(phase, first, second, third, current, pending, offset)
