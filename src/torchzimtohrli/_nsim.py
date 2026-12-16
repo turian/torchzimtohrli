@@ -107,13 +107,24 @@ def nsim(
     bins = reference.size(-1)
     if step_window < 0 or channel_window < 0:
         raise ValueError("step_window and channel_window must be non-negative")
-    if ((lengths < 0) | (lengths > steps)).any():
+    invalid_lengths = (lengths < 0) | (lengths > steps)
+    host_checked = (
+        lengths.device.type == "cpu"
+        and not torch._C._functorch.is_batchedtensor(invalid_lengths)
+        and not torch.compiler.is_compiling()
+    )
+    if host_checked and invalid_lengths.any():
         raise ValueError("lengths must be between 0 and the path length")
     if not steps or not bins or not step_window or not channel_window:
-        return (
+        empty = (
             reference[:, :0, :0].sum(dim=(1, 2))
             + estimate[:, :0, :0].sum(dim=(1, 2))
         )
+        if not host_checked:
+            return torch.where(
+                invalid_lengths, empty.new_full((), float("nan")), empty
+            )
+        return empty
 
     valid = (torch.arange(steps, device=paths.device) < lengths[:, None])[..., None]
     indices = paths.masked_fill(~valid, 0)
@@ -162,7 +173,12 @@ def nsim(
             structure=structure.masked_fill(~valid, 0),
             pre_clamp=pre_clamp,
         )
-    return pre_clamp.clamp(0, 1)
+    similarity = pre_clamp.clamp(0, 1)
+    if not host_checked:
+        return torch.where(
+            invalid_lengths, similarity.new_full((), float("nan")), similarity
+        )
+    return similarity
 
 
 def reduce_channels(distances: Tensor, reduction: str) -> Tensor:
@@ -185,16 +201,12 @@ def reduce_channels(distances: Tensor, reduction: str) -> Tensor:
         low = math.sqrt(finfo.tiny * channels) * 16.0
         high = math.sqrt(finfo.max / channels) / 16.0
         need_scale = torch.isfinite(peak) & (peak > 0) & ((peak < low) | (peak > high))
-        if not need_scale.any():
-            return _sqrt(distances.square().mean(dim=1))
         scale = torch.where(need_scale, peak, peak.new_ones(()))
         wide = torch.promote_types(distances.dtype, torch.float64)
         scaled = distances.to(wide) / scale.to(wide)
         safe = (_sqrt(scaled.square().mean(dim=1)) * scale.squeeze(1).to(wide)).to(
             distances.dtype
         )
-        if need_scale.all():
-            return safe
         raw_in = torch.where(need_scale, distances.new_zeros(()), distances)
         raw = _sqrt(raw_in.square().mean(dim=1))
         return torch.where(need_scale.squeeze(1), safe, raw)
