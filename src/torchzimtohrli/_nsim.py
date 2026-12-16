@@ -34,6 +34,8 @@ def _window_sum(values: Tensor, width: int, dim: int, *, leading: bool) -> Tenso
 
 
 class _TrailingSum(torch.autograd.Function):
+    generate_vmap_rule = True
+
     @staticmethod
     def forward(values: Tensor, width: int, dim: int) -> Tensor:
         # Keep the left-to-right float32 addition order of WindowMean. A scan

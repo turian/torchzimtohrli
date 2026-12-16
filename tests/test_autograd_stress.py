@@ -87,7 +87,7 @@ def test_public_distance_peak_tie_matches_one_sided_finite_differences():
     assert est_g.grad is not None
     ag_dir = float((est_g.grad * v).sum())
 
-    h = 2**-7
+    h = 2**-4
     dp = float(distance(ref, est + h * v))
     dm = float(distance(ref, est - h * v))
     fd_left = (float(d0.detach()) - dm) / h
@@ -96,7 +96,7 @@ def test_public_distance_peak_tie_matches_one_sided_finite_differences():
     assert fd_left < 0 and fd_right < 0
     assert ag_dir < 0
     low, high = min(fd_left, fd_right), max(fd_left, fd_right)
-    margin = max(2e-5, 0.2 * max(abs(fd_left), abs(fd_right)))
+    margin = 0.05 * max(abs(fd_left), abs(fd_right))
     assert low - margin <= ag_dir <= high + margin
 
 
@@ -160,6 +160,25 @@ def test_trailing_sum_forward_parity_double_backward_and_forward_ad():
     assert torch.equal(primal, _reference_trailing_sum(torch.ones_like(tangent), 8, 1))
     assert jvp is not None
     assert jvp[0, 12, 0].item() == 1.0
+
+    # vmap and jacfwd over _trailing_sum match unbatched forward and reverse.
+    batched = torch.randn(3, 2, 10, 5, generator=gen, dtype=torch.float32)
+    vm = torch.func.vmap(lambda z: _trailing_sum(z, 4, 1))(batched)
+    ref_vm = torch.stack([_trailing_sum(batched[i], 4, 1) for i in range(3)])
+    assert torch.equal(vm, ref_vm)
+    vg = torch.func.vmap(
+        torch.func.grad(lambda z: _trailing_sum(z, 4, 1).square().sum())
+    )(batched)
+    ref_vg = torch.stack(
+        [
+            torch.func.grad(lambda z: _trailing_sum(z, 4, 1).square().sum())(batched[i])
+            for i in range(3)
+        ]
+    )
+    assert torch.equal(vg, ref_vg)
+    jf = torch.func.jacfwd(lambda z: _trailing_sum(z, 4, 1).sum(dim=2))(batched[0])
+    jr = torch.func.jacrev(lambda z: _trailing_sum(z, 4, 1).sum(dim=2))(batched[0])
+    torch.testing.assert_close(jf, jr, rtol=1e-6, atol=1e-6)
 
 
 def test_nsim_end_to_end_quiet_prefix_loud_suffix_matches_float64():
@@ -233,7 +252,7 @@ def test_nsim_empty_axis_preserves_requires_grad(
         assert b.grad is not None and torch.equal(b.grad, torch.zeros_like(b))
 
 
-def test_nsim_input_validation_and_float64_count():
+def test_nsim_input_validation():
     a = torch.ones(1, 3, 4, dtype=torch.float32)
     b = torch.ones(1, 3, 4, dtype=torch.float32)
     paths = torch.arange(3).repeat(1, 2, 1).transpose(1, 2)
@@ -249,12 +268,17 @@ def test_nsim_input_validation_and_float64_count():
     with pytest.raises(ValueError, match="lengths"):
         nsim(a, b, paths[:, :0], torch.tensor([1]))
 
-    # 3 * 683 = 2049 exceeds float16 exact integer range (2048). Keeping count
-    # in products.dtype (float64) avoids rounding count down to 2048.
-    ones = torch.ones(1, 3, 683, dtype=torch.float16)
+
+def test_nsim_float64_count_avoids_float16_rounding():
+    # 1 * 2051 = 2051 rounds up to 2052 in float16, so dividing in float16
+    # yields 2051 / 2052 -> 0.99951171875 instead of 1.0. Keeping count in
+    # products.dtype (float64) preserves exact 1.0.
+    paths = torch.zeros(1, 1, 2, dtype=torch.long)
+    ones = torch.ones(1, 1, 2051, dtype=torch.float16)
     trace: dict[str, torch.Tensor] = {}
-    nsim(ones, ones, paths, torch.tensor([3]), trace=trace)
+    out = nsim(ones, ones, paths, torch.tensor([1]), trace=trace)
     assert trace["pre_clamp"].item() == 1.0
+    assert out.item() == 1.0
 
 
 def test_reduce_channels_rms_underflow_overflow_and_normal_bit_exactness():
