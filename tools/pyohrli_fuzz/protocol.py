@@ -195,6 +195,24 @@ def float32_ulp_distance(hex_a: str, hex_b: str) -> int | None:
     return abs(to_ordered(bits_a) - to_ordered(bits_b))
 
 
+def nsim_ulp_distance(dist_hex_a: str, dist_hex_b: str) -> int | None:
+    """Return unsigned IEEE-754 binary32 ULP distance on NSIM = float32(1.0 - d), or None."""
+    val_a = hex_to_float32(dist_hex_a)
+    val_b = hex_to_float32(dist_hex_b)
+    if not (math.isfinite(val_a) and math.isfinite(val_b)):
+        return None
+    nsim_a = 1.0 - val_a
+    nsim_b = 1.0 - val_b
+    if not (math.isfinite(nsim_a) and math.isfinite(nsim_b)):
+        return None
+    try:
+        nsim_hex_a = float32_to_hex(nsim_a)
+        nsim_hex_b = float32_to_hex(nsim_b)
+    except OverflowError:
+        return None
+    return float32_ulp_distance(nsim_hex_a, nsim_hex_b)
+
+
 def build_non_bit_exact_witness(
     *,
     case_label: str,
@@ -230,7 +248,8 @@ def build_non_bit_exact_witness(
         "torch_f32_hex": torch_f32_hex,
         "cpp_f32_hex": cpp_f32_hex,
         "abs_diff": abs_diff,
-        "ulp_diff": float32_ulp_distance(torch_f32_hex, cpp_f32_hex),
+        "distance_ulp_diff": float32_ulp_distance(torch_f32_hex, cpp_f32_hex),
+        "nsim_ulp_diff": nsim_ulp_distance(torch_f32_hex, cpp_f32_hex),
         "same_path": same_path,
         "torch_path_len": int(torch_path_len),
         "torch_path_sha256": torch_path_sha256,

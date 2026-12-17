@@ -4,6 +4,7 @@ Runs in PR CI (<0.5s) without torch, numpy, hypothesis, modal, or compiled C++.
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import math
@@ -33,6 +34,7 @@ modal_fuzz = _load("pyohrli_fuzz_modal_under_test", HARNESS / "modal_fuzz.py")
 
 
 MOCK_WORKER_CODE = textwrap.dedent(r"""
+import ast
 import hashlib, os, struct, sys, time
 
 mode = sys.argv[1]
@@ -176,32 +178,40 @@ class ProtocolCodecAndHandshakeTests(unittest.TestCase):
         self.assertEqual(protocol.float32_ulp_distance("00000001", "80000001"), 2)
         self.assertIsNone(protocol.float32_ulp_distance("7fc00000", "3f800000"))
 
+        # NSIM ULP distance near d=0 reflects the 1-2 ULP NSIM step rather than
+        # the inflated distance ULP count near zero.
+        self.assertEqual(protocol.nsim_ulp_distance("00000000", "33800000"), 1)
+        self.assertEqual(protocol.nsim_ulp_distance("3ac78800", "3ac78a00"), 1)
+        self.assertEqual(protocol.nsim_ulp_distance("37870000", "37880000"), 2)
+        self.assertIsNone(protocol.nsim_ulp_distance("7fc00000", "3f800000"))
+
         p_a = "a" * 64
         p_b = "b" * 64
         witness = protocol.build_non_bit_exact_witness(
-            case_label="short_7",
-            family="multi_sine",
+            case_label="short_4",
+            family="near_identical",
             backend="cpu/torch",
             channel=0,
-            samples=1128,
+            samples=229,
             input_sha256="c" * 64,
             ref_sha256="d" * 64,
             est_sha256="e" * 64,
-            torch_f32_hex="3f000001",
-            cpp_f32_hex="3f000000",
-            torch_path_len=4,
+            torch_f32_hex="00000000",
+            cpp_f32_hex="33800000",
+            torch_path_len=1,
             torch_path_sha256=p_a,
-            cpp_path_len=4,
+            cpp_path_len=1,
             cpp_path_sha256=p_a,
         )
-        self.assertEqual(witness["case_label"], "short_7")
+        self.assertEqual(witness["case_label"], "short_4")
         self.assertEqual(witness["input_sha256"], "c" * 64)
-        self.assertEqual(witness["torch_f32_hex"], "3f000001")
-        self.assertEqual(witness["cpp_f32_hex"], "3f000000")
+        self.assertEqual(witness["torch_f32_hex"], "00000000")
+        self.assertEqual(witness["cpp_f32_hex"], "33800000")
         self.assertEqual(witness["torch_path_sha256"], p_a)
         self.assertEqual(witness["cpp_path_sha256"], p_a)
         self.assertTrue(witness["same_path"])
-        self.assertEqual(witness["ulp_diff"], 1)
+        self.assertEqual(witness["distance_ulp_diff"], 864026624)
+        self.assertEqual(witness["nsim_ulp_diff"], 1)
         self.assertAlmostEqual(witness["abs_diff"], 2**-24)
 
         nan_witness = protocol.build_non_bit_exact_witness(
@@ -221,7 +231,8 @@ class ProtocolCodecAndHandshakeTests(unittest.TestCase):
             cpp_path_sha256=p_b,
         )
         self.assertIsNone(nan_witness["abs_diff"])
-        self.assertIsNone(nan_witness["ulp_diff"])
+        self.assertIsNone(nan_witness["distance_ulp_diff"])
+        self.assertIsNone(nan_witness["nsim_ulp_diff"])
         self.assertFalse(nan_witness["same_path"])
 
     def test_format_request_rejects_control_chars_and_parse_response_validates(self):
@@ -472,6 +483,41 @@ class PinsAndGuardrailsTests(unittest.TestCase):
             self.assertIn(pkg, modal_fuzz.PIP_PACKAGES)
         cmd = protocol.build_worker_command(Path("/opt/pyohrli_fuzz/pyohrli_worker"))
         self.assertEqual(cmd, ["/opt/pyohrli_fuzz/pyohrli_worker", "--rlimit-as-mb", "4096"])
+
+    def test_all_hypothesis_settings_use_quiet_verbosity_and_no_database(self):
+        driver_src = (HARNESS / "fuzz_driver.py").read_text(encoding="utf-8")
+        self.assertNotIn("real_divergences", driver_src)
+        self.assertNotIn("real_div=", driver_src)
+
+        tree = ast.parse(driver_src, filename="fuzz_driver.py")
+        settings_calls: list[tuple[str, dict[str, ast.AST]]] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                for dec in node.decorator_list:
+                    if (
+                        isinstance(dec, ast.Call)
+                        and isinstance(dec.func, ast.Name)
+                        and dec.func.id == "settings"
+                    ):
+                        kw = {k.arg: k.value for k in dec.keywords if k.arg is not None}
+                        settings_calls.append((node.name, kw))
+
+        self.assertEqual(
+            sorted(name for name, _ in settings_calls),
+            ["check_planted_bias", "check_planted_fmad", "check_planted_shift", "run_one"],
+        )
+        for fn_name, kw in settings_calls:
+            with self.subTest(fn=fn_name):
+                self.assertIn("database", kw)
+                self.assertIsInstance(kw["database"], ast.Constant)
+                self.assertIsNone(kw["database"].value)
+
+                self.assertIn("verbosity", kw)
+                val = kw["verbosity"]
+                self.assertIsInstance(val, ast.Attribute)
+                self.assertIsInstance(val.value, ast.Name)
+                self.assertEqual(val.value.id, "Verbosity")
+                self.assertEqual(val.attr, "quiet")
 
 
 if __name__ == "__main__":

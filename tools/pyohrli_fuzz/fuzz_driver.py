@@ -488,7 +488,7 @@ def run_planted_controls(
     abs_tol: float,
 ) -> dict[str, Any]:
     import hypothesis
-    from hypothesis import HealthCheck, given, settings, strategies as st
+    from hypothesis import HealthCheck, Verbosity, given, settings, strategies as st
     import numpy as np
     import torch
     from torchzimtohrli import _cuda_fused
@@ -503,6 +503,7 @@ def run_planted_controls(
         database=None,
         deadline=None,
         derandomize=True,
+        verbosity=Verbosity.quiet,
         suppress_health_check=[HealthCheck.too_slow],
     )
     @given(
@@ -583,6 +584,7 @@ def run_planted_controls(
         database=None,
         deadline=None,
         derandomize=True,
+        verbosity=Verbosity.quiet,
         suppress_health_check=[HealthCheck.too_slow],
     )
     @given(
@@ -669,6 +671,7 @@ def run_planted_controls(
             database=None,
             deadline=None,
             derandomize=True,
+            verbosity=Verbosity.quiet,
             suppress_health_check=[HealthCheck.too_slow],
         )
         @given(
@@ -790,7 +793,7 @@ def _evaluate_pair(
                 "path_divergences": 0,
                 "max_within_tol_abs_diff": 0.0,
                 "max_tie_flip_abs_diff": 0.0,
-                "max_real_divergence_abs_diff": 0.0,
+                "max_above_threshold_abs_diff": 0.0,
             },
         )
         with torch.no_grad():
@@ -814,7 +817,7 @@ def _evaluate_pair(
                         and torch.equal(d_mean, exp_mean)
                         and abs(float(d_rms.item()) - float(exp_rms.item())) <= 1e-6
                     ):
-                        stats["real_divergences"].append(
+                        stats["above_threshold_divergences"].append(
                             {
                                 "case": case_label,
                                 "family": family,
@@ -924,16 +927,16 @@ def _evaluate_pair(
                     stats["tie_flip_samples"].append(witness)
             elif cls.classification == "same_path_divergence":
                 bstat["same_path_divergences"] += 1
-                if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_real_divergence_abs_diff"]:
-                    bstat["max_real_divergence_abs_diff"] = cls.abs_diff
-                if len(stats["real_divergences"]) < 50:
-                    stats["real_divergences"].append(witness)
+                if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_above_threshold_abs_diff"]:
+                    bstat["max_above_threshold_abs_diff"] = cls.abs_diff
+                if len(stats["above_threshold_divergences"]) < 50:
+                    stats["above_threshold_divergences"].append(witness)
             else:
                 bstat["path_divergences"] += 1
-                if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_real_divergence_abs_diff"]:
-                    bstat["max_real_divergence_abs_diff"] = cls.abs_diff
-                if len(stats["real_divergences"]) < 50:
-                    stats["real_divergences"].append(witness)
+                if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_above_threshold_abs_diff"]:
+                    bstat["max_above_threshold_abs_diff"] = cls.abs_diff
+                if len(stats["above_threshold_divergences"]) < 50:
+                    stats["above_threshold_divergences"].append(witness)
 
 
 def _new_stats() -> dict[str, Any]:
@@ -944,7 +947,7 @@ def _new_stats() -> dict[str, Any]:
         "by_family": {},
         "by_backend": {},
         "tie_flip_samples": [],
-        "real_divergences": [],
+        "above_threshold_divergences": [],
     }
 
 
@@ -1057,7 +1060,7 @@ def run_hypothesis_campaign(
     eager_stride: int,
 ) -> dict[str, Any]:
     import hypothesis
-    from hypothesis import HealthCheck, Phase, given, settings, strategies as st
+    from hypothesis import HealthCheck, Phase, Verbosity, given, settings, strategies as st
 
     stats = _new_stats()
     t0 = time.perf_counter()
@@ -1100,6 +1103,7 @@ def run_hypothesis_campaign(
         database=None,
         deadline=None,
         phases=[Phase.generate],
+        verbosity=Verbosity.quiet,
         suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
     )
     @given(spec=case_st)
@@ -1145,7 +1149,7 @@ def run_hypothesis_campaign(
             print(
                 f"PROGRESS tier={tier} done={idx + 1}/{num_examples} "
                 f"elapsed={elapsed:.1f}s non_bit_exact={stats['non_bit_exact_count']} "
-                f"real_div={len(stats['real_divergences'])} "
+                f"above_thresh={len(stats['above_threshold_divergences'])} "
                 f"tie_flips={sum(b['dtw_tie_flips'] for b in stats['by_backend'].values())}",
                 flush=True,
             )
@@ -1286,7 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
                     "STAGE_DONE adversarial",
                     f"cases={report['adversarial']['cases']} "
                     f"non_bit_exact={report['adversarial']['non_bit_exact_count']} "
-                    f"real_div={len(report['adversarial']['real_divergences'])}",
+                    f"above_thresh={len(report['adversarial']['above_threshold_divergences'])}",
                     flush=True,
                 )
 
@@ -1308,7 +1312,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"cases={report['short']['cases']} "
                     f"seconds={report['short']['seconds']} "
                     f"non_bit_exact={report['short']['non_bit_exact_count']} "
-                    f"real_div={len(report['short']['real_divergences'])}",
+                    f"above_thresh={len(report['short']['above_threshold_divergences'])}",
                     flush=True,
                 )
 
@@ -1330,7 +1334,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"cases={report['long']['cases']} "
                     f"seconds={report['long']['seconds']} "
                     f"non_bit_exact={report['long']['non_bit_exact_count']} "
-                    f"real_div={len(report['long']['real_divergences'])}",
+                    f"above_thresh={len(report['long']['above_threshold_divergences'])}",
                     flush=True,
                 )
 
@@ -1369,11 +1373,11 @@ def main(argv: list[str] | None = None) -> int:
     print(serialized, flush=True)
     print("PYOHRLI_FUZZ_REPORT_END", flush=True)
 
-    real_divs = sum(
-        len(report.get(k, {}).get("real_divergences", []))
+    above_threshold_divs = sum(
+        len(report.get(k, {}).get("above_threshold_divergences", []))
         for k in ("adversarial", "short", "long")
     )
-    return 1 if real_divs > 0 else 0
+    return 1 if above_threshold_divs > 0 else 0
 
 
 if __name__ == "__main__":
