@@ -165,8 +165,11 @@ that assignment runs can skip restoration altogether; in the worst case
 during `forward`, this leaves the metric in TorchMetrics' temporary empty
 batch state (`total == 0`) or with the previous grad mode unrestored.
 `load_state_dict` replaces each state it finds without this
-protection. We can correct the input and continue when the device and
-process remain usable. A new forward call returns its batch mean with its
+protection. `merge_state` copies incoming scalar totals onto the receiving
+metric's device without mutating the source metric or dictionary, and refuses
+cross-device merges involving dataless `meta` tensors with `RuntimeError` while
+leaving the receiver unchanged. We can correct the input and continue when the
+device and process remain usable. A new forward call returns its batch mean with its
 own gradient path attached while storing a detached copy in `_forward_cache`,
 so dropping the returned tensor releases the batch's autograd graph and saved
 tensors, and `copy.deepcopy(metric)` and `metric.clone()` succeed after a
@@ -222,8 +225,9 @@ exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype
 moves, CPU `bfloat16` autocast, `MetricCollection`, `reset()` followed by an
 active nonidentity stereo batch, and two-rank CPU `gloo` synchronization with
 unequal per-rank batch sizes for both `dist_sync_on_step=False` and
-`dist_sync_on_step=True`. Multi-GPU `nccl` synchronization and cross-device
-`merge_state` remain unmeasured here.
+`dist_sync_on_step=True`. Single-GPU CPU/CUDA `merge_state` is exercised in
+[our CUDA stress battery](../tests/test_cuda_stress.py); multi-GPU `nccl`
+synchronization remains unmeasured here.
 
 ## Locating a batch disagreement
 

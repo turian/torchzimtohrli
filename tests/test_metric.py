@@ -402,6 +402,93 @@ def test_state_transfer_invalidates_cached_mean(operation):
     torch.testing.assert_close(receiver.compute(), expected)
 
 
+@pytest.mark.parametrize("as_dict", [False, True], ids=["metric", "dict"])
+def test_merge_state_preserves_source_and_invalidates_cached_mean(as_dict):
+    preds, target = pairs()
+    donor, receiver = Zimtohrli(), Zimtohrli()
+    donor.update(preds[:1], target[:1])
+    receiver.update(preds[1:2], target[1:2])
+    cached = receiver.compute()
+    donor_sum = donor.sum_distance.clone()
+    donor_total = donor.total.clone()
+    donor_sum_ptr = donor.sum_distance.data_ptr()
+    donor_total_ptr = donor.total.data_ptr()
+
+    incoming = donor.metric_state if as_dict else donor
+    receiver.merge_state(incoming)
+
+    assert receiver._computed is None
+    assert receiver.sum_distance.device == receiver.total.device == receiver.device == torch.device("cpu")
+    assert receiver.sum_distance.dtype == torch.float64 and receiver.total.dtype == torch.int64
+    assert not receiver.sum_distance.requires_grad and not receiver.total.requires_grad
+    assert receiver.total.item() == 2
+    recomputed = receiver.compute()
+    assert recomputed is not cached
+    torch.testing.assert_close(recomputed, zimtohrli(preds[:2], target[:2]).mean())
+    assert torch.equal(donor.sum_distance, donor_sum) and torch.equal(donor.total, donor_total)
+    assert donor.sum_distance.data_ptr() == donor_sum_ptr
+    assert donor.total.data_ptr() == donor_total_ptr
+    receiver.update(preds[2:], target[2:])
+    assert receiver.total.item() == 3
+    torch.testing.assert_close(receiver.compute(), zimtohrli(preds, target).mean())
+
+
+@pytest.mark.parametrize("as_dict", [False, True], ids=["metric", "dict"])
+def test_merge_state_rejects_cross_device_meta_without_mutating_receiver(as_dict):
+    preds, target = pairs()
+    receiver = Zimtohrli()
+    receiver.update(preds[:2], target[:2])
+    cached = receiver.compute()
+    before_sum, before_total = receiver.sum_distance.clone(), receiver.total.clone()
+
+    meta_donor = Zimtohrli().to("meta")
+    incoming_meta = meta_donor.metric_state if as_dict else meta_donor
+    with pytest.raises(RuntimeError, match=r"meta.*cpu"):
+        receiver.merge_state(incoming_meta)
+    assert receiver.sum_distance.device == receiver.total.device == receiver.device == torch.device("cpu")
+    assert torch.equal(receiver.sum_distance, before_sum) and torch.equal(receiver.total, before_total)
+    assert receiver.update_count == 1 and receiver._computed is cached
+    receiver.update(preds[2:], target[2:])
+    assert receiver.total.item() == 3
+    torch.testing.assert_close(receiver.compute(), zimtohrli(preds, target).mean())
+
+    meta_receiver = Zimtohrli().to("meta")
+    cpu_donor = Zimtohrli()
+    cpu_donor.update(preds[:1], target[:1])
+    donor_sum, donor_total = cpu_donor.sum_distance.clone(), cpu_donor.total.clone()
+    incoming_cpu = cpu_donor.metric_state if as_dict else cpu_donor
+    with pytest.raises(RuntimeError, match=r"cpu.*meta"):
+        meta_receiver.merge_state(incoming_cpu)
+    assert meta_receiver.sum_distance.is_meta and meta_receiver.total.is_meta
+    assert cpu_donor.sum_distance.device == torch.device("cpu")
+    assert torch.equal(cpu_donor.sum_distance, donor_sum) and torch.equal(cpu_donor.total, donor_total)
+
+
+def test_merge_state_preserves_torchmetrics_invalid_input_errors():
+    class OtherMetric(Metric):
+        def __init__(self) -> None:
+            super().__init__()
+            self.add_state("sum_distance", default=torch.tensor(0.0, dtype=torch.float64), dist_reduce_fx="sum")
+
+        def update(self) -> None:
+            return None
+
+        def compute(self) -> torch.Tensor:
+            return self.sum_distance
+
+    preds, target = pairs()
+    receiver = Zimtohrli()
+    receiver.update(preds[:1], target[:1])
+    before_sum, before_total = receiver.sum_distance.clone(), receiver.total.clone()
+    cached = receiver.compute()
+    for bad in (OtherMetric(), [Zimtohrli()], 42):
+        with pytest.raises(ValueError):
+            receiver.merge_state(bad)
+        assert torch.equal(receiver.sum_distance, before_sum)
+        assert torch.equal(receiver.total, before_total)
+        assert receiver._computed is cached
+
+
 def test_metric_backend_validation_and_forwarding(monkeypatch):
     preds, target = pairs()
     assert Zimtohrli().backend == "auto"

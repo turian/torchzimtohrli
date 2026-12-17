@@ -151,12 +151,46 @@ class Zimtohrli(Metric):
         self._computed = None
         super()._load_from_state_dict(*args, **kwargs)
 
+    def _normalize_merge_state(
+        self, incoming_state: dict[str, Any] | Metric
+    ) -> dict[str, Any] | Metric:
+        if isinstance(incoming_state, Metric):
+            if not isinstance(incoming_state, self.__class__):
+                return incoming_state
+            raw_state = incoming_state.metric_state
+        elif isinstance(incoming_state, dict):
+            raw_state = incoming_state
+        else:
+            return incoming_state
+
+        target_device = self.sum_distance.device
+        normalized: dict[str, Any] = {}
+        with _exit_inference():
+            for key, value in raw_state.items():
+                if (
+                    key in self._defaults
+                    and isinstance(value, Tensor)
+                    and value.device != target_device
+                ):
+                    if value.is_meta or self.sum_distance.is_meta:
+                        raise RuntimeError(
+                            f"Cannot merge state {key!r} on {value.device} into Zimtohrli on "
+                            f"{target_device}: dataless meta tensors cannot be transferred "
+                            f"across devices"
+                        )
+                    value = value.detach().to(device=target_device)
+                normalized[key] = value
+        return normalized
+
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
-        # TorchMetrics adds one state at a time, so a missing state or an
-        # interrupt could otherwise leave a partial merge.
+        """Merge incoming running totals onto this metric's device without mutating the source."""
+        # TorchMetrics adds one state at a time, and PyTorch promotes 0-D CPU + CUDA
+        # sums onto CUDA. Normalize incoming state tensors onto self's device first,
+        # inside _restore_on_error so a missing state, meta error or interrupt rolls back.
         with self._restore_on_error():
+            normalized = self._normalize_merge_state(incoming_state)
             self._computed = None
-            super().merge_state(incoming_state)
+            super().merge_state(normalized)
             self._detach_state()
 
     def _wrap_compute(self, compute: Callable) -> Callable:
