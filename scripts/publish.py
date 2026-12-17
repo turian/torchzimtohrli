@@ -51,7 +51,7 @@ def verify_directory(root, pin, commit):
         files = dist._archive_files((root / name).read_bytes(), wheel=wheel)
         key = f"{dist.INFO}/METADATA" if wheel else "PKG-INFO"
         fields = BytesHeaderParser().parsebytes(files[key])
-        if fields.defects or fields.get_all("Name") != [dist.NAME] or fields.get_all("Version") != ["0.9.0"]:
+        if fields.defects or fields.get_all("Name") != [dist.NAME] or fields.get_all("Version") != ["0.9.1"]:
             raise ValueError(f"invalid release metadata in {name}")
         require_public(fields.get_all("Classifier", []))
         require_optional_metrics(fields, name)

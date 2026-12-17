@@ -28,7 +28,7 @@ from xml.etree import ElementTree
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = "torchzimtohrli-distributions-v1"
 NAME = "torchzimtohrli"
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 PREFIX = f"{NAME}-{VERSION}"
 INFO = f"{PREFIX}.dist-info"
 ARCHIVES = (f"{PREFIX}.tar.gz", f"{PREFIX}-py3-none-any.whl")
@@ -298,7 +298,7 @@ if has_metrics != expect_metrics:
 import torch, torchzimtohrli
 if "torchmetrics" in sys.modules:
     sys.exit("torchmetrics imported eagerly by torchzimtohrli")
-if importlib.metadata.version("torchzimtohrli") != "0.9.0":
+if importlib.metadata.version("torchzimtohrli") != "0.9.1":
     sys.exit("installed version changed")
 if expect_metrics:
     import torchmetrics

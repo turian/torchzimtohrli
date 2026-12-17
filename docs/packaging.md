@@ -1,6 +1,6 @@
 # Which package did we test?
 
-We build a private development snapshot with version `0.9.0`. A version string
+We build a private development snapshot with version `0.9.1`. A version string
 can refer to many builds. We identify each archive by its SHA-256 and keep
 the source commit and lock digest alongside it. The
 [installed-distribution checks](https://github.com/turian/torchzimtohrli/issues/10)
@@ -45,7 +45,7 @@ metadata. We make no macOS or CUDA qualification claim from Linux CI.
 ### Which Torch versions can we install?
 
 Published `0.9.0` on PyPI still installs `torchmetrics>=1.9` unconditionally.
-For subsequent releases (`> 0.9.0`, for example `0.9.1`), we publish
+Starting in `0.9.1`, we publish
 `torch>=2.14.1` as the sole required dependency and `torchmetrics>=1.9` under
 the optional `metrics` extra (`pip install "torchzimtohrli[metrics]"`). The
 bounds on our

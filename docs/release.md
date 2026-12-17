@@ -8,6 +8,10 @@ We rehearse privately. CI discards its archives. Public release needs a retained
 
 We follow the [shared release procedure](https://github.com/turian/verifyzimtohrli/blob/main/docs/release.md#coordinate-the-pair)
 for matching version tags, worker timing, evidence and approvals.
+When bumping versions across the pair, we land verifyzimtohrli’s new version
+support in `src/bin/tie.rs` first, then pin that verifyzimtohrli commit SHA in
+[the CI workflow](../.github/workflows/ci.yml) alongside torchzimtohrli’s
+version bump so the installed-tie cross-check stays green.
 The [publisher](../.github/workflows/publish.yml) requires the staged commit,
 the product tag and Torch main to agree. We land all changes before freezing
 the archives and keep main at that revision through the download check.
@@ -84,6 +88,28 @@ and record run IDs, devices, verdicts and any missing evidence on T22.
 * We defer the [192-pair, 32-reference holdout](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-7735597021)
   to follow-up research. We draw no conclusion about unheard material.
 
+### Custom CUDA verification matrix
+
+Before tagging a release that changes CUDA kernel compilation, loading or
+execution, we run four standalone GPU checks and record their run IDs and
+environments alongside the qualification receipts:
+
+1. **Multi-architecture SASS/CUBIN sweep.** We run
+   `tools/modal_cuda.py --gpu <T4|A100|A10G|L40S|H100|B200|RTX_PRO_6000>`
+   across the target architectures (`sm_75` through `sm_120`), verifying
+   `\x7fELF` CUBIN module loads and fused-versus-eager parity across
+   `tests/test_cuda_*.py`.
+2. **Older-driver / newer-NVRTC compatibility.** We test a host driver older
+   than the bundled NVRTC within the same CUDA major release (for example,
+   driver `580` / CUDA `13.0` with NVRTC `13.2.x` on H200), together with a
+   forced-PTX crash negative control and a PTX-gate fallback control.
+3. **Sanitizer checks.** We run `compute-sanitizer` (`memcheck`, `racecheck`,
+   `initcheck` and `synccheck`) with `PYTORCH_NO_CUDA_MEMORY_CACHING=1` and a
+   fail-closed out-of-bounds negative control.
+4. **Multi-GPU device and stream isolation.** We run `tests/test_cuda_multigpu.py`
+   on a multi-GPU host (`2×L40S` via `--gpu L40S:2`) with CUPTI device and
+   stream-ID assertions.
+
 We keep restricted inputs, predictions and private worker details out of public artifacts.
 
 ## Decide
@@ -98,10 +124,11 @@ for the Lake and Cargo consumer checks. Only the Torch package goes to PyPI.
 ## Publish and verify
 
 We keep `make deploy` blocked. The [manual workflow](../.github/workflows/publish.yml)
-can publish **only 0.9.0**. We still need the
-[approved archive handoff](https://github.com/turian/torchzimtohrli/issues/171). Before dispatch we need
-the [classifier change](https://github.com/turian/torchzimtohrli/pull/145),
-a frozen pair, the independent pass, T23 authorization and a
+can publish **only 0.9.1** from `refs/tags/v0.9.1`, paired with the
+[staging workflow](../.github/workflows/stage.yml) for approved release assets.
+Before dispatch we need a frozen pair, the independent V20 pass, T23
+authorization, the GitHub `pypi` environment deployment-branch policy rotated
+from `tag: v0.9.0` to `tag: v0.9.1`, and the
 [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 for `turian/torchzimtohrli`, workflow `publish.yml`, environment `pypi`.
 

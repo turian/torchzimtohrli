@@ -105,7 +105,7 @@ def test_installed_replay_matches_both_archives_and_restores_the_wheel(manifest)
     artifacts = manifest["artifacts"]
     module = artifacts[0]["module_sha256"]["_alignment.py"]
     obs = {
-        "schema": "installed-tie-v1", "version": "0.9.0", "device": "cpu", "python": python,
+        "schema": "installed-tie-v1", "version": "0.9.1", "device": "cpu", "python": python,
         "torch": "2.14.1+cpu", "module": "torchzimtohrli/_alignment.py", "module_sha256": module,
     }
     source, wheel = [
