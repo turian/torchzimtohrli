@@ -41,7 +41,7 @@ def forward_mode():
 
 @pytest.mark.parametrize("fault", [False, True])
 def test_forward_mode_matches_reverse_mode_on_both_inputs(forward_mode, fault):
-    # BP7: <grad, v> from reverse mode equals the forward-mode tangent.
+    # Reverse-mode <grad, v> equals the forward-mode tangent.
     a, x, tangents, jvp = forward_mode
     r, e = a.clone().requires_grad_(), x.clone().requires_grad_()
     if fault:
@@ -71,7 +71,7 @@ def _first_order_sqrt(values):
 
 
 def test_double_backward_matches_a_difference_of_gradients(monkeypatch):
-    # BP8: the Hessian-vector product agrees with a centered difference of
+    # The Hessian-vector product agrees with a centered difference of
     # first derivatives (observed residual 0.003 on macOS arm64).
     a, x = waveform_pair(96)
     v = _signs(96, 1)
@@ -112,7 +112,7 @@ def _skewed_sqrt(values):
 
 @pytest.mark.parametrize("case", ["pair", "silent-estimate", "fault"])
 def test_hessian_is_symmetric_and_forward_over_reverse_agrees(monkeypatch, case):
-    # BP8, BP18. Observed 1e-6 of the largest entry on macOS arm64; the
+    # Hessian symmetry and forward-over-reverse agreement. Observed 1e-6 of the largest entry on macOS arm64; the
     # fault leaves reverse mode intact and moves forward-over-reverse by 2e-2.
     a, x = waveform_pair(48)
     if case == "silent-estimate":
@@ -130,7 +130,7 @@ def test_hessian_is_symmetric_and_forward_over_reverse_agrees(monkeypatch, case)
     assert (reverse - reverse.tril()).abs().amax() > 1e-2 * scale
 
 
-# BZ10: a float64 replay in the product's update order, with its coefficients.
+# Float64 shadow replay in the product's update order, with its coefficients.
 def _shadow_drive(w):
     window = torch.cat([w, w.new_zeros(31)]).unfold(0, 32, 1)
     excitation = window @ w.new_tensor(_resonator._RESONATOR)
@@ -235,7 +235,7 @@ def _shadow_similarity_distance(energy, samples, paths, lengths):
 
 @pytest.mark.parametrize("fault", ["none", "sqrt", "scaling"])
 def test_back_end_gradient_tracks_a_float64_shadow(monkeypatch, fault):
-    # BP6 on the loudness, scaling and similarity stages with the route fixed.
+    # Float64 shadow check on the loudness, scaling and similarity stages with the route fixed.
     # Observed on macOS arm64: relative error 3e-6 over each lane, 6e-5 at
     # the four peak cells. Both faults keep every score.
     gen = torch.Generator().manual_seed(5)

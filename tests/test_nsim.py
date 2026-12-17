@@ -67,7 +67,7 @@ def test_window_boundaries_and_repeated_frames(rows, bins):
 
 
 def test_axial_tie_swaps_channel_distances_without_changing_either_fold(monkeypatch):
-    # V09 one-bin inputs in both argument orders. At (1,1) the two axial
+    # Alignment-tie one-bin inputs in both argument orders. At (1,1) the two axial
     # costs are d and the diagonal costs 2d. The estimate index repeats.
     early, late = [[0.0], [1.0], [0.0]], [[0.0], [0.0], [1.0]]
     path = [[0, 0], [1, 1], [2, 1]]
@@ -209,7 +209,7 @@ def test_public_distance_detects_one_bin_nsim_window(monkeypatch):
     _check_public_window(monkeypatch, torch.device("cpu"))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, T14 remains unmeasured")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, CUDA NSIM checks remain unmeasured")
 def test_cuda_nsim_replays_identical_operands(monkeypatch):
     device = torch.device("cuda", torch.cuda.current_device())
     gpu = _check_public_window(monkeypatch, device)

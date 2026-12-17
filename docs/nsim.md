@@ -47,7 +47,7 @@ comparison. This check leaves the choice of alignment untested.
 
 ## Where must the stereo channels stay separate?
 
-We reconstruct three [V11 stereo pairs](https://github.com/turian/verifyzimtohrli/blob/4d513c1698c6a5a62cd514fd297da02dcbd2907c/docs/synthetic.md)
+We reconstruct three [synthetic stereo pairs](https://github.com/turian/verifyzimtohrli/blob/4d513c1698c6a5a62cd514fd297da02dcbd2907c/docs/synthetic.md)
 and check their channel-major float32 bytes against the
 [pinned hashes](https://github.com/turian/verifyzimtohrli/blob/4d513c1698c6a5a62cd514fd297da02dcbd2907c/fixtures/synthetic/v1.json).
 Each channel has 3,948 samples, or seven complete frames. We use C for
@@ -93,7 +93,7 @@ already provisioned CUDA environment to preserve its Torch build.
 
 ## Which channel used the repeated frame?
 
-We supply the [V09 one-bin sequences](https://github.com/turian/verifyzimtohrli/blob/217f45e2ec3a92c26873258f1630d1dab09da94d/docs/alignment.md#which-axis-advances-on-a-tie)
+We supply the [alignment-tie one-bin sequences](https://github.com/turian/verifyzimtohrli/blob/217f45e2ec3a92c26873258f1630d1dab09da94d/docs/alignment.md#which-axis-advances-on-a-tie)
 (0, 1, 0) and (0, 0, 1) in opposite orders on two stereo channels.
 From (1, 1) both axial successors have the same cost, half the diagonal
 cost. Advancing the reference gives (2, 1). The gathered estimates are

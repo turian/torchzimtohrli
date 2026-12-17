@@ -47,7 +47,7 @@ def _cross_terms(rows):
 
 
 def test_lane_jacobian_is_block_diagonal_across_unequal_routes():
-    # BP9, BZ11: padded steps and other lanes contribute exact zeros.
+    # Padded steps and other lanes contribute exact zeros.
     reference, estimate = _routes()
     assert _diagnose(reference, estimate).lengths.tolist() == [8, 6, 6, 7]
     scores, rows = _lane_gradients(reference, estimate)
@@ -86,7 +86,7 @@ def _estimate_gradient(call, reference, estimate):
 
 
 def test_gradient_is_bitwise_equal_across_entry_points_and_positions():
-    # BP10: every public route to one channel returns the same bits.
+    # Every public route to one channel returns the same bits.
     a, x = waveform_pair(1137)
     noise = torch.linspace(-0.5, 0.5, 1137).roll(400)
     expected = _estimate_gradient(distance, a, x)
@@ -121,7 +121,7 @@ def _threads(count: int) -> Iterator[None]:
 
 @pytest.mark.parametrize("fault", [False, True])
 def test_gradient_is_bitwise_equal_at_one_and_four_threads(fault):
-    # BP17: the same call returns the same gradient bits at 1 and 4 threads.
+    # The same call returns the same gradient bits at 1 and 4 threads.
     a, x = waveform_pair(1137)
     with _threads(1):
         single = _estimate_gradient(distance, a, x)
@@ -164,7 +164,7 @@ def test_chunked_replay_keeps_scores_and_bounds_gradient_drift(record_property):
 
 @pytest.mark.parametrize("fault", [False, True])
 def test_reference_gradient_is_the_swapped_estimate_gradient(monkeypatch, fault):
-    # BP11, BZ9: away from alignment ties the scorer is symmetric, so each
+    # Away from alignment ties the scorer is symmetric, so each
     # partial derivative is the other partial of the swapped call.
     gen = torch.Generator().manual_seed(11)
     a = torch.rand(4, 1, 1200, generator=gen) * 1.6 - 0.8
@@ -236,7 +236,7 @@ def _anomalies(reduction, lengths=(1, 33, 565)):
 
 
 def test_backward_creates_no_nan_on_edge_families():
-    # BP5: anomaly mode raises when any backward node returns a NaN, even
+    # Anomaly mode raises when any backward node returns a NaN, even
     # when a later mask would hide it from the final gradient. RMS reaches
     # every _sqrt site; the mean reduction repeats the per-channel graph.
     assert _anomalies("rms") == []
@@ -251,7 +251,7 @@ def test_unmasked_square_root_is_caught_by_anomaly_mode(monkeypatch):
 
 
 def test_autograd_ceiling_at_the_boundary_and_under_transforms():
-    # BZ8: the documented limit counts B*C*T and applies to torch.func.
+    # The documented limit counts B*C*T and applies to torch.func.
     x = torch.tensor(0.0)
 
     def prepare(reference, estimate):
@@ -286,7 +286,7 @@ def test_autograd_ceiling_at_the_boundary_and_under_transforms():
 
 
 def test_autograd_ceiling_on_public_entry_points():
-    # BZ8: the B*C*T <= 16,384 autograd ceiling holds on every public
+    # The B*C*T <= 16,384 autograd ceiling holds on every public
     # functional entry point across reverse mode, torch.func and forward AD.
     pattern = r"autograd requires B\*C\*T <= 16384"
 
@@ -364,7 +364,7 @@ def test_autograd_ceiling_on_public_entry_points():
 
 
 def test_vmap_is_rejected_with_a_clear_package_error():
-    # BP18: vmap is unsupported because validation and alignment are data-dependent.
+    # vmap is unsupported because validation and alignment are data-dependent.
     # Every public scorer rejects batched functorch tensors with a package ValueError
     # pointing to distance_batch, while single-call transforms remain supported.
     a, x = waveform_pair(48)
@@ -423,7 +423,7 @@ def test_metric_running_state_never_joins_the_graph(monkeypatch, dist_sync_on_st
     from torchmetrics import Metric
     from torchzimtohrli import Zimtohrli
 
-    # BP12, BZ7: TorchMetrics detaches its copy of the global state, merges
+    # TorchMetrics detaches its copy of the global state, merges
     # the batch under no_grad (reduce path) or updates the global state with
     # gradients disabled (full path), and Zimtohrli detaches persistent state
     # in update() and forward(). The batch value alone stays connected.

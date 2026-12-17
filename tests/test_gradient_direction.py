@@ -109,7 +109,7 @@ def _routes_batch(references: torch.Tensor, estimates: torch.Tensor) -> list[lis
 # x86-64), whereas at 10% they decrease by 13, 26 and 83 spacings (13, 26
 # and 82 on Linux x86-64), and chirp/att12 decreases by 118 spacings at 1%
 # and 912 (911 on Linux x86-64) at 10%.
-_BP1_SPECS = (
+_DESCENT_SPECS = (
     ("noise-att3", noise, "att3", (0.1,)),
     ("noise-snr20", noise, "snr20", (0.1,)),
     ("tones-att3", tones, "att3", (0.1,)),
@@ -118,29 +118,29 @@ _BP1_SPECS = (
 
 
 @pytest.fixture(scope="module")
-def _bp1_cache() -> dict[
+def _descent_cache() -> dict[
     str, tuple[torch.Tensor, torch.Tensor, float, torch.Tensor, dict[float, float]]
 ]:
     # Batch through distance_batch (single-pair distance is exercised by
     # _clipped_tone and the short-input tests). Four 4,096-sample clips reach
     # the 16,384 B*C*T autograd limit; a fifth case would need a second batch.
-    references = torch.stack([make() for _, make, _, _ in _BP1_SPECS])
+    references = torch.stack([make() for _, make, _, _ in _DESCENT_SPECS])
     estimates = torch.stack(
-        [degrade(references[i], family) for i, (_, _, family, _) in enumerate(_BP1_SPECS)]
+        [degrade(references[i], family) for i, (_, _, family, _) in enumerate(_DESCENT_SPECS)]
     )
     distances, grads = _gradient_batch(references, estimates)
 
     secant_refs = []
     secant_ests = []
     secant_index = []
-    for i, (name, _, _, steps) in enumerate(_BP1_SPECS):
+    for i, (name, _, _, steps) in enumerate(_DESCENT_SPECS):
         direction = references[i] - estimates[i]
         for step in steps:
             secant_refs.append(references[i])
             secant_ests.append(estimates[i] + step * direction)
             secant_index.append((name, step))
     secant_values = _score_batch(torch.stack(secant_refs), torch.stack(secant_ests))
-    secants_by_case: dict[str, dict[float, float]] = {name: {} for name, _, _, _ in _BP1_SPECS}
+    secants_by_case: dict[str, dict[float, float]] = {name: {} for name, _, _, _ in _DESCENT_SPECS}
     for (name, step), value in zip(secant_index, secant_values, strict=True):
         secants_by_case[name][step] = value
 
@@ -152,24 +152,24 @@ def _bp1_cache() -> dict[
             grads[i].detach(),
             secants_by_case[name],
         )
-        for i, (name, _, _, _) in enumerate(_BP1_SPECS)
+        for i, (name, _, _, _) in enumerate(_DESCENT_SPECS)
     }
 
 
 @pytest.fixture
-def bp1_case(_bp1_cache):
+def descent_case(_descent_cache):
     def get(name: str):
-        reference, estimate, d0, g, secants = _bp1_cache[name]
+        reference, estimate, d0, g, secants = _descent_cache[name]
         return reference.clone(), estimate.clone(), d0, g.clone(), dict(secants)
 
     return get
 
 
-@pytest.mark.parametrize("name", [name for name, _, _, _ in _BP1_SPECS])
-def test_gradient_and_secant_agree_toward_the_reference(name, bp1_case):
-    # BP1. Along v = reference - estimate the projection and each checked
+@pytest.mark.parametrize("name", [name for name, _, _, _ in _DESCENT_SPECS])
+def test_gradient_and_secant_agree_toward_the_reference(name, descent_case):
+    # Along v = reference - estimate the projection and each checked
     # secant must both be negative on these routes.
-    reference, estimate, d0, g, secants = bp1_case(name)
+    reference, estimate, d0, g, secants = descent_case(name)
     v = reference - estimate
     assert d0 > 0
     assert g.double() @ v.double() < 0
@@ -177,10 +177,10 @@ def test_gradient_and_secant_agree_toward_the_reference(name, bp1_case):
         assert step_score < d0
 
 
-def test_scaling_term_carries_the_descent_sign_for_an_attenuated_tone(monkeypatch, bp1_case):
+def test_scaling_term_carries_the_descent_sign_for_an_attenuated_tone(monkeypatch, descent_case):
     # Negative control for the check above. On the attenuated tone the path
     # through the maxima decides the sign: without it the projection is positive.
-    reference, estimate, _, g, _ = bp1_case("tones-att3")
+    reference, estimate, _, g, _ = descent_case("tones-att3")
     v = (reference - estimate).double()
     maxima = _perceptual._maxima
 
@@ -222,7 +222,7 @@ def _sign_step(estimate: torch.Tensor, g: torch.Tensor, h: float):
 
 
 def test_sign_descent_on_the_clipped_tone_crosses_a_route_change(clipped_tone):
-    # BZ1 characterization, https://github.com/turian/torchzimtohrli/issues/216,
+    # Route-change characterization, https://github.com/turian/torchzimtohrli/issues/216,
     # observed on macOS arm64 and Linux x86-64 CI. Each per-sample step h is a
     # fraction of one Adam step at learning rate 1e-3. Below the change
     # (h = 3e-6, a 20-spacing binary32 decrease; the 10% tolerance accepts 19
@@ -264,7 +264,7 @@ def _advanced_noise(tail_gain: float) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def test_estimate_frames_after_the_first_edge_stop_get_no_gradient():
-    # BP4 characterization, https://github.com/turian/torchzimtohrli/issues/217.
+    # First-edge-stop characterization, https://github.com/turian/torchzimtohrli/issues/217.
     # The estimate leads by two frames, so the route reaches the last
     # reference frame first and never visits estimate frames 6 and 7. Every
     # sample that feeds only those frames has an exactly zero derivative:
@@ -337,7 +337,7 @@ _TENTH_DB_NAMES = ("noise", "tones", "chirp")
 
 @pytest.fixture(scope="module")
 def _tenth_db_cache() -> dict[str, tuple[torch.Tensor, torch.Tensor, float, torch.Tensor]]:
-    # Batch the three BZ2 cases through distance_batch to keep CI time low.
+    # Batch the three 0.1 dB clamp-boundary cases through distance_batch to keep CI time low.
     references = torch.stack((noise(), tones(), chirp()))
     estimates = references * 10 ** (-0.1 / 20)
     distances, grads = _gradient_batch(references, estimates)
@@ -380,7 +380,7 @@ def tenth_db_pre_clamp(_tenth_db_pre_clamp_cache):
 def test_a_tenth_of_a_decibel_rounds_the_similarity_to_one(
     name, tenth_db_case, tenth_db_pre_clamp
 ):
-    # BZ2 characterization, observed on macOS arm64 and Linux x86-64 CI.
+    # Clamp-boundary characterization, observed on macOS arm64 and Linux x86-64 CI.
     # A 0.1 dB attenuation scores exactly zero with an exactly zero gradient.
     # The dead zone has no single radius (rounding in individual binary32
     # cells governs whether pre_clamp hits 1.0 at a given attenuation; on
@@ -406,7 +406,7 @@ def test_a_tenth_of_a_decibel_has_a_descent_direction(tenth_db_case):
 
 @pytest.mark.parametrize("samples", [3, 31, 32, 33, 565])
 def test_every_sample_of_a_short_generic_input_has_a_gradient(samples):
-    # BZ13. The last drive sample never reaches the third accumulator, but the
+    # The last drive sample never reaches the third accumulator, but the
     # 31-sample FIR lookahead feeds every input sample into earlier drives.
     g = _rng(samples)
     reference = (torch.rand(samples, generator=g) * 2 - 1) * 0.9

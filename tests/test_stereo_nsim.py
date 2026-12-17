@@ -12,7 +12,7 @@ from torchzimtohrli._perceptual import scale_pair
 
 
 def _stereo_inputs():
-    # Independent reconstruction from the V11 specification and inventory
+    # Independent reconstruction from the synthetic-stereo specification and inventory
     # pinned in docs/nsim.md. Each record contains seven full frames.
     samples = 7 * 564
     table = [round(16384 * math.sin(math.tau * k / 256)) for k in range(257)]
