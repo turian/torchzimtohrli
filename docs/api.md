@@ -43,7 +43,14 @@ keyword-only `backend="auto"`, `backend="torch"` or `backend="cuda_fused"`
 and rejects active gradient tracking. We use the CUDA bindings shipped with the tested
 PyTorch 2.14.1+cu130 environment and its private module loader. We compile
 the three front-end kernels together and the [alignment walk](alignment.md)
-separately, each on first use per device. We launch on the current stream
+separately, each on first use per device, targeting device SASS (CUBIN,
+`--gpu-architecture=sm_XY` via `nvrtcGetCUBIN`) so a host driver older than
+the bundled NVRTC within the same CUDA major release needs no PTX JIT step.
+We compare `cuDriverGetVersion` against `nvrtcVersion` before any module load:
+when the host driver is incompatible (an older CUDA major release for SASS/CUBIN,
+or an older major.minor release on PTX fallback), `backend="auto"` selects
+`"torch"` and explicit `backend="cuda_fused"` raises a `RuntimeError` naming
+both versions and the fix. We launch on the current stream
 and propagate compilation and execution errors. No global
 precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).

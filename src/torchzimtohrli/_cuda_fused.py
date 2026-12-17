@@ -5,7 +5,9 @@
 # independent lane and reuse the PyTorch parameter tables.
 """CUDA forward scoring kernels and per-device NVRTC loader."""
 
+import ctypes
 from functools import cache, wraps
+import sys
 
 import torch
 from torch import Tensor
@@ -111,11 +113,16 @@ extern "C" __global__ void bank(
 """
 
 
+_UNAVAILABLE = "cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch"
+
+
 def _checked(result):
     status, *values = result
     if status != 0:
         raise RuntimeError(f"cuda_fused NVRTC returned {status}")
-    return values[0] if values else None
+    if not values:
+        return None
+    return values[0] if len(values) == 1 else tuple(values)
 
 
 def _normalize_device(device: torch.device) -> torch.device:
@@ -124,36 +131,134 @@ def _normalize_device(device: torch.device) -> torch.device:
     return device
 
 
-def _probe_available(device: torch.device) -> bool:
-    """Check compiler and launcher availability without compiling a kernel."""
+def _decode_cuda_version(version: int) -> tuple[int, int] | None:
+    if version <= 0:
+        return None
+    return version // 1000, (version % 1000) // 10
+
+
+def _nvrtc_version(nvrtc) -> tuple[int, int]:
+    major, minor = _checked(nvrtc.nvrtcVersion())
+    return int(major), int(minor)
+
+
+def _driver_cuda_version() -> tuple[int, int] | None:
+    """Return the host CUDA driver version as (major, minor), or None if unavailable."""
+    missing: tuple[type[BaseException], ...] = (ImportError, OSError)
+    try:
+        from cuda.pathfinder import DynamicLibNotFoundError
+    except (ImportError, OSError):
+        pass
+    else:
+        if isinstance(DynamicLibNotFoundError, type) and issubclass(
+            DynamicLibNotFoundError, BaseException
+        ):
+            missing = (*missing, DynamicLibNotFoundError)
+    try:
+        from cuda.bindings import driver
+    except missing:
+        driver = None
+    if driver is not None:
+        query = getattr(driver, "cuDriverGetVersion", None)
+        if callable(query):
+            try:
+                status, version = query()
+            except missing:
+                pass
+            else:
+                if status == 0:
+                    return _decode_cuda_version(int(version))
+    try:
+        lib = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+        raw = ctypes.c_int()
+        status = lib.cuDriverGetVersion(ctypes.byref(raw))
+    except (OSError, AttributeError):
+        return None
+    if status != 0:
+        return None
+    return _decode_cuda_version(raw.value)
+
+
+def _supports_cubin(nvrtc) -> bool:
+    return callable(getattr(nvrtc, "nvrtcGetCUBINSize", None)) and callable(
+        getattr(nvrtc, "nvrtcGetCUBIN", None)
+    )
+
+
+def _supports_ptx(nvrtc) -> bool:
+    return callable(getattr(nvrtc, "nvrtcGetPTXSize", None)) and callable(
+        getattr(nvrtc, "nvrtcGetPTX", None)
+    )
+
+
+def _driver_incompatibility(nvrtc, *, use_cubin: bool) -> str | None:
+    nvrtc_version = _nvrtc_version(nvrtc)
+    driver_version = _driver_cuda_version()
+    if driver_version is None:
+        return None
+    d_maj, d_min = driver_version
+    n_maj, n_min = nvrtc_version
+    if use_cubin:
+        if d_maj < n_maj:
+            return (
+                f"cuda_fused CUDA driver version {d_maj}.{d_min} is incompatible with "
+                f"NVRTC {n_maj}.{n_min} for SASS/CUBIN compilation; update the NVIDIA "
+                f"driver to CUDA {n_maj}.x or newer, or pass backend='torch'"
+            )
+    elif driver_version < nvrtc_version:
+        return (
+            f"cuda_fused CUDA driver version {d_maj}.{d_min} is older than "
+            f"NVRTC {n_maj}.{n_min} and cannot JIT-compile PTX; use SASS/CUBIN "
+            f"compilation, update the NVIDIA driver to CUDA {n_maj}.{n_min} or "
+            f"newer, or pass backend='torch'"
+        )
+    return None
+
+
+def _unavailable_reason(device: torch.device) -> str | None:
+    """Return None when cuda_fused can compile and load for device, else a reason."""
     if torch.version.cuda is None or device.type != "cuda":
-        return False
+        return _UNAVAILABLE
     if device.index is None:
         if not torch.cuda.is_available():
-            return False
+            return _UNAVAILABLE
         device = _normalize_device(device)
     try:
         from cuda.pathfinder import DynamicLibNotFoundError
     except (ImportError, OSError):
-        return False
+        return _UNAVAILABLE
     try:
         from cuda.bindings import nvrtc
         from torch.cuda._utils import _cuda_load_module
 
         required = (
-            "nvrtcGetSupportedArchs", "nvrtcCreateProgram", "nvrtcCompileProgram",
-            "nvrtcGetPTXSize", "nvrtcGetPTX", "nvrtcDestroyProgram",
+            "nvrtcVersion", "nvrtcGetSupportedArchs", "nvrtcCreateProgram",
+            "nvrtcCompileProgram", "nvrtcDestroyProgram",
         )
-        if not callable(_cuda_load_module) or any(
-            not callable(getattr(nvrtc, name, None)) for name in required
+        has_cubin = _supports_cubin(nvrtc)
+        has_ptx = _supports_ptx(nvrtc)
+        if (
+            not callable(_cuda_load_module)
+            or any(not callable(getattr(nvrtc, name, None)) for name in required)
+            or not (has_cubin or has_ptx)
         ):
-            return False
+            return _UNAVAILABLE
         # The binding can defer loading the shared library to its first call.
         architectures = _checked(nvrtc.nvrtcGetSupportedArchs())
+        reason = _driver_incompatibility(nvrtc, use_cubin=has_cubin)
     except (ImportError, OSError, DynamicLibNotFoundError):
-        return False
+        return _UNAVAILABLE
+    if reason is not None:
+        return reason
     major, minor = torch.cuda.get_device_capability(device)
-    return 10 * major + minor in architectures
+    if 10 * major + minor not in architectures:
+        return _UNAVAILABLE
+    return None
+
+
+def _probe_available(device: torch.device) -> bool:
+    """Check compiler and launcher availability without compiling a kernel."""
+    return _unavailable_reason(device) is None
 
 
 _available_cached = cache(_probe_available)
@@ -206,6 +311,13 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
     from cuda.bindings import nvrtc
     from torch.cuda._utils import _cuda_load_module
 
+    use_cubin = _supports_cubin(nvrtc)
+    if not use_cubin and not _supports_ptx(nvrtc):
+        raise RuntimeError(_UNAVAILABLE)
+    reason = _driver_incompatibility(nvrtc, use_cubin=use_cubin)
+    if reason is not None:
+        raise RuntimeError(reason)
+
     device = _normalize_device(device)
     with torch.cuda.device(device):
         major, minor = torch.cuda.get_device_capability(device)
@@ -218,15 +330,27 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
             names = ["fir", "resonate", "bank"]
         program = _checked(nvrtc.nvrtcCreateProgram(source.encode(), filename, 0, [], []))
         try:
+            # Prefer device SASS (CUBIN) so hosts whose driver is older than
+            # NVRTC within the same CUDA major release need no PTX JIT step.
             # Keep the FIR and phase products separate. Other FMAs are explicit.
-            flags = [f"--gpu-architecture=compute_{major}{minor}".encode(), b"--fmad=false"]
+            arch = f"sm_{major}{minor}" if use_cubin else f"compute_{major}{minor}"
+            flags = [f"--gpu-architecture={arch}".encode(), b"--fmad=false"]
             _compile(nvrtc, program, flags)
-            size = _checked(nvrtc.nvrtcGetPTXSize(program))
-            ptx = bytearray(size)
-            _checked(nvrtc.nvrtcGetPTX(program, ptx))
+            if use_cubin:
+                size = _checked(nvrtc.nvrtcGetCUBINSize(program))
+                if size <= 0:
+                    raise RuntimeError("cuda_fused NVRTC produced an empty CUBIN")
+                binary = bytearray(size)
+                _checked(nvrtc.nvrtcGetCUBIN(program, binary))
+            else:
+                size = _checked(nvrtc.nvrtcGetPTXSize(program))
+                if size <= 0:
+                    raise RuntimeError("cuda_fused NVRTC produced empty PTX")
+                binary = bytearray(size)
+                _checked(nvrtc.nvrtcGetPTX(program, binary))
         finally:
             _checked(nvrtc.nvrtcDestroyProgram(program))
-        module = _cuda_load_module(bytes(ptx), names)
+        module = _cuda_load_module(bytes(binary), names)
         return tuple(module[name] for name in names)
 
 
@@ -256,7 +380,8 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
         raise ValueError("cuda_fused requires nonempty pairs of waveforms")
     check_extent(lanes // 2, samples)
     if not available(pcm.device):
-        raise RuntimeError("cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch")
+        reason = _unavailable_reason(pcm.device)
+        raise RuntimeError(reason or _UNAVAILABLE)
     with torch.cuda.device(pcm.device):
         pcm = pcm.resolve_neg()
         taps = pcm.new_tensor((_resonator._RESONATOR, _resonator._LINEAR))
