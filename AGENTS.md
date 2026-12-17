@@ -45,6 +45,7 @@
 ## Writing and review
 
 - **DO: Write our repository and package names in lowercase, even at the start of a sentence.** Preserve the exact case of code identifiers, file paths and environment variables.
+- **DO: Use GitHub Releases as the changelog; do not add a `CHANGELOG.md` or repeat install boilerplate.** Start with a one-line link to the paired release, group changes into thematic bullets with merged PR links, keep internal security-advisory labels and internal tracking codes out of public notes, add a short plain-English `Verification` summary including measured release/verification speed highlights when notable (and in annotated tag messages), include a compact `SHA-256` block for product archives, and end with the GitHub `Full Changelog` compare link when a previous tag exists.
 - **DO: Write Markdown in the scientific “we”.** Explain the question, evidence and limitations
   in reading order. Describe disagreements through their technical consequences. Keep review
   names and chronological work logs out of the narrative.
