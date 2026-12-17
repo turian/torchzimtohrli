@@ -92,6 +92,12 @@ def _check_pair(reference: Tensor, estimate: Tensor) -> tuple[int, int]:
     ):
         raise ValueError(f"autograd requires B*C*T <= {_MAX_GRAD_LANE_SAMPLES}")
 
+    if reference.device.type == "cuda" and torch.cuda.is_available():
+        from ._cuda_fused import _check_not_capturing
+
+        with torch.cuda.device(reference.device):
+            _check_not_capturing()
+
     _check_samples("reference", reference)
     _check_samples("estimate", estimate)
     return lanes, samples

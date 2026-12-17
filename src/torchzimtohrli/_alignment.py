@@ -127,7 +127,13 @@ def _chunked_walk(
 @torch.no_grad()
 def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, Tensor | None]:
     """Consume finite interior binary64 deltas. Borders are never read."""
-    from ._cuda_fused import _kernels, available
+    from ._cuda_fused import (
+        _UNAVAILABLE,
+        _check_not_capturing,
+        _kernels,
+        _unavailable_reason,
+        available,
+    )
 
     if not isinstance(audit, bool):
         raise TypeError("audit must be a bool")
@@ -139,8 +145,10 @@ def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, T
     if not local.is_cuda or local.layout != torch.strided:
         raise ValueError("expected strided CUDA costs")
     if not available(local.device):
-        raise RuntimeError("cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch")
+        reason = _unavailable_reason(local.device)
+        raise RuntimeError(reason or _UNAVAILABLE)
     with torch.cuda.device(local.device):
+        _check_not_capturing()
         local = local.resolve_neg().contiguous()
         paths = local.new_zeros((lanes, _capacity(rows, cols), 2), dtype=torch.long)
         lengths = local.new_empty((lanes,), dtype=torch.long)
