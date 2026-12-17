@@ -73,16 +73,27 @@ and zero-ULP bitwise parity between CPU and CUDA when a GPU is available.
 [`tools/cuda_audit.py`](../tools/cuda_audit.py) runs a compact GPU qualification
 pass outside the installed package on a Modal L4 sandbox (or locally via
 `--worker` on a CUDA host). Under `PYTORCH_NO_CUDA_MEMORY_CACHING=1` and NVRTC
-`-lineinfo`, it verifies three planted `compute-sanitizer` positive controls
+`-lineinfo`, it verifies four planted `compute-sanitizer` positive controls
 (`memcheck` out-of-bounds global read, `initcheck` uninitialized global-memory
-read from `torch.empty`, and `racecheck` missing `__syncthreads()` barrier, plus
-an explicit scope probe confirming whether `initcheck` covers `__shared__`
-memory in the installed sanitizer build), runs all three sanitizer tools against
-`_cuda_fused.py` and `_alignment._WALK_SOURCE`, checks planted `--fmad=true` and
-off-by-one `_FIR` stride controls, compares fused and unfused CUDA (`0 ULP`),
-CPU and CUDA energy/distance, six non-contiguous or special views, eight-lane
-heterogeneous batch isolation, backward finiteness, and pinned Google C++
-`Pyohrli` scores.
+read from `torch.empty`, `racecheck` missing `__syncthreads()` barrier, and
+`synccheck` invalid active-lane `__syncwarp(mask)` barrier with `-G` line info,
+plus explicit scope probes documenting `initcheck` on `__shared__` memory and
+`synccheck` on divergent `__syncthreads()` under Volta+ independent thread
+scheduling), runs all four sanitizer tools against `_cuda_fused.py` and
+`_alignment._WALK_SOURCE`, checks planted `--fmad=true` and off-by-one `_FIR`
+stride controls, compares fused and unfused CUDA (`0 ULP`), CPU and CUDA
+energy/distance, six non-contiguous or special views, eight-lane heterogeneous
+batch isolation, backward finiteness, and pinned Google C++ `Pyohrli` scores.
+
+[`tests/test_cuda_exec_contracts.py`](../tests/test_cuda_exec_contracts.py) adds
+a deterministic static lint and analytic 32-bit signed `int` index bound check
+covering every subscript in `fir`, `resonate`, `bank` and `walk` up to the
+admitted API ceilings (`28` channel pairs at `816,000` samples, max flat index
+`91,391,999`, and `64` channel pairs at `384,000` samples, max flat index
+`98,303,999`, each with more than `21x` headroom below `2^31 - 1`), alongside
+CPU and CUDA single-flight verification of `available` and `_kernels` under
+16-thread cold NVRTC compilation races and CUDA Inductor outer-loop smoke
+checks.
 
 ```sh
 uv run --script tools/cuda_audit.py --commit "$(git rev-parse HEAD)" --run

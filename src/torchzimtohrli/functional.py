@@ -3,7 +3,7 @@
 import torch
 from torch import Tensor
 
-from ._api import _score
+from ._api import _compiler_disable, _score
 from ._inputs import _check_pair
 
 
@@ -21,6 +21,7 @@ def _check_backend(backend: str) -> None:
         raise ValueError("backend must be 'auto', 'torch' or 'cuda_fused'")
 
 
+@_compiler_disable
 def zimtohrli(
     preds: Tensor, target: Tensor, fs: int = 48_000, *, backend: str = "auto"
 ) -> Tensor:
@@ -35,7 +36,9 @@ def zimtohrli(
     The default "auto" uses fused CUDA kernels for compatible forward calls
     with at least 4096 samples. CPU, shorter clips and gradient tracking use
     "torch". Explicit "cuda_fused" requires CUDA and rejects gradient tracking.
-    Kernels compile once per device on first use.
+    Kernels compile once per device on first use. Under ``torch.compile``,
+    scoring executes eagerly across a clean graph break (``fullgraph=True``
+    raises an unsupported graph-break error).
     """
     _check_backend(backend)
     reference, estimate = _prepare_waveforms(preds, target, fs)

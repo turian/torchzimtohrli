@@ -18,6 +18,7 @@ except ModuleNotFoundError as exc:
         ) from exc
     raise
 
+from ._api import _compiler_disable
 from .functional import _check_backend, _check_fs, _prepare_waveforms, zimtohrli
 
 
@@ -92,6 +93,30 @@ class _RestoreOnError:
             torch.set_grad_enabled(self._grad_enabled)
 
 
+@_compiler_disable
+def _run_wrapped_compute(
+    metric: "Zimtohrli", synced: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> Tensor:
+    if metric._computed is not None or not metric._to_sync:
+        return synced(*args, **kwargs)
+    # A failed gather can leave a partial sync cache even when
+    # TorchMetrics has yet to set its synchronized flag.
+    with metric._restore_on_error():
+        return synced(*args, **kwargs)
+
+
+@_compiler_disable
+def _run_wrapped_update(
+    metric: "Zimtohrli", counted: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> None:
+    if not metric._enable_grad and _in_autograd_backward():
+        return
+    # An interrupt can arrive after update has replaced the totals,
+    # so we restore the totals together with the count and cache.
+    with metric._restore_on_error():
+        counted(*args, **kwargs)
+
+
 class Zimtohrli(Metric):
     """Mean raw distance, weighted by waveform count across updates.
 
@@ -128,8 +153,9 @@ class Zimtohrli(Metric):
 
     def _apply(self, fn: Callable, *args: Any, **kwargs: Any) -> Any:
         # Preserve float64 sum_distance, int64 total, and float32 cached outputs
-        # across direct, parent, .to(dtype=...), .type(...), and set_dtype(...)
-        # casts while still honoring device moves.
+        # across direct, parent, .half(), .bfloat16(), .float(), .to(dtype=...),
+        # .type(...), and set_dtype(...) casts while still honoring device moves
+        # and keeping inference-tensor status aligned.
         def convert(tensor: Tensor) -> Tensor:
             converted = fn(tensor)
             if converted.dtype != tensor.dtype:
@@ -138,6 +164,18 @@ class Zimtohrli(Metric):
 
         out = super()._apply(convert, *args, **kwargs)
         out._dtype = out.sum_distance.dtype
+        if torch.is_inference(out.sum_distance) != torch.is_inference(out.total):
+            mode = torch.is_inference_mode_enabled()
+            if torch.is_inference(out.sum_distance) != mode:
+                out.sum_distance = out.sum_distance.to(device=out.sum_distance.device, copy=True)
+                out._defaults["sum_distance"] = out._defaults["sum_distance"].to(
+                    device=out.sum_distance.device, copy=True
+                )
+            if torch.is_inference(out.total) != mode:
+                out.total = out.total.to(device=out.total.device, copy=True)
+                out._defaults["total"] = out._defaults["total"].to(
+                    device=out.total.device, copy=True
+                )
         return out
 
     def _copy_state_dict(self) -> dict[str, Any]:
@@ -166,6 +204,7 @@ class Zimtohrli(Metric):
                 f"target (reference) are on {preds.device}. Use metric.to(preds.device)"
             )
 
+    @_compiler_disable
     def forward(self, preds: Tensor, target: Tensor) -> Tensor:
         """Reject invalid inputs before TorchMetrics resets the running totals."""
         self._check_metric_device(preds, target)
@@ -363,12 +402,7 @@ class Zimtohrli(Metric):
 
         @wraps(compute)
         def checked(*args: Any, **kwargs: Any) -> Tensor:
-            if self._computed is not None or not self._to_sync:
-                return synced(*args, **kwargs)
-            # A failed gather can leave a partial sync cache even when
-            # TorchMetrics has yet to set its synchronized flag.
-            with self._restore_on_error():
-                return synced(*args, **kwargs)
+            return _run_wrapped_compute(self, synced, args, kwargs)
 
         return checked
 
@@ -379,12 +413,7 @@ class Zimtohrli(Metric):
 
         @wraps(update)
         def checked(*args: Any, **kwargs: Any) -> None:
-            if not self._enable_grad and _in_autograd_backward():
-                return
-            # An interrupt can arrive after update has replaced the totals,
-            # so we restore the totals together with the count and cache.
-            with self._restore_on_error():
-                counted(*args, **kwargs)
+            _run_wrapped_update(self, counted, args, kwargs)
 
         return checked
 

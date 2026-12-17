@@ -61,7 +61,14 @@ validation; every public scoring entry point (`zimtohrli`, `distance`,
 `distance_batch` and `Zimtohrli`), as well as the internal `cuda_fused` entry
 points, checks `torch.cuda.is_current_stream_capturing()` on the input device
 and raises a `RuntimeError` instructing the caller to run eagerly outside
-graph capture. No global
+graph capture. Every public scoring entry point (`zimtohrli`, `distance`,
+`distance_batch` and `Zimtohrli`'s `forward`, `update` and `compute`) is also
+decorated with `@torch.compiler.disable`: under `torch.compile(..., fullgraph=False)`
+(the default), outer model and loss operations compile around a clean graph
+break while torchzimtohrli executes eagerly with bitwise forward and backward
+parity; under `torch.compile(..., fullgraph=True)`, TorchDynamo raises
+`torch._dynamo.exc.Unsupported` naming the disabled boundary rather than
+unrolling recurrences or contracting floating-point operations. No global
 precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
 

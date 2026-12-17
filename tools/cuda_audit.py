@@ -106,6 +106,30 @@ extern "C" __global__ void planted_missing_barrier(float* dst, int offset) {
 }
 """
 
+_PLANTED_SYNC_SOURCE = r"""
+extern "C" __global__ void planted_invalid_syncwarp(float* dst) {
+    __shared__ volatile float smem[64];
+    int t = threadIdx.x;
+    smem[t] = (float)t;
+    if (t <= 16) {
+        __syncwarp(0x0000ffffu);
+        dst[t] = smem[t ^ 1];
+    }
+}
+"""
+
+_PLANTED_DIVERGENT_SYNCTHREADS_SOURCE = r"""
+extern "C" __global__ void planted_divergent_syncthreads(float* dst) {
+    __shared__ volatile float smem[64];
+    int t = threadIdx.x;
+    smem[t] = (float)t;
+    if (t < 16) {
+        __syncthreads();
+        dst[t] = smem[t ^ 1];
+    }
+}
+"""
+
 
 def stage(commit: str, directory: Path) -> Path:
     if not re.fullmatch("[0-9a-f]{40}", commit):
@@ -255,6 +279,30 @@ def _run_sanitizer_control_child(tool: str) -> int:
         mod["planted_missing_barrier"](grid=(1, 1, 1), block=(64, 1, 1), args=[dst, 3])
         torch.cuda.synchronize()
         return 0
+    if tool == "synccheck":
+        # -G preserves un-inlined __cuda_sm70_warpsync and full source line info so
+        # compute-sanitizer --tool synccheck catches the invalid active-lane mask.
+        mod = _nvrtc_compile_module(
+            _PLANTED_SYNC_SOURCE,
+            b"planted_synccheck.cu",
+            ["planted_invalid_syncwarp"],
+            [b"--fmad=false", b"-G"],
+        )
+        dst = torch.zeros(64, dtype=torch.float32, device="cuda")
+        mod["planted_invalid_syncwarp"](grid=(1, 1, 1), block=(64, 1, 1), args=[dst])
+        torch.cuda.synchronize()
+        return 0
+    if tool == "synccheck_divergent_probe":
+        mod = _nvrtc_compile_module(
+            _PLANTED_DIVERGENT_SYNCTHREADS_SOURCE,
+            b"planted_divergent_syncthreads.cu",
+            ["planted_divergent_syncthreads"],
+            [b"--fmad=false", b"-lineinfo"],
+        )
+        dst = torch.zeros(64, dtype=torch.float32, device="cuda")
+        mod["planted_divergent_syncthreads"](grid=(1, 1, 1), block=(64, 1, 1), args=[dst])
+        torch.cuda.synchronize()
+        return 0
     raise ValueError(f"unknown sanitizer control: {tool}")
 
 
@@ -367,6 +415,8 @@ def _run_sanitizer_cmd(
                 "RACECHECK SUMMARY:",
                 "Invalid __global__",
                 "Uninitialized",
+                "Barrier error",
+                "Divergent thread",
                 "Hazard",
                 "RAW",
                 "WAR",
@@ -484,12 +534,13 @@ def _worker_run(args: argparse.Namespace) -> int:
         },
     )
 
-    # 3. Planted compute-sanitizer positive controls (3/3) under PYTORCH_NO_CUDA_MEMORY_CACHING=1 + -lineinfo
+    # 3. Planted compute-sanitizer positive controls (4/4) under PYTORCH_NO_CUDA_MEMORY_CACHING=1
     initcheck_scope = _detect_initcheck_scope()
     control_specs = [
         ("memcheck", [], ("Invalid __global__ read",), "planted_oob.cu:"),
         ("initcheck", [], ("Uninitialized __global__ memory read",), "planted_uninit_global.cu:"),
         ("racecheck", ["--racecheck-report", "hazard"], ("Hazard",), "planted_race.cu:"),
+        ("synccheck", [], ("Barrier error detected",), "planted_synccheck.cu:"),
     ]
     controls_report: dict[str, Any] = {"initcheck_documented_scope": initcheck_scope, "controls": {}}
     controls_caught = 0
@@ -518,7 +569,8 @@ def _worker_run(args: argparse.Namespace) -> int:
             entry["tail"] = res["tail"]
         controls_report["controls"][tool] = entry
 
-    # Also probe uninitialized __shared__ memory under initcheck to document tool scope empirically.
+    # Also probe uninitialized __shared__ memory under initcheck and divergent __syncthreads()
+    # under synccheck on Volta+ ITS to document tool scope empirically.
     shared_probe = _run_sanitizer_cmd("initcheck", [], ["--sanitizer-control", "initcheck_shared_probe"])
     shared_out = shared_probe["full_output"]
     controls_report["initcheck_shared_scope_probe"] = {
@@ -527,15 +579,24 @@ def _worker_run(args: argparse.Namespace) -> int:
         "seconds": shared_probe["seconds"],
         "summary_lines": shared_probe["summary_lines"][:8],
     }
+    sync_div_probe = _run_sanitizer_cmd("synccheck", [], ["--sanitizer-control", "synccheck_divergent_probe"])
+    sync_div_out = sync_div_probe["full_output"]
+    controls_report["synccheck_divergent_syncthreads_scope_probe"] = {
+        "detected": sync_div_probe["returncode"] != 0 and ("ERROR SUMMARY: 0 errors" not in sync_div_out),
+        "returncode": sync_div_probe["returncode"],
+        "seconds": sync_div_probe["seconds"],
+        "summary_lines": sync_div_probe["summary_lines"][:8],
+    }
     controls_report["caught_count"] = controls_caught
     controls_report["total_controls"] = len(control_specs)
     record("planted_sanitizer_controls", controls_caught == len(control_specs), controls_report)
 
-    # 4. Real _cuda_fused.py & _alignment._WALK_SOURCE compute-sanitizer passes (3/3)
+    # 4. Real _cuda_fused.py & _alignment._WALK_SOURCE compute-sanitizer passes (4/4)
     workload_specs = [
         ("memcheck", []),
         ("initcheck", []),
         ("racecheck", ["--racecheck-report", "hazard"]),
+        ("synccheck", []),
     ]
     workload_report: dict[str, Any] = {}
     workloads_clean = 0
@@ -1024,12 +1085,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pyohrli-dir", default=PYOHRLI_DIR, help=argparse.SUPPRESS)
     parser.add_argument(
         "--sanitizer-control",
-        choices=("memcheck", "initcheck", "initcheck_shared_probe", "racecheck"),
+        choices=(
+            "memcheck",
+            "initcheck",
+            "initcheck_shared_probe",
+            "racecheck",
+            "synccheck",
+            "synccheck_divergent_probe",
+        ),
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--sanitizer-workload",
-        choices=("memcheck", "initcheck", "racecheck"),
+        choices=("memcheck", "initcheck", "racecheck", "synccheck"),
         help=argparse.SUPPRESS,
     )
     args = parser.parse_args(argv)

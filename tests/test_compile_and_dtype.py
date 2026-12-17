@@ -1,0 +1,318 @@
+"""Execution-context contracts: @torch.compiler.disable and Zimtohrli dtype-cast hardening."""
+
+from __future__ import annotations
+
+import importlib.util
+import subprocess
+import sys
+
+import pytest
+import torch
+import torch.nn as nn
+
+from torchzimtohrli import distance, distance_batch, zimtohrli
+
+_HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
+_REQUIRES_METRICS = pytest.mark.skipif(
+    not _HAS_TORCHMETRICS, reason="requires torchzimtohrli[metrics]"
+)
+
+
+def _sample_pair(length: int = 16, *, device: str = "cpu") -> tuple[torch.Tensor, torch.Tensor]:
+    ref = torch.linspace(-0.75, 0.75, length, device=device, dtype=torch.float32)
+    est = (ref.roll(5) * 0.65).contiguous()
+    return est, ref
+
+
+def _run_compile_subprocess(code: str) -> None:
+    """Execute torch.compile checks in an isolated subprocess so Dynamo weakref caches
+    never perturb sys.settrace-based interrupt tests in the main pytest process."""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"compile contract subprocess failed (rc={proc.returncode})\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+_FUNCTIONAL_COMPILE_SCRIPT = r"""
+import torch
+from torchzimtohrli import distance, distance_batch, zimtohrli
+
+ref = torch.linspace(-0.75, 0.75, 16, dtype=torch.float32)
+est = (ref.roll(5) * 0.65).contiguous()
+
+def outer_pre(x):
+    return torch.tanh(x * 0.9 + 0.05) * 0.95
+
+def run_zimtohrli(x, target):
+    return zimtohrli(outer_pre(x), target) * 2.5 + 0.125
+
+def run_distance(x, target):
+    return distance(target, outer_pre(x)) * 2.5 + 0.125
+
+def run_distance_batch(x, target):
+    return distance_batch(target, outer_pre(x)).sum() * 2.5 + 0.125
+
+# 1. aot_eager forward + backward bitwise parity with eager
+for name, fn, x_base, r_base in [
+    ("zimtohrli", run_zimtohrli, est, ref),
+    ("distance", run_distance, est, ref),
+    ("distance_batch", run_distance_batch, est[None, None, :], ref[None, None, :]),
+]:
+    x_e = x_base.detach().clone().requires_grad_(True)
+    y_e = fn(x_e, r_base)
+    (g_e,) = torch.autograd.grad(y_e, x_e)
+
+    compiled = torch.compile(fn, backend="aot_eager")
+    x_c = x_base.detach().clone().requires_grad_(True)
+    y_c = compiled(x_c, r_base)
+    (g_c,) = torch.autograd.grad(y_c, x_c)
+
+    assert torch.equal(y_e, y_c), f"{name}: compiled forward drifted from eager"
+    assert torch.equal(g_e, g_c), f"{name}: compiled backward drifted from eager"
+    assert torch.isfinite(y_c).all() and torch.isfinite(g_c).all()
+
+# 2. Planted negative control: unguarded traceable helper compiles cleanly under fullgraph=True
+def unguarded_control(x, target):
+    return (torch.tanh(x * 0.9) - target).square().mean()
+
+ctrl_compiled = torch.compile(unguarded_control, backend="aot_eager", fullgraph=True)
+assert torch.equal(ctrl_compiled(est, ref), unguarded_control(est, ref))
+
+# 3. fullgraph=True rejects every disabled functional entry point with a clear graph-break error
+for name, fn in [
+    ("zimtohrli", lambda x, r: zimtohrli(torch.tanh(x * 0.9), r)),
+    ("distance", lambda x, r: distance(r, torch.tanh(x * 0.9))),
+    ("distance_batch", lambda x, r: distance_batch(r[None, None, :], torch.tanh(x * 0.9)[None, None, :])),
+]:
+    compiled_fg = torch.compile(fn, backend="aot_eager", fullgraph=True)
+    try:
+        compiled_fg(est, ref)
+    except torch._dynamo.exc.Unsupported as exc:
+        msg = str(exc).lower()
+        assert "disable" in msg or "torchzimtohrli" in msg, f"{name}: unexpected error {exc!r}"
+    else:
+        raise AssertionError(f"{name}: expected torch._dynamo.exc.Unsupported under fullgraph=True")
+"""
+
+
+_METRIC_COMPILE_SCRIPT = r"""
+import torch
+from torchzimtohrli import Zimtohrli
+
+ref = torch.linspace(-0.75, 0.75, 16, dtype=torch.float32)
+est = (ref.roll(5) * 0.65).contiguous()
+
+def outer_pre(x):
+    return torch.tanh(x * 0.9 + 0.05) * 0.95
+
+# 1. Forward + backward bitwise parity with eager
+m_eager = Zimtohrli()
+m_comp = Zimtohrli()
+
+def step_eager(x, target):
+    return m_eager(outer_pre(x), target) * 2.0 + 0.25
+
+def step_comp(x, target):
+    return m_comp(outer_pre(x), target) * 2.0 + 0.25
+
+x_e = est.detach().clone().requires_grad_(True)
+y_e = step_eager(x_e, ref)
+(g_e,) = torch.autograd.grad(y_e, x_e)
+
+x_c = est.detach().clone().requires_grad_(True)
+y_c = torch.compile(step_comp, backend="aot_eager")(x_c, ref)
+(g_c,) = torch.autograd.grad(y_c, x_c)
+
+assert torch.equal(y_e, y_c)
+assert torch.equal(g_e, g_c)
+assert torch.equal(m_eager.sum_distance, m_comp.sum_distance)
+assert torch.equal(m_eager.total, m_comp.total)
+
+# 2. Compiled update + compute matches eager bitwise
+m_u_eager = Zimtohrli()
+m_u_comp = Zimtohrli()
+
+def update_and_compute_eager(x, target):
+    m_u_eager.update(outer_pre(x), target)
+    return m_u_eager.compute() * 3.0
+
+def update_and_compute_comp(x, target):
+    m_u_comp.update(outer_pre(x), target)
+    return m_u_comp.compute() * 3.0
+
+res_e = update_and_compute_eager(est, ref)
+res_c = torch.compile(update_and_compute_comp, backend="aot_eager")(est, ref)
+assert torch.equal(res_e, res_c)
+assert torch.equal(m_u_eager.sum_distance, m_u_comp.sum_distance)
+assert torch.equal(m_u_eager.total, m_u_comp.total)
+
+# 3. fullgraph=True rejects forward, update, and compute
+m_fg = Zimtohrli()
+m_fg.update(est, ref)
+for label, fn in [
+    ("forward", lambda x, r: m_fg(outer_pre(x), r)),
+    ("update", lambda x, r: (m_fg.update(outer_pre(x), r), x.sum())[1]),
+    ("compute", lambda x, r: m_fg.compute() + x.sum()),
+]:
+    compiled_fg = torch.compile(fn, backend="aot_eager", fullgraph=True)
+    try:
+        compiled_fg(est, ref)
+    except torch._dynamo.exc.Unsupported as exc:
+        msg = str(exc).lower()
+        assert "disable" in msg or "torchzimtohrli" in msg, f"Zimtohrli.{label}: unexpected {exc!r}"
+    else:
+        raise AssertionError(f"Zimtohrli.{label}: expected Unsupported under fullgraph=True")
+"""
+
+
+def test_torch_compile_aot_eager_and_fullgraph_functional_with_planted_control():
+    """Outer compiled ops around zimtohrli/distance/distance_batch match eager bitwise and reject fullgraph."""
+    _run_compile_subprocess(_FUNCTIONAL_COMPILE_SCRIPT)
+
+
+def test_compiler_disable_preserves_torch_func_and_forward_ad():
+    """Decorating public entry points with @torch.compiler.disable keeps torch.func and forward AD intact."""
+    est, ref = _sample_pair(16)
+    grad_fn = torch.func.grad(lambda x: zimtohrli(x, ref))
+    g = grad_fn(est)
+    assert g.shape == est.shape and torch.isfinite(g).all() and g.abs().max() > 0
+
+    tangent = torch.ones_like(est)
+    with torch.autograd.forward_ad.dual_level():
+        dual_est = torch.autograd.forward_ad.make_dual(est, tangent)
+        dual_out = zimtohrli(dual_est, ref)
+        jvp_val = torch.autograd.forward_ad.unpack_dual(dual_out).tangent
+    assert jvp_val is not None and torch.isfinite(jvp_val).all()
+    torch.testing.assert_close(jvp_val, (g * tangent).sum(), rtol=1e-4, atol=1e-6)
+
+
+@_REQUIRES_METRICS
+def test_torch_compile_aot_eager_metric_forward_update_compute_and_fullgraph():
+    """Zimtohrli forward, update, and compute break cleanly under torch.compile and reject fullgraph."""
+    _run_compile_subprocess(_METRIC_COMPILE_SCRIPT)
+
+
+@_REQUIRES_METRICS
+def test_zimtohrli_dtype_casts_before_and_after_update_with_planted_unguarded_control():
+    """Zimtohrli preserves float64 sum_distance and int64 total across casts; unguarded Metric fails."""
+    from torchmetrics import Metric
+
+    from torchzimtohrli import Zimtohrli
+
+    # Planted negative control: an unguarded torchmetrics.Metric subclass with float64 sum and
+    # int64 total silently loses float64 precision under Lightning bf16-true (.to(dtype=bfloat16))
+    # and loses both dtypes under .set_dtype(torch.bfloat16).
+    class _UnguardedMetric(Metric):
+        def __init__(self) -> None:
+            super().__init__()
+            self.add_state("sum_distance", default=torch.tensor(0.0, dtype=torch.float64), dist_reduce_fx="sum")
+            self.add_state("total", default=torch.tensor(0, dtype=torch.int64), dist_reduce_fx="sum")
+
+        def update(self, val: torch.Tensor) -> None:
+            self.sum_distance = self.sum_distance + val.double()
+            self.total = self.total + 1
+
+        def compute(self) -> torch.Tensor:
+            return (self.sum_distance / self.total).float()
+
+    class _LightningLikeModule(nn.Module):
+        def __init__(self, metric: Metric) -> None:
+            super().__init__()
+            self.layer = nn.Linear(4, 4)
+            self.metric = metric
+
+    unguarded_parent = _LightningLikeModule(_UnguardedMetric())
+    unguarded_parent.to(dtype=torch.bfloat16)
+    assert unguarded_parent.metric.sum_distance.dtype == torch.bfloat16, (
+        "planted negative control must demonstrate unguarded Metric downcasting under .to(dtype=bfloat16)"
+    )
+    unguarded_set = _UnguardedMetric()
+    unguarded_set.set_dtype(torch.bfloat16)
+    assert unguarded_set.sum_distance.dtype == torch.bfloat16
+    assert unguarded_set.total.dtype == torch.bfloat16
+
+    # Guarded Zimtohrli: test every cast before update AND after update/compute, direct & via parent.
+    est, ref = _sample_pair(16)
+    expected_single = zimtohrli(est, ref).double().item()
+    bf16_template = torch.empty(1, dtype=torch.bfloat16)
+
+    cast_ops = [
+        ("half", lambda m: m.half()),
+        ("bfloat16", lambda m: m.bfloat16()),
+        ("float", lambda m: m.float()),
+        ("double", lambda m: m.double()),
+        ("to_bf16_kw", lambda m: m.to(dtype=torch.bfloat16)),
+        ("to_f16_kw", lambda m: m.to(dtype=torch.float16)),
+        ("to_f32_kw", lambda m: m.to(dtype=torch.float32)),
+        ("to_bf16_pos", lambda m: m.to(torch.bfloat16)),
+        ("to_tensor_bf16", lambda m: m.to(bf16_template)),
+        ("to_cpu_bf16", lambda m: m.to(device="cpu", dtype=torch.bfloat16)),
+        ("type_bf16", lambda m: m.type(torch.bfloat16)),
+    ]
+
+    for via_parent in (False, True):
+        metric = Zimtohrli()
+        target_mod: nn.Module = _LightningLikeModule(metric) if via_parent else metric
+
+        # Apply every cast BEFORE any update
+        for label, cast in cast_ops:
+            cast(target_mod)
+            assert metric.sum_distance.dtype == torch.float64, (via_parent, label, "before update")
+            assert metric.total.dtype == torch.int64, (via_parent, label, "before update")
+            assert metric.dtype == torch.float64, (via_parent, label, "before update _dtype")
+            assert metric._defaults["sum_distance"].dtype == torch.float64
+            assert metric._defaults["total"].dtype == torch.int64
+
+        # Update, compute, then apply every cast AFTER update/compute
+        metric.update(est, ref)
+        before_mean = metric.compute()
+        assert before_mean.dtype == torch.float32
+        for label, cast in cast_ops:
+            cast(target_mod)
+            assert metric.sum_distance.dtype == torch.float64, (via_parent, label, "after update")
+            assert metric.total.dtype == torch.int64, (via_parent, label, "after update")
+            assert metric.dtype == torch.float64, (via_parent, label, "after update _dtype")
+            assert metric._defaults["sum_distance"].dtype == torch.float64
+            assert metric._defaults["total"].dtype == torch.int64
+            assert torch.equal(metric.compute(), before_mean)
+
+        # Parent layer itself DID cast under bfloat16 (proving the parent cast ran)
+        if via_parent:
+            target_mod.to(dtype=torch.bfloat16)
+            assert target_mod.layer.weight.dtype == torch.bfloat16
+            assert metric.sum_distance.dtype == torch.float64
+            assert metric.total.dtype == torch.int64
+
+        # Second update still accumulates accurately in float64/int64
+        metric.update(est, ref)
+        assert metric.total.item() == 2
+        torch.testing.assert_close(
+            metric.sum_distance,
+            torch.tensor(2.0 * expected_single, dtype=torch.float64),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+    # Device moves remain honored (CPU -> meta with simultaneous dtype cast)
+    metric_move = Zimtohrli()
+    metric_move.to(device="meta", dtype=torch.bfloat16)
+    assert metric_move.device == torch.device("meta")
+    assert metric_move.sum_distance.device == torch.device("meta")
+    assert metric_move.total.device == torch.device("meta")
+    assert metric_move.sum_distance.dtype == torch.float64
+    assert metric_move.total.dtype == torch.int64
+
+    # Direct set_dtype also preserves float64/int64
+    metric_sd = Zimtohrli()
+    metric_sd.update(est, ref)
+    metric_sd.set_dtype(torch.bfloat16)
+    assert metric_sd.sum_distance.dtype == torch.float64
+    assert metric_sd.total.dtype == torch.int64
+    assert metric_sd.compute().dtype == torch.float32

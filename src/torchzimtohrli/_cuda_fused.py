@@ -6,7 +6,7 @@
 """CUDA forward scoring kernels and per-device NVRTC loader."""
 
 import ctypes
-from functools import cache, wraps
+from functools import wraps
 import sys
 import threading
 from typing import NamedTuple
@@ -279,7 +279,59 @@ def _probe_available(device: torch.device) -> bool:
     return _unavailable_reason(device) is None
 
 
-_available_cached = cache(_probe_available)
+class _CacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    maxsize: int | None
+    currsize: int
+
+
+_available_cache: dict[torch.device, bool] = {}
+_available_locks_guard = threading.Lock()
+_available_locks: dict[torch.device, threading.Lock] = {}
+_available_hits = 0
+_available_misses = 0
+
+
+def _available_key_lock(device: torch.device) -> threading.Lock:
+    lock = _available_locks.get(device)
+    if lock is not None:
+        return lock
+    with _available_locks_guard:
+        return _available_locks.setdefault(device, threading.Lock())
+
+
+def _available_cache_clear() -> None:
+    global _available_hits, _available_misses
+    with _available_locks_guard:
+        _available_cache.clear()
+        _available_hits = 0
+        _available_misses = 0
+
+
+def _available_cache_info() -> _CacheInfo:
+    with _available_locks_guard:
+        return _CacheInfo(_available_hits, _available_misses, None, len(_available_cache))
+
+
+def _available_cached(device: torch.device) -> bool:
+    global _available_hits, _available_misses
+    cached = _available_cache.get(device)
+    if cached is not None:
+        with _available_locks_guard:
+            _available_hits += 1
+        return cached
+    with _available_key_lock(device):
+        cached = _available_cache.get(device)
+        if cached is not None:
+            with _available_locks_guard:
+                _available_hits += 1
+            return cached
+        result = _probe_available(device)
+        with _available_locks_guard:
+            _available_cache[device] = result
+            _available_misses += 1
+        return result
 
 
 @wraps(_probe_available)
@@ -294,8 +346,8 @@ def available(device: torch.device) -> bool:
     return _available_cached(device)
 
 
-available.cache_clear = _available_cached.cache_clear
-available.cache_info = _available_cached.cache_info
+available.cache_clear = _available_cache_clear
+available.cache_info = _available_cache_info
 
 
 def _compile(nvrtc, program, flags):
@@ -386,13 +438,6 @@ def _check_not_capturing() -> None:
         raise RuntimeError(_GRAPH_CAPTURE_UNSUPPORTED)
 
 
-class _CacheInfo(NamedTuple):
-    hits: int
-    misses: int
-    maxsize: int | None
-    currsize: int
-
-
 _kernel_cache: dict[tuple[torch.device, bool], tuple] = {}
 _kernel_locks_guard = threading.Lock()
 _kernel_locks: dict[tuple[torch.device, bool], threading.Lock] = {}
@@ -417,7 +462,8 @@ def _kernels_cache_clear() -> None:
 
 
 def _kernels_cache_info() -> _CacheInfo:
-    return _CacheInfo(_kernel_hits, _kernel_misses, None, len(_kernel_cache))
+    with _kernel_locks_guard:
+        return _CacheInfo(_kernel_hits, _kernel_misses, None, len(_kernel_cache))
 
 
 @wraps(_compile_kernels)
@@ -427,16 +473,18 @@ def _kernels(device: torch.device, *, walk: bool = False):
     key = (normalized, bool(walk))
     cached = _kernel_cache.get(key)
     if cached is not None:
-        _kernel_hits += 1
+        with _kernel_locks_guard:
+            _kernel_hits += 1
         return cached
     with _key_lock(key):
         cached = _kernel_cache.get(key)
         if cached is not None:
-            _kernel_hits += 1
+            with _kernel_locks_guard:
+                _kernel_hits += 1
             return cached
         compiled = _compile_kernels(normalized, walk=bool(walk))
-        _kernel_cache[key] = compiled
         with _kernel_locks_guard:
+            _kernel_cache[key] = compiled
             _kernel_misses += 1
         return compiled
 
