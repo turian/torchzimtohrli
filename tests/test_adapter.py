@@ -58,7 +58,7 @@ def test_worker_preserves_pairs_channels_and_both_rejection_reasons(tmp_path):
     rows = _read(scores)
     assert [row["pair_key"] for row in rows] == ["right", "mono", "both", "left", "estimate"]
     assert {row["metric_name"] for row in rows} == {
-        "torchzimtohrli_0_9_0_bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94"
+        "torchzimtohrli_0_9_1_bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94"
     }
     for row in rows:
         assert set(row) == {"pair_key", "metric_name", "outputs"}

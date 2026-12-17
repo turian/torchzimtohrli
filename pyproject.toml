@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "torchzimtohrli"
-version = "0.9.0"
+version = "0.9.1"
 description = "Audio distance for equal-length waveforms with PyTorch and optional TorchMetrics"
 authors = [{name = "Joseph Turian"}]
 maintainers = [{name = "Joseph Turian"}]

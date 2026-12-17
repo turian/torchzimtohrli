@@ -10,10 +10,10 @@ can change the order of alignment decisions.
 The functional helpers (`zimtohrli`, `distance`, `distance_batch`) require only
 PyTorch. `Zimtohrli` is imported lazily and requires the optional `metrics` extra
 (`pip install "torchzimtohrli[metrics]"`). Published `0.9.0` on PyPI still
-installs `torchmetrics>=1.9` unconditionally; moving `torchmetrics` to the
-optional `metrics` extra applies to subsequent releases (`> 0.9.0`, for example
-`0.9.1`), where accessing `Zimtohrli` without `torchmetrics` installed raises
-`ModuleNotFoundError` naming `torchzimtohrli[metrics]`.
+installs `torchmetrics>=1.9` unconditionally; starting in `0.9.1`,
+`torchmetrics` is an optional `metrics` extra and accessing `Zimtohrli`
+without `torchmetrics` installed raises `ModuleNotFoundError` naming
+`torchzimtohrli[metrics]`.
 
 ```python
 import torch
