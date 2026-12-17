@@ -33,7 +33,7 @@
   statement, allowed axioms and kernel replay. Check that a provable weakening is rejected.
   Name the pinned implementation and exercise the public PyTorch caller separately.
 - **DO: Distinguish observed execution from inference.** Label planned reads and recomputed decisions explicitly. Claim that an operation executed only when we observed it in the actual caller.
-- **DO: Turn every discovered bug into a permanent verifier claim, probe the pinned upstream reference with the same witness, and record what we tried in the PR description.** Add a deterministic Rust check (and a Lean `Float32.Model` or statement lemma for scalar or structural bounds) paired with a planted-mistake negative control in the verifier, replay the bit-exact shrunk witness against the pinned upstream reference to classify whether it breaks similarly (implementation-only bug, shared upstream defect, upstream-only defect, or perturbation fragility), and state the sweep or tool, witness, reference outcome, and new claim in the fix PR body.
+- **DO: Turn every numerical, correctness, security or verifier-soundness bug into a permanent verifier claim, probe the pinned upstream reference with the same witness, and record what we tried in the PR description.** Add a compact deterministic Rust check (and a Lean `Float32.Model` or statement lemma for scalar or structural bounds) paired with a planted-mistake negative control in the verifier, keep PR CI fast by placing micro-witnesses in existing jobs and heavier sweeps or reference replays on Modal, replay the bit-exact shrunk witness against the pinned upstream reference to classify whether it breaks similarly (implementation-only bug, shared upstream defect, upstream-only defect, or perturbation fragility), and state the sweep or tool, witness, reference outcome, and new claim in the fix PR body.
 
 ## Where things run
 
@@ -46,6 +46,7 @@
 ## Writing and review
 
 - **DO: Write our repository and package names in lowercase, even at the start of a sentence.** Preserve the exact case of code identifiers, file paths and environment variables.
+- **DO: Name tasks, claims, checks, issues and findings in plain English with full links; ban opaque letter-number tracking codes.** Never invent or introduce cryptic shorthand prefixes in docs, `AGENTS.md`, release notes, issue titles, comments or new code; keep only external technical standards and identifiers (such as `SHA-256`, `IEEE-754`, `f32`, `PCM16`, GPU SKUs, version tags and GitHub issue or PR links).
 - **DO: Use GitHub Releases as the changelog; do not add a `CHANGELOG.md` or repeat install boilerplate.** Start with a one-line link to the paired release, group changes into thematic bullets with merged PR links, keep internal security-advisory labels and internal tracking codes out of public notes, add a short plain-English `Verification` summary including measured release/verification speed highlights when notable (and in annotated tag messages), include a compact `SHA-256` block for product archives, and end with the GitHub `Full Changelog` compare link when a previous tag exists.
 - **DO: Write Markdown in the scientific “we”.** Explain the question, evidence and limitations
   in reading order. Describe disagreements through their technical consequences. Keep review
