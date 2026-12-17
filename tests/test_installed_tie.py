@@ -123,7 +123,7 @@ def test_reject_altered_tie_observations():
 
 
 def test_strict_axial_winner_reuses_the_reference_frame():
-    """V09 supplied spectra, run in the source, wheel and sdist suites."""
+    """Alignment-tie supplied spectra, run in the source, wheel and sdist suites."""
     import torch
     from torchzimtohrli import _alignment, _nsim
 

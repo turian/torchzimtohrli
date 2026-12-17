@@ -37,7 +37,7 @@ def waveform_pair(samples: int) -> tuple[Tensor, Tensor]:
 
 
 def seeded_signs(samples: int) -> list[float]:
-    """V18 SplitMix64, seed zero, one high bit per sample in time order."""
+    """Derivative-check SplitMix64, seed zero, one high bit per sample in time order."""
     mask = (1 << 64) - 1
     state = 0
     signs = []

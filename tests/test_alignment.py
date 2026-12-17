@@ -116,7 +116,7 @@ def test_every_binary_one_bin_pair_through_six_frames():
 
 
 def test_supplied_spectrograms_distinguish_walk_ties_and_first_edge():
-    # Independent V09 examples. All-zero frames give an exact three-way
+    # Independent alignment-tie examples. All-zero frames give an exact three-way
     # tie. In the second lane a reverse traceback would visit (2,2).
     a = torch.tensor([[0, 0, 0], [0, 0, 8], [0, 1, 0]], dtype=torch.float32)[..., None]
     b = torch.tensor([[0, 0, 0], [0, 0, 0], [0, 0, 1]], dtype=torch.float32)[..., None]

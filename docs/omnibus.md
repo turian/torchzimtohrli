@@ -1,20 +1,20 @@
 # Development guide
 
 The [product roadmap](https://github.com/turian/torchzimtohrli/issues/1)
-tracks scope and dependencies. The identifiers below are stable planning
-references. Follow the links for acceptance criteria and current results.
+tracks scope and dependencies. Follow the links below for acceptance criteria
+and current results.
 
 ## Where to start
 
 | Question | Work items |
 | --- | --- |
-| What do the caller and the reference agree on? | [T01 · Tensor contract](https://github.com/turian/torchzimtohrli/issues/2) and [V05 · Profile comparison](https://github.com/turian/verifyzimtohrli/issues/15) |
-| Where does the baseline spend its time? | [T02 · Native baselines](https://github.com/turian/torchzimtohrli/issues/15), [T03 · Filterbank prototype](https://github.com/turian/torchzimtohrli/issues/16) and [T04 · Alignment prototype](https://github.com/turian/torchzimtohrli/issues/17) |
-| How do samples become perceptual frames? | [T05 · Input validation](https://github.com/turian/torchzimtohrli/issues/18), [T06 · Rotators](https://github.com/turian/torchzimtohrli/issues/3), [T07 · Resonator](https://github.com/turian/torchzimtohrli/issues/19) and [T08 · Perceptual mapping](https://github.com/turian/torchzimtohrli/issues/4) |
-| How do frames become a distance? | [T09 · Alignment](https://github.com/turian/torchzimtohrli/issues/5), [T10 · Modified NSIM](https://github.com/turian/torchzimtohrli/issues/6) and [T11 · Single-pair scoring](https://github.com/turian/torchzimtohrli/issues/20) |
-| What must accelerated execution preserve? | [T12 · CPU agreement](https://github.com/turian/torchzimtohrli/issues/21), [T13 · Batching](https://github.com/turian/torchzimtohrli/issues/7), [T14 · CUDA](https://github.com/turian/torchzimtohrli/issues/22), [T15 · Memory](https://github.com/turian/torchzimtohrli/issues/13) and [T16 · Gradients](https://github.com/turian/torchzimtohrli/issues/8) |
-| Which changes improve the actual workload? | [T17 · Optimization](https://github.com/turian/torchzimtohrli/issues/23), [T18 · Measurements](https://github.com/turian/torchzimtohrli/issues/11) and [T19 · Application adapter](https://github.com/turian/torchzimtohrli/issues/9) |
-| Which bytes did we check? | [T20 · Public examples](https://github.com/turian/torchzimtohrli/issues/24), [T21 · Distribution tests](https://github.com/turian/torchzimtohrli/issues/10), [T22 · Candidate](https://github.com/turian/torchzimtohrli/issues/25), [V20 · Independent checks](https://github.com/turian/verifyzimtohrli/issues/9) and [T23 · Release](https://github.com/turian/torchzimtohrli/issues/12) |
+| What do the caller and the reference agree on? | [Tensor contract](https://github.com/turian/torchzimtohrli/issues/2) and [Profile comparison](https://github.com/turian/verifyzimtohrli/issues/15) |
+| Where does the baseline spend its time? | [Native baselines](https://github.com/turian/torchzimtohrli/issues/15), [Filterbank prototype](https://github.com/turian/torchzimtohrli/issues/16) and [Alignment prototype](https://github.com/turian/torchzimtohrli/issues/17) |
+| How do samples become perceptual frames? | [Input validation](https://github.com/turian/torchzimtohrli/issues/18), [Rotators](https://github.com/turian/torchzimtohrli/issues/3), [Resonator](https://github.com/turian/torchzimtohrli/issues/19) and [Perceptual mapping](https://github.com/turian/torchzimtohrli/issues/4) |
+| How do frames become a distance? | [Alignment](https://github.com/turian/torchzimtohrli/issues/5), [Modified NSIM](https://github.com/turian/torchzimtohrli/issues/6) and [Single-pair scoring](https://github.com/turian/torchzimtohrli/issues/20) |
+| What must accelerated execution preserve? | [CPU agreement](https://github.com/turian/torchzimtohrli/issues/21), [Batching](https://github.com/turian/torchzimtohrli/issues/7), [CUDA](https://github.com/turian/torchzimtohrli/issues/22), [Memory](https://github.com/turian/torchzimtohrli/issues/13) and [Gradients](https://github.com/turian/torchzimtohrli/issues/8) |
+| Which changes improve the actual workload? | [Optimization](https://github.com/turian/torchzimtohrli/issues/23), [Measurements](https://github.com/turian/torchzimtohrli/issues/11) and [Application adapter](https://github.com/turian/torchzimtohrli/issues/9) |
+| Which bytes did we check? | [Public examples](https://github.com/turian/torchzimtohrli/issues/24), [Distribution tests](https://github.com/turian/torchzimtohrli/issues/10), [Candidate](https://github.com/turian/torchzimtohrli/issues/25), [Independent checks](https://github.com/turian/verifyzimtohrli/issues/9) and [Release](https://github.com/turian/torchzimtohrli/issues/12) |
 
 ## The first implementation decision
 
