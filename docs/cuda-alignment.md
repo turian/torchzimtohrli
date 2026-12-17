@@ -62,3 +62,28 @@ status and the printed environment line with the result. The Hugging Face
 route downloads the pushed public commit. The
 [CUDA stress catalog](https://github.com/turian/torchzimtohrli/issues/229)
 holds the measured receipts.
+
+## Compact GPU qualification and constant parity
+
+[`tests/test_constants_parity.py`](../tests/test_constants_parity.py) walks every
+module-level numeric table, registered module buffer, metric state tensor, and
+device-computed coefficient table in torchzimtohrli to check determinism on CPU
+and zero-ULP bitwise parity between CPU and CUDA when a GPU is available.
+
+[`tools/cuda_audit.py`](../tools/cuda_audit.py) runs a compact GPU qualification
+pass outside the installed package on a Modal L4 sandbox (or locally via
+`--worker` on a CUDA host). Under `PYTORCH_NO_CUDA_MEMORY_CACHING=1` and NVRTC
+`-lineinfo`, it verifies three planted `compute-sanitizer` positive controls
+(`memcheck` out-of-bounds global read, `initcheck` uninitialized global-memory
+read from `torch.empty`, and `racecheck` missing `__syncthreads()` barrier, plus
+an explicit scope probe confirming whether `initcheck` covers `__shared__`
+memory in the installed sanitizer build), runs all three sanitizer tools against
+`_cuda_fused.py` and `_alignment._WALK_SOURCE`, checks planted `--fmad=true` and
+off-by-one `_FIR` stride controls, compares fused and unfused CUDA (`0 ULP`),
+CPU and CUDA energy/distance, six non-contiguous or special views, eight-lane
+heterogeneous batch isolation, backward finiteness, and pinned Google C++
+`Pyohrli` scores.
+
+```sh
+uv run --script tools/cuda_audit.py --commit "$(git rev-parse HEAD)" --run
+```
