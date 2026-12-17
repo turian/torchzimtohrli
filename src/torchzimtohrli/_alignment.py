@@ -94,9 +94,9 @@ def _fused_chunks(reference: Tensor, estimate: Tensor, *, fused: bool) -> tuple[
     chunks = _walk_chunks(lanes, frames)
     if not chunks:
         return ()
-    from ._cuda_fused import needs_grad
+    from ._cuda_fused import available, needs_grad
 
-    if needs_grad(reference) or needs_grad(estimate):
+    if needs_grad(reference) or needs_grad(estimate) or not available(reference.device):
         return ()
     return chunks
 
@@ -127,7 +127,7 @@ def _chunked_walk(
 @torch.no_grad()
 def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, Tensor | None]:
     """Consume finite interior binary64 deltas. Borders are never read."""
-    from ._cuda_fused import _kernels
+    from ._cuda_fused import _kernels, available
 
     if not isinstance(audit, bool):
         raise TypeError("audit must be a bool")
@@ -138,6 +138,8 @@ def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, T
         raise ValueError("grid exceeds the bounded walk dimensions")
     if not local.is_cuda or local.layout != torch.strided:
         raise ValueError("expected strided CUDA costs")
+    if not available(local.device):
+        raise RuntimeError("cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch")
     with torch.cuda.device(local.device):
         local = local.resolve_neg().contiguous()
         paths = local.new_zeros((lanes, _capacity(rows, cols), 2), dtype=torch.long)
