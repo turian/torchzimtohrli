@@ -13,6 +13,18 @@ requires-python = ">=3.12,<3.16"
 license = "Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 dependencies = ["torch>=2.14.1", "torchmetrics>=1.9"]
+keywords = ["zimtohrli", "pytorch", "torchmetrics", "audio-quality", "psychoacoustic"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Sound/Audio :: Analysis",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/turian/torchzimtohrli"
+Documentation = "https://github.com/turian/torchzimtohrli#readme"
+Source = "https://github.com/turian/torchzimtohrli"
+Issues = "https://github.com/turian/torchzimtohrli/issues"
 
 [dependency-groups]
 dev = [{ include-group = "test" }, { include-group = "build" }, "scipy==1.18.1", "numpy==2.5.5"]

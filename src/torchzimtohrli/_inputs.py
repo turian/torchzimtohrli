@@ -46,6 +46,57 @@ def _check_samples(name: str, signal: Tensor) -> None:
         raise ValueError(f"{name} samples must lie in [-1, 1]")
 
 
+def _is_vmap_tensor(signal: Tensor) -> bool:
+    cur = signal
+    while torch._C._functorch.is_functorch_wrapped_tensor(cur):
+        if torch._C._functorch.is_batchedtensor(cur):
+            return True
+        cur = torch._C._functorch.get_unwrapped(cur)
+    return False
+
+
+def _check_vmap(reference: object, estimate: object) -> None:
+    if (isinstance(reference, Tensor) and _is_vmap_tensor(reference)) or (
+        isinstance(estimate, Tensor) and _is_vmap_tensor(estimate)
+    ):
+        raise ValueError(
+            "torch.func.vmap is not supported because zimtohrli uses data-dependent "
+            "validation and alignment routes; use distance_batch or zimtohrli on "
+            "batched tensors for per-example gradients"
+        )
+
+
+def _needs_grad(signal: Tensor) -> bool:
+    return (torch.is_grad_enabled() and signal.requires_grad) or (
+        torch.autograd.forward_ad.unpack_dual(signal).tangent is not None
+    )
+
+
+def _check_pair(reference: Tensor, estimate: Tensor) -> tuple[int, int]:
+    """Validate vmap, dtype, device, extent, grad budget and sample bounds without reshaping."""
+    _check_vmap(reference, estimate)
+    for name, signal in (("reference", reference), ("estimate", estimate)):
+        if signal.dtype != torch.float32:
+            raise TypeError(f"{name} must have dtype torch.float32")
+    if reference.device != estimate.device:
+        raise ValueError("reference and estimate must be on the same device")
+    if reference.device.type not in ("cpu", "cuda"):
+        raise ValueError("waveforms must be on CPU or CUDA")
+
+    samples = reference.shape[-1]
+    lanes = reference.numel() // samples
+    check_extent(lanes, samples)
+    if (
+        (_needs_grad(reference) or _needs_grad(estimate))
+        and reference.numel() > _MAX_GRAD_LANE_SAMPLES
+    ):
+        raise ValueError(f"autograd requires B*C*T <= {_MAX_GRAD_LANE_SAMPLES}")
+
+    _check_samples("reference", reference)
+    _check_samples("estimate", estimate)
+    return lanes, samples
+
+
 def prepare_pair(
     reference: Tensor,
     estimate: Tensor,
@@ -63,28 +114,13 @@ def prepare_pair(
         raise TypeError("reduction must be a string")
     if reduction not in ("mean", "rms", "none"):
         raise ValueError("reduction must be 'mean', 'rms' or 'none'")
+    _check_vmap(reference, estimate)
 
     _layout("reference", reference, batched)
     _layout("estimate", estimate, batched)
     if reference.shape != estimate.shape:
         raise ValueError("reference and estimate must have identical shapes")
-    if reference.device != estimate.device:
-        raise ValueError("reference and estimate must be on the same device")
-    if reference.device.type not in ("cpu", "cuda"):
-        raise ValueError("waveforms must be on CPU or CUDA")
-
-    samples = reference.shape[-1]
-    lanes = reference.numel() // samples
-    check_extent(lanes, samples)
-    if (
-        torch.is_grad_enabled()
-        and (reference.requires_grad or estimate.requires_grad)
-        and reference.numel() > _MAX_GRAD_LANE_SAMPLES
-    ):
-        raise ValueError(f"autograd requires B*C*T <= {_MAX_GRAD_LANE_SAMPLES}")
-
-    _check_samples("reference", reference)
-    _check_samples("estimate", estimate)
+    lanes, samples = _check_pair(reference, estimate)
     if batched:
         return reference, estimate
     return reference.view(1, lanes, samples), estimate.view(1, lanes, samples)
