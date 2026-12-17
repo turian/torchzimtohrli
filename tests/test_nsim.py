@@ -1,6 +1,7 @@
 """Compare aligned operands with direct sums over explicit rectangles."""
 
 import math
+import struct
 
 import pytest
 import torch
@@ -339,3 +340,119 @@ def test_stereo_folds_and_zero_rms_backward():
     torch.testing.assert_close(distances.grad[1], torch.zeros(2))
     with pytest.raises(ValueError, match="reduction"):
         reduce_channels(distances, "sum")
+
+
+def test_nsim_and_rms_sqrt_match_ieee_binary32_with_planted_control(monkeypatch):
+    def f32(word: int) -> float:
+        return struct.unpack("<f", struct.pack("<I", word))[0]
+
+    def word(value: float) -> int:
+        return struct.unpack("<I", struct.pack("<f", float(value)))[0]
+
+    # 1. Direct 1x2 NSIM witness matching pinned Google C++ bca3c9cd SSE2.
+    la = torch.tensor([[[f32(0x40C9472E), 1.0]]], dtype=torch.float32)
+    lb = torch.tensor([[[f32(0x40C9474B), 2.0]]], dtype=torch.float32)
+    path = torch.tensor([[[0, 0]]])
+    length = torch.tensor([1])
+    trace = {}
+    similarity = nsim(la, lb, path, length, step_window=1, channel_window=1, trace=trace)
+    assert word((trace["mean_a"] * trace["mean_b"])[0, 0, 0].item()) == 0x421E40F1
+    assert word(trace["intensity"][0, 0, 0].item()) == 0x3F800001
+    assert word(similarity.item()) == 0x3F7F376C
+
+    # 2. Structure variance witness (cov = var_a = var_b = 0x41000006).
+    c3 = 1.9522719384622791
+    var = torch.tensor([f32(0x41000006)], dtype=torch.float32)
+    var_root = _nsim._sqrt(var)
+    structure_base = (var + c3) / (var_root * var_root + c3)
+    structure = structure_base.clamp_min(_nsim.STRUCTURE_FLOOR).pow(0.25808223975919764)
+    assert word(var_root.item()) == 0x403504F7
+    assert word(structure_base.item()) == 0x3F800002
+    assert word(structure.item()) == 0x3F800001
+
+    # 3. Stereo reduce_channels(..., "rms") witness (mean square = 0x3d200001).
+    pair = torch.tensor([[f32(0x3E000002), f32(0x3E800000)]], dtype=torch.float32)
+    rms = reduce_channels(pair, "rms")
+    assert word(rms.item()) == 0x3E4A62C2
+
+    # float64 inputs (including reduce_channels' scaled path) keep float64 precision.
+    pair64 = pair.double()
+    assert _nsim._sqrt(pair64).dtype == torch.float64
+    assert reduce_channels(pair64, "rms").dtype == torch.float64
+
+    # Autograd: VJP, JVP, HVP, and zero/nonpositive gradient safety remain finite.
+    probe_x = torch.tensor(
+        [0.0, -0.0, -2.5, f32(0x41000006)], dtype=torch.float32, requires_grad=True
+    )
+    _nsim._sqrt(probe_x).sum().backward()
+    assert torch.isfinite(probe_x.grad).all()
+    assert probe_x.grad[:3].tolist() == [0.0, 0.0, 0.0]
+    assert probe_x.grad[3].item() > 0
+
+    la_grad = la.clone().requires_grad_(True)
+    tangent = torch.ones_like(la)
+    val = nsim(la_grad, lb, path, length, step_window=1, channel_window=1).sum()
+    (grad1,) = torch.autograd.grad(val, la_grad, create_graph=True)
+    (hvp,) = torch.autograd.grad((grad1 * tangent).sum(), la_grad)
+    assert torch.isfinite(val).all() and torch.isfinite(grad1).all() and torch.isfinite(hvp).all()
+    with torch.autograd.forward_ad.dual_level():
+        dual_out = nsim(
+            torch.autograd.forward_ad.make_dual(la, tangent),
+            lb,
+            path,
+            length,
+            step_window=1,
+            channel_window=1,
+        )
+        primal, jvp = torch.autograd.forward_ad.unpack_dual(dual_out)
+        assert word(primal.item()) == 0x3F7F376C
+        assert torch.isfinite(jvp).all()
+
+    # Planted negative control: reverting _sqrt_f32 to raw float32 .sqrt() drifts
+    # on Linux x86_64 CPU (MKL-VML); on platforms whose float32 .sqrt() already
+    # matches IEEE sqrtf, inject the exact observed 1-ULP MKL-VML errors.
+    raw_drifts = (
+        word(torch.tensor([f32(0x421E40F1)], dtype=torch.float32).sqrt().item()) == 0x40C9473C
+        and word(torch.tensor([f32(0x41000006)], dtype=torch.float32).sqrt().item()) == 0x403504F8
+        and word(torch.tensor([f32(0x3D200001)], dtype=torch.float32).sqrt().item()) == 0x3E4A62C3
+    )
+
+    def planted_raw_sqrt_f32(values: torch.Tensor) -> torch.Tensor:
+        if raw_drifts:
+            return values.sqrt()
+        out = values.double().sqrt().float().clone()
+        bits = values.view(torch.int32)
+        out = torch.where(
+            bits == 0x421E40F1,
+            torch.nextafter(out, out.new_tensor(float("-inf"))),
+            out,
+        )
+        out = torch.where(
+            (bits == 0x41000006) | (bits == 0x3D200001),
+            torch.nextafter(out, out.new_tensor(float("inf"))),
+            out,
+        )
+        return out
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_nsim, "_sqrt_f32", planted_raw_sqrt_f32)
+        drifted_trace = {}
+        drifted_sim = nsim(
+            la, lb, path, length, step_window=1, channel_window=1, trace=drifted_trace
+        )
+        drifted_var_root = _nsim._sqrt(var)
+        drifted_sb = (var + c3) / (drifted_var_root * drifted_var_root + c3)
+        drifted_st = drifted_sb.clamp_min(_nsim.STRUCTURE_FLOOR).pow(0.25808223975919764)
+        drifted_rms = reduce_channels(pair, "rms")
+
+    assert word(drifted_trace["intensity"][0, 0, 0].item()) == 0x3F800000
+    assert word(drifted_sim.item()) == 0x3F7F376B
+    assert word(drifted_var_root.item()) == 0x403504F8
+    assert word(drifted_sb.item()) == 0x3F800000
+    assert word(drifted_st.item()) == 0x3F800000
+    assert word(drifted_rms.item()) == 0x3E4A62C3
+
+    # Restoring _sqrt_f32 recovers every pinned IEEE-754 / Google C++ word.
+    assert word(nsim(la, lb, path, length, step_window=1, channel_window=1).item()) == 0x3F7F376C
+    assert word(_nsim._sqrt(var).item()) == 0x403504F7
+    assert word(reduce_channels(pair, "rms").item()) == 0x3E4A62C2
