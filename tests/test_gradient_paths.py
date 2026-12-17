@@ -136,9 +136,15 @@ def test_gradient_is_bitwise_equal_at_one_and_four_threads(fault):
 
 
 def test_chunked_replay_keeps_scores_and_bounds_gradient_drift(record_property):
-    # Characterization: the private chunked replay keeps scores bitwise equal;
-    # gradients agree to rounding (up to ~1.4e-9 observed on CPU) and may
-    # become bitwise equal without breaking this check.
+    # Characterization: private chunked replay keeps scores bitwise equal;
+    # gradients may differ by float32 rounding and may become bitwise equal
+    # without breaking this check. On Linux x86-64 CPU (torch 2.14.1+cpu,
+    # 1 and 8 threads), waveform_pair(1137) has peak gradient amax ~= 1.489e-3
+    # and chunk_size=17 max abs drift ~= 3.49e-10 (~3.9 float32 unit roundoffs
+    # 2^-24 at amax; peak ~= 4.66e-10 across chunk_size in {1, 5, 17, 64, 333, 1000}).
+    # The 1e-6 * amax bound (~1.489e-9, ~17 float32 unit roundoffs at amax)
+    # gives ~4.3x margin over the observed chunk_size=17 drift while remaining
+    # tight at float32 scale.
     a, x = waveform_pair(1137)
     expected = _estimate_gradient(distance, a, x)
     assert expected.count_nonzero() > 1000
@@ -152,8 +158,7 @@ def test_chunked_replay_keeps_scores_and_bounds_gradient_drift(record_property):
     bitwise_equal = torch.equal(actual, expected)
     record_property("chunked_gradient_bitwise_equal", bitwise_equal)
     record_property("chunked_gradient_max_abs_diff", max_diff)
-    bound = min(1e-8, 1e-6 * expected.abs().amax().item())
-    assert max_diff <= bound
+    bound = 1e-6 * expected.abs().amax().item()
     torch.testing.assert_close(actual, expected, rtol=0, atol=bound)
 
 
