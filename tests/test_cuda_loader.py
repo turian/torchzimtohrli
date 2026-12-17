@@ -284,7 +284,7 @@ def test_loader_decision_table_and_mutant_controls(monkeypatch):
 
 
 def test_cuda_graph_capture_guard_checks_target_device_stream(monkeypatch):
-    from torchzimtohrli import _alignment
+    from torchzimtohrli import _alignment, distance, distance_batch
 
     target = torch.device("cuda", 1)
     active_device = [None]
@@ -321,21 +321,30 @@ def test_cuda_graph_capture_guard_checks_target_device_stream(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", fake_capturing)
 
+    pattern = "does not support CUDA graph capture.*run eagerly outside graph capture"
     pcm = torch.zeros((2, 32), dtype=torch.float32).as_subclass(_FakeCudaTensor)
-    with pytest.raises(
-        RuntimeError, match="does not support CUDA graph capture.*run eagerly outside graph capture"
-    ) as frontend_exc:
+    with pytest.raises(RuntimeError, match=pattern) as frontend_exc:
         fused.frontend(pcm)
     assert "backend='torch'" not in str(frontend_exc.value)
 
     local = torch.zeros((2, 4, 4), dtype=torch.float64).as_subclass(_FakeCudaTensor)
-    with pytest.raises(
-        RuntimeError, match="does not support CUDA graph capture.*run eagerly outside graph capture"
-    ) as walk_exc:
+    with pytest.raises(RuntimeError, match=pattern) as walk_exc:
         _alignment._cuda_walk(local)
     assert "backend='torch'" not in str(walk_exc.value)
 
-    assert checked_on == [target, target]
+    wave = torch.zeros((32,), dtype=torch.float32).as_subclass(_FakeCudaTensor)
+    for call in (
+        lambda: zimtohrli(wave, wave, backend="auto"),
+        lambda: zimtohrli(wave, wave, backend="torch"),
+        lambda: zimtohrli(wave, wave, backend="cuda_fused"),
+        lambda: distance(wave, wave),
+        lambda: distance_batch(wave.view(1, 1, 32), wave.view(1, 1, 32)),
+    ):
+        with pytest.raises(RuntimeError, match=pattern) as exc:
+            call()
+        assert "backend='torch'" not in str(exc.value)
+
+    assert checked_on == [target] * 7
 
 
 @pytest.mark.parametrize("walk", [False, True])
@@ -745,6 +754,66 @@ def test_cuda_graph_capture_refuses_cold_and_warm_with_negative_control(monkeypa
         torch.cuda.synchronize(device)
     assert torch.equal(captured_paths, ref_paths)
     assert torch.equal(captured_lengths, ref_lengths)
+
+
+@cuda
+def test_public_scoring_refuses_cuda_graph_capture_across_backends():
+    from torchzimtohrli import distance, distance_batch
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device=device).manual_seed(264)
+    ref = torch.rand(2, 4096, generator=gen, device=device, dtype=torch.float32) - 0.5
+    est = torch.rand(2, 4096, generator=gen, device=device, dtype=torch.float32) - 0.5
+    short_ref = ref[:, :1024].contiguous()
+    short_est = est[:, :1024].contiguous()
+
+    ref_fused = zimtohrli(ref, est, backend="cuda_fused")
+    ref_auto = zimtohrli(ref, est, backend="auto")
+    ref_torch = zimtohrli(ref, est, backend="torch")
+    ref_short = zimtohrli(short_ref, short_est, backend="auto")
+    ref_dist = distance(ref[0], est[0])
+    ref_batch = distance_batch(ref[:, None, :], est[:, None, :])
+    torch.cuda.synchronize(device)
+
+    pattern = "does not support CUDA graph capture.*run eagerly outside graph capture"
+    for call in (
+        lambda: zimtohrli(ref, est, backend="cuda_fused"),
+        lambda: zimtohrli(ref, est, backend="auto"),
+        lambda: zimtohrli(ref, est, backend="torch"),
+        lambda: zimtohrli(short_ref, short_est, backend="auto"),
+        lambda: distance(ref[0], est[0]),
+        lambda: distance_batch(ref[:, None, :], est[:, None, :]),
+    ):
+        graph = torch.cuda.CUDAGraph()
+        with pytest.raises(RuntimeError, match=pattern) as exc:
+            with torch.cuda.graph(graph):
+                call()
+        assert "backend='torch'" not in str(exc.value)
+        assert not torch.cuda.is_current_stream_capturing()
+
+    torch.cuda.synchronize(device)
+    assert torch.equal(zimtohrli(ref, est, backend="cuda_fused"), ref_fused)
+    assert torch.equal(zimtohrli(ref, est, backend="auto"), ref_auto)
+    assert torch.equal(zimtohrli(ref, est, backend="torch"), ref_torch)
+    assert torch.equal(zimtohrli(short_ref, short_est, backend="auto"), ref_short)
+    assert torch.equal(distance(ref[0], est[0]), ref_dist)
+    assert torch.equal(distance_batch(ref[:, None, :], est[:, None, :]), ref_batch)
+
+    import importlib.util
+
+    if importlib.util.find_spec("torchmetrics") is not None:
+        from torchzimtohrli import Zimtohrli
+
+        metric = Zimtohrli(backend="cuda_fused").to(device)
+        for call in (lambda: metric(ref, est), lambda: metric.update(ref, est)):
+            graph = torch.cuda.CUDAGraph()
+            with pytest.raises(RuntimeError, match=pattern) as exc:
+                with torch.cuda.graph(graph):
+                    call()
+            assert "backend='torch'" not in str(exc.value)
+            assert not torch.cuda.is_current_stream_capturing()
+        assert int(metric.total.item()) == 0
+        assert torch.equal(metric(ref, est), ref_fused.mean())
 
 
 @cuda

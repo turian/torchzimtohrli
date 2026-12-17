@@ -57,9 +57,11 @@ stating that the host CUDA driver version could not be determined. We launch
 on the current stream and propagate compilation and execution errors. CUDA
 graph capture (`torch.cuda.graph` and `torch.cuda.make_graphed_callables`) is
 unsupported on every backend because scoring synchronizes with the host during
-validation; `cuda_fused` (whether explicit or selected by `backend="auto"`)
-checks `torch.cuda.is_current_stream_capturing()` and raises a `RuntimeError`
-instructing the caller to run eagerly outside graph capture. No global
+validation; every public scoring entry point (`zimtohrli`, `distance`,
+`distance_batch` and `Zimtohrli`), as well as the internal `cuda_fused` entry
+points, checks `torch.cuda.is_current_stream_capturing()` on the input device
+and raises a `RuntimeError` instructing the caller to run eagerly outside
+graph capture. No global
 precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
 
