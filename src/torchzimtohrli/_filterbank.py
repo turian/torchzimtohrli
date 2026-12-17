@@ -49,6 +49,14 @@ def _sqrt_f32(value: Tensor) -> Tensor:
     return value.double().sqrt().float()
 
 
+def _exp_f32(value: Tensor) -> Tensor:
+    # CPU SLEEF and CUDA expf can miss the binary32 exp by up to two steps,
+    # which cancellation in 1 - weight magnifies to 128 steps. Keep the input
+    # arithmetic in float32 and round back before the next op, matching C++
+    # ChunkedAnalyzer's std::exp(float) and 1.0f - weight_value.
+    return value.double().exp().float()
+
+
 def _coefficients(device: torch.device) -> _Coefficients:
     hz = torch.tensor(FREQUENCIES_HZ, device=device, dtype=torch.float32)
     boundaries = _sqrt_f32(hz[1:] * hz[:-1])
@@ -65,7 +73,7 @@ def _coefficients(device: torch.device) -> _Coefficients:
     angle = (center * (math.tau / 48000)).double()
     position = torch.arange(_BLOCK, device=device, dtype=torch.float32) + 0.5
     exponent = 8.0246040186567118 * ((2.0 / _BLOCK) * position - 1.0)
-    weight = (1.0 + exponent.exp()).reciprocal()
+    weight = (1.0 + _exp_f32(exponent)).reciprocal()
     return _Coefficients(decay, gain, angle.cos().float(), -angle.sin().float(), weight, 1.0 - weight)
 
 
