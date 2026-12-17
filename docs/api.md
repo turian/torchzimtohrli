@@ -2,10 +2,18 @@
 
 For application code that needs explicit mono or stereo handling, we use
 `distance(reference, estimate)` or `distance_batch(reference, estimate)`.
-**The reference comes first in these two helpers.** For the TorchMetrics
-interface, we pass the estimate as `preds` and the reference as `target`.
-We keep these argument conventions separate because swapping the inputs
+**The reference comes first in these two helpers.** For the optional TorchMetrics
+interface (`Zimtohrli`), we pass the estimate as `preds` and the reference as
+`target`. We keep these argument conventions separate because swapping the inputs
 can change the order of alignment decisions.
+
+The functional helpers (`zimtohrli`, `distance`, `distance_batch`) require only
+PyTorch. `Zimtohrli` is imported lazily and requires the optional `metrics` extra
+(`pip install "torchzimtohrli[metrics]"`). Published `0.9.0` on PyPI still
+installs `torchmetrics>=1.9` unconditionally; moving `torchmetrics` to the
+optional `metrics` extra applies to subsequent releases (`> 0.9.0`, for example
+`0.9.1`), where accessing `Zimtohrli` without `torchmetrics` installed raises
+`ModuleNotFoundError` naming `torchzimtohrli[metrics]`.
 
 ```python
 import torch
@@ -35,7 +43,14 @@ keyword-only `backend="auto"`, `backend="torch"` or `backend="cuda_fused"`
 and rejects active gradient tracking. We use the CUDA bindings shipped with the tested
 PyTorch 2.14.1+cu130 environment and its private module loader. We compile
 the three front-end kernels together and the [alignment walk](alignment.md)
-separately, each on first use per device. We launch on the current stream
+separately, each on first use per device, targeting device SASS (CUBIN,
+`--gpu-architecture=sm_XY` via `nvrtcGetCUBIN`) so a host driver older than
+the bundled NVRTC within the same CUDA major release needs no PTX JIT step.
+We compare `cuDriverGetVersion` against `nvrtcVersion` before any module load:
+when the host driver is incompatible (an older CUDA major release for SASS/CUBIN,
+or an older major.minor release on PTX fallback), `backend="auto"` selects
+`"torch"` and explicit `backend="cuda_fused"` raises a `RuntimeError` naming
+both versions and the fix. We launch on the current stream
 and propagate compilation and execution errors. No global
 precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).

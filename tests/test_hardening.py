@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from contextlib import nullcontext
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -23,8 +24,11 @@ from torch.autograd import forward_ad
 
 from examples.batched_backward import backward_batch
 from integrations.audio_factors import score_pairs as worker
-from torchzimtohrli import Zimtohrli, _alignment, _cuda_fused, _filterbank, distance, distance_batch
+from torchzimtohrli import _alignment, _cuda_fused, _filterbank, distance, distance_batch
 from torchzimtohrli.functional import zimtohrli
+
+HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
+requires_metrics = pytest.mark.skipif(not HAS_TORCHMETRICS, reason="requires torchzimtohrli[metrics]")
 
 
 def _pairs():
@@ -74,8 +78,11 @@ def test_functional_rejects_expanded_views_without_reshape():
 # 2. Zimtohrli BaseException recovery (metric.py)
 
 
+@requires_metrics
 @pytest.mark.parametrize("use_forward", [False, True])
 def test_keyboard_interrupt_restores_metric_state_and_grad_flag(use_forward):
+    from torchzimtohrli import Zimtohrli
+
     interrupt = KeyboardInterrupt("interrupted during scoring")
 
     class _InterruptOnFlatten(torch.Tensor):
@@ -106,7 +113,10 @@ def test_keyboard_interrupt_restores_metric_state_and_grad_flag(use_forward):
     torch.testing.assert_close(metric.compute(), zimtohrli(preds, target).mean())
 
 
+@requires_metrics
 def test_keyboard_interrupt_during_compute_sync_restores_state():
+    from torchzimtohrli import Zimtohrli
+
     interrupt = KeyboardInterrupt("interrupted during gather")
     failing = False
 
@@ -134,8 +144,11 @@ def test_keyboard_interrupt_during_compute_sync_restores_state():
 # 3. Forward-mode AD leakage, inference_mode pollution, and float64 accumulator (metric.py)
 
 
+@requires_metrics
 @pytest.mark.parametrize("use_forward", [False, True])
 def test_forward_ad_does_not_leak_tangents_into_metric_state(use_forward):
+    from torchzimtohrli import Zimtohrli
+
     preds, target = _pairs()
     metric = Zimtohrli()
     call = metric if use_forward else metric.update
@@ -153,9 +166,12 @@ def test_forward_ad_does_not_leak_tangents_into_metric_state(use_forward):
         torch.testing.assert_close(mean, zimtohrli(preds, target).mean())
 
 
+@requires_metrics
 @pytest.mark.parametrize("use_forward", [False, True])
 @pytest.mark.parametrize("sync_on_step", [False, True])
 def test_inference_mode_leaves_non_inference_metric_state(use_forward, sync_on_step):
+    from torchzimtohrli import Zimtohrli
+
     preds, target = _pairs()
     metric = Zimtohrli(dist_sync_on_step=sync_on_step)
     call = metric if use_forward else metric.update
@@ -176,7 +192,10 @@ def test_inference_mode_leaves_non_inference_metric_state(use_forward, sync_on_s
     metric.total.add_(0)
 
 
+@requires_metrics
 def test_float64_accumulator_preserves_small_updates_past_5000():
+    from torchzimtohrli import Zimtohrli
+
     target = torch.linspace(-0.75, 0.75, 96)
     preds = target.clone()
     preds[48] += 0.1
@@ -233,10 +252,12 @@ def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch
         pass
 
     nvrtc = SimpleNamespace(
+        nvrtcVersion=lambda: (0, 13, 2),
         nvrtcGetSupportedArchs=lambda: (0, [89]),
         nvrtcCreateProgram=pytest.fail, nvrtcCompileProgram=pytest.fail,
         nvrtcGetPTXSize=pytest.fail, nvrtcGetPTX=pytest.fail, nvrtcDestroyProgram=pytest.fail,
     )
+    driver = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13020))
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with monkeypatch.context() as patch:
@@ -252,7 +273,7 @@ def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch
         lambda device: (8, 9) if device.index == 0 else (7, 0),
     )
     monkeypatch.setitem(sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=_MissingLib))
-    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc))
+    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc, driver=driver))
     monkeypatch.setitem(sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=pytest.fail))
     _cuda_fused.available.cache_clear()
     try:
@@ -271,6 +292,7 @@ def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch
         return {name: f"{name}@cuda:{current}" for name in names}
 
     nvrtc_compile = SimpleNamespace(
+        nvrtcVersion=lambda: (0, 13, 2),
         nvrtcCreateProgram=lambda *args: (0, object()),
         nvrtcCompileProgram=lambda *args: (0,),
         nvrtcGetPTXSize=lambda prog: (0, 4),
@@ -278,7 +300,9 @@ def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch
         nvrtcDestroyProgram=lambda prog: (0,),
     )
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
-    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc_compile))
+    monkeypatch.setitem(
+        sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc_compile, driver=driver)
+    )
     monkeypatch.setitem(
         sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=fake_load_module)
     )
@@ -397,13 +421,21 @@ def _record_line(path: str, data: bytes) -> str:
     return f"{path},sha256={digest},{len(data)}\n"
 
 
-def _make_fake_venv(tmp_path: Path, version: str, archive_info: dict):
+def _make_fake_venv(
+    tmp_path: Path, version: str, archive_info: dict, *, meta_extra: str | None = None
+):
     env_dir = tmp_path / "venv"
     venv.EnvBuilder(symlinks=True, with_pip=False).create(env_dir)
     name = "torchzimtohrli"
     dist_info = f"{name}-{version}.dist-info"
     init_bytes = b'"""test wheel."""\n'
-    meta_bytes = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n".encode()
+    if meta_extra is None:
+        meta_extra = (
+            "Provides-Extra: metrics\n"
+            "Requires-Dist: torch>=2.14.1\n"
+            "Requires-Dist: torchmetrics>=1.9 ; extra == 'metrics'\n"
+        )
+    meta_bytes = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{meta_extra}".encode()
     wheel_meta = b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
     entries = {
         f"{name}/__init__.py": init_bytes,
@@ -489,6 +521,26 @@ def test_verify_wheel_provenance_checks_and_dynamic_version(tmp_path):
     linked = tmp_path / "linked.whl"
     linked.symlink_to(wheel_path)
     assert not verify_wheel._recorded_sha256_matches({}, pin, url=linked.as_uri(), wheel=linked)
+
+    # Reject wheels whose METADATA omits Provides-Extra: metrics or requires torchmetrics unconditionally.
+    for case, bad_meta in (
+        ("unconditional", "Provides-Extra: metrics\nRequires-Dist: torch>=2.14.1\nRequires-Dist: torchmetrics>=1.9\n"),
+        ("missing-extra", "Requires-Dist: torch>=2.14.1\nRequires-Dist: torchmetrics>=1.9 ; extra == 'metrics'\n"),
+    ):
+        bad_env, bad_pin, _, _ = _make_fake_venv(tmp_path / case, "0.9.1", {}, meta_extra=bad_meta)
+        res = subprocess.run(
+            [str(bad_env / "bin/python"), "-IB", str(script), "--check-only"],
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "VIRTUAL_ENV": str(bad_env),
+                "ZIMT_WHEEL_SHA256": bad_pin,
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res.returncode == 2, f"expected METADATA rejection for {case}"
+        assert res.stderr == "wrong wheel METADATA requirements\n"
 
 
 # 6b. integrations/audio_factors/score_pairs.py validation and JSONL parsing

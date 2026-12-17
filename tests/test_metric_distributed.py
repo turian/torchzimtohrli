@@ -8,6 +8,9 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+
+pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
+
 from torchmetrics import MetricCollection
 
 from torchzimtohrli import Zimtohrli
