@@ -5,13 +5,12 @@
 """Check update policy offline, or query OSV for the public versions in this tree."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import tomllib
 from urllib.request import Request, urlopen
-
-import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,6 +21,8 @@ def require(ok, message):
 
 
 def inventory(root):
+    import yaml
+
     config = yaml.safe_load((root / ".github/dependabot.yml").read_bytes())
     expected = {("github-actions", "/")}
     packages, actions = set(), set()
@@ -94,10 +95,43 @@ def inventory(root):
     return packages, actions
 
 
+def _next_link(header):
+    if not header:
+        return None
+    for match in re.finditer(r"<([^>]+)>([^,]*)", header):
+        if re.search(r';\s*rel=(?:"next"|next)(?:\s*;|\s*$)', match.group(2)):
+            return match.group(1)
+    return None
+
+
+def _github_tags(name):
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "torchzimtohrli-dependencies-audit",
+    }
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"https://api.github.com/repos/{name}/tags?per_page=100"
+    tags = []
+    seen = set()
+    while url is not None:
+        require(url.startswith("https://api.github.com/"), f"Unexpected GitHub pagination URL: {url}")
+        require(url not in seen, f"Repeated GitHub pagination URL: {url}")
+        seen.add(url)
+        req = Request(url, headers=headers)
+        with urlopen(req, timeout=30) as response:
+            page = json.load(response)
+            require(isinstance(page, list), f"Unexpected GitHub tags response for {name}")
+            tags.extend(page)
+            url = _next_link(response.headers.get("Link"))
+    return tags
+
+
 def audit(packages, actions):
     # Map the immutable action commits to public release versions, ignoring inline comments.
     for name, sha in sorted(actions):
-        tags = json.loads(subprocess.check_output(["gh", "api", f"repos/{name}/tags?per_page=100"]))
+        tags = _github_tags(name)
         versions = {t["name"][1:] for t in tags if t["commit"]["sha"] == sha
                     and re.fullmatch(r"v\d+\.\d+\.\d+", t["name"])}
         require(len(versions) == 1, f"Check the release tag for {name}@{sha}")

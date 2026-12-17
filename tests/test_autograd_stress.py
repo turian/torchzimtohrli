@@ -6,6 +6,7 @@ from itertools import accumulate
 import pytest
 import torch
 from torch.autograd import forward_ad
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from torchzimtohrli import distance
 from torchzimtohrli._api import _diagnose
@@ -348,6 +349,97 @@ def test_reduce_channels_rms_underflow_overflow_and_normal_bit_exactness():
     )
     assert jvp is not None
     torch.testing.assert_close(jvp, torch.tensor([inv_sqrt2, inv_sqrt2]))
+
+
+class _ScalarReadCounter(TorchDispatchMode):
+    def __init__(self) -> None:
+        super().__init__()
+        self.scalar_reads = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.aten._local_scalar_dense.default:
+            self.scalar_reads += 1
+        return func(*args, **(kwargs or {}))
+
+
+def test_reduce_channels_rms_vmap_grad_jacfwd_and_no_scalar_reads():
+    batched = torch.tensor(
+        [
+            [[0.3, 0.4], [0.0, 0.0], [-1e-23, 0.0], [1e20, 0.0]],
+            [[0.5, 1.2], [1e-24, 1e-24], [3e38, 0.0], [0.1, 0.2]],
+        ],
+        dtype=torch.float32,
+    )
+    vm = torch.func.vmap(lambda z: reduce_channels(z, "rms"))(batched)
+    ref_vm = torch.stack([reduce_channels(batched[i], "rms") for i in range(2)])
+    assert torch.equal(vm, ref_vm)
+
+    vg = torch.func.vmap(torch.func.grad(lambda z: reduce_channels(z, "rms").sum()))(
+        batched
+    )
+    ref_vg = torch.stack(
+        [
+            torch.func.grad(lambda z: reduce_channels(z, "rms").sum())(batched[i])
+            for i in range(2)
+        ]
+    )
+    assert torch.isfinite(vg).all()
+    assert torch.equal(vg, ref_vg)
+
+    jf = torch.func.jacfwd(lambda z: reduce_channels(z, "rms"))(batched[0])
+    jr = torch.func.jacrev(lambda z: reduce_channels(z, "rms"))(batched[0])
+    torch.testing.assert_close(jf, jr, rtol=1e-5, atol=1e-6)
+
+    with _ScalarReadCounter() as counter:
+        for row in batched:
+            reduce_channels(row, "rms")
+    assert counter.scalar_reads == 0
+
+
+def test_nsim_vmap_handles_batched_lengths():
+    gen = torch.Generator().manual_seed(11)
+    a = torch.rand(2, 1, 5, 4, generator=gen, dtype=torch.float32) + 0.5
+    b = torch.rand(2, 1, 5, 4, generator=gen, dtype=torch.float32) + 0.5
+    paths = torch.arange(5).repeat(2, 1, 2, 1).transpose(2, 3)
+    lengths = torch.tensor([[3], [5]])
+
+    vm = torch.func.vmap(nsim)(a, b, paths, lengths)
+    ref = torch.stack([nsim(a[i], b[i], paths[i], lengths[i]) for i in range(2)])
+    assert torch.equal(vm, ref)
+
+    bad_lengths = torch.tensor([[-1], [6]])
+    bad = torch.func.vmap(nsim)(a, b, paths, bad_lengths)
+    assert torch.isnan(bad).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_cuda_nsim_and_rms_have_no_scalar_reads():
+    device = torch.device("cuda", torch.cuda.current_device())
+    a = torch.ones(2, 3, 4, device=device, dtype=torch.float32)
+    b = torch.full((2, 3, 4), 2.0, device=device, dtype=torch.float32)
+    paths = torch.arange(3, device=device).repeat(2, 2, 1).transpose(1, 2)
+    valid_lengths = torch.tensor([3, 2], device=device)
+    neg_lengths = torch.tensor([-1, 2], device=device)
+    hi_lengths = torch.tensor([3, 10], device=device)
+    empty_lengths = torch.tensor([0, 1], device=device)
+    mixed = torch.tensor(
+        [[0.3, 0.4], [0.0, 0.0], [1e-23, 0.0], [1e20, 0.0]],
+        device=device,
+        dtype=torch.float32,
+    )
+
+    with _ScalarReadCounter() as counter:
+        valid = nsim(a, b, paths, valid_lengths)
+        bad_neg = nsim(a, b, paths, neg_lengths)
+        bad_hi = nsim(a, b, paths, hi_lengths)
+        bad_empty = nsim(a, b, paths[:, :0], empty_lengths)
+        rms = reduce_channels(mixed, "rms")
+    assert counter.scalar_reads == 0
+    assert torch.isfinite(valid).all()
+    assert torch.isnan(bad_neg[0]) and torch.isfinite(bad_neg[1])
+    assert torch.isfinite(bad_hi[0]) and torch.isnan(bad_hi[1])
+    assert bad_empty[0].item() == 0.0 and torch.isnan(bad_empty[1])
+    assert torch.isfinite(rms).all()
 
 
 def test_scale_fingerprint_small_and_empty_spectrograms():
