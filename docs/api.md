@@ -29,9 +29,10 @@ share this selection. We use ordinary PyTorch on CPU, for smaller clips,
 for explicit chunking and while tracking reverse or forward derivatives.
 We never move a waveform to the CPU to select an implementation.
 
-For a controlled comparison the functional call accepts `backend="torch"`
-or `backend="cuda_fused"`. The latter requires CUDA and rejects active
-gradient tracking. We use the CUDA bindings shipped with the tested
+For a controlled comparison both `zimtohrli` and `Zimtohrli` accept
+keyword-only `backend="auto"`, `backend="torch"` or `backend="cuda_fused"`
+(validated eagerly on `Zimtohrli(..., backend=...)`). The latter requires CUDA
+and rejects active gradient tracking. We use the CUDA bindings shipped with the tested
 PyTorch 2.14.1+cu130 environment and its private module loader. We compile
 the three front-end kernels together and the [alignment walk](alignment.md)
 separately, each on first use per device. We launch on the current stream
@@ -82,10 +83,11 @@ the metric average. A rejected update leaves the sum and count unchanged.
 
 We raise `TypeError` for a non-tensor argument, unsupported tensor layout
 or dtype, a non-integer rate or a non-string reduction. We raise `ValueError`
-for an unsupported rate, reduction, shape, device, sample value or request
-size in the reference-first helpers. Both `zimtohrli` and the metric raise
+for an unsupported rate, reduction, shape, device, sample value, request
+size or `torch.func.vmap` call in the reference-first helpers. Both `zimtohrli` and the metric raise
 `RuntimeError` for mismatched shapes. They raise `ValueError` for an empty
-axis, unsupported rate, invalid device, sample value or request size.
+axis, unsupported rate, invalid device, sample value, request size or
+`torch.func.vmap` call.
 The metric also raises `RuntimeError` if it is on a different device from
 the input pair. We check the reference samples before the estimate samples. A
 nonfinite channel result raises `FloatingPointError`. The helpers neither
@@ -99,12 +101,26 @@ full [ODAQ trials](benchmark.md) without increasing the maximum number
 of input samples. Longer clips increase the cost of alignment. We
 retain eight seconds for throughput measurements. With gradients enabled and either
 input requiring a gradient, we additionally require `B*C*T <= 16,384`.
-For evaluation we can use `torch.no_grad()` with the functional API.
-The metric call `metric(preds, target)` enables gradients during validation
-even inside `torch.no_grad()`. We use `metric(preds.detach(), target.detach())`
-when we want to score longer inputs that carry gradients.
+This autograd limit applies to reverse-mode tracking only; forward-mode
+tangents (`torch.func.jvp`, `torch.func.jacfwd`, `torch.autograd.forward_ad`)
+leave `requires_grad` false and save no backward graph, though eager
+forward-mode recurrences carry higher per-sample overhead.
+For evaluation we can use `torch.no_grad()` or `torch.inference_mode()` with
+the functional API. The metric call `metric(preds, target)` enables gradients
+during validation even inside `torch.no_grad()` or `torch.inference_mode()`, so
+every layout obeys the same gradient budget. We use
+`metric(preds.detach(), target.detach())` or `metric.update(...)` when we want
+to score longer inputs that carry gradients.
 We reject a larger request before combining the signals. Averaging independent
 crop distances would change the filters, maxima, alignment and windows.
+
+We support single-call `torch.func` transforms (`grad`, `vjp`, `jacrev`,
+`jacfwd`, `hessian`, `jvp`) as well as `torch.autograd.forward_ad`. We reject
+`torch.func.vmap` (including `vmap(grad(...))`) with a `ValueError` because
+sample validation and alignment routes are data-dependent. Because batch and
+channel lanes are independent to the bit, we compute per-example gradients in
+one backward pass through `distance_batch(reference, estimate).sum()` (or
+`zimtohrli(preds, target).sum()`).
 
 The following storage estimates explain the limits. We write `L=B*C`
 and use `F` allocated frames per waveform.
@@ -113,9 +129,12 @@ and use `F` allocated frames per waveform.
   At the forward limits each uses 187.5 MiB. The two unscaled spectra
   together use `2*L*F*128*4` bytes, about 42.6 MiB at 681 frames.
 - We compute at most one diagonal of `L*F*128` binary64 differences at
-  once. The fused CUDA walk also stores `8*L*F*F` bytes of local costs
-  up to 226.45 MiB. We use the rolling PyTorch walk above this cap.
-  A padded path can reserve `2*F-1`
+  once. The fused CUDA walk also stores `8*L_c*F*F` bytes of local costs
+  per launch up to 226.45 MiB. For up to 28 lanes above this cap, we
+  split the lanes into bounded balanced chunks of `L_c` lanes and release
+  each grid before the next chunk. We keep the rolling PyTorch walk for
+  inputs above 28 lanes beyond 681 frames, for gradient tracking and for
+  other layouts. A padded path can reserve `2*F-1`
   positions per lane. Each float32 [NSIM](nsim.md) field at this capacity
   occupies about 42.5 MiB at the forward limits.
 - Reverse mode can save operands for every sample even with chunked
@@ -132,15 +151,22 @@ remain [unmeasured for the release](https://github.com/turian/torchzimtohrli/iss
 With `Zimtohrli` we count a batch only after scoring succeeds. Each call to
 `metric.update(preds, target)`, `metric(preds, target)` or
 `metric.merge_state(...)` is all-or-nothing. If it raises, including
-through a `KeyboardInterrupt`, it either takes full effect or leaves the
-previous local sum, waveform count, successful update count and cached
-results, and the exception still propagates. An interrupt that arrives
+through a `KeyboardInterrupt`, it either takes full effect or restores the
+previous local sum, waveform count, successful update count, cached results
+and PyTorch grad mode (`torch.is_grad_enabled()`) in a single dictionary
+update before propagating the exception. An interrupt that arrives
 after the state is committed still raises, with the batch already counted.
-A second interrupt that arrives during the restoration can leave it
-incomplete. `load_state_dict` replaces each state it finds without this
+A second interrupt that arrives on entry to the restoration handler before
+that assignment runs can skip restoration altogether; in the worst case
+during `forward`, this leaves the metric in TorchMetrics' temporary empty
+batch state (`total == 0`) or with the previous grad mode unrestored.
+`load_state_dict` replaces each state it finds without this
 protection. We can correct the input and continue when the device and
-process remain usable. A new forward call keeps its own gradient path.
-We never backpropagate through earlier batches.
+process remain usable. A new forward call returns its batch mean with its
+own gradient path attached while storing a detached copy in `_forward_cache`,
+so dropping the returned tensor releases the batch's autograd graph and saved
+tensors, and `copy.deepcopy(metric)` and `metric.clone()` succeed after a
+differentiable forward call. We never backpropagate through earlier batches.
 
 Automatic synchronization can fail separately during `metric.compute()`
 or a forward call with `dist_sync_on_step=True`. We restore the local
@@ -150,6 +176,48 @@ second field. They establish no recovery guarantee for other ranks, an
 interrupted collective, a failed device or manual `sync()` calls. After
 a real collective failure we need a working process group and a consistent
 checkpoint across ranks before resuming.
+
+## Mixed precision, collections and distributed training
+
+`Zimtohrli` accumulates `sum_distance` in `torch.float64` and counts waveforms
+in `torch.int64` `total`, while `compute()` returns a `torch.float32` scalar on
+the metric's device. Direct or parent module casts (`.half()`, `.bfloat16()`,
+`.float()`, `.double()`, `.type(...)`, `.to(dtype=...)`, combined
+`.to(device=..., dtype=...)` and `set_dtype(...)`) preserve `float64`
+`sum_distance`, `int64` `total` and `float32` cached results while honoring
+device moves. This prevents `float16` overflow past 65,504, `float32`
+under-resolution of small updates on large sums and loss of exact integer counts
+past `2**24`. Waveform inputs still must be dense `torch.float32` tensors; under
+`torch.amp.autocast`, we pass `.float()` predictions and targets and the metric
+retains `float64` accumulation, `float32` results and finite gradients.
+
+We can group `Zimtohrli` inside `torchmetrics.MetricCollection` (for example
+`MetricCollection({"zimtohrli": Zimtohrli()})`) for `forward`, `update`,
+`compute`, `reset` and `clone`; casts applied to the collection preserve the
+same `float64` and `int64` state dtypes.
+
+In distributed training we keep `Zimtohrli` outside
+`torch.nn.parallel.DistributedDataParallel` (DDP) as a separate per-rank metric
+on each rank's device. DDP defaults to `broadcast_buffers=True`, which
+broadcasts registered PyTorch buffers from rank 0 on every forward pass and
+would overwrite rank-local buffer state on modules that store running totals in
+buffers; calling a metric inside a DDP-wrapped `forward` can also couple metric
+updates to DDP hooks or activation checkpointing. Although `Zimtohrli` holds its
+accumulators in TorchMetrics state rather than registered PyTorch buffers
+(`named_buffers()` is empty), keeping the metric outside DDP lets each rank
+update locally on its own batch and lets TorchMetrics reduce `sum_distance` and
+`total` across ranks with `dist_reduce_fx="sum"` at `compute()` (or on each step
+with `dist_sync_on_step=True`). Because both the sum and waveform count are
+summed independently before dividing, the synchronized mean matches the
+concatenated single-rank reference even when per-rank batch sizes differ.
+
+Our [mixed-precision and distributed checks](../tests/test_metric_distributed.py)
+exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype
+moves, CPU `bfloat16` autocast, `MetricCollection`, `reset()` followed by an
+active nonidentity stereo batch, and two-rank CPU `gloo` synchronization with
+unequal per-rank batch sizes for both `dist_sync_on_step=False` and
+`dist_sync_on_step=True`. Multi-GPU `nccl` synchronization and cross-device
+`merge_state` remain unmeasured here.
 
 ## Locating a batch disagreement
 

@@ -46,6 +46,15 @@ def _check_samples(name: str, signal: Tensor) -> None:
         raise ValueError(f"{name} samples must lie in [-1, 1]")
 
 
+def _is_vmap_tensor(signal: Tensor) -> bool:
+    cur = signal
+    while torch._C._functorch.is_functorch_wrapped_tensor(cur):
+        if torch._C._functorch.is_batchedtensor(cur):
+            return True
+        cur = torch._C._functorch.get_unwrapped(cur)
+    return False
+
+
 def prepare_pair(
     reference: Tensor,
     estimate: Tensor,
@@ -63,6 +72,14 @@ def prepare_pair(
         raise TypeError("reduction must be a string")
     if reduction not in ("mean", "rms", "none"):
         raise ValueError("reduction must be 'mean', 'rms' or 'none'")
+    if (isinstance(reference, Tensor) and _is_vmap_tensor(reference)) or (
+        isinstance(estimate, Tensor) and _is_vmap_tensor(estimate)
+    ):
+        raise ValueError(
+            "torch.func.vmap is not supported because zimtohrli uses data-dependent "
+            "validation and alignment routes; use distance_batch or zimtohrli on "
+            "batched tensors for per-example gradients"
+        )
 
     _layout("reference", reference, batched)
     _layout("estimate", estimate, batched)

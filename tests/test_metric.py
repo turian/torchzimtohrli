@@ -210,7 +210,7 @@ def test_rejected_batches_preserve_count_mean_and_recovery(use_forward):
     # A one-sample clip counts even when its score is zero.
     call(sample, torch.zeros_like(sample))
     assert metric.update_count == 3 and metric.total.item() == 4
-    torch.testing.assert_close(metric.compute(), previous_sum / 4, rtol=0, atol=1e-6)
+    torch.testing.assert_close(metric.compute(), (previous_sum / 4).float(), rtol=0, atol=1e-6)
 
 
 def test_rejected_gradient_budget_preserves_state_even_inside_no_grad():
@@ -295,7 +295,7 @@ def _check_recovery(metric, batch, cached, previous, preds, target):
     assert metric._cache is previous_cache and not metric._is_synced
     assert metric._to_sync == metric.sync_on_compute and metric._should_unsync
     assert metric.compute_on_cpu and not metric._enable_grad
-    torch.testing.assert_close(metric.compute(), previous_sum / 2)
+    torch.testing.assert_close(metric.compute(), (previous_sum / 2).float())
 
     prediction = preds[2].clone().requires_grad_()
     score = metric(prediction, target[2])
@@ -319,6 +319,9 @@ def test_scoring_exception_preserves_local_history_and_next_gradient(use_forward
     preds, target = pairs()
     metric = Zimtohrli(compute_on_cpu=True)
     batch = metric(preds[:2], target[:2])
+    forward_cache = metric._forward_cache
+    assert forward_cache is not None and torch.equal(forward_cache, batch)
+    assert not forward_cache.requires_grad
     cached = metric.compute()
     previous = metric.sum_distance.clone(), metric._cache
     call = metric if use_forward else metric.update
@@ -327,7 +330,7 @@ def test_scoring_exception_preserves_local_history_and_next_gradient(use_forward
             call(preds[2].as_subclass(Unscorable), target[2])
         assert not torch.is_grad_enabled()
     assert raised.value is failure
-    _check_recovery(metric, batch, cached, previous, preds, target)
+    _check_recovery(metric, forward_cache, cached, previous, preds, target)
 
 
 @pytest.mark.parametrize("on_step", [False, True])
@@ -351,6 +354,9 @@ def test_sync_callback_failure_restores_local_history_and_next_gradient(on_step)
         distributed_available_fn=lambda: True, dist_sync_fn=gather,
     )
     batch = metric(preds[:2], target[:2])
+    forward_cache = metric._forward_cache
+    assert forward_cache is not None and torch.equal(forward_cache, batch)
+    assert not forward_cache.requires_grad
     # For compute failure we need a cache miss to reach the callback.
     cached = metric.compute() if on_step else None
     previous = metric.sum_distance.clone(), metric._cache
@@ -363,7 +369,7 @@ def test_sync_callback_failure_restores_local_history_and_next_gradient(on_step)
     assert raised.value is failure
     assert seen == [metric.sum_distance.dtype, metric.total.dtype]
     failing = False
-    _check_recovery(metric, batch, cached, previous, preds, target)
+    _check_recovery(metric, forward_cache, cached, previous, preds, target)
 
 
 def test_inference_gradient_budget_precedes_flattening():
@@ -394,3 +400,38 @@ def test_state_transfer_invalidates_cached_mean(operation):
         receiver.merge_state(donor)
         expected = donor.compute() / 3
     torch.testing.assert_close(receiver.compute(), expected)
+
+
+def test_metric_backend_validation_and_forwarding(monkeypatch):
+    preds, target = pairs()
+    assert Zimtohrli().backend == "auto"
+    with pytest.raises(TypeError):
+        Zimtohrli(48_000, "torch")
+    with pytest.raises(TypeError, match="backend"):
+        Zimtohrli(backend=True)
+    with pytest.raises(ValueError, match="backend"):
+        Zimtohrli(backend="invalid")
+
+    metric = Zimtohrli(backend="torch")
+    assert metric.backend == "torch"
+    seen = []
+    real_zimtohrli = zimtohrli
+
+    def spy(p, t, fs=48_000, *, backend="auto"):
+        seen.append(backend)
+        return real_zimtohrli(p, t, fs, backend=backend)
+
+    monkeypatch.setattr("torchzimtohrli.metric.zimtohrli", spy)
+    batch = metric(preds[:2], target[:2])
+    metric.update(preds[2:], target[2:])
+    assert seen == ["torch", "torch"]
+    torch.testing.assert_close(batch, real_zimtohrli(preds[:2], target[:2], backend="torch").mean())
+    torch.testing.assert_close(metric.compute(), real_zimtohrli(preds, target, backend="torch").mean())
+    assert metric.clone().backend == "torch"
+
+    monkeypatch.undo()
+    fused = Zimtohrli(backend="cuda_fused")
+    assert fused.backend == "cuda_fused"
+    with pytest.raises(ValueError, match="CUDA waveforms"):
+        fused.update(preds[:1], target[:1])
+    assert fused.total.item() == 0 and fused.update_count == 0

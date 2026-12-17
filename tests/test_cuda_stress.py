@@ -1,0 +1,628 @@
+"""CUDA stress battery for https://github.com/turian/torchzimtohrli/issues/229.
+
+Each check prints one ``CUDA_STRESS`` JSON line with ``-s``. CPU CI skips the
+file. ``TORCHZIMTOHRLI_STRESS_DEVICE=cpu`` runs the device-neutral checks on
+CPU as a dry run of the battery. See docs/cuda-alignment.md for the launcher.
+"""
+
+import gc
+import json
+import os
+import subprocess
+import sys
+from contextlib import contextmanager
+from functools import cache
+
+import pytest
+import torch
+
+from test_cuda import _decisions
+from test_gradient_direction import _advanced_noise, _clipped_tone, _sign_step, chirp, noise, tones
+from torchzimtohrli import Zimtohrli, _alignment, _cuda_fused, distance, distance_batch
+from torchzimtohrli._api import _diagnose, _score
+from torchzimtohrli.functional import zimtohrli
+
+DEVICE = os.environ.get("TORCHZIMTOHRLI_STRESS_DEVICE", "cuda")
+FUSED = DEVICE == "cuda"
+pytestmark = pytest.mark.skipif(
+    FUSED and not torch.cuda.is_available(), reason="CUDA unavailable, the battery is unmeasured"
+)
+fused_only = pytest.mark.skipif(not FUSED, reason="the fused kernels need CUDA")
+ATOL = 1e-4  # test_cuda._DISTANCE_ATOL, the existing development threshold.
+N = 4096
+ROUTE = "https://github.com/turian/torchzimtohrli/issues/216"
+MERGE = "https://github.com/turian/torchzimtohrli/issues/227"
+
+
+def _emit(check, **fields):
+    print("CUDA_STRESS " + json.dumps({"check": check, "device": DEVICE, **fields}, default=str))
+
+
+def _bits(x):
+    return x.detach().float().contiguous().view(torch.int32).flatten().cpu()
+
+
+@contextmanager
+def _watch():
+    """Count fused front-end and walk launches that actually execute."""
+    seen = {"frontend": 0, "walk": 0}
+    frontend, walk = _cuda_fused.frontend, _alignment._cuda_walk
+
+    def count(name, function):
+        def wrapped(*args, **kwargs):
+            seen[name] += 1
+            return function(*args, **kwargs)
+        return wrapped
+
+    _cuda_fused.frontend = count("frontend", frontend)
+    _alignment._cuda_walk = count("walk", walk)
+    try:
+        yield seen
+    finally:
+        _cuda_fused.frontend, _alignment._cuda_walk = frontend, walk
+
+
+@cache
+@torch.enable_grad()  # The first caller may hold no_grad; the step needs a gradient.
+def _fixtures():
+    """Mono stress pairs of 4,096 samples, built on CPU from seeds."""
+    t = torch.arange(N)
+    silence = torch.zeros(N)
+    impulse = torch.zeros(N)
+    impulse[0] = 1  # The transient behind issue 208; the tail decays through subnormals.
+    late = torch.zeros(N)
+    late[700] = 1
+    square = (1 - 2 * (t % 2)).float()
+    reference, clipped, _, g = _clipped_tone()
+    stepped, _ = _sign_step(clipped, g, 1e-5)
+    r = noise()
+    repeated = torch.cat((r[:1128], r[564:1128], r[1128 : N - 564]))
+    short = torch.cat((chirp()[:3000], torch.zeros(N - 3000)))
+    return {
+        "silence": (silence, silence),
+        "silent-estimate": (tones(), silence),
+        "dc-full-scale": (torch.ones(N), 0.5 * torch.ones(N)),
+        "nyquist-square": (square, 0.5 * square),
+        "impulse-moved": (impulse, late),
+        "subnormal-tail": (impulse, 0.5 * impulse),
+        "route-216": (reference, clipped),
+        "route-216-step": (reference, stepped),
+        "dead-tail-217": _advanced_noise(1.0),
+        "repeated-frames": (r, repeated),
+        "unequal-content": (chirp(), short),
+        "full-scale-noise": ((3 * r).clamp(-1, 1), r),
+    }
+
+
+def _stack():
+    names = list(_fixtures())
+    pairs = [_fixtures()[k] for k in names]
+    reference = torch.stack([a for a, _ in pairs])[:, None]
+    estimate = torch.stack([b for _, b in pairs])[:, None]
+    return names, reference, estimate
+
+
+def _subnormals(x):
+    return int(((x != 0) & (x.abs() < torch.finfo(torch.float32).smallest_normal)).sum())
+
+
+def _parity(check, names, reference, estimate):
+    """Return the fixtures whose decisions differ or whose distance gap exceeds ATOL."""
+    cpu = _diagnose(reference, estimate)
+    with _watch() as seen:
+        dev = _diagnose(reference.to(DEVICE), estimate.to(DEVICE))
+    failures = []
+    pairs = zip(names, _decisions(cpu), _decisions(dev), strict=True)
+    for lane, (name, left, right) in enumerate(pairs):
+        n, m = left[3], right[3]
+        same = left[:2] == right[:2] and n == m and left[2][:n] == right[2][:m]
+        gap = abs(cpu.distances[lane, 0].item() - dev.distances[lane, 0].item())
+        _emit(check, fixture=name, cpu=cpu.distances[lane, 0].item(),
+              other=dev.distances[lane, 0].item(), gap=gap, decisions_equal=same,
+              scale=[left[:2], right[:2]], route_length=[n, m],
+              subnormal_drive=[_subnormals(cpu.drive[lane]), _subnormals(dev.drive[lane])])
+        if not same or gap > ATOL:
+            failures.append(name)
+    _emit(check + "-backend", **seen)
+    if FUSED:
+        assert seen == {"frontend": 1, "walk": 1}
+    return failures
+
+
+@torch.no_grad()
+def test_cpu_and_device_agree_on_stress_fixtures():
+    # C2. Decisions exactly, distances within the development threshold.
+    assert not _parity("C2-parity", *_stack())
+
+
+@torch.no_grad()
+def test_delay_sweep_decisions_agree_across_devices():
+    # C2 at 96,000 samples (171 frames): delays around hops and the delay-5077
+    # case of issue 189, on a gated noise burst and on tones plus a chirp.
+    g = torch.Generator().manual_seed(189)
+    t = torch.arange(96_000, dtype=torch.float64) / 48_000
+    gate = (torch.sin(2 * torch.pi * 1.5 * t) > 0).float()
+    burst = (0.3 * torch.randn(96_000, generator=g) * gate).clamp(-1, 1)
+    tonal = (0.2 * torch.sin(2 * torch.pi * 440 * t) + 0.2 * torch.sin(
+        2 * torch.pi * (200 + 2000 * t) * t)).float() * gate
+    delays = [1, 7, 31, 282, 563, 564, 565, 1128, 2047, 4096, 5077, 9000]
+    names, reference, estimate = [], [], []
+    for family, x in (("burst", burst), ("tonal", tonal)):
+        for d in delays:
+            names.append(f"{family}-delay-{d}")
+            reference.append(x)
+            estimate.append(torch.cat((torch.zeros(d), x[:-d])))
+    assert not _parity("C2-delay", names, torch.stack(reference)[:, None],
+                       torch.stack(estimate)[:, None])
+
+
+@torch.no_grad()
+def test_subnormal_tail_after_a_transient_matches_cpu():
+    # Issue 208's input: a unit impulse, then a second of silence in [B, C, T].
+    reference = torch.zeros(1, 1, 48_000)
+    reference[..., 0] = 1
+    cpu = _diagnose(reference, 0.5 * reference)
+    dev = _diagnose(reference.to(DEVICE), 0.5 * reference.to(DEVICE))
+    gap = (cpu.distances - dev.distances.cpu()).abs().item()
+    _emit("C2-subnormal", gap=gap, energy_equal=torch.equal(cpu.energy, dev.energy.cpu()),
+          subnormal_drive=[_subnormals(cpu.drive), _subnormals(dev.drive)],
+          subnormal_energy=[_subnormals(cpu.energy), _subnormals(dev.energy)])
+    assert _subnormals(cpu.drive) > 0, "the control must reach the subnormal range"
+    assert list(_decisions(cpu)) == list(_decisions(dev))
+    assert gap <= ATOL
+
+
+@torch.no_grad()
+def test_stereo_folds_and_reductions_agree_across_devices():
+    _, reference, estimate = _stack()
+    # Fold pairs of mono fixtures into stereo, then swap channels on both sides.
+    a, b = reference[:, 0].reshape(6, 2, N), estimate[:, 0].reshape(6, 2, N)
+    for name, (x, y) in {"stereo": (a, b), "swapped": (a.flip(1), b.flip(1))}.items():
+        for reduction in ("none", "mean", "rms"):
+            cpu = distance_batch(x, y, reduction=reduction)
+            dev = distance_batch(x.to(DEVICE), y.to(DEVICE), reduction=reduction)
+            gap = (cpu - dev.cpu()).abs().max().item()
+            _emit("C2-stereo", fold=name, reduction=reduction, gap=gap)
+            assert gap <= ATOL
+
+
+@fused_only
+@torch.no_grad()
+def test_fused_and_eager_agree_on_the_same_device():
+    # C3. Same GPU, same inputs, both backends, every intermediate stage.
+    from test_cuda_fused import _compare_traces
+
+    names, reference, estimate = _stack()
+    reference, estimate = reference.cuda(), estimate.cuda()
+    expected, eager = _score(reference, estimate, backend="torch", diagnostics=True)
+    actual, fused = _score(reference, estimate, backend="cuda_fused", diagnostics=True)
+    half = len(names)
+    for lane, name in enumerate(names):
+        energy = torch.stack((fused.energy[lane], fused.energy[half + lane]))
+        other = torch.stack((eager.energy[lane], eager.energy[half + lane]))
+        _emit("C3-fused-eager", fixture=name, gap=(actual - expected)[lane].abs().item(),
+              energy_rel=((energy - other).abs() / other.abs().clamp_min(1e-30)).max().item())
+    _compare_traces(fused, eager)
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+
+DISPATCH = [
+    (4095, "plain", "torch"), (4096, "plain", "cuda_fused"), (4097, "plain", "cuda_fused"),
+    (4096, "grad", "torch"), (4096, "no_grad", "cuda_fused"), (4096, "inference", "cuda_fused"),
+    (4096, "detached_leaf", "cuda_fused"), (16384, "grad", "torch"),
+    (16384, "plain", "cuda_fused"), (16385, "no_grad", "cuda_fused"),
+]
+
+
+@fused_only
+@pytest.mark.parametrize("samples,mode,expected", DISPATCH)
+def test_automatic_dispatch_records_the_backend_that_ran(samples, mode, expected):
+    # C1. Observe the executed kernels, then compare with the eager value.
+    g = torch.Generator().manual_seed(samples)
+    target, preds = (torch.rand(2, samples, generator=g) - 0.5).cuda()
+    with torch.no_grad():
+        baseline = zimtohrli(preds, target, backend="torch")
+    if mode == "grad":
+        preds.requires_grad_()
+    if mode == "detached_leaf":
+        preds = preds.requires_grad_().detach()
+    context = {"no_grad": torch.no_grad, "inference": torch.inference_mode}.get(
+        mode, torch.enable_grad)
+    with _watch() as seen, context():
+        value = zimtohrli(preds, target)
+    ran = "cuda_fused" if seen["frontend"] else "torch"
+    _emit("C1-dispatch", samples=samples, mode=mode, ran=ran, walks=seen["walk"],
+          gap=(value.detach() - baseline).abs().item(), requires_grad=value.requires_grad)
+    assert ran == expected
+    assert value.requires_grad == (mode == "grad")
+    torch.testing.assert_close(value.detach(), baseline, atol=1e-6, rtol=1e-5)
+    if mode == "grad":
+        (gradient,) = torch.autograd.grad(value, preds)
+        assert torch.isfinite(gradient).all() and gradient.ne(0).any()
+
+
+@fused_only
+def test_gradient_limit_and_tangents_never_reach_the_fused_kernels():
+    preds = torch.zeros(16385, device="cuda", requires_grad=True)
+    with pytest.raises(ValueError, match="autograd requires"):
+        zimtohrli(preds, torch.zeros(16385, device="cuda"))
+    from torchzimtohrli._api import _forward_backend
+
+    pcm = torch.zeros(2, N, device="cuda")
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(pcm, torch.ones_like(pcm))
+        # Decision only: running forward mode through the eager loops takes minutes.
+        assert _forward_backend(dual, None) == "torch"
+    assert _forward_backend(pcm, None) == "cuda_fused"
+
+
+@fused_only
+def test_mixed_devices_fail_without_moving_either_input():
+    x = torch.zeros(N)
+    for preds, target in ((x, x.cuda()), (x.cuda(), x)):
+        with pytest.raises(ValueError, match="same device"):
+            zimtohrli(preds, target)
+        with pytest.raises(ValueError, match="same device"):
+            distance(target, preds)
+    metric = Zimtohrli().cuda()
+    with pytest.raises(RuntimeError, match="Use metric.to"):
+        metric.update(x, x)
+    assert metric.total.item() == 0
+
+
+def _gradient(reference, estimate, device):
+    x = estimate.to(device).clone().requires_grad_()
+    value = distance(reference.to(device), x)
+    (g,) = torch.autograd.grad(value, x)
+    return value.item(), g.cpu()
+
+
+def _route(reference, estimate, device):
+    with torch.no_grad():
+        trace = _diagnose(reference.to(device)[None, None], estimate.to(device)[None, None])
+    return trace.paths[0, : int(trace.lengths[0])].tolist()
+
+
+def _equal_peaks():
+    # test_batch "sparse": both maxima equal 45.93, so the scaling is the identity.
+    a, b = torch.zeros(2, 5640)
+    a[564] = b[1128] = 2**-21
+    a[2287] = a[3270] = b[2851] = 1
+    return a, b
+
+
+@pytest.mark.parametrize("case", ["route-216", "dead-tail-217", "equal-peaks", "silence",
+                                  "silent-estimate"])
+def test_gradients_match_cpu_on_the_known_gradient_findings(case):
+    # C4. Same route, same exact zeros, finite values. We report the worst gap.
+    pairs = {**_fixtures(), "equal-peaks": _equal_peaks()}
+    reference, estimate = pairs[case]
+    d_cpu, g_cpu = _gradient(reference, estimate, "cpu")
+    d_dev, g_dev = _gradient(reference, estimate, DEVICE)
+    scale = g_cpu.abs().max().item()
+    gap = (g_cpu - g_dev).abs().max().item()
+    cosine = torch.nn.functional.cosine_similarity(g_cpu.double(), g_dev.double(), dim=0).item()
+    same_zeros = torch.equal(g_cpu == 0, g_dev == 0)
+    _emit("C4-gradient", case=case, distance=[d_cpu, d_dev], max_abs=scale, gap=gap,
+          cosine=cosine, zeros=[int((g_cpu == 0).sum()), int((g_dev == 0).sum())])
+    assert torch.isfinite(g_dev).all()
+    assert _route(reference, estimate, "cpu") == _route(reference, estimate, DEVICE)
+    assert same_zeros
+    # The repo's development closeness for device comparisons (test_cuda_fused._close,
+    # docs/streaming.md); it sets no release budget. A halved gradient fails it.
+    torch.testing.assert_close(g_dev, g_cpu, atol=1e-6, rtol=1e-5)
+    assert abs(d_cpu - d_dev) <= ATOL
+
+
+def test_route_change_witness_on_the_device():
+    # Issue 216 on this device: does the h = 1e-5 sign step change the route and raise the distance?
+    reference, estimate = _fixtures()["route-216"]
+    d0, g = _gradient(reference, estimate, DEVICE)
+    start = _route(reference, estimate, DEVICE)
+    for h in (3e-6, 1e-5, 1e-4):
+        x, projected = _sign_step(estimate, g, h)
+        with torch.no_grad():
+            d = distance(reference.to(DEVICE), x.to(DEVICE)).item()
+        changed = _route(reference, x, DEVICE) != start
+        _emit("C4-route-216", h=h, route_changed=changed, change=d - d0, projected=projected)
+        assert changed == (h > 5e-6), ROUTE
+
+
+def test_vmap_fails_with_the_cpu_error_on_the_device():
+    # Issue 218 on this device: vmap is rejected with the same package ValueError as on CPU.
+    reference, estimate = (torch.stack(p) for p in zip(*list(_fixtures().values())[:2]))
+    per_example = torch.func.vmap(torch.func.grad(lambda e, r: distance(r, e)))
+    with pytest.raises(ValueError, match=r"vmap.*distance_batch") as error:
+        per_example(estimate.to(DEVICE), reference.to(DEVICE))
+    _emit("C4-vmap", error=str(error.value)[:120])
+
+
+def _call(backend, grad=False):
+    names, reference, estimate = _stack()
+    if backend == "torch":  # Eager calls are slow on CUDA: use three lanes of 1,137 samples.
+        reference, estimate = reference[6:9, :, :1137], estimate[6:9, :, :1137]
+    reference, estimate = reference.to(DEVICE), estimate.to(DEVICE).clone().requires_grad_(grad)
+    with torch.set_grad_enabled(grad):
+        value = zimtohrli(estimate, reference, backend=backend)
+    if not grad:
+        return value
+    (gradient,) = torch.autograd.grad(value.sum(), estimate)
+    return torch.cat((value.detach().flatten(), gradient.flatten()))
+
+
+@pytest.mark.parametrize("backend,grad", [("cuda_fused", False), ("torch", False), ("torch", True)])
+def test_repeated_calls_are_bitwise_identical(backend, grad):
+    # C5. Twenty calls. Gradients reach repeated frames through gather's backward.
+    if backend == "cuda_fused" and not FUSED:
+        pytest.skip("the fused kernels need CUDA")
+    first = _bits(_call(backend, grad))
+    distinct = {tuple(first.tolist())}
+    for _ in range(19):
+        distinct.add(tuple(_bits(_call(backend, grad)).tolist()))
+    previous = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        deterministic = _bits(_call(backend, grad))
+        outcome = "same" if torch.equal(deterministic, first) else "changed"
+    except RuntimeError as error:
+        outcome = f"raised: {str(error)[:120]}"
+    finally:
+        torch.use_deterministic_algorithms(previous)
+    _emit("C5-repeat", backend=backend, grad=grad, distinct=len(distinct),
+          deterministic_mode=outcome)
+    assert len(distinct) == 1
+    assert outcome == "same"
+
+
+@contextmanager
+def _setting(owner, name, value):
+    previous = getattr(owner, name)
+    setattr(owner, name, value)
+    try:
+        yield
+    finally:
+        setattr(owner, name, previous)
+
+
+@contextmanager
+def _call_setting(getter, setter, value):
+    previous = getter()
+    setter(value)
+    try:
+        yield
+    finally:
+        setter(previous)
+
+
+AMBIENT = {
+    "autocast-cuda-float16": lambda: torch.autocast("cuda", dtype=torch.float16),
+    "autocast-cuda-bfloat16": lambda: torch.autocast("cuda", dtype=torch.bfloat16),
+    "matmul-allow-tf32": lambda: _setting(torch.backends.cuda.matmul, "allow_tf32", True),
+    "cudnn-allow-tf32": lambda: _setting(torch.backends.cudnn, "allow_tf32", True),
+    "float32-matmul-medium": lambda: _call_setting(
+        torch.get_float32_matmul_precision, torch.set_float32_matmul_precision, "medium"),
+    "cudnn-benchmark": lambda: _setting(torch.backends.cudnn, "benchmark", True),
+    "default-float64": lambda: _call_setting(
+        torch.get_default_dtype, torch.set_default_dtype, torch.float64),
+    "default-device-cuda": lambda: torch.device("cuda"),
+}
+
+
+@fused_only
+@pytest.mark.parametrize("name", AMBIENT)
+def test_training_loop_settings_leave_the_cuda_score_unchanged(name):
+    # C6. Acceptable outcomes: the same bits or a loud refusal.
+    plain = [_bits(_call("cuda_fused")), _bits(_call("torch", grad=True))]
+    cpu_plain = _bits(zimtohrli(*(x.cpu() for x in _stack()[2:0:-1])))
+    with AMBIENT[name]():
+        changed = [_bits(_call("cuda_fused")), _bits(_call("torch", grad=True))]
+        cpu = _bits(zimtohrli(*(x.cpu() for x in _stack()[2:0:-1])))
+        metric = Zimtohrli()
+    _emit("C6-ambient", setting=name, fused_same=torch.equal(plain[0], changed[0]),
+          eager_and_gradient_same=torch.equal(plain[1], changed[1]),
+          cpu_inputs_same=torch.equal(cpu, cpu_plain), metric_state=str(metric.sum_distance.device))
+    assert torch.equal(plain[0], changed[0]) and torch.equal(plain[1], changed[1])
+    assert torch.equal(cpu, cpu_plain)
+
+
+def _small(seed):
+    g = torch.Generator().manual_seed(seed)
+    return tuple((torch.rand(2, 2, N, generator=g) - 0.5).to(DEVICE).unbind(0))
+
+
+@fused_only
+def test_metric_state_follows_the_module_and_merges_across_devices():
+    # C7. Device of each state after .to, a rejected CPU update, merge and reset.
+    metric = Zimtohrli().to("cuda")
+    assert metric.sum_distance.is_cuda and metric.total.is_cuda
+    preds, target = _small(1)
+    metric.update(preds, target)
+    with pytest.raises(RuntimeError, match="Use metric.to"):
+        metric.update(preds.cpu(), target.cpu())
+    cpu = Zimtohrli()
+    cpu.update(preds.cpu(), target.cpu())
+    expected = torch.cat((zimtohrli(preds, target).cpu(), zimtohrli(preds.cpu(), target.cpu())))
+    metric.merge_state(cpu)
+    merged_into_cpu = Zimtohrli()
+    merged_into_cpu.merge_state(metric)
+    devices = [str(metric.sum_distance.device), str(merged_into_cpu.sum_distance.device),
+               str(merged_into_cpu.total.device)]
+    _emit("C7-merge", devices=devices, value=metric.compute().item(),
+          expected=expected.mean().item())
+    torch.testing.assert_close(metric.compute().cpu(), expected.mean(), atol=ATOL, rtol=0)
+    assert metric.total.item() == merged_into_cpu.total.item() == 4
+    metric.reset()
+    assert metric.sum_distance.is_cuda and metric.total.item() == 0
+
+
+@fused_only
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=MERGE)
+def test_merging_a_cuda_metric_leaves_the_receiver_on_its_device():
+    # C7. The zero-dimensional sum of a CPU and a CUDA state lands on CUDA.
+    preds, target = _small(3)
+    source, receiver = Zimtohrli().cuda(), Zimtohrli()
+    source.update(preds, target)
+    receiver.update(preds.cpu(), target.cpu())
+    receiver.merge_state(source)
+    try:
+        receiver.update(preds.cpu(), target.cpu())
+        refused = None
+    except RuntimeError as error:
+        refused = str(error)
+    _emit("C7-merge-device", module=str(receiver.device), refused=refused,
+          state=[str(receiver.sum_distance.device), str(receiver.total.device)])
+    assert receiver.sum_distance.device == receiver.total.device == receiver.device
+    assert refused is None
+
+
+@contextmanager
+def _memory_cap(headroom):
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    total = torch.cuda.get_device_properties(0).total_memory
+    torch.cuda.set_per_process_memory_fraction((torch.cuda.memory_reserved() + headroom) / total)
+    try:
+        yield
+    finally:
+        torch.cuda.set_per_process_memory_fraction(1.0)
+        torch.cuda.empty_cache()
+
+
+@fused_only
+@torch.no_grad()
+def test_out_of_memory_releases_memory_and_leaves_the_metric_intact():
+    # C7 and C8. An allocation failure inside the fused call, then recovery.
+    g = torch.Generator().manual_seed(8)
+    preds, target = (torch.rand(2, 8, 2, 384_000, generator=g) - 0.5).cuda().unbind(0)
+    expected = zimtohrli(preds, target)
+    metric = Zimtohrli().cuda()
+    metric.update(*_small(2))
+    before = (metric.sum_distance.clone(), metric.total.clone(), metric._update_count)
+    torch.cuda.synchronize()
+    baseline = torch.cuda.memory_allocated()
+    with _memory_cap(64 << 20):
+        with pytest.raises(torch.OutOfMemoryError) as caught:
+            zimtohrli(preds, target)
+        where = [f"{entry.path.name}:{entry.lineno + 1}" for entry in caught.traceback[-3:]]
+        del caught  # Release the frames that hold the partial allocations.
+        with pytest.raises(torch.OutOfMemoryError):
+            metric.update(preds, target)
+        with pytest.raises(torch.OutOfMemoryError):
+            metric(preds, target)
+    gc.collect()
+    after = torch.cuda.memory_allocated()
+    _emit("C8-oom", where=where, baseline=baseline, after=after, update_count=[before[2], metric._update_count])
+    # A100 run: 2 KiB below the baseline, never above it. Nothing leaks.
+    assert after <= baseline
+    assert torch.equal(metric.sum_distance, before[0]) and torch.equal(metric.total, before[1])
+    assert metric._update_count == before[2]
+    assert torch.equal(_bits(zimtohrli(preds, target)), _bits(expected))
+    metric.update(preds, target)
+    assert metric.total.item() == before[1].item() + expected.numel()
+
+
+@fused_only
+@torch.no_grad()
+@pytest.mark.parametrize("lanes,frames", [(8, 681), (28, 682)])
+def test_walk_peak_memory_matches_the_documented_grid(lanes, frames):
+    # C8. docs/api.md: the fused walk stores the 8*L*F*F-byte grid. During
+    # _delta_pass the reversed float32 estimate, one float32 diagonal of
+    # differences and its binary64 copy are live together, 16*L*(F-1)*128
+    # bytes above the grid. We bound the peak by the grid plus two binary64
+    # and one float32 L*F*128 diagonals and 1 MiB; an extra grid copy fails.
+    g = torch.Generator(device="cuda").manual_seed(lanes)
+    a, b = torch.rand(2, lanes, frames, 128, device="cuda", generator=g)
+    _alignment.align(a[:1, :2], b[:1, :2], fused=True)  # Load the kernel first.
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    with _watch() as seen:
+        _alignment.align(a, b, fused=True)
+    peak = torch.cuda.max_memory_allocated() - base
+    grid = 8 * lanes * frames * frames
+    bound = grid + 2 * 8 * lanes * frames * 128 + 4 * lanes * frames * 128 + (1 << 20)
+    _emit("C8-walk-memory", lanes=lanes, frames=frames, peak=peak, grid=grid, bound=bound,
+          walks=seen["walk"])
+    assert seen["walk"] == 1
+    assert grid <= peak <= bound
+
+
+_THREADS = r"""
+import json, threading, torch
+from torchzimtohrli import _cuda_fused
+from torchzimtohrli.functional import zimtohrli
+g = torch.Generator().manual_seed(9)
+pairs = [tuple((torch.rand(2, 4096, generator=g) - 0.5).cuda() for _ in range(2)) for _ in range(2)]
+barrier, out, errors = threading.Barrier(2), [[], []], []
+def run(i, repeats):
+    barrier.wait()
+    try:
+        for _ in range(repeats):
+            out[i].append(zimtohrli(*pairs[i]).cpu())
+    except BaseException as error:
+        errors.append(repr(error))
+def both(repeats):
+    threads = [threading.Thread(target=run, args=(i, repeats)) for i in range(2)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+both(1)
+first = [o[0] for o in out]
+info = getattr(_cuda_fused._kernels, "cache_info", None)
+compiles = info().misses if callable(info) else None
+serial = [zimtohrli(*p).cpu() for p in pairs]
+out[:] = [[], []]
+both(20)
+print(json.dumps({"errors": errors, "compiles": compiles,
+    "first_same": [torch.equal(a, b) for a, b in zip(first, serial)],
+    "repeat_same": all(torch.equal(x, serial[i]) for i in range(2) for x in out[i])}))
+"""
+
+
+@fused_only
+def test_two_threads_compile_and_score_concurrently():
+    # C9. A fresh interpreter, so both threads make the first fused call.
+    result = subprocess.run([sys.executable, "-c", _THREADS], capture_output=True, text=True,
+                            timeout=120, check=True)
+    record = json.loads(result.stdout.strip().splitlines()[-1])
+    _emit("C9-threads", **record)
+    assert record["errors"] == [] and all(record["first_same"]) and record["repeat_same"]
+
+
+def _invalid():
+    x = torch.linspace(-0.5, 0.5, N)
+    nan, inf, loud = x.clone(), x.clone(), x.clone()
+    nan[7], inf[7], loud[7] = torch.nan, torch.inf, 1.5
+    return {"nan": nan, "inf": inf, "out-of-range": loud, "float64": x.double(),
+            "int16": (x * 100).short(), "empty": x[:0], "scalar": x[0]}
+
+
+@pytest.mark.parametrize("kind", list(_invalid()))
+def test_device_rejects_invalid_input_like_cpu(kind):
+    # C10. Same exception type and message for both argument roles.
+    bad, good = _invalid()[kind], torch.linspace(-0.5, 0.5, N)
+    good = good[: bad.shape[-1]] if bad.ndim else good
+    for args in ((bad, good), (good, bad)):
+        errors = []
+        for device in ("cpu", DEVICE):
+            with pytest.raises((TypeError, ValueError, RuntimeError)) as error:
+                zimtohrli(*(x.to(device) for x in args))
+            errors.append((type(error.value).__name__, str(error.value)))
+        _emit("C10-invalid", kind=kind, errors=errors)
+        assert errors[0] == errors[1]
+
+
+def test_device_scores_views_like_contiguous_cpu_copies():
+    # C10. Strided, expanded, flipped and negative-bit views on the device.
+    base = torch.stack(_fixtures()["route-216"])
+    views = {
+        "strided": lambda x: torch.stack((x, x), -1)[..., 0],
+        "expanded": lambda x: x[:1].expand(2, -1),
+        "flipped": lambda x: x.flip(-1),
+        "negative-bit": lambda x: torch._neg_view(x),
+    }
+    for name, view in views.items():
+        expected = zimtohrli(*view(base).resolve_neg().contiguous().unbind(0))
+        actual = zimtohrli(*view(base.to(DEVICE)).unbind(0))
+        gap = (actual.cpu() - expected).abs().item()
+        _emit("C10-view", view=name, gap=gap)
+        assert gap <= ATOL
