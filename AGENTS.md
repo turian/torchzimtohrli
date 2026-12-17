@@ -33,6 +33,7 @@
   statement, allowed axioms and kernel replay. Check that a provable weakening is rejected.
   Name the pinned implementation and exercise the public PyTorch caller separately.
 - **DO: Distinguish observed execution from inference.** Label planned reads and recomputed decisions explicitly. Claim that an operation executed only when we observed it in the actual caller.
+- **DO: Turn every numerical, correctness, security or verifier-soundness bug into a permanent claim in the companion verifier, probe the pinned upstream reference when a counterpart exists, and record what we tried.** Add a compact deterministic Rust check (and a Lean statement lemma for scalar or structural bounds) with a planted-mistake negative control in the companion verifier; keep PR CI fast by placing micro-witnesses in existing jobs and heavier sweeps or replays out of PR CI on approved remote compute. When an upstream counterpart exists, replay the bit-exact shrunk witness against the pinned reference to classify whether it breaks similarly (implementation-only bug, shared upstream defect, upstream-only defect, or perturbation fragility); otherwise record `Reference probe: not applicable, because …`. State the tool, witness, reference outcome and new claim in the fix PR body (linking the companion verifier PR when separate); for security bugs, keep the witness and reference outcome in the private advisory and link to it from the PR.
 
 ## Where things run
 
@@ -45,6 +46,7 @@
 ## Writing and review
 
 - **DO: Write our repository and package names in lowercase, even at the start of a sentence.** Preserve the exact case of code identifiers, file paths and environment variables.
+- **DO: Name tasks, claims, checks, issues and findings in plain English with full links instead of opaque letter-number tracking codes.** Use descriptive plain-English titles and labels in new docs, `AGENTS.md`, release notes, issue titles, comments and code; retain only external technical standards (`SHA-256`, `IEEE-754`, `f32`, `PCM16`, GPU SKUs, version tags, GitHub issue/PR links), identifiers defined outside these repositories (governance, advisory and upstream IDs), and existing keys matched by code, receipts or frozen documents.
 - **DO: Use GitHub Releases as the changelog; do not add a `CHANGELOG.md` or repeat install boilerplate.** Start with a one-line link to the paired release, group changes into thematic bullets with merged PR links, keep internal security-advisory labels and internal tracking codes out of public notes, add a short plain-English `Verification` summary including measured release/verification speed highlights when notable (and in annotated tag messages), include a compact `SHA-256` block for product archives, and end with the GitHub `Full Changelog` compare link when a previous tag exists.
 - **DO: Write Markdown in the scientific “we”.** Explain the question, evidence and limitations
   in reading order. Describe disagreements through their technical consequences. Keep review
