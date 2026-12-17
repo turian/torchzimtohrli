@@ -2,12 +2,13 @@
 # requires-python = ">=3.11"
 # dependencies = ["modal==1.7.0"]
 # ///
-"""Run the persistent pinned Google C++ Pyohrli + Hypothesis fuzzer on Modal.
+"""Run the persistent pinned Google C++ + Hypothesis discovery fuzzer on Modal.
 
 Stages torchzimtohrli and tools/pyohrli_fuzz into a digest-pinned Modal
 gcc:14.2.0-bookworm container (16 vCPU, NVIDIA L4 GPU, 32 GiB RAM), compiles the
-persistent C++ SSE2 reference worker from SHA-256-verified google/zimtohrli@bca3c9cd
-and google/highway@7fff3c66, and runs the differential fuzzing suite.
+persistent C++ SSE2 reference worker (calling Google's C++ library as Pyohrli
+does) from SHA-256-verified google/zimtohrli@bca3c9cd and google/highway@7fff3c66,
+and runs the differential fuzzing discovery suite.
 
 Dry-runs staging without allocating Modal resources unless --run is passed.
 """
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import importlib.util
 from pathlib import Path
 import re
 import shlex
@@ -25,34 +27,46 @@ import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
 
-from protocol import (
-    BASE_IMAGE,
-    DEFAULT_ABS_TOL,
-    GOOGLE_ZIMTOHRLI_COMMIT,
-    GOOGLE_ZIMTOHRLI_SHA256,
-    GOOGLE_ZIMTOHRLI_URL,
-    HIGHWAY_COMMIT,
-    HIGHWAY_SHA256,
-    HIGHWAY_URL,
-    PYOHRLI_CXXFLAGS,
-    PYTHON_STANDALONE_SHA256,
-    PYTHON_STANDALONE_URL,
-)
+
+def _load_protocol():
+    module_name = "_pyohrli_fuzz_protocol"
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(module_name, HERE / "protocol.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_protocol = _load_protocol()
+BASE_IMAGE = _protocol.BASE_IMAGE
+DEFAULT_ABS_TOL = _protocol.DEFAULT_ABS_TOL
+GOOGLE_ZIMTOHRLI_COMMIT = _protocol.GOOGLE_ZIMTOHRLI_COMMIT
+GOOGLE_ZIMTOHRLI_SHA256 = _protocol.GOOGLE_ZIMTOHRLI_SHA256
+GOOGLE_ZIMTOHRLI_URL = _protocol.GOOGLE_ZIMTOHRLI_URL
+HIGHWAY_COMMIT = _protocol.HIGHWAY_COMMIT
+HIGHWAY_SHA256 = _protocol.HIGHWAY_SHA256
+HIGHWAY_URL = _protocol.HIGHWAY_URL
+PYOHRLI_CXXFLAGS = _protocol.PYOHRLI_CXXFLAGS
+PYTHON_STANDALONE_SHA256 = _protocol.PYTHON_STANDALONE_SHA256
+PYTHON_STANDALONE_URL = _protocol.PYTHON_STANDALONE_URL
 
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS_DIR = "tools/pyohrli_fuzz"
 WORKER_BIN = "/opt/pyohrli_fuzz/pyohrli_worker"
 
 PIP_INDEX_URL = "https://download.pytorch.org/whl/cu130"
+# All pins respect the 14-day cooldown policy (every release uploaded on or before 2026-11-30).
 PIP_PACKAGES = (
     "torch==2.14.1+cu130",
     "torchmetrics==1.9.0",
     "cuda-bindings==13.3.1",
     "numpy==2.5.5",
-    "hypothesis==6.177.1",
+    "hypothesis==6.170.27",
     "pytest==9.2.0",
     "packaging==26.4",
     "uv-build==0.13.8",

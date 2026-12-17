@@ -1,4 +1,10 @@
-// Zero-logic persistent Google C++ reference worker for pinned zimtohrli@bca3c9cd.
+// Persistent Google C++ reference worker for pinned zimtohrli@bca3c9cd.
+//
+// Calls the unmodified pinned Google C++ zimtohrli library as Pyohrli does
+// (without loading Python Pyohrli itself). Replicates Zimtohrli::Distance's
+// RescaleToMatchEnergy + DTW + (1 - NSIM) sequence so the exact DTW alignment
+// path hash can be emitted alongside the distance, guarded by VERIFY_DISTANCE
+// checking bit-exact equality against Zimtohrli::Distance.
 //
 // IPC contract (line-oriented tab-delimited text over stdin/stdout):
 //   Startup: READY\t<hwy_target>\t<hwy_static_hex>\t<hwy_targets_hex>\t<gcc_version>\t<google_commit>
@@ -13,7 +19,7 @@
 //   Request: QUIT\t<req_id>
 //   Reply:   BYE\t<req_id>
 //
-// Contains no tolerances, candidate comparisons, or scoring formulas beyond
+// Contains no tolerances, candidate comparisons, or scoring logic beyond
 // invoking the unmodified pinned zimtohrli library.
 
 #include "hwy/detect_targets.h"

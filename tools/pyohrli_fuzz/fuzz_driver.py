@@ -1,17 +1,23 @@
-"""Persistent pinned Google C++ Pyohrli + Hypothesis differential fuzz driver.
+"""Persistent pinned Google C++ + Hypothesis differential discovery fuzzer.
 
-Runs off PR CI on a digest-pinned Modal Linux container (gcc:14.2.0-bookworm,
-L4 GPU, 16 vCPU) against unmodified google/zimtohrli@bca3c9cd + highway@7fff3c66
-compiled with -O3 -march=x86-64 -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC.
+Discovery tooling (NOT verification evidence) for probing torchzimtohrli against
+unmodified google/zimtohrli@bca3c9cd + highway@7fff3c66 compiled with
+-O3 -march=x86-64 -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC on a digest-pinned
+Modal Linux container (gcc:14.2.0-bookworm, L4 GPU, 16 vCPU).
+
+The 1e-6 --abs-tol default is a discovery triage threshold chosen in this
+harness, not an approved release tolerance or verification verdict.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,31 +25,44 @@ import time
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
 
-from protocol import (
-    DEFAULT_ABS_TOL,
-    DEFAULT_RLIMIT_AS_MB,
-    EXPECTED_HWY_TARGET,
-    FRAME_HOP,
-    GOOGLE_ZIMTOHRLI_COMMIT,
-    HIGHWAY_COMMIT,
-    MAX_PUBLIC_SAMPLES,
-    PYOHRLI_CXXFLAGS,
-    SAMPLE_RATE,
-    CppEvalResult,
-    DivergenceClassification,
-    EvalSnapshot,
-    PersistentPyohrliWorker,
-    StateLeakageError,
-    UlpProbeOutcome,
-    build_worker_command,
-    check_order_permutation_invariance,
-    classify_divergence,
-    float32_to_hex,
-    hash_alignment_path,
-)
+
+def _load_protocol():
+    module_name = "_pyohrli_fuzz_protocol"
+    existing = sys.modules.get(module_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(module_name, HERE / "protocol.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_protocol = _load_protocol()
+DEFAULT_ABS_TOL = _protocol.DEFAULT_ABS_TOL
+DEFAULT_MAX_NON_BIT_EXACT_WITNESSES = _protocol.DEFAULT_MAX_NON_BIT_EXACT_WITNESSES
+DEFAULT_RLIMIT_AS_MB = _protocol.DEFAULT_RLIMIT_AS_MB
+EXPECTED_HWY_TARGET = _protocol.EXPECTED_HWY_TARGET
+FRAME_HOP = _protocol.FRAME_HOP
+GOOGLE_ZIMTOHRLI_COMMIT = _protocol.GOOGLE_ZIMTOHRLI_COMMIT
+HIGHWAY_COMMIT = _protocol.HIGHWAY_COMMIT
+MAX_PUBLIC_SAMPLES = _protocol.MAX_PUBLIC_SAMPLES
+PYOHRLI_CXXFLAGS = _protocol.PYOHRLI_CXXFLAGS
+SAMPLE_RATE = _protocol.SAMPLE_RATE
+CppEvalResult = _protocol.CppEvalResult
+DivergenceClassification = _protocol.DivergenceClassification
+EvalSnapshot = _protocol.EvalSnapshot
+PersistentPyohrliWorker = _protocol.PersistentPyohrliWorker
+StateLeakageError = _protocol.StateLeakageError
+UlpProbeOutcome = _protocol.UlpProbeOutcome
+build_non_bit_exact_witness = _protocol.build_non_bit_exact_witness
+build_worker_command = _protocol.build_worker_command
+check_order_permutation_invariance = _protocol.check_order_permutation_invariance
+classify_divergence = _protocol.classify_divergence
+float32_to_hex = _protocol.float32_to_hex
+hash_alignment_path = _protocol.hash_alignment_path
 
 
 def _array_sha256(arr) -> str:
@@ -51,6 +70,25 @@ def _array_sha256(arr) -> str:
 
     raw = np.ascontiguousarray(arr, dtype="<f4").tobytes()
     return hashlib.sha256(raw).hexdigest()
+
+
+def _pair_sha256(ref_1d, est_1d) -> str:
+    """Compute a deterministic SHA-256 over a mono (ref, est) float32 pair."""
+    import numpy as np
+
+    ref_raw = np.ascontiguousarray(ref_1d, dtype="<f4")
+    est_raw = np.ascontiguousarray(est_1d, dtype="<f4")
+    h = hashlib.sha256()
+    h.update(struct.pack("<2Q", int(ref_raw.shape[0]), int(est_raw.shape[0])))
+    h.update(ref_raw.tobytes())
+    h.update(est_raw.tobytes())
+    return h.hexdigest()
+
+
+def _json_float(value: float | None) -> float | None:
+    if value is None:
+        return None
+    return float(value) if math.isfinite(value) else None
 
 
 def _write_f32(path: Path, arr_1d) -> int:
@@ -529,7 +567,11 @@ def run_planted_controls(
             raise AssertionError(
                 f"Expected same_path_divergence for planted bias, got {bias_witness}"
             )
-        results["planted_bias_1e4"] = {"caught_and_shrunk": True, "witness": bias_witness}
+        results["planted_bias_1e4"] = {
+            "control_kind": "differential_vs_google_cpp",
+            "caught_and_shrunk": True,
+            "witness": bias_witness,
+        }
     else:
         raise AssertionError("Planted +1e-4 bias control FAILED to trigger!")
 
@@ -603,11 +645,17 @@ def run_planted_controls(
             raise AssertionError(
                 f"Expected genuine divergence for planted shift, got {shift_witness}"
             )
-        results["planted_off_by_one_shift"] = {"caught_and_shrunk": True, "witness": shift_witness}
+        results["planted_off_by_one_shift"] = {
+            "control_kind": "differential_vs_google_cpp",
+            "caught_and_shrunk": True,
+            "witness": shift_witness,
+        }
     else:
         raise AssertionError("Planted off-by-one shift control FAILED to trigger!")
 
-    # Control 3: Planted CUDA --fmad=true contraction control (when CUDA is available).
+    # Candidate-vs-unmodified-candidate check: CUDA --fmad=true contraction vs clean --fmad=false
+    # candidate (when CUDA is available). This compares the mutated CUDA candidate bit-for-bit
+    # against the unmodified candidate; it does NOT test Google C++ differential detection at 1e-6.
     if has_cuda:
         fmad_witness: dict[str, Any] = {}
         orig_compile = _cuda_fused._compile
@@ -670,13 +718,24 @@ def run_planted_controls(
         try:
             check_planted_fmad()
         except AssertionError:
-            results["planted_cuda_fmad_true"] = {"caught_and_shrunk": True, "witness": fmad_witness}
+            results["planted_cuda_fmad_true"] = {
+                "control_kind": "candidate_vs_unmodified_candidate",
+                "caught_and_shrunk": True,
+                "witness": fmad_witness,
+            }
         finally:
             _cuda_fused._compile = orig_compile
             _cuda_fused._kernels.cache_clear()
         if "planted_cuda_fmad_true" not in results:
             raise AssertionError("Planted --fmad=true control FAILED to trigger!")
 
+    results["summary"] = {
+        "differential_vs_google_cpp": {"caught": 2, "total": 2},
+        "candidate_vs_unmodified_candidate": {
+            "caught": 1 if has_cuda else 0,
+            "total": 1 if has_cuda else 0,
+        },
+    }
     return results
 
 
@@ -724,6 +783,7 @@ def _evaluate_pair(
             {
                 "channel_evals": 0,
                 "bit_exact_f32": 0,
+                "non_bit_exact_f32": 0,
                 "within_tol": 0,
                 "dtw_tie_flips": 0,
                 "same_path_divergences": 0,
@@ -773,8 +833,35 @@ def _evaluate_pair(
             bstat["channel_evals"] += 1
             cpp_r = cpp_results[ch]
             val = got_vec[ch]
-            if float32_to_hex(val) == cpp_r.dist_f32_hex:
+            val_hex = float32_to_hex(val)
+            is_bit_exact = val_hex == cpp_r.dist_f32_hex
+            if is_bit_exact:
                 bstat["bit_exact_f32"] += 1
+            else:
+                bstat["non_bit_exact_f32"] += 1
+                stats["non_bit_exact_count"] += 1
+                if len(stats["non_bit_exact_witnesses"]) < DEFAULT_MAX_NON_BIT_EXACT_WITNESSES:
+                    nbe_snap = _torch_eval_channel_with_path(
+                        ref_ct[ch], est_ct[ch], device=dev, backend=bkn
+                    )
+                    stats["non_bit_exact_witnesses"].append(
+                        build_non_bit_exact_witness(
+                            case_label=case_label,
+                            family=family,
+                            backend=bkey,
+                            channel=ch,
+                            samples=samples,
+                            input_sha256=_pair_sha256(ref_ct[ch], est_ct[ch]),
+                            ref_sha256=_array_sha256(ref_ct[ch]),
+                            est_sha256=_array_sha256(est_ct[ch]),
+                            torch_f32_hex=val_hex,
+                            cpp_f32_hex=cpp_r.dist_f32_hex,
+                            torch_path_len=nbe_snap.path_len,
+                            torch_path_sha256=nbe_snap.path_sha256,
+                            cpp_path_len=cpp_r.path_len,
+                            cpp_path_sha256=cpp_r.path_sha256,
+                        )
+                    )
             abs_diff = abs(val - cpp_r.distance) if math.isfinite(val) and math.isfinite(cpp_r.distance) else math.inf
             if abs_diff <= abs_tol:
                 bstat["within_tol"] += 1
@@ -782,7 +869,7 @@ def _evaluate_pair(
                     bstat["max_within_tol_abs_diff"] = abs_diff
                 continue
 
-            # Exceeded tolerance: run ±1 ULP tie-flip classifier!
+            # Exceeded discovery triage threshold: run ±1 ULP tie-flip classifier.
             cls, torch_snap = _classify_channel_divergence(
                 worker,
                 tmp_dir,
@@ -793,6 +880,15 @@ def _evaluate_pair(
                 backend=bkn,
                 abs_tol=abs_tol,
             )
+            safe_probes = [
+                {
+                    **p,
+                    "cpp_dist": _json_float(p["cpp_dist"]),
+                    "torch_dist": _json_float(p["torch_dist"]),
+                    "abs_diff": _json_float(p["abs_diff"]),
+                }
+                for p in cls.probes
+            ]
             witness = {
                 "case": case_label,
                 "family": family,
@@ -800,13 +896,14 @@ def _evaluate_pair(
                 "channel": ch,
                 "channels": channels,
                 "samples": samples,
+                "input_sha256": _pair_sha256(ref_ct[ch], est_ct[ch]),
                 "ref_sha256": _array_sha256(ref_ct[ch])[:16],
                 "est_sha256": _array_sha256(est_ct[ch])[:16],
-                "cpp_dist": cpp_r.distance,
+                "cpp_dist": _json_float(cpp_r.distance),
                 "cpp_hex": cpp_r.dist_f32_hex,
-                "torch_dist": torch_snap.distance,
+                "torch_dist": _json_float(torch_snap.distance),
                 "torch_hex": float32_to_hex(torch_snap.distance),
-                "abs_diff": cls.abs_diff,
+                "abs_diff": _json_float(cls.abs_diff),
                 "classification": cls.classification,
                 "same_path": cls.same_path,
                 "cpp_path_len": cpp_r.path_len,
@@ -816,24 +913,24 @@ def _evaluate_pair(
                 "cpp_path_flipped_on_1ulp": cls.cpp_path_flipped_on_1ulp,
                 "cpp_1ulp_matched_torch_path": cls.cpp_1ulp_matched_torch_path,
                 "torch_1ulp_matched_cpp_path": cls.torch_1ulp_matched_cpp_path,
-                "agreeing_probe_max_diff": cls.agreeing_probe_max_diff,
-                "probes": cls.probes,
+                "agreeing_probe_max_diff": _json_float(cls.agreeing_probe_max_diff),
+                "probes": safe_probes,
             }
             if cls.classification == "dtw_tie_flip":
                 bstat["dtw_tie_flips"] += 1
-                if cls.abs_diff > bstat["max_tie_flip_abs_diff"]:
+                if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_tie_flip_abs_diff"]:
                     bstat["max_tie_flip_abs_diff"] = cls.abs_diff
                 if len(stats["tie_flip_samples"]) < 25:
                     stats["tie_flip_samples"].append(witness)
             elif cls.classification == "same_path_divergence":
                 bstat["same_path_divergences"] += 1
-                if cls.abs_diff > bstat["max_real_divergence_abs_diff"]:
+                if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_real_divergence_abs_diff"]:
                     bstat["max_real_divergence_abs_diff"] = cls.abs_diff
                 if len(stats["real_divergences"]) < 50:
                     stats["real_divergences"].append(witness)
             else:
                 bstat["path_divergences"] += 1
-                if cls.abs_diff > bstat["max_real_divergence_abs_diff"]:
+                if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_real_divergence_abs_diff"]:
                     bstat["max_real_divergence_abs_diff"] = cls.abs_diff
                 if len(stats["real_divergences"]) < 50:
                     stats["real_divergences"].append(witness)
@@ -842,6 +939,8 @@ def _evaluate_pair(
 def _new_stats() -> dict[str, Any]:
     return {
         "cases": 0,
+        "non_bit_exact_count": 0,
+        "non_bit_exact_witnesses": [],
         "by_family": {},
         "by_backend": {},
         "tie_flip_samples": [],
@@ -1045,7 +1144,8 @@ def run_hypothesis_campaign(
             elapsed = time.perf_counter() - t0
             print(
                 f"PROGRESS tier={tier} done={idx + 1}/{num_examples} "
-                f"elapsed={elapsed:.1f}s real_div={len(stats['real_divergences'])} "
+                f"elapsed={elapsed:.1f}s non_bit_exact={stats['non_bit_exact_count']} "
+                f"real_div={len(stats['real_divergences'])} "
                 f"tie_flips={sum(b['dtw_tie_flips'] for b in stats['by_backend'].values())}",
                 flush=True,
             )
@@ -1139,9 +1239,14 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("CUDA is available but torchzimtohrli cuda_fused backend is unavailable")
 
     report: dict[str, Any] = {
+        "harness_role": "discovery_tooling",
         "environment": env,
         "mode": args.mode,
+        "triage_abs_threshold": args.abs_tol,
         "abs_tol": args.abs_tol,
+        "total_channel_evals": 0,
+        "non_bit_exact_count": 0,
+        "non_bit_exact_witnesses": [],
     }
     t_total = time.perf_counter()
 
@@ -1158,13 +1263,17 @@ def main(argv: list[str] | None = None) -> int:
         cmd = build_worker_command(args.worker_bin, rlimit_as_mb=DEFAULT_RLIMIT_AS_MB)
         with PersistentPyohrliWorker(cmd) as worker:
             if args.mode in ("all", "controls"):
-                print("STAGE controls: planted +1e-4 bias, off-by-one shift, and CUDA --fmad=true...", flush=True)
+                print(
+                    "STAGE controls: differential (+1e-4 bias, off-by-one shift) "
+                    "and candidate-vs-mutant CUDA --fmad=true...",
+                    flush=True,
+                )
                 report["planted_controls"] = run_planted_controls(
                     worker, tmp_dir, has_cuda=has_cuda, abs_tol=args.abs_tol
                 )
                 print(
                     "STAGE_DONE controls",
-                    json.dumps({k: v["caught_and_shrunk"] for k, v in report["planted_controls"].items()}),
+                    json.dumps(report["planted_controls"]["summary"]),
                     flush=True,
                 )
 
@@ -1176,6 +1285,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     "STAGE_DONE adversarial",
                     f"cases={report['adversarial']['cases']} "
+                    f"non_bit_exact={report['adversarial']['non_bit_exact_count']} "
                     f"real_div={len(report['adversarial']['real_divergences'])}",
                     flush=True,
                 )
@@ -1197,6 +1307,7 @@ def main(argv: list[str] | None = None) -> int:
                     "STAGE_DONE short",
                     f"cases={report['short']['cases']} "
                     f"seconds={report['short']['seconds']} "
+                    f"non_bit_exact={report['short']['non_bit_exact_count']} "
                     f"real_div={len(report['short']['real_divergences'])}",
                     flush=True,
                 )
@@ -1218,6 +1329,7 @@ def main(argv: list[str] | None = None) -> int:
                     "STAGE_DONE long",
                     f"cases={report['long']['cases']} "
                     f"seconds={report['long']['seconds']} "
+                    f"non_bit_exact={report['long']['non_bit_exact_count']} "
                     f"real_div={len(report['long']['real_divergences'])}",
                     flush=True,
                 )
@@ -1228,6 +1340,25 @@ def main(argv: list[str] | None = None) -> int:
                 "restart_reasons": worker.restart_reasons,
                 "stderr_bytes_peak": worker.stderr_bytes_peak,
             }
+
+    top_witnesses: list[dict[str, Any]] = []
+    total_evals = 0
+    total_non_bit_exact = 0
+    for stage in ("adversarial", "short", "long"):
+        stage_data = report.get(stage)
+        if not isinstance(stage_data, dict):
+            continue
+        total_non_bit_exact += int(stage_data.get("non_bit_exact_count", 0))
+        total_evals += sum(
+            int(b.get("channel_evals", 0))
+            for b in stage_data.get("by_backend", {}).values()
+        )
+        for w in stage_data.get("non_bit_exact_witnesses", []):
+            if len(top_witnesses) < DEFAULT_MAX_NON_BIT_EXACT_WITNESSES:
+                top_witnesses.append({"stage": stage, **w})
+    report["total_channel_evals"] = total_evals
+    report["non_bit_exact_count"] = total_non_bit_exact
+    report["non_bit_exact_witnesses"] = top_witnesses
 
     report["total_wall_seconds"] = round(time.perf_counter() - t_total, 3)
     serialized = json.dumps(report, indent=2, allow_nan=False)

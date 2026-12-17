@@ -40,7 +40,7 @@ ready_target = sys.argv[2] if len(sys.argv) > 2 else "SSE2"
 stderr_spam = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 commit = sys.argv[4] if len(sys.argv) > 4 else "bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94"
 
-sys.stdout.write(f"READY\t{ready_target}\t0x40000000\t0x40000000\tgcc-14.2.0\t{commit}\n")
+sys.stdout.write(f"READY\t{ready_target}\t0x4000\t0x4000\tgcc-14.2.0\t{commit}\n")
 sys.stdout.flush()
 
 acc = 0.0
@@ -128,9 +128,11 @@ class ProtocolCodecAndHandshakeTests(unittest.TestCase):
     def test_ready_handshake_accepts_sse2_and_fails_closed_on_non_sse2(self):
         commit = protocol.GOOGLE_ZIMTOHRLI_COMMIT
         info = protocol.parse_ready_line(
-            f"READY\tSSE2\t0x40000000\t0x40000000\tgcc-14.2.0\t{commit}\n"
+            f"READY\tSSE2\t0x4000\t0x4000\tgcc-14.2.0\t{commit}\n"
         )
         self.assertEqual(info.hwy_target, "SSE2")
+        self.assertEqual(info.hwy_static_hex, "0x4000")
+        self.assertEqual(info.hwy_targets_hex, "0x4000")
         self.assertEqual(info.google_commit, commit)
 
         # Startup SSE2 check failure controls.
@@ -141,20 +143,86 @@ class ProtocolCodecAndHandshakeTests(unittest.TestCase):
                     r"Unexpected Highway static target: expected 'SSE2'",
                 ):
                     protocol.parse_ready_line(
-                        f"READY\t{wrong_target}\t0x40000000\t0x40000000\tgcc-14.2.0\t{commit}\n"
+                        f"READY\t{wrong_target}\t0x4000\t0x4000\tgcc-14.2.0\t{commit}\n"
                     )
 
         # Mismatched static vs targets bitmask must fail.
         with self.assertRaisesRegex(protocol.ProtocolError, "!= HWY_TARGETS"):
             protocol.parse_ready_line(
-                f"READY\tSSE2\t0x40000000\t0x60000000\tgcc-14.2.0\t{commit}\n"
+                f"READY\tSSE2\t0x4000\t0x6000\tgcc-14.2.0\t{commit}\n"
             )
+
+        # Wrong HWY_SSE2 bitmask (even if static == targets) must fail.
+        for wrong_mask in ("0x40000000", "0x2000", "0x0"):
+            with self.subTest(wrong_mask=wrong_mask):
+                with self.assertRaisesRegex(
+                    protocol.ProtocolError,
+                    r"Unexpected Highway target mask: expected '0x4000'",
+                ):
+                    protocol.parse_ready_line(
+                        f"READY\tSSE2\t{wrong_mask}\t{wrong_mask}\tgcc-14.2.0\t{commit}\n"
+                    )
 
         # Wrong google/zimtohrli commit must fail.
         with self.assertRaisesRegex(protocol.ProtocolError, "Unexpected google/zimtohrli commit"):
             protocol.parse_ready_line(
-                f"READY\tSSE2\t0x40000000\t0x40000000\tgcc-14.2.0\t{'0' * 40}\n"
+                f"READY\tSSE2\t0x4000\t0x4000\tgcc-14.2.0\t{'0' * 40}\n"
             )
+
+    def test_ulp_distance_and_non_bit_exact_witness_builder(self):
+        self.assertEqual(protocol.float32_ulp_distance("3f800000", "3f800000"), 0)
+        self.assertEqual(protocol.float32_ulp_distance("00000000", "80000000"), 0)
+        self.assertEqual(protocol.float32_ulp_distance("3f800000", "3f800002"), 2)
+        self.assertEqual(protocol.float32_ulp_distance("00000001", "80000001"), 2)
+        self.assertIsNone(protocol.float32_ulp_distance("7fc00000", "3f800000"))
+
+        p_a = "a" * 64
+        p_b = "b" * 64
+        witness = protocol.build_non_bit_exact_witness(
+            case_label="short_7",
+            family="multi_sine",
+            backend="cpu/torch",
+            channel=0,
+            samples=1128,
+            input_sha256="c" * 64,
+            ref_sha256="d" * 64,
+            est_sha256="e" * 64,
+            torch_f32_hex="3f000001",
+            cpp_f32_hex="3f000000",
+            torch_path_len=4,
+            torch_path_sha256=p_a,
+            cpp_path_len=4,
+            cpp_path_sha256=p_a,
+        )
+        self.assertEqual(witness["case_label"], "short_7")
+        self.assertEqual(witness["input_sha256"], "c" * 64)
+        self.assertEqual(witness["torch_f32_hex"], "3f000001")
+        self.assertEqual(witness["cpp_f32_hex"], "3f000000")
+        self.assertEqual(witness["torch_path_sha256"], p_a)
+        self.assertEqual(witness["cpp_path_sha256"], p_a)
+        self.assertTrue(witness["same_path"])
+        self.assertEqual(witness["ulp_diff"], 1)
+        self.assertAlmostEqual(witness["abs_diff"], 2**-24)
+
+        nan_witness = protocol.build_non_bit_exact_witness(
+            case_label="short_nan",
+            family="extreme_dynamic",
+            backend="cpu/torch",
+            channel=0,
+            samples=564,
+            input_sha256="c" * 64,
+            ref_sha256="d" * 64,
+            est_sha256="e" * 64,
+            torch_f32_hex="7fc00000",
+            cpp_f32_hex="3f000000",
+            torch_path_len=1,
+            torch_path_sha256=p_a,
+            cpp_path_len=1,
+            cpp_path_sha256=p_b,
+        )
+        self.assertIsNone(nan_witness["abs_diff"])
+        self.assertIsNone(nan_witness["ulp_diff"])
+        self.assertFalse(nan_witness["same_path"])
 
     def test_format_request_rejects_control_chars_and_parse_response_validates(self):
         self.assertEqual(protocol.format_request_line("PING", "r1"), "PING\tr1\n")
@@ -393,13 +461,14 @@ class PinsAndGuardrailsTests(unittest.TestCase):
             self.assertIn(required, worker_src)
 
     def test_modal_launcher_defaults_to_dry_run_and_pins_packages(self):
+        self.assertNotIn(str(HARNESS), sys.path)
         args = modal_fuzz.parse_args([])
         self.assertFalse(args.run)
         self.assertEqual(args.cpu, 16)
         self.assertEqual(args.gpu, "L4")
         self.assertEqual(args.short_examples, 2000)
         self.assertEqual(args.long_examples, 100)
-        for pkg in ("torch==2.14.1+cu130", "hypothesis==6.177.1", "numpy==2.5.5"):
+        for pkg in ("torch==2.14.1+cu130", "hypothesis==6.170.27", "numpy==2.5.5"):
             self.assertIn(pkg, modal_fuzz.PIP_PACKAGES)
         cmd = protocol.build_worker_command(Path("/opt/pyohrli_fuzz/pyohrli_worker"))
         self.assertEqual(cmd, ["/opt/pyohrli_fuzz/pyohrli_worker", "--rlimit-as-mb", "4096"])

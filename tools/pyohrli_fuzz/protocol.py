@@ -44,12 +44,15 @@ HIGHWAY_SHA256 = (
 )
 PYOHRLI_CXXFLAGS = "-O3 -march=x86-64 -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC"
 EXPECTED_HWY_TARGET = "SSE2"
+EXPECTED_HWY_TARGET_MASK = "0x4000"  # HWY_SSE2 bitmask in google/highway@7fff3c66
 DEFAULT_RLIMIT_AS_MB = 4096
 
 SAMPLE_RATE = 48_000
 FRAME_HOP = 564
 MAX_PUBLIC_SAMPLES = 816_000
+# Discovery-only triage threshold (NOT an approved release tolerance or verification verdict).
 DEFAULT_ABS_TOL = 1e-6
+DEFAULT_MAX_NON_BIT_EXACT_WITNESSES = 10
 
 DEFAULT_STARTUP_TIMEOUT_S = 15.0
 DEFAULT_EVAL_TIMEOUT_S = 60.0
@@ -169,6 +172,71 @@ def hex_to_float64(word: str) -> float:
     if not isinstance(word, str) or not _HEX16_RE.fullmatch(word):
         raise ProtocolError(f"Invalid IEEE-754 binary64 hex word: {word!r}")
     return struct.unpack(">d", bytes.fromhex(word))[0]
+
+
+def float32_ulp_distance(hex_a: str, hex_b: str) -> int | None:
+    """Return unsigned IEEE-754 binary32 ULP distance between two finite hex words, or None."""
+    val_a = hex_to_float32(hex_a)
+    val_b = hex_to_float32(hex_b)
+    if not (math.isfinite(val_a) and math.isfinite(val_b)):
+        return None
+    bits_a = int(hex_a, 16)
+    bits_b = int(hex_b, 16)
+    if val_a == 0.0:
+        bits_a = 0
+    if val_b == 0.0:
+        bits_b = 0
+
+    def to_ordered(bits: int) -> int:
+        if bits & 0x80000000:
+            return -(bits & 0x7FFFFFFF)
+        return bits
+
+    return abs(to_ordered(bits_a) - to_ordered(bits_b))
+
+
+def build_non_bit_exact_witness(
+    *,
+    case_label: str,
+    family: str,
+    backend: str,
+    channel: int,
+    samples: int,
+    input_sha256: str,
+    ref_sha256: str,
+    est_sha256: str,
+    torch_f32_hex: str,
+    cpp_f32_hex: str,
+    torch_path_len: int,
+    torch_path_sha256: str,
+    cpp_path_len: int,
+    cpp_path_sha256: str,
+) -> dict:
+    """Build a JSON-safe witness record for a non-bit-exact candidate evaluation."""
+    torch_val = hex_to_float32(torch_f32_hex)
+    cpp_val = hex_to_float32(cpp_f32_hex)
+    both_finite = math.isfinite(torch_val) and math.isfinite(cpp_val)
+    abs_diff = abs(torch_val - cpp_val) if both_finite else None
+    same_path = torch_path_sha256 == cpp_path_sha256 and torch_path_len == cpp_path_len
+    return {
+        "case_label": case_label,
+        "family": family,
+        "backend": backend,
+        "channel": int(channel),
+        "samples": int(samples),
+        "input_sha256": input_sha256,
+        "ref_sha256": ref_sha256,
+        "est_sha256": est_sha256,
+        "torch_f32_hex": torch_f32_hex,
+        "cpp_f32_hex": cpp_f32_hex,
+        "abs_diff": abs_diff,
+        "ulp_diff": float32_ulp_distance(torch_f32_hex, cpp_f32_hex),
+        "same_path": same_path,
+        "torch_path_len": int(torch_path_len),
+        "torch_path_sha256": torch_path_sha256,
+        "cpp_path_len": int(cpp_path_len),
+        "cpp_path_sha256": cpp_path_sha256,
+    }
 
 
 def hash_alignment_path(pairs: Sequence[tuple[int, int]]) -> str:
@@ -343,7 +411,8 @@ def parse_ready_line(
     line: str,
     *,
     expected_target: str = EXPECTED_HWY_TARGET,
-    expected_commit: str = GOOGLE_ZIMTOHRLI_COMMIT,
+    expected_mask: str | None = EXPECTED_HWY_TARGET_MASK,
+    expected_commit: str | None = GOOGLE_ZIMTOHRLI_COMMIT,
 ) -> ReadyInfo:
     """Parse and strictly validate the worker startup READY handshake."""
     stripped = line.rstrip("\r\n")
@@ -362,6 +431,10 @@ def parse_ready_line(
     if static_hex != targets_hex:
         raise ProtocolError(
             f"Highway static target {static_hex} != HWY_TARGETS {targets_hex}"
+        )
+    if expected_mask is not None and static_hex != expected_mask:
+        raise ProtocolError(
+            f"Unexpected Highway target mask: expected {expected_mask!r}, got {static_hex!r}"
         )
     if not compiler:
         raise ProtocolError("Missing compiler version in READY handshake")
@@ -499,6 +572,7 @@ class PersistentPyohrliWorker:
         *,
         cwd: Path | None = None,
         expected_target: str = EXPECTED_HWY_TARGET,
+        expected_mask: str | None = EXPECTED_HWY_TARGET_MASK,
         expected_commit: str | None = GOOGLE_ZIMTOHRLI_COMMIT,
         startup_timeout_s: float = DEFAULT_STARTUP_TIMEOUT_S,
         eval_timeout_s: float = DEFAULT_EVAL_TIMEOUT_S,
@@ -508,6 +582,7 @@ class PersistentPyohrliWorker:
         self.command = list(command)
         self.cwd = cwd
         self.expected_target = expected_target
+        self.expected_mask = expected_mask
         self.expected_commit = expected_commit
         self.startup_timeout_s = startup_timeout_s
         self.eval_timeout_s = eval_timeout_s
@@ -554,6 +629,7 @@ class PersistentPyohrliWorker:
             self.ready_info = parse_ready_line(
                 line,
                 expected_target=self.expected_target,
+                expected_mask=self.expected_mask,
                 expected_commit=self.expected_commit,
             )
         except Exception as exc:
