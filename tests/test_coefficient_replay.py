@@ -69,7 +69,8 @@ def _terms(device):
     exponent = 8.0246040186567118 * ((2.0 / 564) * position - 1.0)
     return {
         "hz": hz, "product": product, "edges": edges, "bandwidth": edges[1:] - edges[:-1],
-        "angle": hz[1:-1] * (math.tau / 48000), "exponent": exponent, "exp": exponent.exp(),
+        "angle": hz[1:-1] * (math.tau / 48000), "exponent": exponent,
+        "exp": exponent.double().exp().float(),
     }
 
 

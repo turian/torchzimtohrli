@@ -159,3 +159,49 @@ def test_offset_pulse_train_follows_google_path():
     expected = [[i, i] for i in range(12)] + [[12, 11], [12, 12], [13, 12], [13, 13], [14, 13]]
     assert trace.lengths.item() == len(expected)
     assert trace.paths[0, :len(expected)].tolist() == expected
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@torch.no_grad()
+def test_cuda_coefficients_and_energy_match_cpu_bit_exact(monkeypatch):
+    from torchzimtohrli import _filterbank
+
+    cpu = torch.device("cpu")
+    cuda = torch.device("cuda", torch.cuda.current_device())
+    host_coeff = _filterbank._coefficients(cpu)
+    gpu_coeff = _filterbank._coefficients(cuda)
+    for field in host_coeff._fields:
+        assert torch.equal(
+            getattr(gpu_coeff, field).cpu().view(torch.int32),
+            getattr(host_coeff, field).view(torch.int32),
+        ), field
+
+    # Deterministic T=4097 waveform exercising multi-frame overlap and band-127 decay.
+    t = torch.arange(4097, dtype=torch.float32)
+    ref = ((-1.0) ** t) * torch.exp(-t / 600.0) * 0.5
+    ref[1284] = 0.9
+    est = ref.clone()
+    est[2000:] += 1e-4 * torch.sin(t[2000:] * 0.3)
+    ref_b, est_b = ref[None, None], est[None, None]
+    cpu_trace = _diagnose(ref_b, est_b)
+    gpu_trace = _diagnose(ref_b.to(cuda), est_b.to(cuda))
+    assert torch.equal(gpu_trace.drive.cpu().view(torch.int32), cpu_trace.drive.view(torch.int32))
+    assert torch.equal(gpu_trace.energy.cpu().view(torch.int32), cpu_trace.energy.view(torch.int32))
+
+    # Planted negative control: reverting _exp_f32 to float32 exp reintroduces
+    # CUDA-vs-CPU coefficient cancellation drift and energy drift.
+    with monkeypatch.context() as patch:
+        patch.setattr(_filterbank, "_exp_f32", lambda value: value.exp())
+        drifted_coeff = _filterbank._coefficients(cuda)
+        drifted_trace = _diagnose(ref_b.to(cuda), est_b.to(cuda))
+    assert not torch.equal(
+        drifted_coeff.complement.cpu().view(torch.int32),
+        host_coeff.complement.view(torch.int32),
+    )
+    assert not torch.equal(
+        drifted_trace.energy.cpu().view(torch.int32),
+        cpu_trace.energy.view(torch.int32),
+    )
+
+    restored_trace = _diagnose(ref_b.to(cuda), est_b.to(cuda))
+    assert torch.equal(restored_trace.energy.cpu().view(torch.int32), cpu_trace.energy.view(torch.int32))

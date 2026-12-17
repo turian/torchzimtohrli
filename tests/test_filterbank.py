@@ -61,6 +61,65 @@ def test_rotation_words_from_binary32_angles(device):
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_window_words_from_binary64_exp_and_planted_f32_exp_control(monkeypatch, device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+
+    def f32(x):
+        return struct.unpack("<f", struct.pack("<f", x))[0]
+
+    def word(x):
+        return struct.unpack("<I", struct.pack("<f", x))[0]
+
+    # ChunkedAnalyzer evaluates std::exp(float) on the binary32 exponent and
+    # forms weight and 1.0f - weight in binary32.
+    scale = f32(2.0 / _filterbank._BLOCK)
+    slope = f32(8.0246040186567118)
+    exponents = [
+        f32(slope * f32(f32(scale * f32(i + 0.5)) - 1.0))
+        for i in range(_filterbank._BLOCK)
+    ]
+    expected_weight = [f32(1.0 / f32(1.0 + f32(math.exp(x)))) for x in exponents]
+    expected_complement = [f32(1.0 - w) for w in expected_weight]
+
+    target = torch.device(device)
+    coeff = _coefficients(target)
+    assert coeff.weight.tolist() == expected_weight
+    assert coeff.complement.tolist() == expected_complement
+    assert word(coeff.weight[119].item()) == 0x3F7D8330
+    assert word(coeff.complement[119].item()) == 0x3C1F3400
+    if device == "cuda":
+        host = _coefficients(torch.device("cpu"))
+        for field in host._fields:
+            assert torch.equal(
+                getattr(coeff, field).cpu().view(torch.int32),
+                getattr(host, field).view(torch.int32),
+            ), field
+
+    # Planted negative control: reverting _exp_f32 to float32 exp (or injecting
+    # CUDA expf's 1-ULP error at offset 119 on CPU: 0x3c20c441 vs 0x3c20c440)
+    # shifts weight[119] by 2 ULP and complement[119] by 128 ULP via
+    # cancellation in 1 - weight.
+    def planted_f32_exp(value):
+        if device == "cuda":
+            return value.exp()
+        out = value.double().exp().float().clone()
+        out[119] = torch.nextafter(out[119], out.new_tensor(float("inf")))
+        return out
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_filterbank, "_exp_f32", planted_f32_exp)
+        drifted = _coefficients(target)
+    assert word(drifted.weight[119].item()) == 0x3F7D832E
+    assert word(drifted.complement[119].item()) == 0x3C1F3480
+    assert abs(word(drifted.complement[119].item()) - word(coeff.complement[119].item())) == 128
+
+    restored = _coefficients(target)
+    assert torch.equal(restored.weight.view(torch.int32), coeff.weight.view(torch.int32))
+    assert torch.equal(restored.complement.view(torch.int32), coeff.complement.view(torch.int32))
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_phase_rounds_each_product_before_adding(device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
