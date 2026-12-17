@@ -322,12 +322,18 @@ def test_cuda_graph_capture_guard_checks_target_device_stream(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", fake_capturing)
 
     pcm = torch.zeros((2, 32), dtype=torch.float32).as_subclass(_FakeCudaTensor)
-    with pytest.raises(RuntimeError, match="does not support CUDA graph capture.*backend='torch'"):
+    with pytest.raises(
+        RuntimeError, match="does not support CUDA graph capture.*run eagerly outside graph capture"
+    ) as frontend_exc:
         fused.frontend(pcm)
+    assert "backend='torch'" not in str(frontend_exc.value)
 
     local = torch.zeros((2, 4, 4), dtype=torch.float64).as_subclass(_FakeCudaTensor)
-    with pytest.raises(RuntimeError, match="does not support CUDA graph capture.*backend='torch'"):
+    with pytest.raises(
+        RuntimeError, match="does not support CUDA graph capture.*run eagerly outside graph capture"
+    ) as walk_exc:
         _alignment._cuda_walk(local)
+    assert "backend='torch'" not in str(walk_exc.value)
 
     assert checked_on == [target, target]
 
@@ -686,7 +692,10 @@ def test_cuda_graph_capture_refuses_cold_and_warm_with_negative_control(monkeypa
 
     def _capture_and_assert_refused(fn):
         graph = torch.cuda.CUDAGraph()
-        with pytest.raises(RuntimeError, match="does not support CUDA graph capture"):
+        with pytest.raises(
+            RuntimeError,
+            match="does not support CUDA graph capture.*run eagerly outside graph capture",
+        ):
             with torch.cuda.graph(graph):
                 fn()
         assert not torch.cuda.is_current_stream_capturing()

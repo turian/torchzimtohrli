@@ -117,8 +117,8 @@ extern "C" __global__ void bank(
 
 _UNAVAILABLE = "cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch"
 _GRAPH_CAPTURE_UNSUPPORTED = (
-    "cuda_fused does not support CUDA graph capture; "
-    "pass backend='torch' or run eagerly outside graph capture"
+    "torchzimtohrli does not support CUDA graph capture; "
+    "run eagerly outside graph capture"
 )
 
 
