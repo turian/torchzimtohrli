@@ -252,10 +252,12 @@ def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch
         pass
 
     nvrtc = SimpleNamespace(
+        nvrtcVersion=lambda: (0, 13, 2),
         nvrtcGetSupportedArchs=lambda: (0, [89]),
         nvrtcCreateProgram=pytest.fail, nvrtcCompileProgram=pytest.fail,
         nvrtcGetPTXSize=pytest.fail, nvrtcGetPTX=pytest.fail, nvrtcDestroyProgram=pytest.fail,
     )
+    driver = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13020))
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with monkeypatch.context() as patch:
@@ -271,7 +273,7 @@ def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch
         lambda device: (8, 9) if device.index == 0 else (7, 0),
     )
     monkeypatch.setitem(sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=_MissingLib))
-    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc))
+    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc, driver=driver))
     monkeypatch.setitem(sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=pytest.fail))
     _cuda_fused.available.cache_clear()
     try:
@@ -290,6 +292,7 @@ def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch
         return {name: f"{name}@cuda:{current}" for name in names}
 
     nvrtc_compile = SimpleNamespace(
+        nvrtcVersion=lambda: (0, 13, 2),
         nvrtcCreateProgram=lambda *args: (0, object()),
         nvrtcCompileProgram=lambda *args: (0,),
         nvrtcGetPTXSize=lambda prog: (0, 4),
@@ -297,7 +300,9 @@ def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch
         nvrtcDestroyProgram=lambda prog: (0,),
     )
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
-    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc_compile))
+    monkeypatch.setitem(
+        sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc_compile, driver=driver)
+    )
     monkeypatch.setitem(
         sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=fake_load_module)
     )

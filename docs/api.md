@@ -43,7 +43,14 @@ keyword-only `backend="auto"`, `backend="torch"` or `backend="cuda_fused"`
 and rejects active gradient tracking. We use the CUDA bindings shipped with the tested
 PyTorch 2.14.1+cu130 environment and its private module loader. We compile
 the three front-end kernels together and the [alignment walk](alignment.md)
-separately, each on first use per device. We launch on the current stream
+separately, each on first use per device, targeting device SASS (CUBIN,
+`--gpu-architecture=sm_XY` via `nvrtcGetCUBIN`) so a host driver older than
+the bundled NVRTC within the same CUDA major release needs no PTX JIT step.
+We compare `cuDriverGetVersion` against `nvrtcVersion` before any module load:
+when the host driver is incompatible (an older CUDA major release for SASS/CUBIN,
+or an older major.minor release on PTX fallback), `backend="auto"` selects
+`"torch"` and explicit `backend="cuda_fused"` raises a `RuntimeError` naming
+both versions and the fix. We launch on the current stream
 and propagate compilation and execution errors. No global
 precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
@@ -182,6 +189,11 @@ differentiable forward call. We never backpropagate through earlier batches,
 and we keep persistent metric state detached from reverse-mode graphs,
 forward-mode tangents and `torch.inference_mode()`.
 
+`merge_state` copies incoming scalar totals onto the receiving metric's device
+without mutating the source metric or dictionary, and refuses cross-device
+merges involving dataless `meta` tensors with `RuntimeError` while leaving the
+receiver unchanged.
+
 Automatic synchronization can fail separately during `metric.compute()`
 or a forward call with `dist_sync_on_step=True`. We restore the local
 metric state and propagate the exception. Our [recovery checks](../tests/test_metric.py)
@@ -230,8 +242,9 @@ exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype
 moves, CPU `bfloat16` autocast, `MetricCollection`, `reset()` followed by an
 active nonidentity stereo batch, and two-rank CPU `gloo` synchronization with
 unequal per-rank batch sizes for both `dist_sync_on_step=False` and
-`dist_sync_on_step=True`. Multi-GPU `nccl` synchronization and cross-device
-`merge_state` remain unmeasured here.
+`dist_sync_on_step=True`. Single-GPU CPU/CUDA `merge_state` is exercised in
+[our CUDA stress battery](../tests/test_cuda_stress.py); multi-GPU `nccl`
+synchronization remains unmeasured here.
 
 ## Locating a batch disagreement
 
