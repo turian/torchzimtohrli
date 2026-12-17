@@ -161,7 +161,8 @@ class Zimtohrli(Metric):
             torch.set_grad_enabled(grad_enabled)
             raise
         recomputing = _in_autograd_backward()
-        with self._restore_on_error(always_restore=recomputing):
+        guard = _RestoreOnError(self, always_restore=True) if recomputing else self._restore_on_error()
+        with guard:
             value = super().forward(preds, target)
             if not recomputing:
                 if isinstance(self._forward_cache, Tensor):
@@ -169,8 +170,8 @@ class Zimtohrli(Metric):
                 self._detach_state()
             return value
 
-    def _restore_on_error(self, *, always_restore: bool = False) -> _RestoreOnError:
-        return _RestoreOnError(self, always_restore=always_restore)
+    def _restore_on_error(self) -> _RestoreOnError:
+        return _RestoreOnError(self)
 
     # TorchMetrics 1.9 changes the totals on load and merge without
     # invalidating compute(). Nested modules also load through this hook.
