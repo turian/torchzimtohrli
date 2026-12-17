@@ -39,6 +39,23 @@ def _in_autograd_backward() -> bool:
     return torch._C._current_graph_task_id() != -1
 
 
+def _is_functorch_wrapped(value: Any) -> bool:
+    if not isinstance(value, Tensor):
+        return False
+    check = getattr(torch._C._functorch, "is_functorch_wrapped_tensor", None)
+    return bool(check(value)) if check is not None else False
+
+
+_INTEGER_STATE_DTYPES = (
+    torch.int64,
+    torch.int32,
+    torch.int16,
+    torch.int8,
+    torch.uint8,
+    *(dtype for name in ("uint16", "uint32") if (dtype := getattr(torch, name, None)) is not None),
+)
+
+
 class _RestoreOnError:
     """Restore local metric state and grad mode on exception or requested rollback."""
 
@@ -60,8 +77,10 @@ class _RestoreOnError:
         for name in (
             "_update_count", "_computed", "_forward_cache", "_enable_grad",
             "_to_sync", "_should_unsync", "_is_synced", "_cache", "compute_on_cpu",
+            "_dtype", "_device",
         ):
             previous[name] = getattr(metric, name)
+        previous["_defaults"] = dict(metric._defaults)
         self._previous = previous
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -81,9 +100,9 @@ class Zimtohrli(Metric):
     inputs' device before use. Each leading index counts as one waveform.
     Gradients through forward are local to the selected alignment. Running
     totals stay in float64 (sum) and int64 (count) across module dtype
-    conversions, while compute() returns float32. Backward recomputation
-    under activation checkpointing skips persistent state accumulation so
-    each waveform is counted once.
+    conversions and state_dict loads, while compute() returns float32. Backward
+    recomputation under activation checkpointing skips persistent state
+    accumulation so each waveform is counted once.
     """
 
     full_state_update = False
@@ -173,11 +192,122 @@ class Zimtohrli(Metric):
     def _restore_on_error(self) -> _RestoreOnError:
         return _RestoreOnError(self)
 
-    # TorchMetrics 1.9 changes the totals on load and merge without
-    # invalidating compute(). Nested modules also load through this hook.
-    def _load_from_state_dict(self, *args: Any, **kwargs: Any) -> None:
-        self._computed = None
-        super()._load_from_state_dict(*args, **kwargs)
+    def _canonicalize_loaded_state(self, key: str, value: Any, *, assign: bool) -> Any:
+        if key not in ("sum_distance", "total"):
+            return value
+        if not isinstance(value, Tensor):
+            raise TypeError(
+                f"Expected loaded {key!r} state to be a torch.Tensor, got {type(value).__name__}"
+            )
+        if _is_functorch_wrapped(value):
+            raise RuntimeError(f"Cannot load functorch-wrapped tensor into {key!r} state")
+        if value.is_nested or value.layout != torch.strided:
+            raise TypeError(
+                f"Expected loaded {key!r} state to be a dense torch.strided tensor, got {value.layout}"
+            )
+        if value.shape != ():
+            raise ValueError(
+                f"Expected loaded {key!r} state to be a 0-D scalar tensor, got shape {tuple(value.shape)}"
+            )
+
+        if key == "sum_distance":
+            if not value.is_floating_point():
+                raise TypeError(
+                    f"Expected loaded 'sum_distance' state to have a floating-point dtype, got {value.dtype}"
+                )
+            expected_dtype = torch.float64
+        else:
+            if value.dtype not in _INTEGER_STATE_DTYPES:
+                raise TypeError(
+                    f"Expected loaded 'total' state to have an int64-compatible integer dtype, got {value.dtype}"
+                )
+            expected_dtype = torch.int64
+
+        current = getattr(self, key)
+        if not assign and value.is_meta != current.is_meta:
+            raise RuntimeError(
+                f"Cannot load {key!r} state across dataless meta device "
+                f"({current.device} <- {value.device}); pass assign=True to replace meta state"
+            )
+        target_device = value.device if assign else current.device
+
+        with _exit_inference():
+            if target_device.type == "meta":
+                canonical = torch.empty((), dtype=expected_dtype, device="meta")
+            else:
+                primal = torch.autograd.forward_ad.unpack_dual(value).primal
+                canonical = primal.detach().to(device=target_device, dtype=expected_dtype, copy=True)
+
+        if not canonical.is_meta:
+            if key == "sum_distance":
+                if not torch.isfinite(canonical).item() or canonical.item() < 0:
+                    raise ValueError(
+                        f"Expected finite non-negative loaded 'sum_distance' state, got {canonical.item()}"
+                    )
+            elif canonical.item() < 0:
+                raise ValueError(
+                    f"Expected non-negative loaded 'total' state, got {canonical.item()}"
+                )
+        return canonical
+
+    # TorchMetrics 1.9 replaces state attributes directly with checkpoint tensors
+    # without preserving float64/int64 dtypes, device placement, or invalidating
+    # compute(). Nested modules also load through this hook.
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any] | None,
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        assign = bool((local_metadata or {}).get("assign_to_params_buffers", False))
+        # Validate and promote all present metric states before mutating
+        # state_dict or self so invalid checkpoints fail atomically.
+        canonical: dict[str, Any] = {}
+        for key in self._defaults:
+            name = prefix + key
+            if name in state_dict:
+                canonical[name] = self._canonicalize_loaded_state(
+                    key, state_dict[name], assign=assign
+                )
+
+        next_sum = canonical.get(prefix + "sum_distance", self.sum_distance)
+        next_total = canonical.get(prefix + "total", self.total)
+        if next_sum.device != next_total.device:
+            raise RuntimeError(
+                f"Loaded state_dict leaves 'sum_distance' on {next_sum.device} and "
+                f"'total' on {next_total.device}"
+            )
+
+        with self._restore_on_error():
+            self._computed = None
+            state_dict.update(canonical)
+            super()._load_from_state_dict(
+                state_dict,
+                prefix,
+                local_metadata if local_metadata is not None else {},
+                strict,
+                missing_keys,
+                unexpected_keys,
+                error_msgs,
+            )
+            target_device = self.sum_distance.device
+            self._dtype = self.sum_distance.dtype
+            self._device = target_device
+            if (
+                self._defaults["sum_distance"].device != target_device
+                or self._defaults["total"].device != target_device
+            ):
+                with _exit_inference():
+                    self._defaults["sum_distance"] = torch.zeros(
+                        (), dtype=torch.float64, device=target_device
+                    )
+                    self._defaults["total"] = torch.zeros(
+                        (), dtype=torch.int64, device=target_device
+                    )
 
     def _normalize_merge_state(
         self, incoming_state: dict[str, Any] | Metric
@@ -195,18 +325,25 @@ class Zimtohrli(Metric):
         normalized: dict[str, Any] = {}
         with _exit_inference():
             for key, value in raw_state.items():
-                if (
-                    key in self._defaults
-                    and isinstance(value, Tensor)
-                    and value.device != target_device
-                ):
-                    if value.is_meta or self.sum_distance.is_meta:
-                        raise RuntimeError(
-                            f"Cannot merge state {key!r} on {value.device} into Zimtohrli on "
-                            f"{target_device}: dataless meta tensors cannot be transferred "
-                            f"across devices"
+                if key in self._defaults and isinstance(value, Tensor):
+                    if key == "sum_distance" and value.dtype != torch.float64:
+                        raise TypeError(
+                            f"Expected incoming 'sum_distance' state to have dtype torch.float64, "
+                            f"got {value.dtype}"
                         )
-                    value = value.detach().to(device=target_device)
+                    if key == "total" and value.dtype != torch.int64:
+                        raise TypeError(
+                            f"Expected incoming 'total' state to have dtype torch.int64, "
+                            f"got {value.dtype}"
+                        )
+                    if value.device != target_device:
+                        if value.is_meta or self.sum_distance.is_meta:
+                            raise RuntimeError(
+                                f"Cannot merge state {key!r} on {value.device} into Zimtohrli on "
+                                f"{target_device}: dataless meta tensors cannot be transferred "
+                                f"across devices"
+                            )
+                        value = value.detach().to(device=target_device)
                 normalized[key] = value
         return normalized
 
