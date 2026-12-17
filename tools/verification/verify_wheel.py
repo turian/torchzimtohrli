@@ -3,6 +3,7 @@
 import base64
 from contextlib import nullcontext
 import csv
+from email.parser import BytesHeaderParser
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -10,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import sys
 import sysconfig
@@ -110,6 +112,7 @@ def main():
 
     # Bind both RECORDs to the pinned archive, including the installed module bytes.
     record = f"{name}-{version}.dist-info/RECORD"
+    metadata = f"{name}-{version}.dist-info/METADATA"
     with zipfile.ZipFile(wheel) as archive:
         try:
             record_bytes = archive.read(record)
@@ -120,6 +123,26 @@ def main():
                     for path in archive.namelist() if path != record and not path.endswith("/")]
         if sorted(rows) != sorted(expected + [[record, "", ""]]):
             reject("wrong wheel RECORD")
+        try:
+            metadata_bytes = archive.read(metadata)
+        except KeyError:
+            reject("wrong wheel METADATA requirements")
+        fields = BytesHeaderParser().parsebytes(metadata_bytes)
+        reqs = [value.strip() for value in fields.get_all("Requires-Dist", [])]
+        if (
+            fields.defects
+            or fields.get_all("Provides-Extra", []) != ["metrics"]
+            or len(reqs) != 2
+            or not any(re.fullmatch(r"torch\s*>=\s*2\.14\.1", r) for r in reqs)
+            or not any(
+                re.fullmatch(
+                    r"""torchmetrics\s*>=\s*1\.9\s*;\s*(?:extra\s*==\s*(['"])metrics\1|\(\s*extra\s*==\s*(['"])metrics\2\s*\))""",
+                    r,
+                )
+                for r in reqs
+            )
+        ):
+            reject("wrong wheel METADATA requirements")
     installed_text = dist.read_text("RECORD")
     if installed_text is None:
         reject("wrong installed RECORD")

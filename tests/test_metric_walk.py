@@ -17,6 +17,8 @@ import sys
 import pytest
 import torch
 
+pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
+
 import torchzimtohrli._api as api
 import torchzimtohrli.metric as metric_module
 from torchzimtohrli import Zimtohrli

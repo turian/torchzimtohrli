@@ -2,10 +2,18 @@
 
 For application code that needs explicit mono or stereo handling, we use
 `distance(reference, estimate)` or `distance_batch(reference, estimate)`.
-**The reference comes first in these two helpers.** For the TorchMetrics
-interface, we pass the estimate as `preds` and the reference as `target`.
-We keep these argument conventions separate because swapping the inputs
+**The reference comes first in these two helpers.** For the optional TorchMetrics
+interface (`Zimtohrli`), we pass the estimate as `preds` and the reference as
+`target`. We keep these argument conventions separate because swapping the inputs
 can change the order of alignment decisions.
+
+The functional helpers (`zimtohrli`, `distance`, `distance_batch`) require only
+PyTorch. `Zimtohrli` is imported lazily and requires the optional `metrics` extra
+(`pip install "torchzimtohrli[metrics]"`). Published `0.9.0` on PyPI still
+installs `torchmetrics>=1.9` unconditionally; moving `torchmetrics` to the
+optional `metrics` extra applies to subsequent releases (`> 0.9.0`, for example
+`0.9.1`), where accessing `Zimtohrli` without `torchmetrics` installed raises
+`ModuleNotFoundError` naming `torchzimtohrli[metrics]`.
 
 ```python
 import torch

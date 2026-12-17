@@ -22,7 +22,10 @@ def digest(data):
 COMMIT = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=dist.ROOT, text=True).strip()
 
 
-def candidate(*, private=None, commit=COMMIT, corrupt=None, extra=False, changed_module=False, wrong_lock=False):
+def candidate(
+    *, private=None, commit=COMMIT, corrupt=None, extra=False, changed_module=False, wrong_lock=False,
+    unconditional_metrics=None, missing_extra=None,
+):
     modules = {f"{m}.py": (dist.ROOT / "src" / dist.NAME / f"{m}.py").read_bytes() for m in dist.MODULES}
     if changed_module:
         modules["metric.py"] += b"\n# changed\n"
@@ -31,7 +34,17 @@ def candidate(*, private=None, commit=COMMIT, corrupt=None, extra=False, changed
     bundle = io.BytesIO()
     with zipfile.ZipFile(bundle, "w") as outer:
         for name in dist.ARCHIVES:
-            fields = f"Name: {dist.NAME}\nVersion: {dist.VERSION}\n".encode()
+            metrics_req = (
+                "torchmetrics>=1.9" if name == unconditional_metrics
+                else "torchmetrics>=1.9 ; extra == 'metrics'"
+            )
+            extras_line = "" if name == missing_extra else "Provides-Extra: metrics\n"
+            fields = (
+                f"Name: {dist.NAME}\nVersion: {dist.VERSION}\n"
+                f"{extras_line}"
+                f"Requires-Dist: torch>=2.14.1\n"
+                f"Requires-Dist: {metrics_req}\n"
+            ).encode()
             if name == private:
                 fields += b"Classifier: Private :: Do Not Upload\n"
             data = io.BytesIO()
@@ -100,6 +113,8 @@ class Promotion(unittest.TestCase):
             ({"extra": True}, "expected only"),
             *[({"corrupt": name}, "archive SHA-256") for name in dist.ARCHIVES],
             *[({"private": name}, "private distribution") for name in dist.ARCHIVES],
+            *[({"unconditional_metrics": name}, "invalid release requirements") for name in dist.ARCHIVES],
+            *[({"missing_extra": name}, "invalid release requirements") for name in dist.ARCHIVES],
         ]:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
                 changed, changed_pin, _ = candidate(**change)

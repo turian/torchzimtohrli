@@ -150,8 +150,10 @@ printf 'torchzimtohrli==%s --hash=sha256:%s\n' "$VERSION" "$WHEEL_SHA256" > whee
 uv --no-config --no-cache pip install --no-deps --only-binary :all: --require-hashes -r wheel.txt
 uv --no-config pip install "torchzimtohrli==$VERSION"
 uv pip check
-.venv/bin/python -I tensors.py
 .venv/bin/python -I score_wav.py reference.wav prediction.wav
+uv --no-config pip install "torchzimtohrli[metrics]==$VERSION"
+uv pip check
+.venv/bin/python -I tensors.py
 ```
 
 We record the registry links, hashes, resolved versions and example results on T23.

@@ -355,6 +355,10 @@ dependencies = [
     { name = "torch", version = "2.14.1", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "python_full_version >= '3.15' and sys_platform != 'linux'" },
     { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15' and sys_platform != 'linux'" },
     { name = "torch", version = "2.14.1+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
+]
+
+[package.optional-dependencies]
+metrics = [
     { name = "torchmetrics" },
 ]
 
@@ -378,8 +382,9 @@ test = [
 requires-dist = [
     { name = "torch", marker = "python_full_version < '3.15' and sys_platform != 'linux'", specifier = ">=2.14.1" },
     { name = "torch", marker = "python_full_version >= '3.15' or sys_platform == 'linux'", specifier = ">=2.14.1", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "torchmetrics", specifier = ">=1.9" },
+    { name = "torchmetrics", marker = "extra == 'metrics'", specifier = ">=1.9" },
 ]
+provides-extras = ["metrics"]
 
 [package.metadata.requires-dev]
 build = [{ name = "uv-build", specifier = "==0.13.8" }]
