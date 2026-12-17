@@ -1,5 +1,6 @@
 """Unusual tensor kinds at the boundary, and totality on the valid domain."""
 
+import importlib.util
 import math
 import warnings
 
@@ -7,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from torchzimtohrli import Zimtohrli, distance, distance_batch
+from torchzimtohrli import distance, distance_batch
 from torchzimtohrli.functional import zimtohrli
 
 _HOP = 564  # Samples per emitted frame in the filterbank.
@@ -128,8 +129,11 @@ def test_integer_like_rates_are_type_errors(rate):
         distance(REFERENCE, ESTIMATE, sample_rate=rate)
     with pytest.raises(TypeError, match="fs must be an integer"):
         zimtohrli(ESTIMATE, REFERENCE, rate)
-    with pytest.raises(TypeError, match="fs must be an integer"):
-        Zimtohrli(fs=rate)
+    if importlib.util.find_spec("torchmetrics") is not None:
+        from torchzimtohrli import Zimtohrli
+
+        with pytest.raises(TypeError, match="fs must be an integer"):
+            Zimtohrli(fs=rate)
 
 
 def _families(samples: int, seed: int) -> dict[str, torch.Tensor]:

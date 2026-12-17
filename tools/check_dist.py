@@ -90,9 +90,12 @@ def _package_fields(files: dict[str, bytes], *, wheel: bool):
     fields = BytesParser().parsebytes(files[name])
     if any(value.startswith("Private ::") for value in fields.get_all("Classifier", [])):
         raise ValueError(f"private distribution classifier in {name}")
+    if fields.get_all("Provides-Extra", []) != ["metrics"]:
+        raise ValueError(f"invalid optional extras in {name}")
     requirements = fields.get_all("Requires-Dist", [])
     if len(requirements) != 2 or set(map(Requirement, requirements)) != {
-        Requirement("torch>=2.14.1"), Requirement("torchmetrics>=1.9"),
+        Requirement("torch>=2.14.1"),
+        Requirement('torchmetrics>=1.9; extra == "metrics"'),
     }:
         raise ValueError(f"invalid public requirements in {name}")
     return fields
@@ -165,6 +168,7 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
     return {
         "name": fields["Name"],
         "version": version,
+        "provides_extra": fields.get_all("Provides-Extra", []),
         "requires_python": str(SpecifierSet(fields["Requires-Python"])),
         "requires_dist": sorted(str(Requirement(dep)) for dep in fields.get_all("Requires-Dist")),
         "license": fields["License-Expression"],
@@ -273,8 +277,8 @@ def audit(archive: Path) -> dict:
 PROBE = """
 import hashlib, importlib.metadata, importlib.util, json, sys, sysconfig
 from pathlib import Path
-if len(sys.argv) > 2:
-    sys.path.insert(0, sys.argv[2])
+if len(sys.argv) > 3:
+    sys.path.insert(0, sys.argv[3])
 path = Path(importlib.util.find_spec("torchzimtohrli").origin).resolve()
 expected = Path(sysconfig.get_path("purelib")).resolve() / "torchzimtohrli" / "__init__.py"
 if path != expected:
@@ -287,21 +291,42 @@ for name in sorted(found.keys() | digests.keys()):
 marker = path.parent / "py.typed"
 if not marker.is_file() or marker.is_symlink() or marker.read_bytes() != b"":
     sys.exit("missing or invalid PEP 561 py.typed marker")
-import torch, torchmetrics, torchzimtohrli
+expect_metrics = sys.argv[2] == "1"
+has_metrics = importlib.util.find_spec("torchmetrics") is not None
+if has_metrics != expect_metrics:
+    sys.exit(f"unexpected torchmetrics presence: {has_metrics}")
+import torch, torchzimtohrli
+if "torchmetrics" in sys.modules:
+    sys.exit("torchmetrics imported eagerly by torchzimtohrli")
 if importlib.metadata.version("torchzimtohrli") != "0.9.0":
     sys.exit("installed version changed")
-print(path, sys.version, torch.__version__, torchmetrics.__version__)
+if expect_metrics:
+    import torchmetrics
+    from torchzimtohrli import Zimtohrli
+    print(path, sys.version, torch.__version__, torchmetrics.__version__, Zimtohrli.__name__)
+else:
+    try:
+        _ = torchzimtohrli.Zimtohrli
+    except ModuleNotFoundError as exc:
+        if exc.name != "torchmetrics" or "torchzimtohrli[metrics]" not in str(exc):
+            sys.exit(f"unexpected Zimtohrli error: {exc!r}")
+    else:
+        sys.exit("expected ModuleNotFoundError without torchmetrics")
+    print(path, sys.version, torch.__version__, "no-torchmetrics")
 """
 
 
-def _check_installed_modules(work: Path, command: Sequence[str | Path], hashes: dict, env=None) -> None:
+def _check_installed_modules(
+    work: Path, command: Sequence[str | Path], hashes: dict, env=None, *, expect_metrics: bool = False
+) -> None:
     probe = [*command, "-c", PROBE]
     digests = json.dumps(hashes)
-    subprocess.run([*probe, digests], cwd=work, env=env, check=True)
+    flag = "1" if expect_metrics else "0"
+    subprocess.run([*probe, digests, flag], cwd=work, env=env, check=True)
     stale = hashes | {"metric.py": hashlib.sha256(b"").hexdigest()}
     for args, reason in [
-        ((digests, ROOT / "src"), f"checkout shadow: {ROOT / 'src'}"),
-        ((json.dumps(stale),), "installed module digest mismatch: metric.py"),
+        ((digests, flag, ROOT / "src"), f"checkout shadow: {ROOT / 'src'}"),
+        ((json.dumps(stale), flag), "installed module digest mismatch: metric.py"),
     ]:
         try:
             subprocess.run([*probe, *args], cwd=work, env=env, check=True, capture_output=True, text=True)
@@ -372,7 +397,7 @@ def _mutant_install(archive: Path, env: dict, deps: tuple, run: tuple) -> dict[s
     uv(*deps)
     uv("pip", "install", "--python", python, "--no-deps", wheel)
     uv("pip", "check", "--python", python)
-    uv(*run, "-c", PROBE, json.dumps(expected))
+    uv(*run, "-c", PROBE, json.dumps(expected), "0")
     return {
         "TORCHZIMTOHRLI_TIE_MUTANT_PYTHON": str(python),
         "TORCHZIMTOHRLI_TIE_MUTANT_WHEEL": str(wheel),
@@ -469,19 +494,23 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
         uv("pip", "uninstall", "--python", python, "uv-build")
     uv("pip", "check", "--python", python)
     run = ("run", "--locked", "--project", ROOT, "--no-sync", "python", "-I")
-    _check_installed_modules(work, ("uv", *run), receipt["module_sha256"], env)
+    _check_installed_modules(work, ("uv", *run), receipt["module_sha256"], env, expect_metrics=False)
 
-    # Both examples run before we introduce any test dependencies.
+    # Exercise the functional WAV example with Torch alone before installing [metrics].
     _stage_installed_tests(work, commit, standalone=False)
-    uv(*run, "examples/tensors.py")
     for filename, value in (("prediction.wav", 0), ("reference.wav", -16384)):
         with wave.open(str(work / filename), "wb") as wav:
             wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
             wav.writeframes(value.to_bytes(2, "little", signed=True) * 64)
     uv(*run, "examples/score_wav.py", "reference.wav", "prediction.wav")
 
-    uv(*deps, "--inexact", "--group", "test")
-    uv(*run, "-c", PROBE, json.dumps(receipt["module_sha256"]))
+    # Install the optional metrics extra and run the stateful metric example before test deps.
+    uv(*deps, "--inexact", "--extra", "metrics")
+    uv("pip", "check", "--python", python)
+    uv(*run, "examples/tensors.py")
+
+    uv(*deps, "--inexact", "--extra", "metrics", "--group", "test")
+    uv(*run, "-c", PROBE, json.dumps(receipt["module_sha256"]), "1")
     mode = "sdist" if archive.suffix != ".whl" else "pristine"
     if mode == "pristine" and sys.version_info[:2] == (3, 13):
         mode = "wheel"
@@ -570,7 +599,7 @@ def check_installed_wheel(manifest: dict, digest: str) -> None:
     command = (sys.executable, "-I")
     with tempfile.TemporaryDirectory() as directory:
         work = Path(directory)
-        _check_installed_modules(work, command, wheel["module_sha256"])
+        _check_installed_modules(work, command, wheel["module_sha256"], expect_metrics=True)
         _stage_installed_tests(work, manifest["commit"], standalone=True)
         counts = _public_tests(work, command)
     print("INSTALLED_WHEEL", json.dumps({

@@ -6,6 +6,7 @@ CPU as a dry run of the battery. See docs/cuda-alignment.md for the launcher.
 """
 
 import gc
+import importlib.util
 import json
 import os
 import subprocess
@@ -18,16 +19,18 @@ import torch
 
 from test_cuda import _decisions
 from test_gradient_direction import _advanced_noise, _clipped_tone, _sign_step, chirp, noise, tones
-from torchzimtohrli import Zimtohrli, _alignment, _cuda_fused, distance, distance_batch
+from torchzimtohrli import _alignment, _cuda_fused, distance, distance_batch
 from torchzimtohrli._api import _diagnose, _score
 from torchzimtohrli.functional import zimtohrli
 
 DEVICE = os.environ.get("TORCHZIMTOHRLI_STRESS_DEVICE", "cuda")
 FUSED = DEVICE == "cuda"
+HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
 pytestmark = pytest.mark.skipif(
     FUSED and not torch.cuda.is_available(), reason="CUDA unavailable, the battery is unmeasured"
 )
 fused_only = pytest.mark.skipif(not FUSED, reason="the fused kernels need CUDA")
+requires_metrics = pytest.mark.skipif(not HAS_TORCHMETRICS, reason="requires torchzimtohrli[metrics]")
 ATOL = 1e-4  # test_cuda._DISTANCE_ATOL, the existing development threshold.
 N = 4096
 ROUTE = "https://github.com/turian/torchzimtohrli/issues/216"
@@ -263,10 +266,13 @@ def test_mixed_devices_fail_without_moving_either_input():
             zimtohrli(preds, target)
         with pytest.raises(ValueError, match="same device"):
             distance(target, preds)
-    metric = Zimtohrli().cuda()
-    with pytest.raises(RuntimeError, match="Use metric.to"):
-        metric.update(x, x)
-    assert metric.total.item() == 0
+    if HAS_TORCHMETRICS:
+        from torchzimtohrli import Zimtohrli
+
+        metric = Zimtohrli().cuda()
+        with pytest.raises(RuntimeError, match="Use metric.to"):
+            metric.update(x, x)
+        assert metric.total.item() == 0
 
 
 def _gradient(reference, estimate, device):
@@ -413,13 +419,17 @@ def test_training_loop_settings_leave_the_cuda_score_unchanged(name):
     # C6. Acceptable outcomes: the same bits or a loud refusal.
     plain = [_bits(_call("cuda_fused")), _bits(_call("torch", grad=True))]
     cpu_plain = _bits(zimtohrli(*(x.cpu() for x in _stack()[2:0:-1])))
+    metric_state = "skipped: requires torchzimtohrli[metrics]"
     with AMBIENT[name]():
         changed = [_bits(_call("cuda_fused")), _bits(_call("torch", grad=True))]
         cpu = _bits(zimtohrli(*(x.cpu() for x in _stack()[2:0:-1])))
-        metric = Zimtohrli()
+        if HAS_TORCHMETRICS:
+            from torchzimtohrli import Zimtohrli
+
+            metric_state = str(Zimtohrli().sum_distance.device)
     _emit("C6-ambient", setting=name, fused_same=torch.equal(plain[0], changed[0]),
           eager_and_gradient_same=torch.equal(plain[1], changed[1]),
-          cpu_inputs_same=torch.equal(cpu, cpu_plain), metric_state=str(metric.sum_distance.device))
+          cpu_inputs_same=torch.equal(cpu, cpu_plain), metric_state=metric_state)
     assert torch.equal(plain[0], changed[0]) and torch.equal(plain[1], changed[1])
     assert torch.equal(cpu, cpu_plain)
 
@@ -430,7 +440,10 @@ def _small(seed):
 
 
 @fused_only
+@requires_metrics
 def test_metric_state_follows_the_module_and_merges_across_devices():
+    from torchzimtohrli import Zimtohrli
+
     # C7. Device of each state after .to, a rejected CPU update, merge and reset.
     metric = Zimtohrli().to("cuda")
     assert metric.sum_distance.is_cuda and metric.total.is_cuda
@@ -456,7 +469,10 @@ def test_metric_state_follows_the_module_and_merges_across_devices():
 
 
 @fused_only
+@requires_metrics
 def test_merging_a_cuda_metric_leaves_the_receiver_on_its_device():
+    from torchzimtohrli import Zimtohrli
+
     # C7. Cross-device merge_state copies incoming scalar totals onto the
     # receiver's device without mutating the source, in both directions and
     # from raw state dictionaries.
@@ -511,6 +527,8 @@ def test_merging_a_cuda_metric_leaves_the_receiver_on_its_device():
     assert dict_receiver.sum_distance.device == dict_receiver.total.device == dict_receiver.device == torch.device("cpu")
     assert dict_receiver.sum_distance.dtype == torch.float64 and dict_receiver.total.dtype == torch.int64
     assert cuda_dict["sum_distance"].is_cuda and cuda_dict["total"].is_cuda
+    assert torch.equal(cuda_dict["sum_distance"], source_sum_before)
+    assert torch.equal(cuda_dict["total"], source_total_before)
     dict_receiver.update(preds_cpu, target_cpu)
     assert dict_receiver.total.item() == 6
     torch.testing.assert_close(dict_receiver.compute(), expected_cpu_cuda_cpu, atol=1e-6, rtol=1e-6)
@@ -541,9 +559,13 @@ def test_out_of_memory_releases_memory_and_leaves_the_metric_intact():
     g = torch.Generator().manual_seed(8)
     preds, target = (torch.rand(2, 8, 2, 384_000, generator=g) - 0.5).cuda().unbind(0)
     expected = zimtohrli(preds, target)
-    metric = Zimtohrli().cuda()
-    metric.update(*_small(2))
-    before = (metric.sum_distance.clone(), metric.total.clone(), metric._update_count)
+    metric = before = None
+    if HAS_TORCHMETRICS:
+        from torchzimtohrli import Zimtohrli
+
+        metric = Zimtohrli().cuda()
+        metric.update(*_small(2))
+        before = (metric.sum_distance.clone(), metric.total.clone(), metric._update_count)
     torch.cuda.synchronize()
     baseline = torch.cuda.memory_allocated()
     with _memory_cap(64 << 20):
@@ -551,20 +573,24 @@ def test_out_of_memory_releases_memory_and_leaves_the_metric_intact():
             zimtohrli(preds, target)
         where = [f"{entry.path.name}:{entry.lineno + 1}" for entry in caught.traceback[-3:]]
         del caught  # Release the frames that hold the partial allocations.
-        with pytest.raises(torch.OutOfMemoryError):
-            metric.update(preds, target)
-        with pytest.raises(torch.OutOfMemoryError):
-            metric(preds, target)
+        if metric is not None:
+            with pytest.raises(torch.OutOfMemoryError):
+                metric.update(preds, target)
+            with pytest.raises(torch.OutOfMemoryError):
+                metric(preds, target)
     gc.collect()
     after = torch.cuda.memory_allocated()
-    _emit("C8-oom", where=where, baseline=baseline, after=after, update_count=[before[2], metric._update_count])
+    update_count = [before[2], metric._update_count] if metric is not None else None
+    _emit("C8-oom", where=where, baseline=baseline, after=after, update_count=update_count)
     # A100 run: 2 KiB below the baseline, never above it. Nothing leaks.
     assert after <= baseline
-    assert torch.equal(metric.sum_distance, before[0]) and torch.equal(metric.total, before[1])
-    assert metric._update_count == before[2]
+    if metric is not None:
+        assert torch.equal(metric.sum_distance, before[0]) and torch.equal(metric.total, before[1])
+        assert metric._update_count == before[2]
     assert torch.equal(_bits(zimtohrli(preds, target)), _bits(expected))
-    metric.update(preds, target)
-    assert metric.total.item() == before[1].item() + expected.numel()
+    if metric is not None:
+        metric.update(preds, target)
+        assert metric.total.item() == before[1].item() + expected.numel()
 
 
 @fused_only

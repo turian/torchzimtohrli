@@ -2,10 +2,18 @@
 
 For application code that needs explicit mono or stereo handling, we use
 `distance(reference, estimate)` or `distance_batch(reference, estimate)`.
-**The reference comes first in these two helpers.** For the TorchMetrics
-interface, we pass the estimate as `preds` and the reference as `target`.
-We keep these argument conventions separate because swapping the inputs
+**The reference comes first in these two helpers.** For the optional TorchMetrics
+interface (`Zimtohrli`), we pass the estimate as `preds` and the reference as
+`target`. We keep these argument conventions separate because swapping the inputs
 can change the order of alignment decisions.
+
+The functional helpers (`zimtohrli`, `distance`, `distance_batch`) require only
+PyTorch. `Zimtohrli` is imported lazily and requires the optional `metrics` extra
+(`pip install "torchzimtohrli[metrics]"`). Published `0.9.0` on PyPI still
+installs `torchmetrics>=1.9` unconditionally; moving `torchmetrics` to the
+optional `metrics` extra applies to subsequent releases (`> 0.9.0`, for example
+`0.9.1`), where accessing `Zimtohrli` without `torchmetrics` installed raises
+`ModuleNotFoundError` naming `torchzimtohrli[metrics]`.
 
 ```python
 import torch
@@ -165,17 +173,19 @@ that assignment runs can skip restoration altogether; in the worst case
 during `forward`, this leaves the metric in TorchMetrics' temporary empty
 batch state (`total == 0`) or with the previous grad mode unrestored.
 `load_state_dict` replaces each state it finds without this
-protection. `merge_state` copies incoming scalar totals onto the receiving
-metric's device without mutating the source metric or dictionary, and refuses
-cross-device merges involving dataless `meta` tensors with `RuntimeError` while
-leaving the receiver unchanged. We can correct the input and continue when the
-device and process remain usable. A new forward call returns its batch mean with its
+protection. We can correct the input and continue when the device and
+process remain usable. A new forward call returns its batch mean with its
 own gradient path attached while storing a detached copy in `_forward_cache`,
 so dropping the returned tensor releases the batch's autograd graph and saved
 tensors, and `copy.deepcopy(metric)` and `metric.clone()` succeed after a
 differentiable forward call. We never backpropagate through earlier batches,
 and we keep persistent metric state detached from reverse-mode graphs,
 forward-mode tangents and `torch.inference_mode()`.
+
+`merge_state` copies incoming scalar totals onto the receiving metric's device
+without mutating the source metric or dictionary, and refuses cross-device
+merges involving dataless `meta` tensors with `RuntimeError` while leaving the
+receiver unchanged.
 
 Automatic synchronization can fail separately during `metric.compute()`
 or a forward call with `dist_sync_on_step=True`. We restore the local

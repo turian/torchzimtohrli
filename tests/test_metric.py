@@ -2,6 +2,9 @@
 
 import pytest
 import torch
+
+pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
+
 from torchmetrics import Metric
 
 from torchzimtohrli import Zimtohrli, distance, distance_batch
@@ -468,13 +471,16 @@ def test_merge_state_preserves_torchmetrics_invalid_input_errors():
     class OtherMetric(Metric):
         def __init__(self) -> None:
             super().__init__()
-            self.add_state("sum_distance", default=torch.tensor(0.0, dtype=torch.float64), dist_reduce_fx="sum")
+            # Mirror Zimtohrli's exact state names and dtypes so bypassing
+            # TorchMetrics' class check would merge silently instead of raising.
+            self.add_state("sum_distance", default=torch.tensor(0.5, dtype=torch.float64), dist_reduce_fx="sum")
+            self.add_state("total", default=torch.tensor(1, dtype=torch.int64), dist_reduce_fx="sum")
 
         def update(self) -> None:
             return None
 
         def compute(self) -> torch.Tensor:
-            return self.sum_distance
+            return self.sum_distance / self.total
 
     preds, target = pairs()
     receiver = Zimtohrli()

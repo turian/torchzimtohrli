@@ -12,9 +12,26 @@ from pathlib import Path
 from tools import check_dist as dist
 
 
+_TORCH_REQ = re.compile(r"torch\s*>=\s*2\.14\.1")
+_METRICS_REQ = re.compile(
+    r"""torchmetrics\s*>=\s*1\.9\s*;\s*(?:extra\s*==\s*['"]metrics['"]|\(\s*extra\s*==\s*['"]metrics['"]\s*\))"""
+)
+
+
 def require_public(classifiers):
     if any(re.match(r"\s*private\s*::", value, re.I) for value in classifiers):
         raise ValueError("private distribution classifier")
+
+
+def require_optional_metrics(fields, name):
+    reqs = [value.strip() for value in fields.get_all("Requires-Dist", [])]
+    if (
+        fields.get_all("Provides-Extra", []) != ["metrics"]
+        or len(reqs) != 2
+        or not any(_TORCH_REQ.fullmatch(r) for r in reqs)
+        or not any(_METRICS_REQ.fullmatch(r) for r in reqs)
+    ):
+        raise ValueError(f"invalid release requirements in {name}")
 
 
 def check_project(commit):
@@ -37,6 +54,7 @@ def verify_directory(root, pin, commit):
         if fields.defects or fields.get_all("Name") != [dist.NAME] or fields.get_all("Version") != ["0.9.0"]:
             raise ValueError(f"invalid release metadata in {name}")
         require_public(fields.get_all("Classifier", []))
+        require_optional_metrics(fields, name)
     return tuple(row["sha256"] for row in manifest["artifacts"])
 
 
