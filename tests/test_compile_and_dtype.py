@@ -16,6 +16,10 @@ _HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
 _REQUIRES_METRICS = pytest.mark.skipif(
     not _HAS_TORCHMETRICS, reason="requires torchzimtohrli[metrics]"
 )
+_REQUIRES_COMPILE = pytest.mark.skipif(
+    sys.version_info >= (3, 15),
+    reason="torch.compile is not supported on Python 3.15+",
+)
 
 
 def _sample_pair(length: int = 16, *, device: str = "cpu") -> tuple[torch.Tensor, torch.Tensor]:
@@ -172,6 +176,22 @@ for label, fn in [
 """
 
 
+def test_public_entries_carry_compiler_disable_marker():
+    """Every public scoring entry point carries @torch.compiler.disable (runs on all Python versions)."""
+    for fn in (zimtohrli, distance, distance_batch):
+        assert getattr(fn, "_torchdynamo_disable", False) is True, f"{fn!r} missing compiler.disable"
+    if _HAS_TORCHMETRICS:
+        from torchzimtohrli import metric as metric_module
+
+        for fn in (
+            metric_module.Zimtohrli.forward,
+            metric_module._run_wrapped_update,
+            metric_module._run_wrapped_compute,
+        ):
+            assert getattr(fn, "_torchdynamo_disable", False) is True, f"{fn!r} missing compiler.disable"
+
+
+@_REQUIRES_COMPILE
 def test_torch_compile_aot_eager_and_fullgraph_functional_with_planted_control():
     """Outer compiled ops around zimtohrli/distance/distance_batch match eager bitwise and reject fullgraph."""
     _run_compile_subprocess(_FUNCTIONAL_COMPILE_SCRIPT)
@@ -193,6 +213,7 @@ def test_compiler_disable_preserves_torch_func_and_forward_ad():
     torch.testing.assert_close(jvp_val, (g * tangent).sum(), rtol=1e-4, atol=1e-6)
 
 
+@_REQUIRES_COMPILE
 @_REQUIRES_METRICS
 def test_torch_compile_aot_eager_metric_forward_update_compute_and_fullgraph():
     """Zimtohrli forward, update, and compute break cleanly under torch.compile and reject fullgraph."""

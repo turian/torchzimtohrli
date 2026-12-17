@@ -400,6 +400,10 @@ if importlib.util.find_spec("torchmetrics") is not None:
 
 
 @_CUDA
+@pytest.mark.skipif(
+    sys.version_info >= (3, 15),
+    reason="torch.compile is not supported on Python 3.15+",
+)
 def test_cuda_inductor_outer_loop_bitwise_parity():
     """CUDA torch.compile(..., backend='inductor') preserves bitwise eager parity forward & backward."""
     proc = subprocess.run(
