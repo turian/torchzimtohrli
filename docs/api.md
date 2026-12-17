@@ -237,6 +237,23 @@ with `dist_sync_on_step=True`). Because both the sum and waveform count are
 summed independently before dividing, the synchronized mean matches the
 concatenated single-rank reference even when per-rank batch sizes differ.
 
+When `Zimtohrli` runs inside `torch.utils.checkpoint.checkpoint` (with either
+`use_reentrant=True` or `use_reentrant=False`, including with
+`early_stop=False` or when later operations save the metric output for
+backward), backward recomputation re-invokes the checkpointed region inside an
+active autograd graph task. We detect that backward graph task through
+`torch._C._current_graph_task_id() != -1`, compute the batch output and its
+autograd graph unchanged during `forward`, and restore the metric's persistent
+state (`sum_distance`, `total`, `update_count`, cached outputs and flags)
+before returning; direct `update` calls inside a backward graph task return
+without accumulating. Each waveform is therefore counted once while preserving
+the uncheckpointed batch mean and gradients. Because PyTorch exposes no public
+checkpoint-recomputation predicate, this private check carries a trade-off: any
+`Zimtohrli` call executed inside a tensor or module backward hook or a custom
+`torch.autograd.Function.backward` also sees an active graph task and skips
+persistent state updates (`forward` still returns the batch mean, while
+`update` is a no-op).
+
 Our [mixed-precision and distributed checks](../tests/test_metric_distributed.py)
 exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype
 moves, CPU `bfloat16` autocast, `MetricCollection`, `reset()` followed by an

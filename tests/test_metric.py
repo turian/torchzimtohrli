@@ -528,3 +528,230 @@ def test_metric_backend_validation_and_forwarding(monkeypatch):
     with pytest.raises(ValueError, match="CUDA waveforms"):
         fused.update(preds[:1], target[:1])
     assert fused.total.item() == 0 and fused.update_count == 0
+
+
+@pytest.mark.parametrize(
+    ("use_reentrant", "ckpt_kwargs", "post_square"),
+    [
+        (True, {}, True),
+        (True, {}, False),
+        (False, {}, True),
+        (False, {"debug": True}, True),
+        (False, {}, False),
+        (False, {"early_stop": False}, False),
+    ],
+    ids=[
+        "reentrant-square",
+        "reentrant-direct",
+        "nonreentrant-square",
+        "nonreentrant-square-debug",
+        "nonreentrant-direct",
+        "nonreentrant-direct-no-early-stop",
+    ],
+)
+def test_checkpoint_recomputation_counts_waveforms_once_and_matches_gradients(
+    use_reentrant, ckpt_kwargs, post_square
+):
+    preds, target = pairs()
+
+    def apply(metric, x):
+        value = metric(x, target)
+        return value.square() if post_square else value
+
+    ref_metric = Zimtohrli()
+    y_ref = preds.clone().requires_grad_()
+    ref_loss = apply(ref_metric, y_ref)
+    ref_loss.backward()
+    expected_total = ref_metric.total.clone()
+    expected_sum = ref_metric.sum_distance.clone()
+    expected_compute = ref_metric.compute().clone()
+    expected_grad = y_ref.grad.clone()
+    assert expected_total.item() == 3 and ref_metric.update_count == 1
+    assert torch.isfinite(expected_grad).all() and expected_grad.abs().max() > 0
+
+    metric = Zimtohrli()
+    y = preds.clone().requires_grad_()
+    loss = torch.utils.checkpoint.checkpoint(
+        lambda x: apply(metric, x),
+        y,
+        use_reentrant=use_reentrant,
+        **ckpt_kwargs,
+    )
+    assert torch.equal(loss.detach(), ref_loss.detach())
+    assert torch.equal(metric.total, expected_total) and metric.update_count == 1
+    assert torch.equal(metric.sum_distance, expected_sum)
+
+    loss.backward()
+    assert torch.equal(metric.total, expected_total)
+    assert metric.update_count == 1
+    assert torch.equal(metric.sum_distance, expected_sum)
+    assert torch.equal(metric.compute(), expected_compute)
+    assert torch.equal(y.grad, expected_grad)
+    assert not metric.sum_distance.requires_grad and not metric.total.requires_grad
+    assert metric._forward_cache is not None and not metric._forward_cache.requires_grad
+
+    # Ordinary accumulation outside backward still counts a second batch normally.
+    metric(preds.detach(), target)
+    assert metric.total.item() == 6 and metric.update_count == 2
+    assert torch.equal(metric.sum_distance, expected_sum + expected_sum)
+
+    if not use_reentrant and not ckpt_kwargs:
+        grad_metric = Zimtohrli()
+        y_ag = preds.clone().requires_grad_()
+        ag_loss = torch.utils.checkpoint.checkpoint(
+            lambda x: apply(grad_metric, x), y_ag, use_reentrant=False
+        )
+        (ag_grad,) = torch.autograd.grad(ag_loss, y_ag)
+        assert torch.equal(ag_grad, expected_grad)
+        assert torch.equal(grad_metric.total, expected_total) and grad_metric.update_count == 1
+        assert torch.equal(grad_metric.sum_distance, expected_sum)
+
+
+@pytest.mark.parametrize("use_reentrant", [True, False], ids=["reentrant", "nonreentrant"])
+def test_checkpoint_negative_control_double_counts_without_guard(use_reentrant, monkeypatch):
+    preds, target = pairs()
+    ref_metric = Zimtohrli()
+    y_ref = preds.clone().requires_grad_()
+    ref_metric(y_ref, target).square().backward()
+    expected_total = ref_metric.total.clone()
+    expected_sum = ref_metric.sum_distance.clone()
+
+    # Fail-closed control: without the backward-task guard, checkpoint
+    # recomputation through Zimtohrli.forward must double-count both modes.
+    monkeypatch.setattr("torchzimtohrli.metric._in_autograd_backward", lambda: False)
+    metric = Zimtohrli()
+    y = preds.clone().requires_grad_()
+    loss = torch.utils.checkpoint.checkpoint(
+        lambda x: metric(x, target).square(), y, use_reentrant=use_reentrant
+    )
+    assert torch.equal(metric.total, expected_total) and metric.update_count == 1
+    loss.backward()
+    assert metric.total.item() == expected_total.item() * 2
+    assert metric.update_count == 2
+    assert torch.equal(metric.sum_distance, expected_sum + expected_sum)
+
+
+@pytest.mark.parametrize("use_reentrant", [True, False], ids=["reentrant", "nonreentrant"])
+def test_checkpoint_preserves_prior_state_reset_cache_and_retain_graph(use_reentrant):
+    preds, target = pairs()
+
+    # 1. Pre-existing update + checkpointed batch + retain_graph=True second backward.
+    ref_metric = Zimtohrli()
+    ref_metric.update(preds[:1], target[:1])
+    y_ref = preds[1:].clone().requires_grad_()
+    ref_metric(y_ref, target[1:]).square().backward()
+
+    metric = Zimtohrli()
+    metric.update(preds[:1], target[:1])
+    y = preds[1:].clone().requires_grad_()
+    loss = torch.utils.checkpoint.checkpoint(
+        lambda x: metric(x, target[1:]).square(), y, use_reentrant=use_reentrant
+    )
+    cached = metric.compute()
+    loss.backward(retain_graph=True)
+    assert torch.equal(y.grad, y_ref.grad)
+    assert metric.total.item() == 3 and metric.update_count == 2
+    assert torch.equal(metric.sum_distance, ref_metric.sum_distance)
+    assert metric._computed is cached
+
+    y.grad.zero_()
+    loss.backward()
+    assert torch.equal(y.grad, y_ref.grad)
+    assert metric.total.item() == 3 and metric.update_count == 2
+    assert torch.equal(metric.sum_distance, ref_metric.sum_distance)
+    assert metric._computed is cached
+
+    # 2. reset() between checkpoint forward and backward stays reset after recomputation.
+    reset_metric = Zimtohrli()
+    y_reset = preds[1:].clone().requires_grad_()
+    reset_loss = torch.utils.checkpoint.checkpoint(
+        lambda x: reset_metric(x, target[1:]).square(), y_reset, use_reentrant=use_reentrant
+    )
+    assert reset_metric.total.item() == 2 and reset_metric.update_count == 1
+    reset_metric.reset()
+    assert reset_metric.total.item() == 0 and reset_metric.update_count == 0
+    reset_loss.backward()
+    assert reset_metric.total.item() == 0 and reset_metric.update_count == 0
+    assert reset_metric.sum_distance.item() == 0.0
+    assert torch.equal(y_reset.grad, y_ref.grad)
+
+
+@pytest.mark.parametrize("use_reentrant", [True, False], ids=["reentrant", "nonreentrant"])
+def test_checkpoint_direct_update_and_dist_sync_on_step_count_once(use_reentrant, monkeypatch):
+    preds, target = pairs()
+
+    # 1. Direct metric.update inside a checkpointed region counts once.
+    def block(metric, x):
+        metric.update(x, target)
+        return (x - target).square().mean()
+
+    ref_metric = Zimtohrli()
+    y_ref = preds.clone().requires_grad_()
+    block(ref_metric, y_ref).backward()
+
+    metric = Zimtohrli()
+    y = preds.clone().requires_grad_()
+    loss = torch.utils.checkpoint.checkpoint(
+        lambda x: block(metric, x), y, use_reentrant=use_reentrant
+    )
+    loss.backward()
+    assert torch.equal(metric.total, ref_metric.total) and metric.update_count == 1
+    assert torch.equal(metric.sum_distance, ref_metric.sum_distance)
+    assert torch.equal(y.grad, y_ref.grad)
+
+    # Negative control for direct update inside checkpoint.
+    monkeypatch.setattr("torchzimtohrli.metric._in_autograd_backward", lambda: False)
+    unguarded = Zimtohrli()
+    y_neg = preds.clone().requires_grad_()
+    torch.utils.checkpoint.checkpoint(
+        lambda x: block(unguarded, x), y_neg, use_reentrant=use_reentrant
+    ).backward()
+    assert unguarded.total.item() == 6 and unguarded.update_count == 2
+    monkeypatch.undo()
+
+    # 2. dist_sync_on_step=True (_forward_full_state_update path) counts once.
+    synced_ref = Zimtohrli(
+        dist_sync_on_step=True,
+        distributed_available_fn=lambda: True,
+        dist_sync_fn=lambda value, group: [value],
+    )
+    y_sref = preds.clone().requires_grad_()
+    synced_ref(y_sref, target).square().backward()
+
+    synced = Zimtohrli(
+        dist_sync_on_step=True,
+        distributed_available_fn=lambda: True,
+        dist_sync_fn=lambda value, group: [value],
+    )
+    y_s = preds.clone().requires_grad_()
+    torch.utils.checkpoint.checkpoint(
+        lambda x: synced(x, target).square(), y_s, use_reentrant=use_reentrant
+    ).backward()
+    assert torch.equal(synced.total, synced_ref.total) and synced.update_count == 1
+    assert torch.equal(synced.sum_distance, synced_ref.sum_distance)
+    assert torch.equal(y_s.grad, y_sref.grad)
+
+
+def test_backward_hook_returns_score_without_accumulating_documented_tradeoff():
+    # Documented trade-off of torch._C._current_graph_task_id() != -1:
+    # calls inside a backward hook still return the batch score, while skipping
+    # persistent state updates.
+    preds, target = pairs()
+    expected = zimtohrli(preds[:1], target[:1]).mean()
+    metric = Zimtohrli()
+    observed = []
+
+    probe = torch.ones(1, requires_grad=True)
+
+    def hook(grad):
+        observed.append(metric(preds[:1], target[:1]))
+        metric.update(preds[1:], target[1:])
+        return grad
+
+    probe.register_hook(hook)
+    probe.square().sum().backward()
+
+    assert len(observed) == 1
+    assert torch.equal(observed[0], expected)
+    assert metric.total.item() == 0 and metric.update_count == 0
+    assert metric.sum_distance.item() == 0.0

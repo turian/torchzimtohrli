@@ -26,15 +26,29 @@ def _exit_inference() -> AbstractContextManager[None]:
     return torch.inference_mode(False) if torch.is_inference_mode_enabled() else nullcontext()
 
 
+def _in_autograd_backward() -> bool:
+    """Return True while the autograd engine is executing a backward graph task.
+
+    PyTorch activation checkpointing (both ``use_reentrant=True`` and
+    ``use_reentrant=False``) recomputes the checkpointed region inside an active
+    backward graph task without exposing a public recomputation predicate.
+    Trade-off: calling ``Zimtohrli`` from a backward hook or a custom
+    ``torch.autograd.Function.backward`` also sees an active graph task and
+    skips persistent state accumulation while still returning the batch mean.
+    """
+    return torch._C._current_graph_task_id() != -1
+
+
 class _RestoreOnError:
-    """Restore local metric state and grad mode if a call exits via an exception."""
+    """Restore local metric state and grad mode on exception or requested rollback."""
 
-    __slots__ = ("_metric", "_previous", "_grad_enabled")
+    __slots__ = ("_metric", "_previous", "_grad_enabled", "_always_restore")
 
-    def __init__(self, metric: "Zimtohrli") -> None:
+    def __init__(self, metric: "Zimtohrli", *, always_restore: bool = False) -> None:
         self._metric = metric
         self._previous: dict[str, Any] = {}
         self._grad_enabled = True
+        self._always_restore = always_restore
 
     def __enter__(self) -> None:
         # TorchMetrics 1.9 temporarily resets state and changes these flags
@@ -54,7 +68,7 @@ class _RestoreOnError:
         # An interrupt on entry to __exit__ abandons this context instead of
         # restoring; because restoration runs only here, later garbage
         # collection never writes the old snapshot over newer state.
-        if exc_type is not None:
+        if exc_type is not None or self._always_restore:
             self._metric.__dict__.update(self._previous)
             torch.set_grad_enabled(self._grad_enabled)
 
@@ -67,7 +81,9 @@ class Zimtohrli(Metric):
     inputs' device before use. Each leading index counts as one waveform.
     Gradients through forward are local to the selected alignment. Running
     totals stay in float64 (sum) and int64 (count) across module dtype
-    conversions, while compute() returns float32.
+    conversions, while compute() returns float32. Backward recomputation
+    under activation checkpointing skips persistent state accumulation so
+    each waveform is counted once.
     """
 
     full_state_update = False
@@ -144,15 +160,17 @@ class Zimtohrli(Metric):
         except BaseException:
             torch.set_grad_enabled(grad_enabled)
             raise
-        with self._restore_on_error():
+        recomputing = _in_autograd_backward()
+        with self._restore_on_error(always_restore=recomputing):
             value = super().forward(preds, target)
-            if isinstance(self._forward_cache, Tensor):
-                self._forward_cache = self._forward_cache.detach()
-            self._detach_state()
+            if not recomputing:
+                if isinstance(self._forward_cache, Tensor):
+                    self._forward_cache = self._forward_cache.detach()
+                self._detach_state()
             return value
 
-    def _restore_on_error(self) -> _RestoreOnError:
-        return _RestoreOnError(self)
+    def _restore_on_error(self, *, always_restore: bool = False) -> _RestoreOnError:
+        return _RestoreOnError(self, always_restore=always_restore)
 
     # TorchMetrics 1.9 changes the totals on load and merge without
     # invalidating compute(). Nested modules also load through this hook.
@@ -223,6 +241,8 @@ class Zimtohrli(Metric):
 
         @wraps(update)
         def checked(*args: Any, **kwargs: Any) -> None:
+            if not self._enable_grad and _in_autograd_backward():
+                return
             # An interrupt can arrive after update has replaced the totals,
             # so we restore the totals together with the count and cache.
             with self._restore_on_error():
