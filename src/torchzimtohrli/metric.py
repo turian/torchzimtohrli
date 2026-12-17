@@ -1,6 +1,7 @@
 """Stateful mean over independently scored waveforms."""
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from functools import wraps
 from typing import Any
 
@@ -9,6 +10,11 @@ from torch import Tensor
 from torchmetrics import Metric
 
 from .functional import _check_backend, _check_fs, _prepare_waveforms, zimtohrli
+
+
+def _exit_inference() -> AbstractContextManager[None]:
+    """Leave inference mode only when active so non-inference calls avoid the C++ guard."""
+    return torch.inference_mode(False) if torch.is_inference_mode_enabled() else nullcontext()
 
 
 class _RestoreOnError:
@@ -69,7 +75,7 @@ class Zimtohrli(Metric):
         self.backend = backend
         # Keep full-precision accumulation even under reduced default or model dtypes,
         # and keep state tensors outside inference mode even if constructed inside it.
-        with torch.inference_mode(False):
+        with _exit_inference():
             self.add_state(
                 "sum_distance", default=torch.tensor(0.0, dtype=torch.float64), dist_reduce_fx="sum"
             )
@@ -91,21 +97,16 @@ class Zimtohrli(Metric):
         return out
 
     def _copy_state_dict(self) -> dict[str, Any]:
-        grad_enabled = torch.is_grad_enabled()
-        try:
-            with torch.inference_mode(False), torch.no_grad():
-                return super()._copy_state_dict()
-        except BaseException:
-            torch.set_grad_enabled(grad_enabled)
-            raise
+        with _exit_inference():
+            return super()._copy_state_dict()
 
     def _detach_state(self) -> None:
-        with torch.inference_mode(False), torch.no_grad():
+        with _exit_inference():
             self.sum_distance = self.sum_distance.detach().clone()
             self.total = self.total.detach().clone()
 
     def reset(self) -> None:
-        with torch.inference_mode(False):
+        with _exit_inference():
             super().reset()
 
     def _check_metric_device(self, preds: Tensor, target: Tensor) -> None:
@@ -129,7 +130,7 @@ class Zimtohrli(Metric):
         # Validate all layouts under the same gradient budget.
         grad_enabled = torch.is_grad_enabled()
         try:
-            with torch.inference_mode(False), torch.enable_grad():
+            with _exit_inference(), torch.enable_grad():
                 _prepare_waveforms(preds, target, self.fs)
         except BaseException:
             torch.set_grad_enabled(grad_enabled)
@@ -199,7 +200,11 @@ class Zimtohrli(Metric):
         else:
             # Strip reverse/forward AD and inference mode from persistent state.
             # Compute both replacements before changing either running total.
-            with torch.inference_mode(False), torch.no_grad():
+            # Enter inference_mode(False) only when inference mode is active:
+            # inside TorchMetrics' set_grad_enabled(False) wrapper, an orphaned
+            # _InferenceMode guard's destructor would otherwise restore grad=False
+            # after _RestoreOnError restores the caller's grad=True.
+            with _exit_inference():
                 new_sum = (self.sum_distance.detach() + batch_sum.detach()).to(self.sum_distance).clone()
                 new_total = (self.total.detach() + count).clone()
             self.sum_distance, self.total = new_sum, new_total
