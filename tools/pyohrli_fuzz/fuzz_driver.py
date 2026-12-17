@@ -504,6 +504,7 @@ def run_planted_controls(
         deadline=None,
         derandomize=True,
         verbosity=Verbosity.quiet,
+        print_blob=False,
         suppress_health_check=[HealthCheck.too_slow],
     )
     @given(
@@ -585,6 +586,7 @@ def run_planted_controls(
         deadline=None,
         derandomize=True,
         verbosity=Verbosity.quiet,
+        print_blob=False,
         suppress_health_check=[HealthCheck.too_slow],
     )
     @given(
@@ -672,6 +674,7 @@ def run_planted_controls(
             deadline=None,
             derandomize=True,
             verbosity=Verbosity.quiet,
+            print_blob=False,
             suppress_health_check=[HealthCheck.too_slow],
         )
         @given(
@@ -1104,6 +1107,7 @@ def run_hypothesis_campaign(
         deadline=None,
         phases=[Phase.generate],
         verbosity=Verbosity.quiet,
+        print_blob=False,
         suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
     )
     @given(spec=case_st)

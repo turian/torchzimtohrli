@@ -10,7 +10,7 @@ We provide **discovery tooling** (not verification evidence) consisting of a per
 
 ## Security findings and bug reporting
 
-Because this harness drives Google's C++ code with adversarial inputs, any reference worker abort, timeout, unexpected EOF, `ERR` reply, unexpected restart, address-space limit hit (`RLIMIT_AS`), or non-finite distance must be treated as **potentially security-relevant**. All `Hypothesis` campaigns and controls run with `verbosity=Verbosity.quiet` and `database=None` so a crashing worker does not print the generating `spec` to stdout, stderr, or exception `__notes__` by default.
+Because this harness drives Google's C++ code with adversarial inputs, any reference worker abort, timeout, unexpected EOF, `ERR` reply, unexpected restart, address-space limit hit (`RLIMIT_AS`), or non-finite distance must be treated as **potentially security-relevant**. All `Hypothesis` campaigns and controls run with `verbosity=Verbosity.quiet`, `print_blob=False`, and `database=None` so a crashing worker does not print the generating `spec` or `@reproduce_failure` blob to stdout, stderr, or exception `__notes__` by default (including under `CI=true`).
 
 - **Do not paste witnesses publicly:** If you reproduce a crash, timeout, EOF, `ERR`, restart, `RLIMIT_AS` hit, or non-finite distance privately, never paste the generating `spec`, seed, case label, input hashes, stderr tail, or JSON report into public issues, PRs, or comments.
 - **Route privately:** Report any potentially security-relevant finding through a private security advisory. Public notes may state only that a finding was routed privately.

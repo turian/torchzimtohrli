@@ -519,6 +519,10 @@ class PinsAndGuardrailsTests(unittest.TestCase):
                 self.assertEqual(val.value.id, "Verbosity")
                 self.assertEqual(val.attr, "quiet")
 
+                self.assertIn("print_blob", kw)
+                self.assertIsInstance(kw["print_blob"], ast.Constant)
+                self.assertIs(kw["print_blob"].value, False)
+
 
 if __name__ == "__main__":
     unittest.main()
