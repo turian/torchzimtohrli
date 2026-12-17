@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   cpu:
     name: ${{ startsWith(matrix.python, '3.13.') && 'CPU compatibility' || format('CPU on Python {0}', matrix.python) }}
@@ -66,7 +70,7 @@ jobs:
       - name: Check the software citation and update policy
         if: startsWith(matrix.python, '3.13.')
         run: |
-          curl -fsSL --retry 2 -o "$RUNNER_TEMP/cff.json" \
+          curl -fsSL --proto-redir '=https' --retry 2 -o "$RUNNER_TEMP/cff.json" \
             https://raw.githubusercontent.com/citation-file-format/citation-file-format/396f738fb025b1d8acdb02a56ffc923f95dc8999/schema.json
           uv run --no-build --with fastjsonschema==2.22.3 --script tools/citation.py --check --schema "$RUNNER_TEMP/cff.json"
           UV_OFFLINE=1 make cite | grep -F "/tree/$(git rev-parse HEAD)"

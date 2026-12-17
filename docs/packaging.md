@@ -44,9 +44,11 @@ metadata. We make no macOS or CUDA qualification claim from Linux CI.
 
 ### Which Torch versions can we install?
 
-We publish `torch>=2.14.1` as the sole required dependency and
-`torchmetrics>=1.9` under the optional `metrics` extra
-(`pip install "torchzimtohrli[metrics]"`). The bounds on our
+Published `0.9.0` on PyPI still installs `torchmetrics>=1.9` unconditionally.
+For subsequent releases (`> 0.9.0`, for example `0.9.1`), we publish
+`torch>=2.14.1` as the sole required dependency and `torchmetrics>=1.9` under
+the optional `metrics` extra (`pip install "torchzimtohrli[metrics]"`). The
+bounds on our
 [locked environment](../pyproject.toml) apply to development and replay.
 As in [TorchMetrics](https://github.com/Lightning-AI/torchmetrics/blob/1802f1d2798181cb3deca1fb9c406e0c1dcd4b52/setup.py#L46-L75),
 we let applications resolve newer dependencies. We would add an upper
@@ -92,7 +94,8 @@ TOML 1.0 transcription in the source archive.
 We audit both archives against an explicit list of modules, notices, licenses
 and metadata. We check that an added recording would fail. We install each
 archive in its own temporary environment outside the checkout. We remove
-the sdist build backend before exercising the installed code. The [installation probe](../tools/check_dist.py) checks the import location,
+the sdist build backend before exercising the installed code. The
+[installation probe](../tools/check_dist.py) checks the import location,
 injects the checkout to confirm rejection, verifies that `import torchzimtohrli`
 and the [PCM16 WAV](../examples/score_wav.py) example run with Torch alone while
 accessing `Zimtohrli` raises `ModuleNotFoundError` naming

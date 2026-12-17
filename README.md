@@ -65,11 +65,14 @@ identify the tested wheel, reference builds and devices.
 
 We require only PyTorch for the functional scorers (`zimtohrli`, `distance` and
 `distance_batch`). The stateful `Zimtohrli` class uses TorchMetrics and is an
-optional extra: install `pip install "torchzimtohrli[metrics]"` to import it.
-For 0.9.x users who import `Zimtohrli`, this is a packaging change: `torchmetrics`
-is no longer installed by default, `Zimtohrli` is imported lazily, and accessing
-it without the `metrics` extra raises `ModuleNotFoundError` naming
-`torchzimtohrli[metrics]`. See [the changelog](https://github.com/turian/torchzimtohrli/blob/main/CHANGELOG.md).
+optional extra: use `pip install "torchzimtohrli[metrics]"` to import it.
+Published `0.9.0` on PyPI still installs `torchmetrics>=1.9` unconditionally;
+moving `torchmetrics` to the optional `metrics` extra is a packaging change
+that applies to subsequent releases (`> 0.9.0`, for example `0.9.1`). On this
+branch and in releases after `0.9.0`, `Zimtohrli` is imported lazily and
+accessing it without the `metrics` extra raises `ModuleNotFoundError` naming
+`torchzimtohrli[metrics]`. See
+[the changelog](https://github.com/turian/torchzimtohrli/blob/main/CHANGELOG.md).
 
 We tested this CPU example with uv 0.13.10 on Linux x86-64.
 The lockfile also covers macOS arm64.
