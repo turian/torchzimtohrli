@@ -1,9 +1,14 @@
 .DEFAULT_GOAL := help
-.PHONY: help test verify check deploy
+.PHONY: help test verify check deploy box-test
+
+OMP_NUM_THREADS ?= 1
+MKL_NUM_THREADS ?= 1
+PYTEST_ARGS ?= -q
 
 help:
 	@echo "make test and make verify (alias check) wait for the GitHub CPU and distribution checks."
 	@echo "These require bakery ci-wait, GitHub read access and a pushed commit. See docs/packaging.md."
+	@echo "make box-test installs the locked environment with uv and runs pytest on a Linux devbox or CI worker."
 	@echo "Deployment is disabled pending independent release qualification."
 
 test verify:
@@ -11,6 +16,12 @@ test verify:
 	@bakery ci-wait -workflow ci
 
 check: verify
+
+box-test:
+	@test "$$(uname -s)" = "Linux" || { echo "BLOCKED make box-test runs on a Linux devbox or CI worker, not $$(uname -s); run it through devbox run or use make test" >&2; exit 2; }
+	@command -v uv >/dev/null || { echo "BLOCKED install uv before running make box-test" >&2; exit 2; }
+	uv sync --locked --extra metrics
+	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest $(PYTEST_ARGS)
 
 deploy:
 	@echo "BLOCKED publication requires independent qualification and approval" >&2; exit 2
