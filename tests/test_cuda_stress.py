@@ -329,10 +329,10 @@ def test_route_change_witness_on_the_device():
 
 
 def test_vmap_fails_with_the_cpu_error_on_the_device():
-    # Issue 218 on this device. The CPU test pins the same failure as a strict xfail.
+    # Issue 218 on this device: vmap is rejected with the same package ValueError as on CPU.
     reference, estimate = (torch.stack(p) for p in zip(*list(_fixtures().values())[:2]))
     per_example = torch.func.vmap(torch.func.grad(lambda e, r: distance(r, e)))
-    with pytest.raises(RuntimeError, match="data-dependent control flow") as error:
+    with pytest.raises(ValueError, match=r"vmap.*distance_batch") as error:
         per_example(estimate.to(DEVICE), reference.to(DEVICE))
     _emit("C4-vmap", error=str(error.value)[:120])
 
