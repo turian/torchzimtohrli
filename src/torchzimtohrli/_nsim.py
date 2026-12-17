@@ -80,12 +80,21 @@ def _trailing_sum(values: Tensor, width: int, dim: int) -> Tensor:
     return _TrailingSum.apply(values, width, dim)
 
 
+def _sqrt_f32(values: Tensor) -> Tensor:
+    # Some CPU vector kernels miss the IEEE-754 binary32 square root by one
+    # float32 step. Binary64 sqrt rounded back to binary32 has no double
+    # rounding for any binary32 input, matching SSE2 sqrtps / IEEE sqrtf.
+    return values.double().sqrt().float()
+
+
 def _sqrt(values: Tensor) -> Tensor:
     # Choose a zero gradient on nonpositive inputs. Mask the argument before
     # sqrt so padding, silent cells, and negative products cannot create NaN
     # or 0 * inf in backward.
     nonpositive = values <= 0
-    return values.masked_fill(nonpositive, 1).sqrt().masked_fill(nonpositive, 0)
+    safe = values.masked_fill(nonpositive, 1)
+    root = _sqrt_f32(safe) if safe.dtype == torch.float32 else safe.sqrt()
+    return root.masked_fill(nonpositive, 0)
 
 
 def nsim(
