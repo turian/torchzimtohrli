@@ -34,7 +34,6 @@ requires_metrics = pytest.mark.skipif(not HAS_TORCHMETRICS, reason="requires tor
 ATOL = 1e-4  # test_cuda._DISTANCE_ATOL, the existing development threshold.
 N = 4096
 ROUTE = "https://github.com/turian/torchzimtohrli/issues/216"
-MERGE = "https://github.com/turian/torchzimtohrli/issues/227"
 
 
 def _emit(check, **fields):
@@ -464,31 +463,80 @@ def test_metric_state_follows_the_module_and_merges_across_devices():
           expected=expected.mean().item())
     torch.testing.assert_close(metric.compute().cpu(), expected.mean(), atol=ATOL, rtol=0)
     assert metric.total.item() == merged_into_cpu.total.item() == 4
+    assert merged_into_cpu.sum_distance.device == merged_into_cpu.total.device == merged_into_cpu.device
     metric.reset()
     assert metric.sum_distance.is_cuda and metric.total.item() == 0
 
 
 @fused_only
 @requires_metrics
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=MERGE)
 def test_merging_a_cuda_metric_leaves_the_receiver_on_its_device():
     from torchzimtohrli import Zimtohrli
 
-    # C7. The zero-dimensional sum of a CPU and a CUDA state lands on CUDA.
+    # C7. Cross-device merge_state copies incoming scalar totals onto the
+    # receiver's device without mutating the source, in both directions and
+    # from raw state dictionaries.
     preds, target = _small(3)
+    preds_cpu, target_cpu = preds.cpu(), target.cpu()
+    cuda_scores = zimtohrli(preds, target).cpu()
+    cpu_scores = zimtohrli(preds_cpu, target_cpu)
+    expected_cpu_cuda_cpu = (
+        (cpu_scores.sum(dtype=torch.float64) * 2 + cuda_scores.sum(dtype=torch.float64)) / 6
+    ).to(torch.float32)
+    expected_cuda_cpu_cuda = (
+        (cuda_scores.sum(dtype=torch.float64) * 2 + cpu_scores.sum(dtype=torch.float64)) / 6
+    ).to(torch.float32)
+
+    # 1) cpu <- cuda (Metric)
     source, receiver = Zimtohrli().cuda(), Zimtohrli()
     source.update(preds, target)
-    receiver.update(preds.cpu(), target.cpu())
+    source_sum_before, source_total_before = source.sum_distance.clone(), source.total.clone()
+    receiver.update(preds_cpu, target_cpu)
     receiver.merge_state(source)
-    try:
-        receiver.update(preds.cpu(), target.cpu())
-        refused = None
-    except RuntimeError as error:
-        refused = str(error)
-    _emit("C7-merge-device", module=str(receiver.device), refused=refused,
-          state=[str(receiver.sum_distance.device), str(receiver.total.device)])
-    assert receiver.sum_distance.device == receiver.total.device == receiver.device
-    assert refused is None
+    assert receiver.sum_distance.device == receiver.total.device == receiver.device == torch.device("cpu")
+    assert receiver.sum_distance.dtype == torch.float64 and receiver.total.dtype == torch.int64
+    assert source.sum_distance.device == source.total.device == source.device
+    assert source.sum_distance.is_cuda
+    assert torch.equal(source.sum_distance, source_sum_before)
+    assert torch.equal(source.total, source_total_before)
+    receiver.update(preds_cpu, target_cpu)
+    assert receiver.total.item() == 6
+    torch.testing.assert_close(receiver.compute(), expected_cpu_cuda_cpu, atol=1e-6, rtol=1e-6)
+
+    # 2) cuda <- cpu (Metric)
+    cuda_receiver, cpu_source = Zimtohrli().cuda(), Zimtohrli()
+    cuda_receiver.update(preds, target)
+    cpu_source.update(preds_cpu, target_cpu)
+    cpu_sum_before, cpu_total_before = cpu_source.sum_distance.clone(), cpu_source.total.clone()
+    cuda_receiver.merge_state(cpu_source)
+    assert cuda_receiver.sum_distance.device == cuda_receiver.total.device == cuda_receiver.device
+    assert cuda_receiver.sum_distance.is_cuda
+    assert cuda_receiver.sum_distance.dtype == torch.float64 and cuda_receiver.total.dtype == torch.int64
+    assert cpu_source.sum_distance.device == cpu_source.total.device == torch.device("cpu")
+    assert torch.equal(cpu_source.sum_distance, cpu_sum_before)
+    assert torch.equal(cpu_source.total, cpu_total_before)
+    cuda_receiver.update(preds, target)
+    assert cuda_receiver.total.item() == 6
+    torch.testing.assert_close(cuda_receiver.compute().cpu(), expected_cuda_cpu_cuda, atol=1e-6, rtol=1e-6)
+
+    # 3) cpu <- cuda_state_dict (dict)
+    dict_receiver = Zimtohrli()
+    dict_receiver.update(preds_cpu, target_cpu)
+    cuda_dict = {"sum_distance": source.sum_distance, "total": source.total}
+    dict_receiver.merge_state(cuda_dict)
+    assert dict_receiver.sum_distance.device == dict_receiver.total.device == dict_receiver.device == torch.device("cpu")
+    assert dict_receiver.sum_distance.dtype == torch.float64 and dict_receiver.total.dtype == torch.int64
+    assert cuda_dict["sum_distance"].is_cuda and cuda_dict["total"].is_cuda
+    assert torch.equal(cuda_dict["sum_distance"], source_sum_before)
+    assert torch.equal(cuda_dict["total"], source_total_before)
+    dict_receiver.update(preds_cpu, target_cpu)
+    assert dict_receiver.total.item() == 6
+    torch.testing.assert_close(dict_receiver.compute(), expected_cpu_cuda_cpu, atol=1e-6, rtol=1e-6)
+
+    _emit("C7-merge-device",
+          cpu_from_cuda=[str(receiver.sum_distance.device), str(receiver.total.device)],
+          cuda_from_cpu=[str(cuda_receiver.sum_distance.device), str(cuda_receiver.total.device)],
+          cpu_from_dict=[str(dict_receiver.sum_distance.device), str(dict_receiver.total.device)])
 
 
 @contextmanager

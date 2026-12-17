@@ -135,17 +135,31 @@ def test_gradient_is_bitwise_equal_at_one_and_four_threads(fault):
     assert torch.equal(single, parallel) != fault
 
 
-def test_chunked_replay_keeps_scores_but_not_gradient_bits():
-    # Characterization: the private chunked replay has identical scores and
-    # gradients that agree only to rounding. Public calls use one chunking.
+def test_chunked_replay_keeps_scores_and_bounds_gradient_drift(record_property):
+    # Characterization: private chunked replay keeps scores bitwise equal;
+    # gradients may differ by float32 rounding and may become bitwise equal
+    # without breaking this check. On Linux x86-64 CPU (torch 2.14.1+cpu,
+    # 1 and 8 threads), waveform_pair(1137) has peak gradient amax ~= 1.489e-3
+    # and chunk_size=17 max abs drift ~= 3.49e-10 (~3.9 float32 unit roundoffs
+    # 2^-24 at amax; peak ~= 4.66e-10 across chunk_size in {1, 5, 17, 64, 333, 1000}).
+    # The 1e-6 * amax bound (~1.489e-9, ~17 float32 unit roundoffs at amax)
+    # gives ~4.3x margin over the observed chunk_size=17 drift while remaining
+    # tight at float32 scale.
     a, x = waveform_pair(1137)
     expected = _estimate_gradient(distance, a, x)
+    assert expected.count_nonzero() > 1000
     e = x[None, None].clone().requires_grad_()
     trace = _diagnose(a[None, None], e, chunk_size=17)
     assert torch.equal(trace.distances[0, 0], distance(a, x))
     (chunked,) = torch.autograd.grad(trace.distances.sum(), e)
-    assert not torch.equal(chunked[0, 0], expected)
-    torch.testing.assert_close(chunked[0, 0], expected, rtol=0, atol=1e-6 * expected.abs().amax())
+    actual = chunked[0, 0]
+    assert torch.isfinite(actual).all()
+    max_diff = (actual - expected).abs().amax().item()
+    bitwise_equal = torch.equal(actual, expected)
+    record_property("chunked_gradient_bitwise_equal", bitwise_equal)
+    record_property("chunked_gradient_max_abs_diff", max_diff)
+    bound = 1e-6 * expected.abs().amax().item()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=bound)
 
 
 @pytest.mark.parametrize("fault", [False, True])
@@ -269,6 +283,84 @@ def test_autograd_ceiling_at_the_boundary_and_under_transforms():
             else:
                 with pytest.raises(ValueError, match="16384"):
                     prepare(a, dual)
+
+
+def test_autograd_ceiling_on_public_entry_points():
+    # BZ8: the B*C*T <= 16,384 autograd ceiling holds on every public
+    # functional entry point across reverse mode, torch.func and forward AD.
+    pattern = r"autograd requires B\*C\*T <= 16384"
+
+    def pair(shape):
+        t = torch.linspace(-0.5, 0.5, shape[-1])
+        return t.expand(shape).clone(), (t.roll(13) * 0.5).expand(shape).clone()
+
+    entry_points = (
+        ("zimtohrli", lambda r, e: zimtohrli(e, r), (64, 256), ((16_385,), (64, 257))),
+        ("distance_batch", distance_batch, (32, 2, 256), ((1, 1, 16_385), (32, 2, 257))),
+        ("distance", distance, (2, 8192), ((16_385,), (2, 8193))),
+    )
+
+    for name, call, accepted_shape, rejected_shapes in entry_points:
+        ref, est = pair(accepted_shape)
+        assert ref.numel() == 16_384
+
+        # Reverse mode at the ceiling.
+        e = est.clone().requires_grad_()
+        (grad_rev,) = torch.autograd.grad(call(ref, e).sum(), e)
+        assert grad_rev.shape == est.shape and torch.isfinite(grad_rev).all(), name
+        assert grad_rev.count_nonzero() > 0, name
+
+        # torch.func.grad at the ceiling.
+        grad_fn = torch.func.grad(lambda v: call(ref, v).sum())(est)
+        assert grad_fn.shape == est.shape and torch.isfinite(grad_fn).all(), name
+        assert torch.equal(grad_fn, grad_rev), name
+
+        # torch.func.vjp at the ceiling.
+        value, vjp_fn = torch.func.vjp(lambda v: call(ref, v), est)
+        assert torch.isfinite(value).all(), name
+        (grad_vjp,) = vjp_fn(torch.ones_like(value))
+        assert grad_vjp.shape == est.shape and torch.isfinite(grad_vjp).all(), name
+        assert torch.equal(grad_vjp, grad_rev), name
+
+        # Forward-mode AD at the ceiling even under torch.no_grad().
+        with torch.no_grad(), torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(est.clone(), ref.clone())
+            assert not dual.requires_grad
+            primal, tangent = torch.autograd.forward_ad.unpack_dual(call(ref, dual))
+            assert torch.isfinite(primal).all(), name
+            assert tangent is not None and torch.isfinite(tangent).all(), name
+
+        # Just above the ceiling on both exact (+1) and multi-lane shapes.
+        zero = torch.tensor(0.0)
+        for rejected_shape in rejected_shapes:
+            r = zero.expand(rejected_shape)
+            e_plain = r.clone()
+            assert r.numel() > 16_384
+
+            for differentiate_reference in (False, True):
+                if differentiate_reference:
+
+                    def call_var(v, other=e_plain, fn=call):
+                        return fn(v, other)
+                else:
+
+                    def call_var(v, other=r, fn=call):
+                        return fn(other, v)
+
+                v_rev = e_plain.clone().requires_grad_()
+                with pytest.raises(ValueError, match=pattern):
+                    call_var(v_rev)
+                with pytest.raises(ValueError, match=pattern):
+                    torch.func.grad(lambda v: call_var(v).sum())(e_plain)
+                with pytest.raises(ValueError, match=pattern):
+                    torch.func.vjp(call_var, e_plain)
+                with torch.no_grad(), torch.autograd.forward_ad.dual_level():
+                    dual = torch.autograd.forward_ad.make_dual(
+                        e_plain.clone(), torch.ones_like(e_plain)
+                    )
+                    assert not dual.requires_grad
+                    with pytest.raises(ValueError, match=pattern):
+                        call_var(dual)
 
 
 def test_vmap_is_rejected_with_a_clear_package_error():
