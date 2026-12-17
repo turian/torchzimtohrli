@@ -144,8 +144,6 @@ def modal_run(args: argparse.Namespace, archive: Path) -> int:
     worker_flags = ["--worker", "--pyohrli-dir", PYOHRLI_DIR]
     if args.skip_cpp:
         worker_flags.append("--skip-cpp")
-    if args.allow_known_295:
-        worker_flags.append("--allow-known-295")
 
     with modal.enable_output(), app.run():
         sandbox = modal.Sandbox.create(
@@ -403,7 +401,6 @@ def _worker_run(args: argparse.Namespace) -> int:
     repo_root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(repo_root / "tests"))
     from test_constants_parity import (
-        _KNOWN_295_KEYS,
         bitwise_diff,
         compare_device_constants,
     )
@@ -432,18 +429,23 @@ def _worker_run(args: argparse.Namespace) -> int:
     except ImportError as exc:
         cuda_bindings_ver = repr(exc)
 
+    try:
+        cpu_isa = torch.backends.cpu.get_cpu_capability()
+    except Exception:
+        cpu_isa = "unknown"
+
     env_info = {
         "python": sys.version.split()[0],
         "torch": torch.__version__,
         "cuda_build": torch.version.cuda,
         "cuda_bindings": cuda_bindings_ver,
+        "cpu_isa": cpu_isa,
         "gpu": torch.cuda.get_device_name(device),
         "capability": list(torch.cuda.get_device_capability(device)),
         "nvidia_smi": nvsmi.stdout.strip(),
         "compute_sanitizer": " | ".join(
             line.strip() for line in san_ver.stdout.splitlines() if line.strip()
         ),
-        "has_297_exp_f32": hasattr(_filterbank, "_exp_f32"),
     }
     print("CUDA_AUDIT_ENV " + json.dumps(env_info), flush=True)
 
@@ -468,10 +470,7 @@ def _worker_run(args: argparse.Namespace) -> int:
         text=True,
         check=False,
     )
-    only_295 = bool(const_mismatches) and set(const_mismatches.keys()).issubset(_KNOWN_295_KEYS)
-    const_ok = (len(const_mismatches) == 0 or (args.allow_known_295 and only_295)) and (
-        pytest_proc.returncode == 0
-    )
+    const_ok = len(const_mismatches) == 0 and pytest_proc.returncode == 0
     record(
         "constants_parity",
         const_ok,
@@ -698,7 +697,7 @@ def _worker_run(args: argparse.Namespace) -> int:
         },
     )
 
-    # 6B. CPU vs CUDA energy, drive, path, and distance (including #295 T=4097 witness)
+    # 6B. CPU vs CUDA energy, drive, path, and distance (including filterbank window offset-119 witness)
     t0 = time.perf_counter()
     cpu_cases: list[tuple[str, torch.Tensor, torch.Tensor]] = []
     gen = torch.Generator().manual_seed(202)
@@ -706,13 +705,13 @@ def _worker_run(args: argparse.Namespace) -> int:
         r = torch.rand((1, 1, length), generator=gen, dtype=torch.float32) * 2.0 - 1.0
         e = torch.rand((1, 1, length), generator=gen, dtype=torch.float32) * 2.0 - 1.0
         cpu_cases.append((f"rand_T{length}", r, e))
-    # Deterministic #295 witness (T=4097 Nyquist-decay + spike at 1284)
+    # Deterministic filterbank window offset-119 witness (T=4097 Nyquist-decay + spike at 1284)
     t4097 = torch.arange(4097, dtype=torch.float32)
     w_ref = ((-1.0) ** t4097) * torch.exp(-t4097 / 600.0) * 0.5
     w_ref[1284] = 0.9
     w_est = w_ref.clone()
     w_est[2000:] += 1e-4 * torch.sin(t4097[2000:] * 0.3)
-    cpu_cases.append(("witness_295_T4097", w_ref[None, None], w_est[None, None]))
+    cpu_cases.append(("filterbank_window_offset119_T4097", w_ref[None, None], w_est[None, None]))
 
     worst_drive_ulp = 0
     worst_energy_ulp = 0
@@ -749,7 +748,7 @@ def _worker_run(args: argparse.Namespace) -> int:
         worst_drive_ulp == 0
         and path_mismatches == 0
         and worst_dist_abs <= 1e-6
-        and (worst_energy_ulp == 0 or args.allow_known_295)
+        and worst_energy_ulp == 0
     )
     record(
         "cpu_vs_cuda_differential",
@@ -958,7 +957,7 @@ def _worker_run(args: argparse.Namespace) -> int:
             ("rand_65", torch.rand(65, generator=gen) * 1.8 - 0.9, torch.rand(65, generator=gen) * 1.8 - 0.9),
             ("sine_565", torch.sin(torch.arange(565, dtype=torch.float32) * 0.1) * 0.5, torch.sin(torch.arange(565, dtype=torch.float32) * 0.105) * 0.5),
             ("nyquist_vs_dc_4096", ((-1.0) ** torch.arange(4096, dtype=torch.float32)) * 0.5, torch.full((4096,), 0.25)),
-            ("witness_295_4097", w_ref, w_est),
+            ("filterbank_window_offset119_T4097", w_ref, w_est),
             ("burst_tail_48k", torch.cat((torch.sin(t48k[:2000] * 0.13) * 0.9, torch.full((46000,), 1e-6))), torch.zeros(48000)),
             ("subnormal_48k", torch.full((48000,), 1e-40), torch.full((48000,), -1e-40)),
         ]
@@ -1021,11 +1020,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=900, help="Modal sandbox timeout seconds")
     parser.add_argument("--run", action="store_true", help="Allocate Modal GPU and run the suite")
     parser.add_argument("--skip-cpp", action="store_true", help="Skip pinned Google C++ Pyohrli check")
-    parser.add_argument(
-        "--allow-known-295",
-        action="store_true",
-        help="Allow only the known #295 window expf mismatch when running diagnostic pre-#297 audits",
-    )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--pyohrli-dir", default=PYOHRLI_DIR, help=argparse.SUPPRESS)
     parser.add_argument(

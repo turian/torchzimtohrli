@@ -77,11 +77,12 @@ pass outside the installed package on a Modal L4 sandbox (or locally via
 (`memcheck` out-of-bounds global read, `initcheck` uninitialized global-memory
 read from `torch.empty`, and `racecheck` missing `__syncthreads()` barrier, plus
 an explicit scope probe confirming whether `initcheck` covers `__shared__`
-memory in the installed sanitizer build), runs all three sanitizer tools against `_cuda_fused.py` and `_alignment._WALK_SOURCE`, checks
-planted `--fmad=true` and off-by-one `_FIR` stride controls, compares fused and
-unfused CUDA (`0 ULP`), CPU and CUDA energy/distance, six non-contiguous or
-special views, eight-lane heterogeneous batch isolation, backward finiteness, and
-pinned Google C++ `Pyohrli` scores.
+memory in the installed sanitizer build), runs all three sanitizer tools against
+`_cuda_fused.py` and `_alignment._WALK_SOURCE`, checks planted `--fmad=true` and
+off-by-one `_FIR` stride controls, compares fused and unfused CUDA (`0 ULP`),
+CPU and CUDA energy/distance, six non-contiguous or special views, eight-lane
+heterogeneous batch isolation, backward finiteness, and pinned Google C++
+`Pyohrli` scores.
 
 ```sh
 uv run --script tools/cuda_audit.py --commit "$(git rev-parse HEAD)" --run

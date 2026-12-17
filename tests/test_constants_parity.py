@@ -16,12 +16,6 @@ import torchzimtohrli
 from torchzimtohrli import _filterbank, _resonator
 
 _FLOAT64_SCALAR_MODULES = frozenset({"torchzimtohrli._alignment"})
-_KNOWN_295_KEYS = frozenset(
-    {
-        "torchzimtohrli._filterbank._coefficients.weight",
-        "torchzimtohrli._filterbank._coefficients.complement",
-    }
-)
 
 
 def _iter_package_modules():
@@ -289,14 +283,5 @@ def test_cuda_constants_and_buffers_match_cpu_bitwise():
     cpu = torch.device("cpu")
     cuda = torch.device("cuda", torch.cuda.current_device())
     _, mismatches = compare_device_constants(cpu, cuda)
-
-    unexpected = {k: v for k, v in mismatches.items() if k not in _KNOWN_295_KEYS}
-    assert unexpected == {}, f"unexpected CPU-vs-CUDA constant mismatches: {unexpected}"
-
     if mismatches:
-        if hasattr(_filterbank, "_exp_f32"):
-            pytest.fail(f"CPU-vs-CUDA window constant mismatch persisted after #297: {mismatches}")
-        pytest.xfail(
-            "Known CUDA float32 expf drift in _filterbank._coefficients.{weight,complement} "
-            f"(tracked in turian/torchzimtohrli#295, fixed in #297): {mismatches}"
-        )
+        pytest.fail(f"CPU-vs-CUDA constant/buffer mismatches: {mismatches}")
