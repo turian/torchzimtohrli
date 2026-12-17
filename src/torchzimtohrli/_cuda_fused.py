@@ -8,6 +8,8 @@
 import ctypes
 from functools import cache, wraps
 import sys
+import threading
+from typing import NamedTuple
 
 import torch
 from torch import Tensor
@@ -114,6 +116,10 @@ extern "C" __global__ void bank(
 
 
 _UNAVAILABLE = "cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch"
+_GRAPH_CAPTURE_UNSUPPORTED = (
+    "cuda_fused does not support CUDA graph capture; "
+    "pass backend='torch' or run eagerly outside graph capture"
+)
 
 
 def _checked(result):
@@ -191,11 +197,17 @@ def _supports_ptx(nvrtc) -> bool:
     )
 
 
-def _driver_incompatibility(nvrtc, *, use_cubin: bool) -> str | None:
-    nvrtc_version = _nvrtc_version(nvrtc)
-    driver_version = _driver_cuda_version()
+def _version_incompatibility(
+    driver_version: tuple[int, int] | None,
+    nvrtc_version: tuple[int, int],
+    *,
+    use_cubin: bool,
+) -> str | None:
     if driver_version is None:
-        return None
+        return (
+            "cuda_fused could not determine the host CUDA driver version; "
+            "update or verify the NVIDIA driver, or pass backend='torch'"
+        )
     d_maj, d_min = driver_version
     n_maj, n_min = nvrtc_version
     if use_cubin:
@@ -213,6 +225,12 @@ def _driver_incompatibility(nvrtc, *, use_cubin: bool) -> str | None:
             f"newer, or pass backend='torch'"
         )
     return None
+
+
+def _driver_incompatibility(nvrtc, *, use_cubin: bool) -> str | None:
+    return _version_incompatibility(
+        _driver_cuda_version(), _nvrtc_version(nvrtc), use_cubin=use_cubin
+    )
 
 
 def _unavailable_reason(device: torch.device) -> str | None:
@@ -350,20 +368,81 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
                 _checked(nvrtc.nvrtcGetPTX(program, binary))
         finally:
             _checked(nvrtc.nvrtcDestroyProgram(program))
+        if (
+            isinstance(torch.cuda.device, type)
+            and torch.cuda.is_available()
+            and device.index is not None
+            and 0 <= device.index < torch.cuda.device_count()
+        ):
+            # Ensure the target device's primary CUDA context is bound to the
+            # calling thread before cuModuleLoadData runs on a fresh OS thread.
+            torch.cuda.Event().record(torch.cuda.current_stream(device))
         module = _cuda_load_module(bytes(binary), names)
         return tuple(module[name] for name in names)
 
 
-_kernels_cached = cache(_compile_kernels)
+def _check_not_capturing() -> None:
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(_GRAPH_CAPTURE_UNSUPPORTED)
+
+
+class _CacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    maxsize: int | None
+    currsize: int
+
+
+_kernel_cache: dict[tuple[torch.device, bool], tuple] = {}
+_kernel_locks_guard = threading.Lock()
+_kernel_locks: dict[tuple[torch.device, bool], threading.Lock] = {}
+_kernel_hits = 0
+_kernel_misses = 0
+
+
+def _key_lock(key: tuple[torch.device, bool]) -> threading.Lock:
+    lock = _kernel_locks.get(key)
+    if lock is not None:
+        return lock
+    with _kernel_locks_guard:
+        return _kernel_locks.setdefault(key, threading.Lock())
+
+
+def _kernels_cache_clear() -> None:
+    global _kernel_hits, _kernel_misses
+    with _kernel_locks_guard:
+        _kernel_cache.clear()
+        _kernel_hits = 0
+        _kernel_misses = 0
+
+
+def _kernels_cache_info() -> _CacheInfo:
+    return _CacheInfo(_kernel_hits, _kernel_misses, None, len(_kernel_cache))
 
 
 @wraps(_compile_kernels)
 def _kernels(device: torch.device, *, walk: bool = False):
-    return _kernels_cached(_normalize_device(device), walk=walk)
+    global _kernel_hits, _kernel_misses
+    normalized = _normalize_device(device)
+    key = (normalized, bool(walk))
+    cached = _kernel_cache.get(key)
+    if cached is not None:
+        _kernel_hits += 1
+        return cached
+    with _key_lock(key):
+        cached = _kernel_cache.get(key)
+        if cached is not None:
+            _kernel_hits += 1
+            return cached
+        compiled = _compile_kernels(normalized, walk=bool(walk))
+        _kernel_cache[key] = compiled
+        with _kernel_locks_guard:
+            _kernel_misses += 1
+        return compiled
 
 
-_kernels.cache_clear = _kernels_cached.cache_clear
-_kernels.cache_info = _kernels_cached.cache_info
+_kernels.cache_clear = _kernels_cache_clear
+_kernels.cache_info = _kernels_cache_info
 
 
 def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
@@ -383,6 +462,7 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
         reason = _unavailable_reason(pcm.device)
         raise RuntimeError(reason or _UNAVAILABLE)
     with torch.cuda.device(pcm.device):
+        _check_not_capturing()
         pcm = pcm.resolve_neg()
         taps = pcm.new_tensor((_resonator._RESONATOR, _resonator._LINEAR))
         feedback = pcm.new_tensor((_resonator._MUL0, _resonator._MUL1))

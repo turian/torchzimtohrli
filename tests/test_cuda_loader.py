@@ -2,7 +2,10 @@
 
 from contextlib import nullcontext
 import ctypes
+from functools import cache
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -139,6 +142,275 @@ def test_driver_cuda_version_prefers_bindings_and_falls_back_to_ctypes(monkeypat
 
     monkeypatch.setattr(ctypes, "CDLL", _raising(OSError("missing libcuda")))
     assert fused._driver_cuda_version() is None
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (13050, (13, 5)),
+    (13000, (13, 0)),
+    (12080, (12, 8)),
+    (14000, (14, 0)),
+    (0, None),
+    (-1, None),
+])
+def test_decode_cuda_version(raw, expected):
+    assert fused._decode_cuda_version(raw) == expected
+
+
+_DECISION_TABLE = (
+    # (driver_version, nvrtc_version, use_cubin, expected_allowed)
+    ((13, 0), (13, 2), True, True),
+    ((13, 0), (13, 2), False, False),
+    ((13, 2), (13, 2), True, True),
+    ((13, 2), (13, 2), False, True),
+    ((12, 8), (13, 0), True, False),
+    ((12, 8), (13, 0), False, False),
+    ((14, 0), (13, 2), True, True),
+    ((14, 0), (13, 2), False, True),
+    (None, (13, 2), True, False),
+    (None, (13, 2), False, False),
+)
+
+
+def _evaluate_decision_table(checker):
+    return [
+        (driver_v, nvrtc_v, use_cubin, checker(driver_v, nvrtc_v, use_cubin=use_cubin) is None)
+        for driver_v, nvrtc_v, use_cubin, _ in _DECISION_TABLE
+    ]
+
+
+def test_loader_decision_table_and_mutant_controls(monkeypatch):
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
+    monkeypatch.setitem(
+        sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError)
+    )
+
+    for driver_v, nvrtc_v, use_cubin, expected_allowed in _DECISION_TABLE:
+        nvrtc, calls = _fake_nvrtc(version=nvrtc_v, archs=(90,), with_cubin=use_cubin)
+        loaded = []
+
+        def load_module(binary, names):
+            loaded.append((binary, list(names)))
+            return {name: f"kernel:{name}" for name in names}
+
+        if driver_v is None:
+            monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc))
+            monkeypatch.setattr(ctypes, "CDLL", _raising(OSError("missing libcuda")))
+        else:
+            raw = driver_v[0] * 1000 + driver_v[1] * 10
+            driver = SimpleNamespace(cuDriverGetVersion=lambda r=raw: (0, r))
+            monkeypatch.setitem(
+                sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc, driver=driver)
+            )
+        monkeypatch.setitem(
+            sys.modules,
+            "torch.cuda._utils",
+            SimpleNamespace(_cuda_load_module=load_module if expected_allowed else pytest.fail),
+        )
+
+        assert (
+            fused._version_incompatibility(driver_v, nvrtc_v, use_cubin=use_cubin) is None
+        ) is expected_allowed
+        assert fused.available.__wrapped__(device) is expected_allowed
+        reason = fused._unavailable_reason(device)
+        if expected_allowed:
+            assert reason is None
+            kernels = fused._kernels.__wrapped__(device, walk=False)
+            assert len(kernels) == 3 and len(loaded) == 1
+        else:
+            assert reason is not None and "backend='torch'" in reason
+            if driver_v is None:
+                assert "driver version" in reason
+            with pytest.raises(RuntimeError, match="backend='torch'"):
+                fused._kernels.__wrapped__(device, walk=False)
+            assert calls == []
+
+    # Unsupported compute capability (12.1 not in supported archs) must fail closed.
+    nvrtc, _ = _fake_nvrtc(version=(13, 2), archs=(89, 90, 100, 120), with_cubin=True)
+    driver = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13020))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (12, 1))
+    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc, driver=driver))
+    monkeypatch.setitem(
+        sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=pytest.fail)
+    )
+    assert not fused.available.__wrapped__(device)
+    assert fused._unavailable_reason(device) == fused._UNAVAILABLE
+
+    # Explicit mutant controls: confirm the decision table rejects every broken rule.
+    expected = [(d, n, c, ok) for d, n, c, ok in _DECISION_TABLE]
+    assert _evaluate_decision_table(fused._version_incompatibility) == expected
+
+    def mutant_le_instead_of_lt(d, n, *, use_cubin):
+        if d is None:
+            return "missing"
+        if use_cubin:
+            return "bad" if d[0] <= n[0] else None
+        return "bad" if d <= n else None
+
+    def mutant_check_minor_on_cubin(d, n, *, use_cubin):
+        if d is None:
+            return "missing"
+        return "bad" if d < n else None
+
+    def mutant_swapped_tuple_order(d, n, *, use_cubin):
+        if d is None:
+            return "missing"
+        if use_cubin:
+            return "bad" if d[0] < n[0] else None
+        return "bad" if (d[1], d[0]) < (n[1], n[0]) else None
+
+    def mutant_swapped_operands(d, n, *, use_cubin):
+        if d is None:
+            return "missing"
+        if use_cubin:
+            return "bad" if n[0] < d[0] else None
+        return "bad" if n < d else None
+
+    def mutant_fail_open_on_none(d, n, *, use_cubin):
+        if d is None:
+            return None
+        return fused._version_incompatibility(d, n, use_cubin=use_cubin)
+
+    for mutant in (
+        mutant_le_instead_of_lt,
+        mutant_check_minor_on_cubin,
+        mutant_swapped_tuple_order,
+        mutant_swapped_operands,
+        mutant_fail_open_on_none,
+    ):
+        assert _evaluate_decision_table(mutant) != expected
+
+
+def test_cuda_graph_capture_guard_checks_target_device_stream(monkeypatch):
+    from torchzimtohrli import _alignment
+
+    target = torch.device("cuda", 1)
+    active_device = [None]
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+        @property
+        def device(self) -> torch.device:
+            return target
+
+    class _DeviceCtx:
+        def __init__(self, dev):
+            self.dev = dev
+
+        def __enter__(self):
+            active_device[0] = self.dev
+            return self
+
+        def __exit__(self, *exc):
+            active_device[0] = None
+
+    checked_on = []
+
+    def fake_capturing():
+        checked_on.append(active_device[0])
+        return True
+
+    monkeypatch.setattr(fused, "available", lambda dev: True)
+    monkeypatch.setattr(fused, "_kernels", pytest.fail)
+    monkeypatch.setattr(torch.cuda, "device", _DeviceCtx)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", fake_capturing)
+
+    pcm = torch.zeros((2, 32), dtype=torch.float32).as_subclass(_FakeCudaTensor)
+    with pytest.raises(RuntimeError, match="does not support CUDA graph capture.*backend='torch'"):
+        fused.frontend(pcm)
+
+    local = torch.zeros((2, 4, 4), dtype=torch.float64).as_subclass(_FakeCudaTensor)
+    with pytest.raises(RuntimeError, match="does not support CUDA graph capture.*backend='torch'"):
+        _alignment._cuda_walk(local)
+
+    assert checked_on == [target, target]
+
+
+@pytest.mark.parametrize("walk", [False, True])
+def test_concurrent_cold_kernel_load_deduplicates_with_negative_control(monkeypatch, walk):
+    n_threads = 8
+    device = torch.device("cuda:0")
+    driver = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13000))
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
+    monkeypatch.setitem(
+        sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError)
+    )
+
+    def _run_concurrent(loader_fn, *, compile_hook):
+        nvrtc, _ = _fake_nvrtc(version=(13, 2), archs=(90,), with_cubin=True)
+        real_compile = nvrtc.nvrtcCompileProgram
+
+        def slow_compile(program, count, flags):
+            compile_hook()
+            return real_compile(program, count, flags)
+
+        nvrtc.nvrtcCompileProgram = slow_compile
+        load_lock = threading.Lock()
+        load_count = 0
+
+        def counting_load_module(binary, names):
+            nonlocal load_count
+            with load_lock:
+                load_count += 1
+            return {name: object() for name in names}
+
+        monkeypatch.setitem(
+            sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc, driver=driver)
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "torch.cuda._utils",
+            SimpleNamespace(_cuda_load_module=counting_load_module),
+        )
+
+        start = threading.Barrier(n_threads, timeout=10)
+        results = [None] * n_threads
+        errors = []
+
+        def worker(idx):
+            try:
+                start.wait()
+                results[idx] = loader_fn(device, walk=walk)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+            assert not thread.is_alive()
+        assert errors == []
+        return load_count, results
+
+    fused._kernels.cache_clear()
+    try:
+        load_count, results = _run_concurrent(
+            fused._kernels, compile_hook=lambda: time.sleep(0.03)
+        )
+        assert load_count == 1
+        assert all(item is results[0] for item in results)
+        info = fused._kernels.cache_info()
+        assert info.misses == 1
+        assert info.hits == n_threads - 1
+        assert info.currsize == 1
+    finally:
+        fused._kernels.cache_clear()
+
+    # Negative control: bypassing the per-key lock with bare functools.cache reproduces
+    # duplicate concurrent cold module loads (load_count > 1).
+    unlocked = cache(fused._compile_kernels)
+    compile_barrier = threading.Barrier(n_threads, timeout=10)
+    neg_load_count, _ = _run_concurrent(unlocked, compile_hook=compile_barrier.wait)
+    assert neg_load_count == n_threads and neg_load_count > 1
 
 
 @pytest.mark.parametrize("walk,expected_file,expected_names", [
@@ -382,3 +654,128 @@ def test_real_cuda_incompatible_driver_falls_back_in_auto_and_refuses_explicit(m
     pattern = rf"{nvrtc_major - 1}\.8.*{nvrtc_major}\.{nvrtc_minor}.*backend='torch'"
     with pytest.raises(RuntimeError, match=pattern):
         zimtohrli(signal, signal, backend="cuda_fused")
+
+    # Unreadable driver version (None) also fails closed in auto and explicit modes.
+    monkeypatch.setattr(fused, "_driver_cuda_version", lambda: None)
+    assert not fused.available(signal.device)
+    torch.testing.assert_close(zimtohrli(signal, signal, backend="auto"), baseline, atol=0, rtol=0)
+    with pytest.raises(RuntimeError, match=r"driver version.*backend='torch'"):
+        zimtohrli(signal, signal, backend="cuda_fused")
+
+
+@cuda
+def test_cuda_graph_capture_refuses_cold_and_warm_with_negative_control(monkeypatch):
+    from torchzimtohrli import _alignment
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device=device).manual_seed(263)
+    ref = torch.rand(2, 4096, generator=gen, device=device, dtype=torch.float32) - 0.5
+    est = torch.rand(2, 4096, generator=gen, device=device, dtype=torch.float32) - 0.5
+    pcm = torch.cat((ref, est), dim=0).contiguous()
+    local = torch.rand(2, 8, 8, generator=gen, device=device, dtype=torch.float64) + 0.1
+
+    # Compute pre-capture eager references and warm the caching allocator on a side stream.
+    ref_drive, ref_energy = fused.frontend(pcm)
+    ref_paths, ref_lengths, _ = _alignment._cuda_walk(local)
+    ref_score = zimtohrli(ref, est, backend="cuda_fused")
+    warmup_stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(warmup_stream):
+        _ = local + 0.0
+    torch.cuda.current_stream(device).wait_stream(warmup_stream)
+    torch.cuda.synchronize(device)
+
+    def _capture_and_assert_refused(fn):
+        graph = torch.cuda.CUDAGraph()
+        with pytest.raises(RuntimeError, match="does not support CUDA graph capture"):
+            with torch.cuda.graph(graph):
+                fn()
+        assert not torch.cuda.is_current_stream_capturing()
+
+    # 1. Cold capture: both frontend and _cuda_walk refuse before compiling any module.
+    fused._kernels.cache_clear()
+    _capture_and_assert_refused(lambda: fused.frontend(pcm))
+    assert fused._kernels.cache_info().currsize == 0
+
+    fused._kernels.cache_clear()
+    _capture_and_assert_refused(lambda: _alignment._cuda_walk(local))
+    assert fused._kernels.cache_info().currsize == 0
+
+    # 2. Warm up eagerly and verify bitwise identity.
+    warm_drive, warm_energy = fused.frontend(pcm)
+    warm_paths, warm_lengths, _ = _alignment._cuda_walk(local)
+    torch.cuda.synchronize(device)
+    assert torch.equal(warm_drive, ref_drive)
+    assert torch.equal(warm_energy, ref_energy)
+    assert torch.equal(warm_paths, ref_paths)
+    assert torch.equal(warm_lengths, ref_lengths)
+
+    # 3. Warm capture: both frontend and _cuda_walk refuse.
+    _capture_and_assert_refused(lambda: fused.frontend(pcm))
+    _capture_and_assert_refused(lambda: _alignment._cuda_walk(local))
+
+    # 4. Subsequent eager execution remains bitwise identical to reference.
+    post_drive, post_energy = fused.frontend(pcm)
+    post_paths, post_lengths, _ = _alignment._cuda_walk(local)
+    post_score = zimtohrli(ref, est, backend="cuda_fused")
+    torch.cuda.synchronize(device)
+    assert torch.equal(post_drive, ref_drive)
+    assert torch.equal(post_energy, ref_energy)
+    assert torch.equal(post_paths, ref_paths)
+    assert torch.equal(post_lengths, ref_lengths)
+    assert torch.equal(post_score, ref_score)
+
+    # 5. Fail-closed negative control: bypassing only the capture guard allows warm
+    # _cuda_walk to capture and replay silently, proving the guard is load-bearing.
+    static_local = local.clone()
+    with monkeypatch.context() as patch:
+        patch.setattr(fused, "_check_not_capturing", lambda: None)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured_paths, captured_lengths, _ = _alignment._cuda_walk(static_local)
+        graph.replay()
+        torch.cuda.synchronize(device)
+    assert torch.equal(captured_paths, ref_paths)
+    assert torch.equal(captured_lengths, ref_lengths)
+
+
+@cuda
+@pytest.mark.parametrize("walk", [False, True])
+def test_real_cuda_concurrent_cold_load_calls_loader_once(monkeypatch, walk):
+    from torch.cuda import _utils
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    n_threads = 8
+    real_load = _utils._cuda_load_module
+    load_lock = threading.Lock()
+    load_count = 0
+
+    def spy_load(binary, names):
+        nonlocal load_count
+        with load_lock:
+            load_count += 1
+        return real_load(binary, names)
+
+    monkeypatch.setattr(_utils, "_cuda_load_module", spy_load)
+    fused._kernels.cache_clear()
+    start = threading.Barrier(n_threads, timeout=30)
+    results = [None] * n_threads
+    errors = []
+
+    def worker(idx):
+        try:
+            start.wait()
+            results[idx] = fused._kernels(device, walk=walk)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+        assert not thread.is_alive()
+
+    assert errors == []
+    assert load_count == 1
+    assert all(item is results[0] for item in results)
+    assert fused._kernels.cache_info().misses == 1
