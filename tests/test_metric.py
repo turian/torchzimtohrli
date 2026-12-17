@@ -1,5 +1,7 @@
 """TorchMetrics Audio conventions exercised through the installed package."""
 
+import warnings
+
 import pytest
 import torch
 
@@ -755,3 +757,431 @@ def test_backward_hook_returns_score_without_accumulating_documented_tradeoff():
     assert torch.equal(observed[0], expected)
     assert metric.total.item() == 0 and metric.update_count == 0
     assert metric.sum_distance.item() == 0.0
+
+
+def _issue_303_tone_pair() -> tuple[torch.Tensor, torch.Tensor]:
+    # Compact deterministic 440 Hz / 880 Hz pair (8 samples): positive distance in (0, 1),
+    # which rounds to 0.0 when added to float16(2048.0) (ULP = 2.0) while keeping tests <50 ms.
+    t = torch.arange(8, dtype=torch.float32) / 48000.0
+    ref = 0.5 * torch.sin(2.0 * torch.pi * 440.0 * t + 0.3)
+    pred = ref + 0.4 * torch.sin(2.0 * torch.pi * 880.0 * t + 0.1)
+    return pred, ref
+
+
+_ISSUE_303_PAIR_DIST: float | None = None
+
+
+def _issue_303_pair_and_dist() -> tuple[torch.Tensor, torch.Tensor, float]:
+    global _ISSUE_303_PAIR_DIST
+    pred, ref = _issue_303_tone_pair()
+    if _ISSUE_303_PAIR_DIST is None:
+        _ISSUE_303_PAIR_DIST = zimtohrli(pred, ref).double().item()
+    return pred, ref, _ISSUE_303_PAIR_DIST
+
+
+class _UncheckedStateDictMetric(Zimtohrli):
+    """Planted-mistake control: pre-fix _load_from_state_dict delegates directly to Metric."""
+
+    def _load_from_state_dict(self, *args, **kwargs) -> None:
+        self._computed = None
+        Metric._load_from_state_dict(self, *args, **kwargs)
+
+
+class TestMetricStateDictDtypeHardening:
+    def test_load_state_dict_promotes_witnesses_and_merges(self):
+        # Witness 1: float16(65500.0) / int32(655) across assign and parent-module wrapping.
+        pair_pred, pair_ref, pair_dist = _issue_303_pair_and_dist()
+        assert 0.0 < pair_dist < 1.0
+
+        for assign in (False, True):
+            for wrap in (False, True):
+                metric = Zimtohrli()
+                metric.persistent(True)
+                metric.load_state_dict({
+                    "sum_distance": torch.tensor(1.0, dtype=torch.float64),
+                    "total": torch.tensor(1, dtype=torch.int64),
+                })
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    cached = metric.compute()
+                assert cached.item() == 1.0
+
+                src_sum = torch.tensor(65500.0, dtype=torch.float16)
+                expected_loaded = src_sum.double().item()  # 65504.0 in IEEE-754 float16
+                src_total = torch.tensor(655, dtype=torch.int32)
+                if wrap:
+                    holder = torch.nn.ModuleDict({"metric": metric})
+                    state = {"metric.sum_distance": src_sum, "metric.total": src_total}
+                else:
+                    holder = metric
+                    state = {"sum_distance": src_sum, "total": src_total}
+
+                result = holder.load_state_dict(state, strict=True, assign=assign)
+                assert result.missing_keys == []
+                assert result.unexpected_keys == []
+                assert metric.sum_distance.dtype == torch.float64
+                assert metric.total.dtype == torch.int64
+                assert metric.dtype == torch.float64
+                assert metric.sum_distance.item() == expected_loaded
+                assert metric.total.item() == 655
+                assert metric._computed is None
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    torch.testing.assert_close(
+                        metric.compute(),
+                        torch.tensor(expected_loaded / 655, dtype=torch.float32),
+                    )
+
+                # Mutating source tensors after load must not alias metric state.
+                src_sum.fill_(0.0)
+                src_total.fill_(0)
+                assert metric.sum_distance.item() == expected_loaded
+                assert metric.total.item() == 655
+
+                # Subsequent update accumulates cleanly in float64 without overflow or collapse.
+                expected_sum = expected_loaded
+                expected_total = 655
+                if assign == wrap:
+                    metric.update(pair_pred, pair_ref)
+                    expected_sum += pair_dist
+                    expected_total += 1
+                    assert metric.sum_distance.dtype == torch.float64
+                    assert metric.total.dtype == torch.int64
+                    assert metric.sum_distance.item() == pytest.approx(expected_sum, rel=1e-12, abs=0.0)
+                    assert metric.total.item() == expected_total
+
+                # Merging into a fresh Zimtohrli succeeds cleanly.
+                receiver = Zimtohrli()
+                receiver.merge_state(metric)
+                assert receiver.sum_distance.dtype == torch.float64
+                assert receiver.total.dtype == torch.int64
+                assert receiver.sum_distance.item() == pytest.approx(expected_sum, rel=1e-12, abs=0.0)
+                assert receiver.total.item() == expected_total
+
+        # Witness 2: float16(2048.0) / int32(1000) + update(pred, ref) must not round away.
+        m_tone = Zimtohrli()
+        m_tone.persistent(True)
+        m_tone.load_state_dict({
+            "sum_distance": torch.tensor(2048.0, dtype=torch.float16),
+            "total": torch.tensor(1000, dtype=torch.int32),
+        })
+        assert m_tone.sum_distance.dtype == torch.float64
+        assert m_tone.total.dtype == torch.int64
+        m_tone.update(pair_pred, pair_ref)
+        delta = m_tone.sum_distance.item() - 2048.0
+        assert delta > 0.0
+        assert delta == pytest.approx(pair_dist, rel=1e-9, abs=0.0)
+        assert m_tone.total.dtype == torch.int64
+        assert m_tone.total.item() == 1001
+
+    def test_planted_mistake_negative_control_downgrades_collapses_and_corrupts_merge(self):
+        # Negative control: pre-fix _load_from_state_dict silently downgrades sum_distance/total,
+        # rounds away a valid update on float16(2048.0), accepts NaN/float32(-1.5), and lets
+        # unguarded merge_state corrupt receiver.total to torch.float32.
+        broken_1 = _UncheckedStateDictMetric()
+        broken_1.persistent(True)
+        broken_1.load_state_dict({
+            "sum_distance": torch.tensor(65500.0, dtype=torch.float16),
+            "total": torch.tensor(655, dtype=torch.int32),
+        })
+        assert broken_1.sum_distance.dtype == torch.float16
+        assert broken_1.total.dtype == torch.int32
+
+        tone_pred, tone_ref = _issue_303_tone_pair()
+        broken_2 = _UncheckedStateDictMetric()
+        broken_2.persistent(True)
+        broken_2.load_state_dict({
+            "sum_distance": torch.tensor(2048.0, dtype=torch.float16),
+            "total": torch.tensor(1000, dtype=torch.int32),
+        })
+        broken_2.update(tone_pred, tone_ref)
+        assert broken_2.sum_distance.dtype == torch.float16
+        assert broken_2.sum_distance.item() - 2048.0 == 0.0
+        assert broken_2.total.dtype == torch.int32
+        assert broken_2.total.item() == 1001
+
+        broken_3 = _UncheckedStateDictMetric()
+        broken_3.persistent(True)
+        broken_3.load_state_dict({
+            "sum_distance": torch.tensor(float("nan"), dtype=torch.float16),
+            "total": torch.tensor(-1.5, dtype=torch.float32),
+        })
+        assert broken_3.sum_distance.dtype == torch.float16
+        assert torch.isnan(broken_3.sum_distance).item()
+        assert broken_3.total.dtype == torch.float32
+        assert broken_3.total.item() == -1.5
+
+        # Fixed Zimtohrli.merge_state rejects the corrupted metric with TypeError.
+        with pytest.raises(TypeError, match="torch.float64|torch.int64"):
+            Zimtohrli().merge_state(broken_3)
+
+        # Pre-fix merge_state (Metric.merge_state directly) silently corrupts total to float32(-1.5).
+        unguarded_receiver = Zimtohrli()
+        Metric.merge_state(unguarded_receiver, broken_3)
+        assert unguarded_receiver.total.dtype == torch.float32
+        assert unguarded_receiver.total.item() == -1.5
+
+    def test_lossless_promotion_strict_ad_inference_and_meta_device_handling(self):
+        pair_pred, pair_ref, pair_dist = _issue_303_pair_and_dist()
+
+        int_dtypes = [torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64]
+        for name in ("uint16", "uint32"):
+            dtype = getattr(torch, name, None)
+            if dtype is not None:
+                int_dtypes.append(dtype)
+
+        m = Zimtohrli()
+        m.persistent(True)
+        for float_dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            for int_dtype in int_dtypes:
+                m.load_state_dict({
+                    "sum_distance": torch.tensor(1.5, dtype=float_dtype),
+                    "total": torch.tensor(3, dtype=int_dtype),
+                })
+                assert m.sum_distance.dtype == torch.float64
+                assert m.total.dtype == torch.int64
+                assert m.dtype == torch.float64
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    torch.testing.assert_close(m.compute(), torch.tensor(0.5, dtype=torch.float32))
+
+        # strict=True still rejects unexpected keys; strict=False reports them.
+        m_strict = Zimtohrli()
+        m_strict.persistent(True)
+        with pytest.raises(RuntimeError):
+            m_strict.load_state_dict({
+                "sum_distance": torch.tensor(0.5, dtype=torch.float16),
+                "total": torch.tensor(1, dtype=torch.int32),
+                "extra_key": torch.tensor(0),
+            }, strict=True)
+        res = m_strict.load_state_dict({
+            "sum_distance": torch.tensor(0.5, dtype=torch.float16),
+            "total": torch.tensor(1, dtype=torch.int32),
+            "extra_key": torch.tensor(0),
+        }, strict=False)
+        assert res.unexpected_keys == ["extra_key"]
+        assert m_strict.sum_distance.dtype == torch.float64
+        assert m_strict.total.dtype == torch.int64
+
+        # Reverse-mode grad and forward-mode AD tangents are stripped on load.
+        m_ad = Zimtohrli()
+        m_ad.persistent(True)
+        with torch.autograd.forward_ad.dual_level():
+            primal = torch.tensor(0.25, dtype=torch.float32, requires_grad=True)
+            dual = torch.autograd.forward_ad.make_dual(primal, torch.tensor(1.0, dtype=torch.float32))
+            m_ad.load_state_dict({
+                "sum_distance": dual,
+                "total": torch.tensor(2, dtype=torch.int32),
+            })
+            assert torch.autograd.forward_ad.unpack_dual(m_ad.sum_distance).tangent is None
+        assert not m_ad.sum_distance.requires_grad
+        assert m_ad.sum_distance.dtype == torch.float64
+        assert m_ad.total.dtype == torch.int64
+
+        # Loading inference tensors (both narrow and already-canonical dtypes) inside
+        # inference_mode produces normal writable non-inference state.
+        for sum_dtype, total_dtype in ((torch.float16, torch.int32), (torch.float64, torch.int64)):
+            m_inf = Zimtohrli()
+            m_inf.persistent(True)
+            with torch.inference_mode():
+                inf_sum = torch.tensor(0.5, dtype=sum_dtype)
+                inf_total = torch.tensor(1, dtype=total_dtype)
+                m_inf.load_state_dict({"sum_distance": inf_sum, "total": inf_total})
+            assert not torch.is_inference(m_inf.sum_distance)
+            assert not torch.is_inference(m_inf.total)
+            assert not m_inf.sum_distance.requires_grad
+            assert m_inf.sum_distance.data_ptr() != inf_sum.data_ptr()
+            assert m_inf.total.data_ptr() != inf_total.data_ptr()
+            m_inf.update(pair_pred, pair_ref)
+            assert m_inf.total.item() == 2
+            assert m_inf.sum_distance.item() == pytest.approx(0.5 + pair_dist, rel=1e-12, abs=0.0)
+
+        # Meta-device preservation: assign=False rejects cross-meta loads atomically.
+        cpu_m = Zimtohrli()
+        cpu_m.load_state_dict({
+            "sum_distance": torch.tensor(0.5, dtype=torch.float64),
+            "total": torch.tensor(1, dtype=torch.int64),
+        })
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            cpu_cached = cpu_m.compute()
+        before_cpu = (cpu_m.sum_distance.clone(), cpu_m.total.clone(), cpu_cached)
+        with pytest.raises(RuntimeError, match="meta"):
+            cpu_m.load_state_dict({
+                "sum_distance": torch.empty((), dtype=torch.float16, device="meta"),
+                "total": torch.empty((), dtype=torch.int32, device="meta"),
+            }, assign=False)
+        assert torch.equal(cpu_m.sum_distance, before_cpu[0])
+        assert torch.equal(cpu_m.total, before_cpu[1])
+        assert cpu_m._computed is before_cpu[2]
+
+        meta_m = Zimtohrli().to("meta")
+        with pytest.raises(RuntimeError, match="meta"):
+            meta_m.load_state_dict({
+                "sum_distance": torch.tensor(0.5, dtype=torch.float16),
+                "total": torch.tensor(1, dtype=torch.int32),
+            }, assign=False)
+        assert meta_m.sum_distance.device == torch.device("meta")
+        assert meta_m.total.device == torch.device("meta")
+
+        # Partial assign=True across devices is rejected atomically (no split devices).
+        with pytest.raises(RuntimeError, match="meta.*cpu|cpu.*meta"):
+            meta_m.load_state_dict({"sum_distance": torch.tensor(0.5, dtype=torch.float16)}, assign=True)
+        assert meta_m.sum_distance.device == torch.device("meta")
+        assert meta_m.total.device == torch.device("meta")
+
+        # Full assign=True materializes meta -> cpu cleanly and updates _device/_defaults for reset().
+        src_half = torch.tensor(65500.0, dtype=torch.float16)
+        meta_m.load_state_dict({
+            "sum_distance": src_half,
+            "total": torch.tensor(655, dtype=torch.int32),
+        }, assign=True)
+        assert meta_m.device == torch.device("cpu")
+        assert meta_m.sum_distance.device == torch.device("cpu")
+        assert meta_m.total.device == torch.device("cpu")
+        assert meta_m.sum_distance.dtype == torch.float64
+        assert meta_m.total.dtype == torch.int64
+        assert meta_m.dtype == torch.float64
+        meta_m.update(pair_pred, pair_ref)
+        assert meta_m.sum_distance.item() == pytest.approx(src_half.double().item() + pair_dist, rel=1e-12, abs=0.0)
+        meta_m.reset()
+        assert meta_m.sum_distance.device == torch.device("cpu")
+        assert meta_m.total.device == torch.device("cpu")
+        assert meta_m.sum_distance.dtype == torch.float64
+        assert meta_m.total.dtype == torch.int64
+        assert meta_m.total.item() == 0
+
+    def test_invalid_state_dict_and_merge_entries_rejected_atomically(self):
+        metric = Zimtohrli()
+        metric.persistent(True)
+        metric.load_state_dict({
+            "sum_distance": torch.tensor(0.5, dtype=torch.float64),
+            "total": torch.tensor(1, dtype=torch.int64),
+        })
+        before_sum = metric.sum_distance.clone()
+        before_total = metric.total.clone()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            before_computed = metric.compute()
+
+        bad_cases = (
+            # Exact #303 witness 3: NaN float16 sum_distance + negative float32 total.
+            ("issue_303_nan_and_neg_float_total", ValueError, {
+                "sum_distance": torch.tensor(float("nan"), dtype=torch.float16),
+                "total": torch.tensor(-1.5, dtype=torch.float32),
+            }),
+            ("float32_into_total", TypeError, {
+                "sum_distance": torch.tensor(0.5, dtype=torch.float64),
+                "total": torch.tensor(-1.5, dtype=torch.float32),
+            }),
+            ("bool_into_total", TypeError, {
+                "sum_distance": torch.tensor(0.5, dtype=torch.float64),
+                "total": torch.tensor(True, dtype=torch.bool),
+            }),
+            ("bool_into_sum_distance", TypeError, {
+                "sum_distance": torch.tensor(True, dtype=torch.bool),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("complex64_into_sum_distance", TypeError, {
+                "sum_distance": torch.tensor(0.5 + 0.0j, dtype=torch.complex64),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("complex64_into_total", TypeError, {
+                "sum_distance": torch.tensor(0.5, dtype=torch.float64),
+                "total": torch.tensor(1 + 0j, dtype=torch.complex64),
+            }),
+            ("int64_into_sum_distance", TypeError, {
+                "sum_distance": torch.tensor(1, dtype=torch.int64),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("uint64_into_total", TypeError, {
+                "sum_distance": torch.tensor(0.5, dtype=torch.float64),
+                "total": torch.tensor(1, dtype=torch.uint64),
+            }),
+            ("non_tensor_sum_distance", TypeError, {
+                "sum_distance": 0.5,
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("non_tensor_total", TypeError, {
+                "sum_distance": torch.tensor(0.5, dtype=torch.float64),
+                "total": 1,
+            }),
+            ("sparse_sum_distance", TypeError, {
+                "sum_distance": torch.zeros((), dtype=torch.float64).to_sparse(),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("nested_sum_distance", TypeError, {
+                "sum_distance": torch.nested.nested_tensor(
+                    [torch.tensor([0.5], dtype=torch.float64)], layout=torch.jagged
+                ),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("non_scalar_sum_distance", ValueError, {
+                "sum_distance": torch.tensor([0.5], dtype=torch.float64),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("non_scalar_total", ValueError, {
+                "sum_distance": torch.tensor(0.5, dtype=torch.float64),
+                "total": torch.tensor([1], dtype=torch.int64),
+            }),
+            ("nan_sum_distance", ValueError, {
+                "sum_distance": torch.tensor(float("nan"), dtype=torch.float32),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("pos_inf_sum_distance", ValueError, {
+                "sum_distance": torch.tensor(float("inf"), dtype=torch.float16),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("neg_inf_sum_distance", ValueError, {
+                "sum_distance": torch.tensor(float("-inf"), dtype=torch.float64),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("negative_sum_distance", ValueError, {
+                "sum_distance": torch.tensor(-0.25, dtype=torch.float32),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("negative_total", ValueError, {
+                "sum_distance": torch.tensor(0.5, dtype=torch.float64),
+                "total": torch.tensor(-1, dtype=torch.int32),
+            }),
+        )
+
+        for _label, exc_type, bad_state in bad_cases:
+            for assign in (False, True):
+                with pytest.raises(exc_type):
+                    metric.load_state_dict(bad_state, assign=assign)
+                assert metric.sum_distance.dtype == torch.float64
+                assert metric.total.dtype == torch.int64
+                assert torch.equal(metric.sum_distance, before_sum)
+                assert torch.equal(metric.total, before_total)
+                assert metric._computed is before_computed
+
+        # Functorch-wrapped tensor rejected atomically.
+        def _load_wrapped(x: torch.Tensor) -> torch.Tensor:
+            metric.load_state_dict({
+                "sum_distance": x,
+                "total": torch.tensor(1, dtype=torch.int64),
+            })
+            return x
+
+        with pytest.raises(RuntimeError, match="functorch"):
+            torch.func.vmap(_load_wrapped)(torch.tensor([0.5, 1.0], dtype=torch.float64))
+        assert torch.equal(metric.sum_distance, before_sum)
+        assert torch.equal(metric.total, before_total)
+        assert metric._computed is before_computed
+
+        # merge_state also rejects bad dtypes atomically without mutating receiver.
+        bad_merge_dicts = (
+            {"sum_distance": torch.tensor(0.5, dtype=torch.float64), "total": torch.tensor(-1.5, dtype=torch.float32)},
+            {"sum_distance": torch.tensor(0.5, dtype=torch.float64), "total": torch.tensor(1, dtype=torch.int32)},
+            {"sum_distance": torch.tensor(0.5, dtype=torch.float16), "total": torch.tensor(1, dtype=torch.int64)},
+            {"sum_distance": torch.tensor(0.5 + 0j, dtype=torch.complex64), "total": torch.tensor(1, dtype=torch.int64)},
+        )
+        for bad_merge in bad_merge_dicts:
+            with pytest.raises(TypeError, match="torch.float64|torch.int64"):
+                metric.merge_state(bad_merge)
+            assert metric.sum_distance.dtype == torch.float64
+            assert metric.total.dtype == torch.int64
+            assert torch.equal(metric.sum_distance, before_sum)
+            assert torch.equal(metric.total, before_total)
+            assert metric._computed is before_computed

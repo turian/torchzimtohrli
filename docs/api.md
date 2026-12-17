@@ -189,9 +189,16 @@ A second interrupt that arrives on entry to the restoration handler before
 that assignment runs can skip restoration altogether; in the worst case
 during `forward`, this leaves the metric in TorchMetrics' temporary empty
 batch state (`total == 0`) or with the previous grad mode unrestored.
-`load_state_dict` replaces each state it finds without this
-protection. We can correct the input and continue when the device and
-process remain usable. A new forward call returns its batch mean with its
+`load_state_dict` validates and losslessly promotes any supplied
+`sum_distance` to `torch.float64` (finite and non-negative) and `total` to
+`torch.int64` (non-negative) before mutating state, rejecting invalid dtypes,
+layouts, shapes, values or cross-`meta` transfers (`assign=False`) atomically
+while leaving prior state and `_computed` untouched. With `assign=False`
+loaded tensors are copied onto the metric's current device; `assign=True`
+adopts the incoming device (including `meta` materialization) and rejects
+partial loads that would split `sum_distance` and `total` across devices. We
+can correct the input and continue when the device and process remain usable.
+A new forward call returns its batch mean with its
 own gradient path attached while storing a detached copy in `_forward_cache`,
 so dropping the returned tensor releases the batch's autograd graph and saved
 tensors, and `copy.deepcopy(metric)` and `metric.clone()` succeed after a
@@ -200,9 +207,10 @@ and we keep persistent metric state detached from reverse-mode graphs,
 forward-mode tangents and `torch.inference_mode()`.
 
 `merge_state` copies incoming scalar totals onto the receiving metric's device
-without mutating the source metric or dictionary, and refuses cross-device
-merges involving dataless `meta` tensors with `RuntimeError` while leaving the
-receiver unchanged.
+without mutating the source metric or dictionary, rejects non-`float64`
+`sum_distance` and non-`int64` `total` tensors with `TypeError`, and refuses
+cross-device merges involving dataless `meta` tensors with `RuntimeError`,
+leaving the receiver unchanged.
 
 Automatic synchronization can fail separately during `metric.compute()`
 or a forward call with `dist_sync_on_step=True`. We restore the local
@@ -219,9 +227,9 @@ checkpoint across ranks before resuming.
 in `torch.int64` `total`, while `compute()` returns a `torch.float32` scalar on
 the metric's device. Direct or parent module casts (`.half()`, `.bfloat16()`,
 `.float()`, `.double()`, `.type(...)`, `.to(dtype=...)`, combined
-`.to(device=..., dtype=...)` and `set_dtype(...)`) preserve `float64`
-`sum_distance`, `int64` `total` and `float32` cached results while honoring
-device moves. This prevents `float16` overflow past 65,504, `float32`
+`.to(device=..., dtype=...)`, `set_dtype(...)`) and `load_state_dict(...)`
+preserve `float64` `sum_distance`, `int64` `total` and `float32` cached
+results while honoring device moves. This prevents `float16` overflow past 65,504, `float32`
 under-resolution of small updates on large sums and loss of exact integer counts
 past `2**24`. Waveform inputs still must be dense `torch.float32` tensors; under
 `torch.amp.autocast`, we pass `.float()` predictions and targets and the metric
