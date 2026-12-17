@@ -44,7 +44,11 @@ metadata. We make no macOS or CUDA qualification claim from Linux CI.
 
 ### Which Torch versions can we install?
 
-We publish `torch>=2.14.1` and `torchmetrics>=1.9`. The bounds on our
+Published `0.9.0` on PyPI still installs `torchmetrics>=1.9` unconditionally.
+For subsequent releases (`> 0.9.0`, for example `0.9.1`), we publish
+`torch>=2.14.1` as the sole required dependency and `torchmetrics>=1.9` under
+the optional `metrics` extra (`pip install "torchzimtohrli[metrics]"`). The
+bounds on our
 [locked environment](../pyproject.toml) apply to development and replay.
 As in [TorchMetrics](https://github.com/Lightning-AI/torchmetrics/blob/1802f1d2798181cb3deca1fb9c406e0c1dcd4b52/setup.py#L46-L75),
 we let applications resolve newer dependencies. We would add an upper
@@ -72,8 +76,8 @@ The workflow sets the thread limits and isolates the final step in a
 network namespace with no external interfaces.
 
 ```sh
-uv sync --locked
-uv run --locked --offline python -m pytest -q
+uv sync --locked --extra metrics
+uv run --locked --offline --no-sync python -m pytest -q
 build_env="$(mktemp -d)/package-build"
 UV_PROJECT_ENVIRONMENT="$build_env" uv sync --locked --offline --only-group build
 uv build --offline --no-build-isolation --python "$build_env/bin/python" --sdist
@@ -92,11 +96,13 @@ and metadata. We check that an added recording would fail. We install each
 archive in its own temporary environment outside the checkout. We remove
 the sdist build backend before exercising the installed code. The
 [installation probe](../tools/check_dist.py) checks the import location,
-injects the checkout to confirm rejection and runs the
-[tensor](../examples/tensors.py) and [PCM16 WAV](../examples/score_wav.py)
-examples with only runtime dependencies. We then add the locked test group
-and require executed public API, TorchMetrics and WAV decoding tests in each
-environment.
+injects the checkout to confirm rejection, verifies that `import torchzimtohrli`
+and the [PCM16 WAV](../examples/score_wav.py) example run with Torch alone while
+accessing `Zimtohrli` raises `ModuleNotFoundError` naming
+`torchzimtohrli[metrics]`, and then installs the locked `metrics` extra to run
+the [tensor](../examples/tensors.py) example before adding test dependencies.
+We then add the locked test group and require executed public API, TorchMetrics
+and WAV decoding tests in each environment.
 
 The workflow prints `dist/manifest.json` to the job log. CI discards the
 development archives with the worker. We upload no package, source audio
