@@ -15,9 +15,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools.check_dist import (
-    ARCHIVES, INFO, MODULES, NAME, PREFIX, SCHEMA, VERSION,
-    _change_tie, _check_reviewed_modules, _direction_receipt, _executed_tests, _package_fields, _stage_archive,
-    _stage_installed_tests, _wheel_files, check_retrieval, validate_wheel, verify_manifest,
+    ARCHIVES, INFO, MODULES, NAME, PACKAGE_DATA, PREFIX, SCHEMA, VERSION,
+    _change_tie, _check_reviewed_modules, _direction_receipt, _executed_tests, _module_hashes,
+    _package_fields, _stage_archive, _stage_installed_tests, _wheel_files, check_retrieval,
+    validate_wheel, verify_manifest,
 )
 
 
@@ -85,6 +86,25 @@ class DistributionChecks(unittest.TestCase):
     def test_distribution_inventory_matches_runtime_modules(self):
         package = Path(__file__).resolve().parents[1] / "src" / NAME
         self.assertEqual({path.stem for path in package.glob("*.py")}, MODULES)
+        self.assertEqual(
+            {path.name for path in package.iterdir() if path.is_file() and path.suffix != ".py"},
+            PACKAGE_DATA,
+        )
+        self.assertEqual((package / "py.typed").read_bytes(), b"")
+
+    def test_module_hashes_allow_only_empty_package_data(self):
+        modules = {f"{m}.py": b"" for m in MODULES}
+        for wheel, prefix in ((True, f"{NAME}/"), (False, f"src/{NAME}/")):
+            base = {f"{prefix}{name}": data for name, data in modules.items()}
+            with self.subTest(wheel=wheel):
+                expected = _module_hashes(base, wheel=wheel)
+                self.assertEqual(_module_hashes(base | {f"{prefix}py.typed": b""}, wheel=wheel), expected)
+                for bad in (
+                    base | {f"{prefix}py.typed": b"not-empty"},
+                    base | {f"{prefix}extra.txt": b""},
+                ):
+                    with self.assertRaisesRegex(ValueError, "unexpected archive module inventory"):
+                        _module_hashes(bad, wheel=wheel)
 
     def test_tie_control_changes_only_one_strict_comparison(self):
         source = Path(__file__).resolve().parents[1] / "src" / NAME / "_alignment.py"

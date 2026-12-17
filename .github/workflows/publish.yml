@@ -16,6 +16,7 @@ permissions: {}
 jobs:
   preflight:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       actions: read
       contents: read
@@ -62,8 +63,11 @@ jobs:
   publish:
     needs: preflight
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     environment: pypi
-    concurrency: publish-torchzimtohrli
+    concurrency:
+      group: publish-torchzimtohrli
+      cancel-in-progress: false
     permissions:
       actions: read
       contents: read
@@ -106,6 +110,7 @@ jobs:
     needs: [preflight, publish]
     if: ${{ !cancelled() && (needs.publish.result == 'success' || needs.publish.result == 'failure') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Compare the PyPI inventory and downloaded bytes with the approved pair
         shell: bash

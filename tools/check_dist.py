@@ -36,6 +36,7 @@ MODULES = {
     "__init__", "_alignment", "_api", "_cuda_fused", "_filterbank", "_inputs", "_nsim",
     "_perceptual", "_resonator", "functional", "metric",
 }
+PACKAGE_DATA = {"py.typed"}
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
 PUBLIC_SUITES = ("test_api", "test_metric", "test_wav")
 
@@ -106,7 +107,7 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
     from packaging.specifiers import SpecifierSet
 
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    sources = {f"{NAME}/{module}.py" for module in MODULES}
+    sources = {f"{NAME}/{module}.py" for module in MODULES} | {f"{NAME}/{name}" for name in PACKAGE_DATA}
     embedded = {
         (name if wheel else f"src/{name}"): ROOT / "src" / name for name in sources
     }
@@ -154,6 +155,11 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
         or set(fields.get_all("License-File", [])) != LICENSES
         or len(fields.get_all("Requires-Python", [])) != 1
         or SpecifierSet(fields["Requires-Python"]) != SpecifierSet(project["requires-python"])
+        or fields.get_all("Keywords") != [",".join(project["keywords"])]
+        or sorted(fields.get_all("Classifier", [])) != sorted(project["classifiers"])
+        or sorted(fields.get_all("Project-URL", [])) != sorted(
+            f"{label}, {url}" for label, url in project["urls"].items()
+        )
     ):
         raise ValueError(f"invalid package metadata in {metadata}")
     return {
@@ -200,9 +206,16 @@ def _archive_files(payload: bytes, *, wheel: bool) -> dict[str, bytes]:
 
 def _module_hashes(files: dict[str, bytes], *, wheel: bool) -> dict[str, str]:
     prefix = f"{NAME}/" if wheel else f"src/{NAME}/"
-    hashes = {
-        path.removeprefix(prefix): hashlib.sha256(data).hexdigest()
+    members = {
+        path.removeprefix(prefix): data
         for path, data in files.items() if path.startswith(prefix)
+    }
+    extra = members.keys() - {f"{module}.py" for module in MODULES}
+    if extra - PACKAGE_DATA or any(members[name] for name in extra):
+        raise ValueError("unexpected archive module inventory")
+    hashes = {
+        name: hashlib.sha256(data).hexdigest()
+        for name, data in members.items() if name not in PACKAGE_DATA
     }
     if hashes.keys() != {f"{module}.py" for module in MODULES}:
         raise ValueError("unexpected archive module inventory")
@@ -271,6 +284,9 @@ found = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in path.parent
 for name in sorted(found.keys() | digests.keys()):
     if found.get(name) != digests.get(name):
         sys.exit("installed module digest mismatch: " + name)
+marker = path.parent / "py.typed"
+if not marker.is_file() or marker.is_symlink() or marker.read_bytes() != b"":
+    sys.exit("missing or invalid PEP 561 py.typed marker")
 import torch, torchmetrics, torchzimtohrli
 if importlib.metadata.version("torchzimtohrli") != "0.9.0":
     sys.exit("installed version changed")
@@ -332,6 +348,8 @@ def _mutant_install(archive: Path, env: dict, deps: tuple, run: tuple) -> dict[s
             data = _change_tie(data)
         (package / name).write_bytes(data)
         expected[name] = hashlib.sha256(data).hexdigest()
+    for name in PACKAGE_DATA:
+        (package / name).write_bytes(original[f"{NAME}/{name}"])
 
     mutant_env = dict(env, UV_PROJECT_ENVIRONMENT=str(root / ".venv"))
 
