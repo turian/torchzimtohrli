@@ -15,8 +15,6 @@ from torchzimtohrli._api import _diagnose
 from torchzimtohrli._inputs import prepare_pair
 from torchzimtohrli.functional import zimtohrli
 
-VMAP = "https://github.com/turian/torchzimtohrli/issues/218"
-
 
 def _routes(samples=2900):
     # Four lanes, one silent, with ordered routes of 8, 6, 6 and 7 pairs.
@@ -255,33 +253,68 @@ def test_autograd_ceiling_at_the_boundary_and_under_transforms():
             else:
                 with pytest.raises(ValueError, match="autograd requires"):
                     transform(estimate)
-    # Characterization: forward-mode tangents do not set requires_grad, so
-    # the documented condition never triggers. Forward mode saves no graph.
-    a = x.expand(4, 1, 4097)
-    with torch.autograd.forward_ad.dual_level():
-        dual = torch.autograd.forward_ad.make_dual(a.clone(), torch.ones_like(a))
-        assert not dual.requires_grad
-        assert prepare(a, dual)[1] is dual
+    # Forward-mode tangents obey the same B*C*T <= 16384 ceiling even without
+    # requires_grad or enabled reverse-mode grad.
+    for samples, accepted in ((4096, True), (4097, False)):
+        a = x.expand(4, 1, samples)
+        with torch.no_grad(), torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(a.clone(), torch.ones_like(a))
+            assert not dual.requires_grad
+            if accepted:
+                assert prepare(a, dual)[1] is dual
+            else:
+                with pytest.raises(ValueError, match="16384"):
+                    prepare(a, dual)
 
 
-@pytest.mark.xfail(strict=True, raises=RuntimeError, reason=VMAP)
-def test_vmap_gives_per_example_gradients():
-    # BP18: the standard per-example gradient transform.
-    a, x = waveform_pair(96)
+def test_vmap_is_rejected_with_a_clear_package_error():
+    # BP18: vmap is unsupported because validation and alignment are data-dependent.
+    # Every public scorer rejects batched functorch tensors with a package ValueError
+    # pointing to distance_batch, while single-call transforms remain supported.
+    a, x = waveform_pair(48)
     reference = torch.stack([a, x])
     estimate = torch.stack([x, a / 2])
-    try:
-        per_example = torch.func.vmap(torch.func.grad(lambda e, r: distance(r, e)))(
+    calls = {
+        "vmap(distance)": lambda: torch.func.vmap(lambda e, r: distance(r, e))(estimate, reference),
+        "vmap(grad(distance))": lambda: torch.func.vmap(
+            torch.func.grad(lambda e, r: distance(r, e))
+        )(estimate, reference),
+        "vmap(distance_batch)": lambda: torch.func.vmap(
+            lambda e, r: distance_batch(r[None, None], e[None, None])
+        )(estimate, reference),
+        "vmap(zimtohrli)": lambda: torch.func.vmap(lambda e, r: zimtohrli(e, r))(
             estimate, reference
-        )
-    except RuntimeError as error:
-        # Only the reported failure counts as expected. Any other error fails.
-        if "data-dependent control flow" not in str(error):
-            raise AssertionError(f"unexpected vmap failure: {error}") from error
-        raise
+        ),
+        "vmap(grad(zimtohrli))": lambda: torch.func.vmap(
+            torch.func.grad(lambda e, r: zimtohrli(e, r))
+        )(estimate, reference),
+        "vmap(Zimtohrli)": lambda: torch.func.vmap(lambda e, r: Zimtohrli()(e, r))(
+            estimate, reference
+        ),
+        "vmap(single-batched-arg)": lambda: torch.func.vmap(lambda e: distance(a, e))(estimate),
+    }
+    for name, call in calls.items():
+        with pytest.raises(ValueError, match=r"vmap.*distance_batch") as raised:
+            call()
+        assert "zimtohrli" in str(raised.value), name
+
+    # Supported per-example recipe: one backward pass over distance_batch(...).sum()
+    # matches per-example torch.func.grad bitwise.
     e = estimate[:, None].clone().requires_grad_()
-    (expected,) = torch.autograd.grad(distance_batch(reference[:, None], e).sum(), e)
-    assert torch.equal(per_example, expected[:, 0])
+    (batched,) = torch.autograd.grad(distance_batch(reference[:, None], e).sum(), e)
+    individual = torch.stack(
+        [torch.func.grad(lambda v, r=reference[i]: distance(r, v))(estimate[i]) for i in range(2)]
+    )
+    assert torch.equal(batched[:, 0], individual)
+
+    # Supported single-call torch.func transforms are not rejected by the vmap check.
+    f = lambda v: distance(a, v)  # noqa: E731
+    assert torch.isfinite(torch.func.grad(f)(x)).all()
+    _, vjp_fn = torch.func.vjp(f, x)
+    assert torch.isfinite(vjp_fn(torch.ones(()))[0]).all()
+    assert torch.isfinite(torch.func.jvp(f, (x,), (torch.ones_like(x),))[1])
+    assert torch.isfinite(torch.func.jacrev(f)(x)).all()
+    assert torch.isfinite(torch.func.jacfwd(f)(x)).all()
 
 
 @pytest.mark.parametrize("fault", [False, True])
@@ -289,8 +322,10 @@ def test_vmap_gives_per_example_gradients():
 def test_metric_running_state_never_joins_the_graph(monkeypatch, dist_sync_on_step, fault):
     # BP12, BZ7: TorchMetrics detaches its copy of the global state, merges
     # the batch under no_grad (reduce path) or updates the global state with
-    # gradients disabled (full path). The batch value alone stays connected.
+    # gradients disabled (full path), and Zimtohrli detaches persistent state
+    # in update() and forward(). The batch value alone stays connected.
     if fault:
+        monkeypatch.setattr(Zimtohrli, "_detach_state", lambda self: None)
         if not dist_sync_on_step:
             reduce = Metric._reduce_states
 
@@ -303,8 +338,13 @@ def test_metric_running_state_never_joins_the_graph(monkeypatch, dist_sync_on_st
             update = Zimtohrli.update
 
             def with_grad(self, preds, target):
-                with torch.enable_grad():
-                    update(self, preds, target)
+                previous = self._enable_grad
+                self._enable_grad = True
+                try:
+                    with torch.enable_grad():
+                        update(self, preds, target)
+                finally:
+                    self._enable_grad = previous
 
             # The full path also restores a detached copy of the global state.
             monkeypatch.setattr(Zimtohrli, "update", with_grad)

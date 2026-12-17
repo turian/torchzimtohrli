@@ -36,6 +36,8 @@ def backward_batch(preds: Tensor, target: Tensor, *, max_pairs: int = 32) -> Ten
     group = min(max_pairs, 16_384 // (channels * samples))
     if not group:
         raise ValueError("one stereo pair exceeds the gradient limit of 8192 samples per channel")
+    if not torch.is_grad_enabled():
+        raise RuntimeError("backward_batch requires gradients to be enabled")
     if not preds.requires_grad or target.requires_grad:
         raise ValueError("only predictions must require gradients")
 

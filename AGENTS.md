@@ -19,6 +19,7 @@
 - **DO: Keep Python observers for paired verification in the Torch repository, outside the package.**
   Pin the observer independently of the installed wheel. Give it inputs only.
   Keep independent expectations, tolerances, mutations and verdicts in the verifier.
+- **DO: Treat torchzimtohrli and torch2fmodel as sibling repositories with shared tooling.** File each issue about shared tooling (CI, packaging, release, dependencies, security or test harnesses) in both repositories, linked to each other, and port the fix to both. Keep an issue about one model alone, such as its scorer, numerics, proofs, model-specific checks or publication, in that model's repository.
 - **DO: Match release versions within each pair.** Use the same release version for the PyTorch package and its companion verifier.
 - **DO: Compare the first differing operation.** Replay the same operands. Check frame
   coordinates, state, scaling, alignment and per-channel distances before the final reduction.

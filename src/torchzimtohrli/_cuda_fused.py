@@ -6,14 +6,14 @@
 """CUDA forward scoring kernels and per-device NVRTC loader."""
 
 import ctypes
-from functools import cache
+from functools import cache, wraps
 import sys
 
 import torch
 from torch import Tensor
 
 from . import _filterbank, _resonator
-from ._inputs import check_extent
+from ._inputs import _needs_grad, check_extent
 
 # One thread per output sample. Preserve the four groups of eight products,
 # including the right-hand zero padding within each individual waveform.
@@ -125,6 +125,12 @@ def _checked(result):
     return values[0] if len(values) == 1 else tuple(values)
 
 
+def _normalize_device(device: torch.device) -> torch.device:
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
 def _decode_cuda_version(version: int) -> tuple[int, int] | None:
     if version <= 0:
         return None
@@ -213,6 +219,10 @@ def _unavailable_reason(device: torch.device) -> str | None:
     """Return None when cuda_fused can compile and load for device, else a reason."""
     if torch.version.cuda is None or device.type != "cuda":
         return _UNAVAILABLE
+    if device.index is None:
+        if not torch.cuda.is_available():
+            return _UNAVAILABLE
+        device = _normalize_device(device)
     try:
         from cuda.pathfinder import DynamicLibNotFoundError
     except (ImportError, OSError):
@@ -246,10 +256,28 @@ def _unavailable_reason(device: torch.device) -> str | None:
     return None
 
 
-@cache
-def available(device: torch.device) -> bool:
+def _probe_available(device: torch.device) -> bool:
     """Check compiler and launcher availability without compiling a kernel."""
     return _unavailable_reason(device) is None
+
+
+_available_cached = cache(_probe_available)
+
+
+@wraps(_probe_available)
+def available(device: torch.device) -> bool:
+    """Check compiler and launcher availability without compiling a kernel."""
+    if torch.version.cuda is None or device.type != "cuda":
+        return False
+    if device.index is None:
+        if not torch.cuda.is_available():
+            return False
+        device = _normalize_device(device)
+    return _available_cached(device)
+
+
+available.cache_clear = _available_cached.cache_clear
+available.cache_info = _available_cached.cache_info
 
 
 def _compile(nvrtc, program, flags):
@@ -274,13 +302,10 @@ def _compile(nvrtc, program, flags):
 
 
 def needs_grad(pcm: Tensor) -> bool:
-    return (torch.is_grad_enabled() and pcm.requires_grad) or (
-        torch.autograd.forward_ad.unpack_dual(pcm).tangent is not None
-    )
+    return _needs_grad(pcm)
 
 
-@cache
-def _kernels(device: torch.device, *, walk: bool = False):
+def _compile_kernels(device: torch.device, *, walk: bool = False):
     # The CUDA wheel supplies NVRTC. These kernels need no CUDA toolkit
     # headers, filesystem lookup, external compiler or build directory.
     from cuda.bindings import nvrtc
@@ -293,6 +318,7 @@ def _kernels(device: torch.device, *, walk: bool = False):
     if reason is not None:
         raise RuntimeError(reason)
 
+    device = _normalize_device(device)
     with torch.cuda.device(device):
         major, minor = torch.cuda.get_device_capability(device)
         if walk:
@@ -328,6 +354,18 @@ def _kernels(device: torch.device, *, walk: bool = False):
         return tuple(module[name] for name in names)
 
 
+_kernels_cached = cache(_compile_kernels)
+
+
+@wraps(_compile_kernels)
+def _kernels(device: torch.device, *, walk: bool = False):
+    return _kernels_cached(_normalize_device(device), walk=walk)
+
+
+_kernels.cache_clear = _kernels_cached.cache_clear
+_kernels.cache_info = _kernels_cached.cache_info
+
+
 def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
     """Return [lanes, samples] drive and [lanes, frames, 128] energy."""
     if not pcm.is_cuda:
@@ -345,6 +383,7 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
         reason = _unavailable_reason(pcm.device)
         raise RuntimeError(reason or _UNAVAILABLE)
     with torch.cuda.device(pcm.device):
+        pcm = pcm.resolve_neg()
         taps = pcm.new_tensor((_resonator._RESONATOR, _resonator._LINEAR))
         feedback = pcm.new_tensor((_resonator._MUL0, _resonator._MUL1))
         coeff = _filterbank._coefficients(pcm.device)
