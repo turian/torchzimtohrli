@@ -44,13 +44,67 @@ def _run_compile_subprocess(code: str) -> None:
     )
 
 
+_IMPORT_SPEED_AND_LAZY_DYNAMO_SCRIPT = r"""
+import importlib.util
+import sys
+import time
+import warnings
+
+import torch
+
+assert "torch._dynamo" not in sys.modules, "expected torch._dynamo absent after import torch"
+filters_before = list(warnings.filters)
+
+t0 = time.perf_counter()
+import torchzimtohrli
+elapsed_s = time.perf_counter() - t0
+
+assert "torch._dynamo" not in sys.modules, "import torchzimtohrli eagerly loaded torch._dynamo"
+assert list(warnings.filters) == filters_before, "import torchzimtohrli mutated warnings.filters"
+assert elapsed_s < 0.1, f"warm import torchzimtohrli took {elapsed_s * 1000:.1f} ms (limit 100 ms)"
+
+ref = torch.linspace(-0.75, 0.75, 16, dtype=torch.float32)
+est = (ref.roll(5) * 0.65).contiguous()
+
+_ = torchzimtohrli.zimtohrli(est, ref)
+_ = torchzimtohrli.distance(ref, est)
+_ = torchzimtohrli.distance_batch(ref[None, None, :], est[None, None, :])
+assert "torch._dynamo" not in sys.modules, "eager functional calls loaded torch._dynamo"
+assert list(warnings.filters) == filters_before, "eager functional calls mutated warnings.filters"
+
+if importlib.util.find_spec("torchmetrics") is not None:
+    metric = torchzimtohrli.Zimtohrli()
+    _ = metric(est, ref)
+    metric.update(est, ref)
+    _ = metric.compute()
+    assert "torch._dynamo" not in sys.modules, "eager Zimtohrli calls loaded torch._dynamo"
+    assert list(warnings.filters) == filters_before, "eager Zimtohrli calls mutated warnings.filters"
+
+if sys.version_info < (3, 15):
+    import torch._dynamo  # noqa: F401
+
+    filters_after_dynamo = list(warnings.filters)
+    _ = torchzimtohrli.zimtohrli(est, ref)
+    assert list(warnings.filters) == filters_after_dynamo, (
+        "calling zimtohrli after torch._dynamo import mutated warnings.filters"
+    )
+"""
+
+
 _FUNCTIONAL_COMPILE_SCRIPT = r"""
+import sys
 import torch
 from torchzimtohrli import distance, distance_batch, zimtohrli
 from torchzimtohrli._api import _COMPILE_DISABLE_REASON
 
+assert "torch._dynamo" not in sys.modules, "torch._dynamo loaded before torch.compile"
+
 ref = torch.linspace(-0.75, 0.75, 16, dtype=torch.float32)
 est = (ref.roll(5) * 0.65).contiguous()
+
+# Warm eager call before any compile must not load torch._dynamo.
+_ = zimtohrli(est, ref)
+assert "torch._dynamo" not in sys.modules
 
 def outer_pre(x):
     return torch.tanh(x * 0.9 + 0.05) * 0.95
@@ -83,6 +137,14 @@ for name, fn, x_base, r_base in [
     assert torch.equal(g_e, g_c), f"{name}: compiled backward drifted from eager"
     assert torch.isfinite(y_c).all() and torch.isfinite(g_c).all()
 
+# 1b. Exactly one clean graph break and zero extra compiled frames across reset()
+for _ in range(2):
+    torch.compiler.reset()
+    exp = torch._dynamo.explain(run_zimtohrli)(est, ref)
+    assert exp.graph_count == 2 and exp.graph_break_count == 1, (
+        f"expected 2 graphs and 1 graph break, got {exp.graph_count} / {exp.graph_break_count}"
+    )
+
 # 2. Planted negative control: unguarded traceable helper compiles cleanly under fullgraph=True
 def unguarded_control(x, target):
     return (torch.tanh(x * 0.9) - target).square().mean()
@@ -90,29 +152,34 @@ def unguarded_control(x, target):
 ctrl_compiled = torch.compile(unguarded_control, backend="aot_eager", fullgraph=True)
 assert torch.equal(ctrl_compiled(est, ref), unguarded_control(est, ref))
 
-# 3. fullgraph=True rejects every disabled functional entry point with a clear graph-break error
-for name, fn in [
-    ("zimtohrli", lambda x, r: zimtohrli(torch.tanh(x * 0.9), r)),
-    ("distance", lambda x, r: distance(r, torch.tanh(x * 0.9))),
-    ("distance_batch", lambda x, r: distance_batch(r[None, None, :], torch.tanh(x * 0.9)[None, None, :])),
+# 3. fullgraph=True rejects every disabled functional entry point naming that entry point
+for name, expected_fn, fn in [
+    ("zimtohrli", "zimtohrli", lambda x, r: zimtohrli(torch.tanh(x * 0.9), r)),
+    ("distance", "distance", lambda x, r: distance(r, torch.tanh(x * 0.9))),
+    ("distance_batch", "distance_batch", lambda x, r: distance_batch(r[None, None, :], torch.tanh(x * 0.9)[None, None, :])),
 ]:
     compiled_fg = torch.compile(fn, backend="aot_eager", fullgraph=True)
     try:
         compiled_fg(est, ref)
     except torch._dynamo.exc.Unsupported as exc:
         msg = str(exc)
-        assert "torch.compiler.disable" in msg and _COMPILE_DISABLE_REASON in msg, (
-            f"{name}: expected torch.compiler.disable graph-break reason, got {exc!r}"
-        )
+        assert (
+            "torch.compiler.disable" in msg
+            and _COMPILE_DISABLE_REASON in msg
+            and f"<function {expected_fn} at" in msg
+        ), f"{name}: expected torch.compiler.disable graph-break naming {expected_fn}, got {exc!r}"
     else:
         raise AssertionError(f"{name}: expected torch._dynamo.exc.Unsupported under fullgraph=True")
 """
 
 
 _METRIC_COMPILE_SCRIPT = r"""
+import sys
 import torch
 from torchzimtohrli import Zimtohrli
 from torchzimtohrli._api import _COMPILE_DISABLE_REASON
+
+assert "torch._dynamo" not in sys.modules, "torch._dynamo loaded before torch.compile"
 
 ref = torch.linspace(-0.75, 0.75, 16, dtype=torch.float32)
 est = (ref.roll(5) * 0.65).contiguous()
@@ -133,6 +200,7 @@ def step_comp(x, target):
 x_e = est.detach().clone().requires_grad_(True)
 y_e = step_eager(x_e, ref)
 (g_e,) = torch.autograd.grad(y_e, x_e)
+assert "torch._dynamo" not in sys.modules, "eager Zimtohrli step loaded torch._dynamo"
 
 x_c = est.detach().clone().requires_grad_(True)
 y_c = torch.compile(step_comp, backend="aot_eager")(x_c, ref)
@@ -161,40 +229,55 @@ assert torch.equal(res_e, res_c)
 assert torch.equal(m_u_eager.sum_distance, m_u_comp.sum_distance)
 assert torch.equal(m_u_eager.total, m_u_comp.total)
 
-# 3. fullgraph=True rejects forward, update, and compute
+# 3. fullgraph=True rejects forward, update, and compute naming each boundary
 m_fg = Zimtohrli()
 m_fg.update(est, ref)
-for label, fn in [
-    ("forward", lambda x, r: m_fg(outer_pre(x), r)),
-    ("update", lambda x, r: (m_fg.update(outer_pre(x), r), x.sum())[1]),
-    ("compute", lambda x, r: m_fg.compute() + x.sum()),
+for label, expected_fn, fn in [
+    ("forward", "Zimtohrli.forward", lambda x, r: m_fg(outer_pre(x), r)),
+    ("update", "_run_wrapped_update", lambda x, r: (m_fg.update(outer_pre(x), r), x.sum())[1]),
+    ("compute", "_run_wrapped_compute", lambda x, r: m_fg.compute() + x.sum()),
 ]:
     compiled_fg = torch.compile(fn, backend="aot_eager", fullgraph=True)
     try:
         compiled_fg(est, ref)
     except torch._dynamo.exc.Unsupported as exc:
         msg = str(exc)
-        assert "torch.compiler.disable" in msg and _COMPILE_DISABLE_REASON in msg, (
-            f"Zimtohrli.{label}: expected torch.compiler.disable graph-break reason, got {exc!r}"
-        )
+        assert (
+            "torch.compiler.disable" in msg
+            and _COMPILE_DISABLE_REASON in msg
+            and f"<function {expected_fn} at" in msg
+        ), f"Zimtohrli.{label}: expected graph-break naming {expected_fn}, got {exc!r}"
     else:
         raise AssertionError(f"Zimtohrli.{label}: expected Unsupported under fullgraph=True")
 """
 
 
+def test_import_and_eager_calls_do_not_load_dynamo_or_mutate_warnings():
+    """Importing torchzimtohrli and eager scoring stay fast (< 100 ms) without loading torch._dynamo."""
+    _run_compile_subprocess(_IMPORT_SPEED_AND_LAZY_DYNAMO_SCRIPT)
+
+
 def test_public_entries_carry_compiler_disable_marker():
-    """Every public scoring entry point carries @torch.compiler.disable (runs on all Python versions)."""
-    for fn in (zimtohrli, distance, distance_batch):
-        assert getattr(fn, "_torchdynamo_disable", False) is True, f"{fn!r} missing compiler.disable"
+    """Every public scoring entry point carries lazy @torch.compiler.disable metadata (all Pythons)."""
+    from torchzimtohrli._api import _COMPILE_DISABLE_REASON
+
+    entries = [zimtohrli, distance, distance_batch]
     if _HAS_TORCHMETRICS:
         from torchzimtohrli import metric as metric_module
 
-        for fn in (
-            metric_module.Zimtohrli.forward,
-            metric_module._run_wrapped_update,
-            metric_module._run_wrapped_compute,
-        ):
-            assert getattr(fn, "_torchdynamo_disable", False) is True, f"{fn!r} missing compiler.disable"
+        entries.extend(
+            [
+                metric_module.Zimtohrli.forward,
+                metric_module._run_wrapped_update,
+                metric_module._run_wrapped_compute,
+            ]
+        )
+    for fn in entries:
+        assert getattr(fn, "_torchdynamo_disable", False) is True, f"{fn!r} missing compiler.disable"
+        assert getattr(fn, "_torchdynamo_disable_msg", None) == _COMPILE_DISABLE_REASON
+        assert getattr(fn, "_torchdynamo_disable_recursive", False) is True
+        orig = getattr(fn, "_torchdynamo_orig_callable", None)
+        assert callable(orig) and orig is not fn
 
 
 @_REQUIRES_COMPILE
