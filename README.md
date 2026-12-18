@@ -283,7 +283,7 @@ wall_s`, and reported GPU memory `MEASURED` in
   RTF (`B = 64 × 5 s`, `823.9 MiB` GPU memory).
 - **Single-item GPU and PyTorch CPU trail native C++:** unbatched `B = 1` L4
   CUDA (`17.9x–25.2x` RTF) is `2.8–6.2×` slower than native Highway C++
-  (`111.6x–69.6x` RTF), and single-item PyTorch CPU (`0.28x` RTF) is `~326×`
+  (`69.6x–111.6x` RTF), and single-item PyTorch CPU (`0.28x` RTF) is `~326×`
   slower at `5 s` (`18,047 ms` vs. `55.3 ms`).
 - **Operational caps (`OBSERVED`):** `check_extent` rejects `B = 32 × 10 s` and
   `B = 64 × 10 s` (more than `384,000` samples/ch above `28` channel pairs) and
@@ -314,22 +314,24 @@ reference classifications in
 strictly monotonic on AWGN SNR (`60 → 0 dB`), low-pass cutoff
 (`16 → 3.5 kHz`), and hard clipping (`-9 → -18 dBFS`), shows strong
 simultaneous masking (`1.05 kHz` in-band `0.000004` vs. `4.0 kHz` out-of-band
-`0.011692`, `~2,900×`), and catches silent-reference injection
+`0.011692`, `>2,600×`), and catches silent-reference injection
 `(0, x) → 0.050722`. Practitioners should account for four measured blind spots
 and non-metric behaviors inherited from Google's scorer:
 
 - **Polarity invariance (mono and single-channel stereo):** `polarity_invert
-  (x, -x)` and `stereo_single_ch_polarity (L, -R)` both score `0.000000` because
-  channels are evaluated independently without inter-channel phase sensitivity.
+  (x, -x)` and `stereo_single_ch_polarity (L, -R)` both score `0.000000`
+  because the scorer compares squared band energies, which a sign flip leaves
+  unchanged, and scores each channel independently, so flipping one channel is
+  also invisible.
 - **Level and SPL dependence:** jointly scaling a fixed `20 dB SNR` pair from
   `-12 dBFS` down to `-48 dBFS` drops dissimilarity `17×` (`0.014614` at
   `-12 dBFS` → `0.007133` at `-36 dBFS` → `0.000872` at `-48 dBFS`) as energy
   sinks into the absolute loudness bias floor.
 - **Non-monotonic pure-delay response near the `11.75 ms` stride:** a `240`-sample
   (`5.0 ms`) delay scores `0.000862`, whereas a `480`-sample (`10.0 ms`) delay
-  drops `3.9×` to `0.000223` because one Zimtohrli frame stride is `564` samples
-  (`11.75 ms`), so `480` samples aligns near a one-frame DTW shift while `240`
-  samples falls mid-frame.
+  drops `3.9×` to `0.000223` (our untested hypothesis is that `480` samples
+  aligns closer to one `564`-sample / `11.75 ms` Zimtohrli frame stride for DTW
+  than `240` samples; we have not traced the alignment paths on these probes).
 - **Triangle-inequality violations:** on `tri2_snr`,
   `d(x, 20 dB) + d(20 dB, 10 dB) = 0.018883 < d(x, 10 dB) = 0.023715` (`+25.6%`);
   on `tri3_gain`,
@@ -340,23 +342,24 @@ On open human-listening corpora (`MEASURED` in
 and [verifyzimtohrli#368](https://github.com/turian/verifyzimtohrli/issues/368#issuecomment-7835767822)):
 
 - **Time-aligned speech codecs (`mcernak/EARS-EMO-OpenACE`, `N = 144`, strictly held-out):**
-  ties torch2fmodel in global `|ρ|` (`0.7437` vs. `0.7437`, `95% CI
-  [0.677, 0.802]`, `Δ|ρ| = -0.0001`), with P.1401 `r = 0.7949` (vs. `0.7929`
-  for torch2fmodel), while torch2fmodel leads within-trial (`0.7889` vs.
-  `0.7000`).
+  ties torch2fmodel in global `|ρ|` (`0.7437` vs. `0.7437`; torchzimtohrli
+  `95% CI [0.677, 0.802]`; paired `Δ|ρ| = -0.0001`, `95% CI [-0.070, +0.058]`),
+  with P.1401 `r = 0.7949` (vs. `0.7929` for torch2fmodel), while torch2fmodel
+  leads within-trial (`0.7889` vs. `0.7000`).
 - **Simulated VoIP and packet-loss speech (`NISQA_TEST_FOR` & `NISQA_TEST_P501`, `N = 240` each, strictly held-out):**
   global `|ρ| = 0.6392` (`80/240` length-mismatched pairs) and `0.7007`
   (`96/240` length-mismatched pairs), outperforming torch2fmodel by `+0.306`
-  and `+0.311` Spearman. This advantage is consistent with DTW's greater
-  tolerance to sample delays in the delay probe above, though the corpus
-  comparison does not isolate timing jitter from length mismatches or other
-  VoIP degradations.
-- **Source separation (`SEBASS-DB`, overlap-marked global `|ρ|`):** leads
-  torch2fmodel on `SAOC` (`0.8044` vs. `0.7838`) and `PEASS-DB` (`0.5202` vs.
-  `0.4393`), while trailing on `SASSEC` (`0.8797` vs. `0.8999`, exposed
-  calibration corpus for torch2fmodel), `SiSEC08` (`0.8414` vs. `0.8737`), and
-  `SiSEC18` (`0.6858` vs. `0.7957`); historical 210-trial ODAQ baseline
-  `|ρ| = 0.8369` is recorded in
+  and `+0.311` Spearman. This advantage is consistent with torchzimtohrli's
+  smaller delay penalty in the delay probe above (whereas torch2fmodel drops to
+  `74.30` and `60.98` at `240` and `480` samples), though the corpus comparison
+  does not isolate timing jitter from length mismatches or other VoIP
+  degradations.
+- **Source separation (`SEBASS-DB`, overlap-marked global `|ρ|` point estimates; CIs `UNMEASURED`):**
+  higher on `SAOC` (`0.8044` vs. `0.7838`) and `PEASS-DB` (`0.5202` vs.
+  `0.4393`) and lower on `SASSEC` (`0.8797` vs. `0.8999`, exposed calibration
+  corpus for torch2fmodel), `SiSEC08` (`0.8414` vs. `0.8737`), and `SiSEC18`
+  (`0.6858` vs. `0.7957`); historical 210-trial ODAQ baseline `|ρ| = 0.8369` is
+  recorded in
   [verifyzimtohrli#368](https://github.com/turian/verifyzimtohrli/issues/368#issuecomment-7835767822).
 - **`UNMEASURED`:** `WASPAA 2025 Metrics Bake-Off` (Zenodo returned `HTTP 403`
   to Modal cloud egress), full four-cohort `ODAQ-Collection` statistics,
