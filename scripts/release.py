@@ -1,4 +1,4 @@
-"""Read the four hosted package receipts for a 0.9.3 main commit."""
+"""Read the four hosted package receipts for a release main commit."""
 
 import argparse
 import hashlib
@@ -10,6 +10,12 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools import check_dist as dist
 
 REPO = "turian/torchzimtohrli"
 PYTHONS = {
@@ -31,8 +37,9 @@ CPU_CONTROLS = {
     "Record the two public 31-sample CPU controls",
     "Record the two public 31-sample CPU controls and cosine sensitivity",
 }
-WHEEL = "torchzimtohrli-0.9.3-py3-none-any.whl"
-FILES = {"torchzimtohrli-0.9.3.tar.gz", WHEEL}
+VERSION = dist.VERSION
+WHEEL = dist.ARCHIVES[1]
+FILES = set(dist.ARCHIVES)
 
 
 def github(path):
@@ -59,7 +66,7 @@ def check_installed_ties(lines, manifest):
         if (row["commit"], obs["schema"], obs["python"], obs["torch"], obs["module"],
             obs["version"], obs["device"]) != (
             manifest["commit"], "installed-tie-v1", build["python"], build["packages"]["torch"],
-            "torchzimtohrli/_alignment.py", "0.9.3", "cpu",
+            "torchzimtohrli/_alignment.py", VERSION, "cpu",
         ):
             raise ValueError(f"installed replay identity differs: {key}")
         # Only the deliberately changed wheel should have two different digests.

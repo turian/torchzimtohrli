@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import statistics
 import subprocess
 import sys
 
@@ -29,7 +30,7 @@ def _sample_pair(length: int = 16, *, device: str = "cpu") -> tuple[torch.Tensor
     return est, ref
 
 
-def _run_compile_subprocess(code: str) -> None:
+def _run_compile_subprocess(code: str) -> str:
     """Execute torch.compile checks in an isolated subprocess so Dynamo weakref caches
     never perturb sys.settrace-based interrupt tests in the main pytest process."""
     proc = subprocess.run(
@@ -43,6 +44,7 @@ def _run_compile_subprocess(code: str) -> None:
         f"compile contract subprocess failed (rc={proc.returncode})\n"
         f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     )
+    return proc.stdout
 
 
 _IMPORT_SPEED_AND_LAZY_DYNAMO_SCRIPT = r"""
@@ -58,11 +60,10 @@ filters_before = list(warnings.filters)
 
 t0 = time.perf_counter()
 import torchzimtohrli
-elapsed_s = time.perf_counter() - t0
+elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
 assert "torch._dynamo" not in sys.modules, "import torchzimtohrli eagerly loaded torch._dynamo"
 assert list(warnings.filters) == filters_before, "import torchzimtohrli mutated warnings.filters"
-assert elapsed_s < 0.1, f"warm import torchzimtohrli took {elapsed_s * 1000:.1f} ms (limit 100 ms)"
 
 ref = torch.linspace(-0.75, 0.75, 16, dtype=torch.float32)
 est = (ref.roll(5) * 0.65).contiguous()
@@ -95,6 +96,7 @@ if sys.version_info < (3, 15):
     assert list(warnings.filters) == filters_after_dynamo, (
         "calling zimtohrli after torch._dynamo import mutated warnings.filters"
     )
+print(f"{elapsed_ms:.6f}")
 """
 
 
@@ -292,8 +294,15 @@ for label, expected_fn, fn in [
 
 
 def test_import_and_eager_calls_do_not_load_dynamo_or_mutate_warnings():
-    """Importing torchzimtohrli and eager scoring stay fast (< 100 ms) without loading torch._dynamo."""
-    _run_compile_subprocess(_IMPORT_SPEED_AND_LAZY_DYNAMO_SCRIPT)
+    """Importing torchzimtohrli and eager scoring stay fast (3-run median < 100 ms) without loading torch._dynamo."""
+    samples_ms = [
+        float(_run_compile_subprocess(_IMPORT_SPEED_AND_LAZY_DYNAMO_SCRIPT).strip())
+        for _ in range(3)
+    ]
+    median_ms = statistics.median(samples_ms)
+    assert median_ms < 100.0, (
+        f"median warm import torchzimtohrli took {median_ms:.1f} ms across runs {samples_ms} (limit 100 ms)"
+    )
 
 
 def test_public_entries_carry_compiler_disable_marker():

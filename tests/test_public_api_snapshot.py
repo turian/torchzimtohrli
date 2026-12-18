@@ -400,14 +400,20 @@ class RunnableExamplesSmoke(unittest.TestCase):
             events.append(("init_process_group", backend))
             raise _StopAfterInit()
 
-        with (
-            mock.patch.dict(os.environ, {"LOCAL_RANK": "1"}),
-            mock.patch.object(torch.cuda, "is_available", return_value=True),
-            mock.patch.object(torch.cuda, "set_device", side_effect=fake_set_device),
-            mock.patch.object(dist, "init_process_group", side_effect=fake_init_process_group),
-            self.assertRaises(_StopAfterInit),
-        ):
-            ns["run_rank"](1, 2)
+        original_threads = torch.get_num_threads()
+        try:
+            with (
+                mock.patch.dict(os.environ, {"LOCAL_RANK": "1"}),
+                mock.patch.object(torch.cuda, "is_available", return_value=True),
+                mock.patch.object(torch.cuda, "set_device", side_effect=fake_set_device),
+                mock.patch.object(dist, "init_process_group", side_effect=fake_init_process_group),
+                self.assertRaises(_StopAfterInit),
+            ):
+                ns["run_rank"](1, 2)
+        finally:
+            torch.set_num_threads(original_threads)
+
+        self.assertEqual(torch.get_num_threads(), original_threads)
 
         self.assertEqual(
             events,

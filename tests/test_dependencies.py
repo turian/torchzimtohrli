@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import re
+import subprocess
+import sys
+import types
 
 import pytest
 
@@ -233,6 +237,234 @@ def test_check_workflow_enforces_checksum_on_composite_actions():
         dependencies.check_workflow(missing_checksum_action, ".github/actions/setup/action.yml")
 
 
+def test_check_workflow_matches_setup_uv_case_insensitively():
+    upper_ref = f"Astral-Sh/Setup-UV@{SETUP_UV_SHA}"
+    good = {
+        "jobs": {
+            "build": {
+                "runs-on": "ubuntu-24.04",
+                "steps": [
+                    {
+                        "uses": upper_ref,
+                        "with": {"version": "0.13.10", "checksum": VALID_CHECKSUM_A},
+                    }
+                ],
+            }
+        }
+    }
+    packages, actions = dependencies.check_workflow(good, ".github/workflows/ci.yml")
+    assert ("PyPI", "uv", "0.13.10") in packages
+    assert ("astral-sh/setup-uv", SETUP_UV_SHA) in actions
+
+    # Planted uppercase action name negative control: missing checksum must fail.
+    missing = {
+        "jobs": {
+            "build": {
+                "runs-on": "ubuntu-24.04",
+                "steps": [
+                    {
+                        "uses": upper_ref,
+                        "with": {"version": "0.13.10"},
+                    }
+                ],
+            }
+        }
+    }
+    with pytest.raises(SystemExit, match="checksum"):
+        dependencies.check_workflow(missing, ".github/workflows/ci.yml")
+
+
+def test_check_workflow_rejects_top_level_checksum_matrix_with_uncovered_include():
+    base_matrix = {
+        "os": ["ubuntu-latest"],
+        "uv_checksum": [VALID_CHECKSUM_A],
+    }
+    covered_include = {
+        "jobs": {
+            "smoke": {
+                "strategy": {
+                    "matrix": {
+                        **base_matrix,
+                        "include": [
+                            {"os": "macos-latest", "uv_checksum": VALID_CHECKSUM_B},
+                        ],
+                    }
+                },
+                "steps": [
+                    {
+                        "uses": SETUP_UV_REF,
+                        "with": {"version": "0.13.10", "checksum": "${{ matrix.uv_checksum }}"},
+                    }
+                ],
+            }
+        }
+    }
+    packages, _ = dependencies.check_workflow(covered_include, ".github/workflows/matrix.yml")
+    assert ("PyPI", "uv", "0.13.10") in packages
+
+    # Planted negative control: matrix defines uv_checksum at top level, while include adds
+    # a new combination that omits uv_checksum.
+    uncovered_include = {
+        "jobs": {
+            "smoke": {
+                "strategy": {
+                    "matrix": {
+                        **base_matrix,
+                        "include": [
+                            {"os": "macos-latest"},
+                        ],
+                    }
+                },
+                "steps": [
+                    {
+                        "uses": SETUP_UV_REF,
+                        "with": {"version": "0.13.10", "checksum": "${{ matrix.uv_checksum }}"},
+                    }
+                ],
+            }
+        }
+    }
+    with pytest.raises(SystemExit, match=r"matrix\.uv_checksum"):
+        dependencies.check_workflow(uncovered_include, ".github/workflows/matrix.yml")
+
+
+def test_inventory_enforces_setup_uv_checksum_and_case_insensitive_pin_alignment(
+    tmp_path, monkeypatch
+):
+    # JSON is valid YAML 1.2; provide a minimal yaml.safe_load fallback when PyYAML is
+    # absent from the locked test environment (make check-deps runs with PyYAML).
+    if importlib.util.find_spec("yaml") is None:
+        monkeypatch.setitem(sys.modules, "yaml", types.SimpleNamespace(safe_load=json.loads))
+
+    real_check_output = subprocess.check_output
+
+    def fake_check_output(cmd, *args, **kwargs):
+        if cmd == ["uv", "--version"]:
+            return "uv 0.13.10\n"
+        return real_check_output(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(dependencies.subprocess, "check_output", fake_check_output)
+
+    checkout_sha_a = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    checkout_sha_b = "0" * 40
+
+    def build_repo(workflows: dict[str, dict[str, object]]) -> Path:
+        repo = tmp_path / f"repo_{len(list(tmp_path.iterdir()))}"
+        (repo / ".github" / "workflows").mkdir(parents=True)
+        dependabot = {
+            "version": 2,
+            "updates": [
+                {
+                    "package-ecosystem": "github-actions",
+                    "directory": "/",
+                    "schedule": {"interval": "weekly"},
+                    "cooldown": {"default-days": 14},
+                }
+            ],
+        }
+        (repo / ".github" / "dependabot.yml").write_text(json.dumps(dependabot), encoding="utf-8")
+        for name, data in workflows.items():
+            (repo / ".github" / "workflows" / name).write_text(json.dumps(data), encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        return repo
+
+    def ci_workflow(setup_uv_ref: str, with_inputs: dict[str, object], checkout_ref: str) -> dict[str, object]:
+        return {
+            "jobs": {
+                "ci": {
+                    "runs-on": "ubuntu-24.04",
+                    "steps": [
+                        {"uses": checkout_ref},
+                        {"uses": setup_uv_ref, "with": with_inputs},
+                    ],
+                }
+            }
+        }
+
+    # Positive control through top-level inventory().
+    good_repo = build_repo(
+        {
+            "ci.yml": ci_workflow(
+                SETUP_UV_REF,
+                {"version": "0.13.10", "checksum": VALID_CHECKSUM_A},
+                f"actions/checkout@{checkout_sha_a}",
+            ),
+            "other.yml": {
+                "jobs": {
+                    "lint": {
+                        "runs-on": "ubuntu-24.04",
+                        "steps": [{"uses": f"Actions/Checkout@{checkout_sha_a}"}],
+                    }
+                }
+            },
+        }
+    )
+    packages, actions = dependencies.inventory(good_repo)
+    assert ("PyPI", "uv", "0.13.10") in packages
+    assert ("astral-sh/setup-uv", SETUP_UV_SHA) in actions
+    assert ("actions/checkout", checkout_sha_a) in actions
+
+    # Planted negative control: workflow with no setup-uv checksum fails through inventory().
+    missing_checksum_repo = build_repo(
+        {
+            "ci.yml": ci_workflow(
+                SETUP_UV_REF,
+                {"version": "0.13.10"},
+                f"actions/checkout@{checkout_sha_a}",
+            )
+        }
+    )
+    with pytest.raises(SystemExit, match="checksum"):
+        dependencies.inventory(missing_checksum_repo)
+
+    # Planted uppercase action name controls through inventory().
+    upper_good_repo = build_repo(
+        {
+            "ci.yml": ci_workflow(
+                f"Astral-Sh/Setup-UV@{SETUP_UV_SHA}",
+                {"version": "0.13.10", "checksum": VALID_CHECKSUM_A},
+                f"actions/checkout@{checkout_sha_a}",
+            )
+        }
+    )
+    _, upper_actions = dependencies.inventory(upper_good_repo)
+    assert ("astral-sh/setup-uv", SETUP_UV_SHA) in upper_actions
+
+    upper_missing_repo = build_repo(
+        {
+            "ci.yml": ci_workflow(
+                f"Astral-Sh/Setup-UV@{SETUP_UV_SHA}",
+                {"version": "0.13.10"},
+                f"actions/checkout@{checkout_sha_a}",
+            )
+        }
+    )
+    with pytest.raises(SystemExit, match="checksum"):
+        dependencies.inventory(upper_missing_repo)
+
+    # Planted mixed-case pin mismatch negative control through inventory().
+    misaligned_repo = build_repo(
+        {
+            "ci.yml": ci_workflow(
+                SETUP_UV_REF,
+                {"version": "0.13.10", "checksum": VALID_CHECKSUM_A},
+                f"actions/checkout@{checkout_sha_a}",
+            ),
+            "other.yml": {
+                "jobs": {
+                    "lint": {
+                        "runs-on": "ubuntu-24.04",
+                        "steps": [{"uses": f"Actions/Checkout@{checkout_sha_b}"}],
+                    }
+                }
+            },
+        }
+    )
+    with pytest.raises(SystemExit, match="Align action pins across workflows"):
+        dependencies.inventory(misaligned_repo)
+
+
 def test_repo_workflows_declare_setup_uv_checksums():
     workflow_dir = REPO_ROOT / ".github" / "workflows"
     workflow_files = sorted(
@@ -249,7 +481,7 @@ def test_repo_workflows_declare_setup_uv_checksums():
             dependencies.check_workflow(yaml.safe_load(text), path.relative_to(REPO_ROOT).as_posix())
         lines = text.splitlines()
         for idx, line in enumerate(lines):
-            if "astral-sh/setup-uv@" not in line:
+            if "astral-sh/setup-uv@" not in line.lower():
                 continue
             setup_uv_steps += 1
             indent = len(line) - len(line.lstrip(" "))
