@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import struct
 import subprocess
 import sys
 
@@ -11,7 +12,36 @@ import torch
 from scipy.io import wavfile
 
 from integrations.audio_factors import score_pairs as worker
-from torchzimtohrli import distance
+from torchzimtohrli import distance, distance_batch
+
+
+EXPECTED_OUTPUT_KEYS = {
+    "channel_distances",
+    "reference_peak_absolute",
+    "reference_samples_outside_unit_range",
+    "estimate_peak_absolute",
+    "estimate_samples_outside_unit_range",
+}
+
+
+def _f64_bits(value: float) -> bytes:
+    return struct.pack("!d", value)
+
+
+def _read_channels(path: str) -> torch.Tensor:
+    data = wavfile.read(path)[1]
+    if data.ndim == 1:
+        data = data[:, None]
+    return torch.from_numpy(data.T.copy())
+
+
+def _assert_excursions(outputs: dict, expected: tuple[float, float, float, float]) -> None:
+    for name, target in zip(worker.EXCURSION_OUTPUTS, expected, strict=True):
+        entry = outputs[name]
+        assert entry["status"] == "scored"
+        assert entry["reason"] is None
+        assert isinstance(entry["value"], float)
+        assert _f64_bits(entry["value"]) == _f64_bits(target)
 
 
 def _stage(folder, key, reference, estimate, rate=48_000):
@@ -34,7 +64,7 @@ def _read(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
-def test_worker_preserves_pairs_channels_and_both_rejection_reasons(tmp_path):
+def test_worker_preserves_pairs_channels_and_clips_out_of_range_sides(tmp_path):
     x = np.zeros((96, 2), dtype=np.float32)
     x[10, 0], x[45, 1] = 0.8, -0.625
     y = x.copy()
@@ -62,23 +92,42 @@ def test_worker_preserves_pairs_channels_and_both_rejection_reasons(tmp_path):
     }
     for row in rows:
         assert set(row) == {"pair_key", "metric_name", "outputs"}
-        assert set(row["outputs"]) == {"channel_distances"}
-    for i, side in ((2, "reference"), (4, "estimate")):
-        assert rows[i]["outputs"]["channel_distances"] == [
-            {"value": None, "status": "ineligible", "reason": f"{side}_samples_outside_unit_range"}
-        ] * 2
+        assert set(row["outputs"]) == EXPECTED_OUTPUT_KEYS
+
+    peak_08 = float(np.float32(0.8))
+    peak_0625 = float(np.float32(0.625))
+    peak_16 = float(np.float32(0.8) * np.float32(2.0))
+    expected_excursions = {
+        "right": (peak_08, 0.0, peak_0625, 0.0),
+        "mono": (peak_08, 0.0, peak_08, 0.0),
+        "both": (peak_16, 2.0, peak_16, 1.0),
+        "left": (peak_08, 0.0, peak_08, 0.0),
+        "estimate": (peak_08, 0.0, peak_16, 1.0),
+    }
+
     expected = {}
-    for row in (a, b, c):
-        ref, est = [
-            torch.from_numpy(wavfile.read(row[f"{k}_path"])[1].T.copy())
-            for k in ("reference", "output")
-        ]
-        expected[row["pair_key"]] = distance(ref, est, reduction="none").tolist()
+    for row in (a, b, c, d, e):
+        ref = _read_channels(row["reference_path"]).clamp(-1.0, 1.0)
+        est = _read_channels(row["output_path"]).clamp(-1.0, 1.0)
+        expected[row["pair_key"]] = distance_batch(
+            ref.unsqueeze(0), est.unsqueeze(0), sample_rate=48_000, reduction="none"
+        )[0].tolist()
     assert expected["left"][0] != expected["left"][1]
-    for i in (0, 1, 3):
-        channels = rows[i]["outputs"]["channel_distances"]
+    for row in rows:
+        channels = row["outputs"]["channel_distances"]
         assert all(v["status"] == "scored" and v["reason"] is None for v in channels)
-        assert [v["value"] for v in channels] == pytest.approx(expected[rows[i]["pair_key"]])
+        assert [v["value"] for v in channels] == pytest.approx(expected[row["pair_key"]])
+        _assert_excursions(row["outputs"], expected_excursions[row["pair_key"]])
+
+    # Verify the public library remains fail-closed on unclipped out-of-range inputs.
+    with pytest.raises(ValueError, match=r"\[-1, 1\]"):
+        distance_batch(
+            torch.from_numpy((x * 2).T.copy()).unsqueeze(0),
+            torch.from_numpy((y * 2).T.copy()).unsqueeze(0),
+            sample_rate=48_000,
+            reduction="none",
+        )
+
     # Change the order and remove all neighbors from each scoring call.
     worker.score_pairs(_manifest(tmp_path, e, a, d, c, b), scores, batch_size=1)
     for solo, prior in zip(_read(scores), reversed(rows), strict=True):
@@ -86,10 +135,114 @@ def test_worker_preserves_pairs_channels_and_both_rejection_reasons(tmp_path):
         separate = solo["outputs"]["channel_distances"]
         together = prior["outputs"]["channel_distances"]
         for single, batch in zip(separate, together, strict=True):
-            if single["status"] == "scored":
-                assert single["value"] == pytest.approx(batch["value"])
-            else:
-                assert single == batch
+            assert single["status"] == "scored" and single["reason"] is None
+            assert single["value"] == pytest.approx(batch["value"])
+        _assert_excursions(solo["outputs"], expected_excursions[solo["pair_key"]])
+        assert [v["value"] for v in separate] == expected[solo["pair_key"]]
+
+
+def test_clamp_matches_numpy_clip_bit_for_bit():
+    f32 = np.float32
+    max_subnormal = np.nextafter(f32(np.finfo(f32).tiny), f32(0.0))
+    magnitudes = [
+        f32(0.0),
+        np.ldexp(f32(1.0), -149),
+        max_subnormal,
+        np.nextafter(f32(1.0), f32(0.0)),
+        f32(32767 / 32768),
+        f32(1.0),
+        np.nextafter(f32(1.0), f32(2.0)),
+        f32(1.557),
+        np.finfo(f32).max,
+    ]
+    raw_np = np.array([val for m in magnitudes for val in (m, -m)], dtype=f32)
+    expected_np = np.clip(raw_np, f32(-1.0), f32(1.0))
+
+    raw_torch = torch.from_numpy(raw_np.copy())
+    original_bits = raw_torch.view(torch.int32).clone()
+
+    clamped_torch = raw_torch.clamp(-1.0, 1.0)
+    expected_bits = torch.from_numpy(expected_np).view(torch.int32)
+    assert torch.equal(clamped_torch.view(torch.int32), expected_bits)
+
+    clipped = worker._clipped_side(raw_torch)
+    assert torch.equal(clipped.samples.view(torch.int32), expected_bits)
+    # Clamping is out-of-place and preserves the raw input buffer.
+    assert torch.equal(raw_torch.view(torch.int32), original_bits)
+    assert _f64_bits(clipped.peak_absolute) == _f64_bits(float(np.finfo(f32).max))
+    assert clipped.samples_outside_unit_range == 6
+
+
+def test_excursion_edge_cases_and_stereo_reduction(tmp_path):
+    f32 = np.float32
+    just_above = np.nextafter(f32(1.0), f32(2.0))
+
+    # All -0.0 inputs must report +0.0 peak (cleared sign bit) and 0.0 count.
+    neg_zero = np.full((32, 1), f32(-0.0), dtype=f32)
+    # Boundary: +-1.0 is inside; +-(1 + 2^-23) is outside.
+    unit_boundary = np.zeros((32, 1), dtype=f32)
+    unit_boundary[0, 0], unit_boundary[1, 0] = f32(1.0), f32(-1.0)
+    just_outside = np.zeros((32, 1), dtype=f32)
+    just_outside[0, 0], just_outside[1, 0] = just_above, -just_above
+    # Stereo combined reduction: peak from channel 1, count summed across both channels.
+    stereo_ref = np.zeros((32, 2), dtype=f32)
+    stereo_ref[2, 0], stereo_ref[5, 0] = f32(-1.5), f32(0.25)
+    stereo_ref[3, 1], stereo_ref[7, 1] = f32(0.5), f32(2.25)
+    stereo_est = np.zeros((32, 2), dtype=f32)
+    stereo_est[4, 0], stereo_est[8, 1] = f32(0.375), f32(-0.75)
+
+    rows_in = [
+        _stage(tmp_path, "neg-zero", neg_zero, neg_zero),
+        _stage(tmp_path, "boundary", unit_boundary, just_outside),
+        _stage(tmp_path, "stereo", stereo_ref, stereo_est),
+    ]
+    scores = tmp_path / "scores.jsonl"
+    worker.score_pairs(_manifest(tmp_path, *rows_in), scores, batch_size=1)
+    found = _read(scores)
+
+    _assert_excursions(found[0]["outputs"], (0.0, 0.0, 0.0, 0.0))
+    _assert_excursions(found[1]["outputs"], (1.0, 0.0, float(just_above), 2.0))
+    _assert_excursions(found[2]["outputs"], (2.25, 2.0, 0.75, 0.0))
+
+    for row_in, row_out in zip(rows_in, found, strict=True):
+        channels = row_out["outputs"]["channel_distances"]
+        assert all(v["status"] == "scored" and v["reason"] is None for v in channels)
+        ref = _read_channels(row_in["reference_path"])
+        est = _read_channels(row_in["output_path"])
+        expected = distance_batch(
+            ref.clamp(-1.0, 1.0).unsqueeze(0),
+            est.clamp(-1.0, 1.0).unsqueeze(0),
+            sample_rate=48_000,
+            reduction="none",
+        )[0].tolist()
+        assert [v["value"] for v in channels] == expected
+
+
+def test_clipped_side_counts_exactly_beyond_float32_precision():
+    # A float32 sum saturates at 2^24 = 16,777,216; int64 accumulation stays exact.
+    count = (1 << 24) + 1
+    expanded = torch.tensor([1.5], dtype=torch.float32).expand(1, count)
+    clipped = worker._clipped_side(expanded)
+    assert isinstance(clipped.samples_outside_unit_range, int)
+    assert clipped.samples_outside_unit_range == count
+    assert _f64_bits(float(clipped.samples_outside_unit_range)) == _f64_bits(float(count))
+    assert _f64_bits(clipped.peak_absolute) == _f64_bits(1.5)
+
+
+@pytest.mark.parametrize(
+    "bad,reason",
+    [
+        (torch.tensor([0.5], dtype=torch.float64), "float32"),
+        (torch.tensor([1], dtype=torch.int16), "float32"),
+        (torch.empty((1, 0), dtype=torch.float32), "nonempty"),
+        (torch.tensor([float("nan")], dtype=torch.float32), "finite"),
+        (torch.tensor([float("inf")], dtype=torch.float32), "finite"),
+        (torch.tensor([float("-inf")], dtype=torch.float32), "finite"),
+    ],
+)
+def test_clipped_side_refuses_invalid_tensors(bad, reason):
+    with pytest.raises(ValueError, match=reason):
+        worker._clipped_side(bad)
 
 
 def test_nonfinite_candidate_channel_isolates_one_pair(tmp_path, monkeypatch, capsys):
@@ -141,7 +294,7 @@ def test_nonfinite_candidate_channel_isolates_one_pair(tmp_path, monkeypatch, ca
 def test_bad_manifest_or_hash_never_replaces_previous_results(tmp_path):
     x = np.ones(33, dtype=np.float32)
     valid = _stage(tmp_path, "a", x, x)
-    # Even an ineligible reference cannot excuse a stale estimate digest.
+    # Even an out-of-range reference cannot excuse a stale estimate digest.
     stale = _stage(tmp_path, "b", 2 * x, x)
     stale["output_sha256"] = "0" * 64
     scores = tmp_path / "results"
@@ -193,18 +346,22 @@ def test_entire_inventory_precedes_decoding_and_each_snapshot_is_rechecked(tmp_p
 
 
 @pytest.mark.parametrize(
-    "reference,estimate,rate,reason",
+    "reference,estimate,rate,dtype,reason",
     [
-        ([0.1], [0.2], 44_100, "48 kHz"),
-        ([[0.1, 0.2]], [0.2], 48_000, "mismatched"),
-        ([0.1], [0.2, 0.3], 48_000, "mismatched"),
-        ([0.1], [float("nan")], 48_000, "nonfinite"),
-        ([0.1], [float("inf")], 48_000, "nonfinite"),
+        ([0.1], [0.2], 44_100, np.float32, "48 kHz"),
+        ([1], [2], 48_000, np.int16, "float32"),
+        ([], [], 48_000, np.float32, "nonempty"),
+        ([[0.1, 0.2, 0.3]], [[0.1, 0.2, 0.3]], 48_000, np.float32, "mono or stereo"),
+        ([[0.1, 0.2]], [0.2], 48_000, np.float32, "mismatched"),
+        ([0.1], [0.2, 0.3], 48_000, np.float32, "mismatched"),
+        ([0.1], [float("nan")], 48_000, np.float32, "nonfinite"),
+        ([0.1], [float("inf")], 48_000, np.float32, "nonfinite"),
+        ([0.1], [float("-inf")], 48_000, np.float32, "nonfinite"),
     ],
 )
-def test_invalid_staging(tmp_path, reference, estimate, rate, reason):
+def test_invalid_staging(tmp_path, reference, estimate, rate, dtype, reason):
     row = _stage(
-        tmp_path, "bad", np.asarray(reference, np.float32), np.asarray(estimate, np.float32), rate
+        tmp_path, "bad", np.asarray(reference, dtype), np.asarray(estimate, dtype), rate
     )
     valid = _stage(tmp_path, "good", np.ones(5, np.float32), np.zeros(5, np.float32))
     scores = tmp_path / "out"

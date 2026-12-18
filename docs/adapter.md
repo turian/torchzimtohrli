@@ -2,7 +2,7 @@
 
 We exercise the [candidate worker](../integrations/audio_factors/score_pairs.py)
 separately from both historical scorers. We target the
-[private application protocol at 6de41a1](https://github.com/turian-2027/audio-factors/blob/6de41a16d526a97936abeb8dee538215abd675c3/metric_environments/zimtohrli/README.md).
+[private application protocol at c51dd342](https://github.com/turian-2027/audio-factors/blob/c51dd342b248ff88ad715777991c3e2c6c0861d6/metric_environments/zimtohrli/README.md).
 The pinned application registers two native builds. This third command is
 opt-in for an isolated replay. It leaves both registered columns unchanged.
 
@@ -48,12 +48,20 @@ channel pairs per call. For example, 32 stereo pairs become groups of
 14, 14 and 4. We check every block size from 1 to 32 for mono and stereo
 at 1, 384,000, 384,001 and 816,000 samples. We return results in input
 order, even when mono and stereo inputs alternate.
-Each result contains `pair_key`, `metric_name` and
-`outputs.channel_distances`, an ordered list of `value`, `status` and
-`reason` records. The host computes `distance` as the arithmetic mean and
-`channel_rms` as the square root of the mean squared channel distance.
-For channel distances 0 and 1 these are 0.5 and approximately 0.7071.
-A missing channel prevents both reductions.
+Each result contains `pair_key`, `metric_name` and `outputs`. Beside
+`outputs.channel_distances` (an ordered list of `value`, `status` and
+`reason` records), we emit the four raw excursion outputs defined in
+[`unit_range.py`](https://github.com/turian-2027/audio-factors/blob/c51dd342b248ff88ad715777991c3e2c6c0861d6/metric_environments/zimtohrli/unit_range.py#L24-L29):
+`reference_peak_absolute`, `reference_samples_outside_unit_range`,
+`estimate_peak_absolute` and `estimate_samples_outside_unit_range`. Each is a
+scored measurement record (`value`, `status: "scored"`, `reason: null`)
+computed on CPU from the raw decoded float32 samples before clipping. The
+peak is the largest magnitude over every channel and sample, widened from
+binary32 to binary64; the count is accumulated in signed 64-bit integer
+arithmetic and serialized as a float. The host computes `distance` as the
+arithmetic mean and `channel_rms` as the square root of the mean squared
+channel distance. For channel distances 0 and 1 these are 0.5 and
+approximately 0.7071. A missing channel prevents both reductions.
 
 ## Failure boundaries
 
@@ -65,12 +73,16 @@ We replace the destination atomically only after every block completes.
   digests, an output path that would overwrite an input, or invalid WAVs.
   The two sides must have identical shapes and contain nonempty finite mono
   or stereo float32 samples at 48 kHz. Both sides must pass these checks
-  even when a sample is outside the accepted amplitude range. A failure
-  in a late block leaves any previous result file unchanged.
-- **Ineligible pair.** If either signal exceeds the inclusive range [−1, 1],
-  we mark every channel `ineligible`. We check the reference first and
-  preserve `reference_samples_outside_unit_range` or
-  `estimate_samples_outside_unit_range`.
+  before any clipping or excursion measurement. A failure in a late block
+  leaves any previous result file unchanged.
+- **Unit-range clipping.** Following
+  [turian-2027/audio-factors#7795](https://github.com/turian-2027/audio-factors/pull/7795)
+  and [`unit_range.py`](https://github.com/turian-2027/audio-factors/blob/c51dd342b248ff88ad715777991c3e2c6c0861d6/metric_environments/zimtohrli/unit_range.py#L42-L54),
+  the worker clips finite float32 samples outside [−1, 1] out-of-place on CPU
+  with `samples.clamp(-1.0, 1.0)` before calling `distance_batch`, scores
+  every valid pair, and emits no `ineligible` rows. The packaged
+  `torchzimtohrli` library remains unchanged and strictly fail-closed on
+  samples with `|x| > 1`.
 - **Failed pair.** If scoring raises a value, runtime or floating-point
   error, we retry the members of a failed batch individually on the same
   device. A persistent error marks every channel of that pair `failed`

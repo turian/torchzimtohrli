@@ -29,6 +29,12 @@ FIELDS = {
     "pair_key", "item_key", "role",
     "reference_path", "reference_sha256", "output_path", "output_sha256",
 }
+EXCURSION_OUTPUTS = (
+    "reference_peak_absolute",
+    "reference_samples_outside_unit_range",
+    "estimate_peak_absolute",
+    "estimate_samples_outside_unit_range",
+)
 
 
 @dataclass(frozen=True)
@@ -38,6 +44,15 @@ class Pair:
     reference_hash: str
     estimate: Path
     estimate_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class ClippedSide:
+    """One side clipped to [-1, 1] on CPU alongside its raw excursion levels."""
+
+    samples: torch.Tensor
+    peak_absolute: float
+    samples_outside_unit_range: int
 
 
 def _unique(entries: list[tuple[str, object]]) -> dict:
@@ -147,6 +162,41 @@ def _channels(path: Path, digest: str) -> torch.Tensor:
     return torch.from_numpy(data.T.copy())
 
 
+def _clipped_side(samples: torch.Tensor) -> ClippedSide:
+    """Clip nonempty finite float32 samples to [-1, 1] and measure raw levels."""
+    import torch
+
+    if samples.dtype != torch.float32 or samples.numel() == 0:
+        raise ValueError(
+            f"expected nonempty float32 samples, got {samples.dtype} {tuple(samples.shape)}"
+        )
+    if not bool(torch.isfinite(samples).all().item()):
+        raise ValueError("samples must be finite")
+    magnitudes = samples.abs()
+    return ClippedSide(
+        samples=samples.clamp(-1.0, 1.0),
+        peak_absolute=float(magnitudes.max().item()),
+        samples_outside_unit_range=int((magnitudes > 1.0).sum(dtype=torch.int64).item()),
+    )
+
+
+def _scored(value: float) -> dict:
+    return {"value": value, "status": "scored", "reason": None}
+
+
+def _excursion_outputs(reference: ClippedSide, estimate: ClippedSide) -> dict[str, dict]:
+    values = (
+        reference.peak_absolute,
+        float(reference.samples_outside_unit_range),
+        estimate.peak_absolute,
+        float(estimate.samples_outside_unit_range),
+    )
+    return {
+        name: _scored(value)
+        for name, value in zip(EXCURSION_OUTPUTS, values, strict=True)
+    }
+
+
 def _missing(channels: int, status: str, reason: str) -> list[dict]:
     return [{"value": None, "status": status, "reason": reason} for _ in range(channels)]
 
@@ -172,17 +222,17 @@ def _score(group, device: str) -> list[list[dict]]:
         # distance_batch raises FloatingPointError for any nonfinite lane.
         # Only the native workers can report an undefined upstream measurement.
         return [
-            [{"value": value, "status": "scored", "reason": None} for value in row]
+            [_scored(value) for value in row]
             for row in values.tolist()
         ]
     return [_score([item], device)[0] for item in group]
 
 
-def _result(key: str, channels: list[dict]) -> dict:
+def _result(key: str, channels: list[dict], excursions: dict[str, dict]) -> dict:
     return {
         "pair_key": key,
         "metric_name": METRIC,
-        "outputs": {"channel_distances": channels},
+        "outputs": {"channel_distances": channels, **excursions},
     }
 
 
@@ -198,25 +248,22 @@ def _batches(groups):
 def _results(block: tuple[Pair, ...], device: str):
     groups = defaultdict(list)
     outcomes = {}
+    excursions = {}
     for pair in block:
         ref = _channels(pair.reference, pair.reference_hash)
         est = _channels(pair.estimate, pair.estimate_hash)
         if ref.shape != est.shape:
             raise ValueError(f"{pair.key}: mismatched WAV shapes")
-        for side, samples in (("reference", ref), ("estimate", est)):
-            if samples.abs().max() > 1:
-                outcomes[pair.key] = _missing(
-                    len(ref), "ineligible", f"{side}_samples_outside_unit_range"
-                )
-                break
-        else:
-            groups[ref.shape].append((pair.key, ref, est))
+        clipped_ref = _clipped_side(ref)
+        clipped_est = _clipped_side(est)
+        excursions[pair.key] = _excursion_outputs(clipped_ref, clipped_est)
+        groups[ref.shape].append((pair.key, clipped_ref.samples, clipped_est.samples))
 
     for batch in _batches(groups):
         for (key, _, _), scores in zip(batch, _score(batch, device), strict=True):
             outcomes[key] = scores
     for pair in block:
-        yield _result(pair.key, outcomes[pair.key])
+        yield _result(pair.key, outcomes[pair.key], excursions[pair.key])
 
 
 def score_pairs(
