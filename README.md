@@ -296,7 +296,7 @@ wall_s`, and reported GPU memory `MEASURED` in
   `~855` ch-s/s mono 5 s frontier and the earlier 32 stereo 8 s pairs table
   (`195.1` stereo audio-s/s = `~390` ch-s/s) reflects both the shorter 5 s
   alignment grid (quadratic DTW cost scales with frame count squared,
-  425 vs. 681 frames) and the earlier run's end-to-end host transfer and
+  426 vs. 681 frames) and the earlier run's end-to-end host transfer and
   validation overhead on a 4-vCPU `torch 2.14.1+cu130` guest versus the
   8-vCPU `torch 2.16.0+cu132` Modal container.
 - **Single-item GPU and PyTorch CPU trail native C++:** unbatched `B = 1` L4

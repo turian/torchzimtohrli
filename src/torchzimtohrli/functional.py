@@ -90,7 +90,10 @@ def zimtohrli_to_mos(distance: Tensor | float) -> Tensor | float:
     if isinstance(distance, bool):
         raise TypeError("distance must be a floating-point torch.Tensor or real number")
     if isinstance(distance, (int, float)):
-        value = float(distance)
+        try:
+            value = float(distance)
+        except OverflowError as exc:
+            raise ValueError("distance must be finite and non-negative") from exc
         if not math.isfinite(value) or value < 0.0:
             raise ValueError("distance must be finite and non-negative")
         exp_neg = math.exp(-_MOS_C * value)
@@ -113,7 +116,7 @@ def zimtohrli_to_mos(distance: Tensor | float) -> Tensor | float:
     with _cuda_device_guard(distance.device), _autocast_disabled(distance.device):
         if distance.numel() == 0:
             return distance.clone()
-        if not _is_vmap_tensor(distance) and not torch.compiler.is_compiling():
+        if not torch.compiler.is_compiling() and not _is_vmap_tensor(distance):
             primal = torch.autograd.forward_ad.unpack_dual(distance).primal.detach()
             lo, hi = torch.aminmax(primal)
             if not (torch.isfinite(lo) & torch.isfinite(hi)) or not (lo >= 0):

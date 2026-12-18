@@ -102,7 +102,7 @@ _FUNCTIONAL_COMPILE_SCRIPT = r"""
 import inspect
 import sys
 import torch
-from torchzimtohrli import zimtohrli, zimtohrli_details
+from torchzimtohrli import zimtohrli, zimtohrli_details, zimtohrli_to_mos
 from torchzimtohrli._api import _COMPILE_DISABLE_REASON, distance, distance_batch
 
 _HAS_DISABLE_REASON = "reason" in inspect.signature(torch.compiler.disable).parameters
@@ -158,6 +158,23 @@ for _ in range(2):
     assert exp.graph_count == 2 and exp.graph_break_count == 1, (
         f"expected 2 graphs and 1 graph break, got {exp.graph_count} / {exp.graph_break_count}"
     )
+
+# 1c. zimtohrli_to_mos compiles under aot_eager (including fullgraph=True) with
+#     bitwise forward + backward parity with eager, short-circuiting _is_vmap_tensor
+#     because torch.compiler.is_compiling() is checked first.
+mos_in = torch.tensor([0.0, 0.005, 0.01, 0.05, 0.1, 1.0, 100.0], dtype=torch.float32)
+d_e = mos_in.detach().clone().requires_grad_(True)
+m_e = zimtohrli_to_mos(d_e)
+(gm_e,) = torch.autograd.grad(m_e.sum(), d_e)
+
+compiled_mos = torch.compile(zimtohrli_to_mos, backend="aot_eager", fullgraph=True)
+d_c = mos_in.detach().clone().requires_grad_(True)
+m_c = compiled_mos(d_c)
+(gm_c,) = torch.autograd.grad(m_c.sum(), d_c)
+
+assert torch.equal(m_e, m_c), "zimtohrli_to_mos: compiled forward drifted from eager"
+assert torch.equal(gm_e, gm_c), "zimtohrli_to_mos: compiled backward drifted from eager"
+assert torch.isfinite(m_c).all() and torch.isfinite(gm_c).all()
 
 # 2. Planted negative control: unguarded traceable helper compiles cleanly under fullgraph=True
 def unguarded_control(x, target):

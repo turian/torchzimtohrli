@@ -4,6 +4,7 @@
 # ///
 """Check update policy offline, or query OSV for the public versions in this tree."""
 import argparse
+import itertools
 import json
 import os
 from pathlib import Path
@@ -13,11 +14,127 @@ import tomllib
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_MATRIX_EXPR_RE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}")
 
 
 def require(ok, message):
     if not ok:
         raise SystemExit(message)
+
+
+def _resolve_matrix_rows(job, filename):
+    strategy = job.get("strategy")
+    require(
+        isinstance(strategy, dict),
+        f"Expected a strategy matrix for setup-uv checksum in {filename}",
+    )
+    matrix = strategy.get("matrix")
+    require(
+        isinstance(matrix, dict) and matrix,
+        f"Expected a static matrix mapping for setup-uv checksum in {filename}",
+    )
+    include = matrix["include"] if "include" in matrix else []
+    exclude = matrix["exclude"] if "exclude" in matrix else []
+    require(
+        isinstance(include, list) and all(isinstance(row, dict) for row in include),
+        f"Expected a list of mappings in matrix.include in {filename}",
+    )
+    require(
+        isinstance(exclude, list) and all(isinstance(row, dict) and row for row in exclude),
+        f"Expected a list of non-empty mappings in matrix.exclude in {filename}",
+    )
+
+    axis_keys = {k: v for k, v in matrix.items() if k not in ("include", "exclude")}
+    for axis, values in axis_keys.items():
+        require(
+            isinstance(values, list) and len(values) > 0,
+            f"Expected a non-empty list for matrix.{axis} in {filename}",
+        )
+
+    rows = []
+    if axis_keys:
+        keys = list(axis_keys)
+        for values in itertools.product(*(axis_keys[k] for k in keys)):
+            combo = dict(zip(keys, values, strict=True))
+            if any(all(combo.get(k) == v for k, v in exc.items()) for exc in exclude):
+                continue
+            rows.append(combo)
+
+    extra_rows = []
+    for inc in include:
+        matched = False
+        if axis_keys:
+            for row in rows:
+                if all(row[k] == inc[k] for k in axis_keys if k in inc):
+                    row.update(inc)
+                    matched = True
+        if not matched:
+            extra_rows.append(dict(inc))
+
+    resolved = [*rows, *extra_rows]
+    require(len(resolved) > 0, f"Empty strategy matrix for setup-uv checksum in {filename}")
+    return resolved, include
+
+
+def _check_setup_uv_checksum(step, job, filename):
+    inputs = step.get("with")
+    require(isinstance(inputs, dict), f"Missing setup-uv inputs in {filename}")
+    checksum = inputs.get("checksum")
+    require(
+        isinstance(checksum, str) and bool(checksum),
+        f"Expected a 64-lowercase-hex setup-uv checksum in {filename}",
+    )
+    if _HEX64_RE.fullmatch(checksum):
+        return
+    matrix_match = _MATRIX_EXPR_RE.fullmatch(checksum)
+    require(
+        matrix_match,
+        f"Expected a 64-lowercase-hex setup-uv checksum in {filename}, got {checksum!r}",
+    )
+    key = matrix_match.group(1)
+    rows, include = _resolve_matrix_rows(job, filename)
+    for inc in include:
+        if key in inc:
+            inc_val = inc[key]
+            require(
+                isinstance(inc_val, str) and bool(_HEX64_RE.fullmatch(inc_val)),
+                f"Expected a 64-lowercase-hex matrix.{key} value in matrix.include in {filename}",
+            )
+    for row in rows:
+        value = row.get(key)
+        require(
+            isinstance(value, str) and bool(_HEX64_RE.fullmatch(value)),
+            f"Expected a 64-lowercase-hex matrix.{key} value for every matrix row in {filename}",
+        )
+
+
+def check_workflow(workflow, filename):
+    require(isinstance(workflow, dict), f"Expected a YAML mapping in {filename}")
+    packages, actions = set(), set()
+    containers = [
+        *(job for job in (workflow.get("jobs") or {}).values() if isinstance(job, dict)),
+        *([workflow["runs"]] if isinstance(workflow.get("runs"), dict) else []),
+    ]
+    for container in containers:
+        for step in [container, *(container.get("steps") or [])]:
+            if not isinstance(step, dict):
+                continue
+            ref = step.get("uses", "")
+            if not ref or ref.startswith("./"):
+                continue
+            match = re.fullmatch(r"([\w.-]+/[\w.-]+)@([0-9a-f]{40})", ref)
+            require(match, f"Expected a pinned action in {filename}")
+            actions.add(match.groups())
+            if ref.startswith("astral-sh/setup-uv@"):
+                _check_setup_uv_checksum(step, container, filename)
+                version = step["with"].get("version")
+                require(
+                    isinstance(version, str) and bool(version),
+                    f"Missing setup-uv version in {filename}",
+                )
+                packages.add(("PyPI", "uv", version))
+    return packages, actions
 
 
 def inventory(root):
@@ -60,16 +177,9 @@ def inventory(root):
         elif filename.startswith((".github/workflows/", ".github/actions/")) and path.suffix in (".yaml", ".yml"):
             text = path.read_text()
             workflow = yaml.safe_load(text)
-            jobs = list(workflow.get("jobs", {}).values()) + [workflow.get("runs", {})]
-            for step in [*jobs, *(s for job in jobs for s in job.get("steps", []))]:
-                ref = step.get("uses", "")
-                if not ref or ref.startswith("./"):
-                    continue
-                match = re.fullmatch(r"([\w.-]+/[\w.-]+)@([0-9a-f]{40})", ref)
-                require(match, f"Expected a pinned action in {filename}")
-                actions.add(match.groups())
-                if ref.startswith("astral-sh/setup-uv@"):
-                    packages.add(("PyPI", "uv", step["with"]["version"]))
+            wf_packages, wf_actions = check_workflow(workflow, filename)
+            packages.update(wf_packages)
+            actions.update(wf_actions)
             packages.update(("PyPI", name.lower(), v) for name, v in re.findall(r"--with ([\w-]+)==([\w.]+)", text))
         elif path.name in ("citation.py", "cuda_audit.py", "dependencies.py", "modal_cuda.py", "modal_fuzz.py", "multigpu_audit.py"):
             header = path.read_text().split("# /// script\n", 1)[1].split("# ///", 1)[0]
