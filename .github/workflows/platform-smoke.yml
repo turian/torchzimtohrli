@@ -109,4 +109,5 @@ jobs:
             tests/test_compile_and_dtype.py \
             tests/test_batch.py \
             tests/test_wav.py \
-            tests/test_resonator_backward.py
+            tests/test_resonator_backward.py \
+            tests/test_ambient_state.py::test_inference_tensors_and_parameters_score_like_plain_inputs

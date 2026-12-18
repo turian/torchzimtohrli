@@ -11,6 +11,7 @@ import math
 import pytest
 import torch
 
+from tools.probe_gradients import clamp_boundary_zero
 from torchzimtohrli import _api, _perceptual, distance, distance_batch
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import nsim
@@ -22,15 +23,7 @@ ROUTE_XFAIL_REASON = (
     "an XPASS means the witness moved, not that the discontinuity was resolved"
 )
 CLAMP_ISSUE = "https://github.com/turian/torchzimtohrli/issues/212"
-
-
-def _clamp_boundary_zero() -> bool:
-    """Return True when torch.clamp(0, 1) emits subgradient 0 at x == 1.0 (PyTorch >= 2.14)."""
-    probe = torch.tensor(1.0, requires_grad=True)
-    return torch.autograd.grad(probe.clamp(0, 1), probe)[0].item() == 0.0
-
-
-_CLAMP_BOUNDARY_ZERO = _clamp_boundary_zero()
+_CLAMP_BOUNDARY_ZERO = clamp_boundary_zero()
 
 
 def _rng(seed: int) -> torch.Generator:

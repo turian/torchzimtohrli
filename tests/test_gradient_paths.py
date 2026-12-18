@@ -9,22 +9,14 @@ from contextlib import contextmanager
 import pytest
 import torch
 
-from tools.probe_gradients import waveform_pair
+from tools.probe_gradients import clamp_boundary_zero, waveform_pair
 from torchzimtohrli import _nsim, _perceptual, distance, distance_batch
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._inputs import prepare_pair
 from torchzimtohrli.functional import zimtohrli
 
 HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
-
-
-def _clamp_boundary_zero() -> bool:
-    """Return True when torch.clamp(0, 1) emits subgradient 0 at x == 1.0 (PyTorch >= 2.14)."""
-    probe = torch.tensor(1.0, requires_grad=True)
-    return torch.autograd.grad(probe.clamp(0, 1), probe)[0].item() == 0.0
-
-
-_CLAMP_BOUNDARY_ZERO = _clamp_boundary_zero()
+_CLAMP_BOUNDARY_ZERO = clamp_boundary_zero()
 
 def _routes(samples=2900):
     # Four lanes, one silent, with ordered routes of 8, 6, 6 and 7 pairs.

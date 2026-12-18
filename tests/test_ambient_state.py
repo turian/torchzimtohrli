@@ -11,6 +11,7 @@ from contextlib import AbstractContextManager, contextmanager
 import pytest
 import torch
 
+from tools.probe_gradients import clamp_boundary_zero
 from torchzimtohrli import distance, distance_batch
 from torchzimtohrli._resonator import drive
 from torchzimtohrli.functional import zimtohrli
@@ -202,13 +203,7 @@ def test_ambient_setting_leaves_the_score_bitwise_unchanged(name):
     assert _bits(scores) == BASELINE
 
 
-def _clamp_boundary_zero() -> bool:
-    """Return True when torch.clamp(0, 1) emits subgradient 0 at x == 1.0 (PyTorch >= 2.14)."""
-    probe = torch.tensor(1.0, requires_grad=True)
-    return torch.autograd.grad(probe.clamp(0, 1), probe)[0].item() == 0.0
-
-
-_CLAMP_BOUNDARY_ZERO = _clamp_boundary_zero()
+_CLAMP_BOUNDARY_ZERO = clamp_boundary_zero()
 
 
 def test_default_device_catches_a_factory_without_a_device(monkeypatch):
