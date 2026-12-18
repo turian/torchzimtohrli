@@ -2,6 +2,7 @@
 
 import math
 import struct
+from fractions import Fraction
 
 import pytest
 import torch
@@ -456,3 +457,297 @@ def test_nsim_and_rms_sqrt_match_ieee_binary32_with_planted_control(monkeypatch)
     assert word(nsim(la, lb, path, length, step_window=1, channel_window=1).item()) == 0x3F7F376C
     assert word(_nsim._sqrt(var).item()) == 0x403504F7
     assert word(reduce_channels(pair, "rms").item()) == 0x3E4A62C2
+
+
+def _f32_scalar(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", float(value)))[0]
+
+
+def _f32_word(value: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", float(value)))[0]
+
+
+def _fraction_window_moments(
+    a_rows: list[list[float]], step_window: int = 8, channel_window: int = 5
+) -> tuple[list[list[Fraction]], list[list[Fraction]]]:
+    """Exact rational active-window mean and variance without prefix sums."""
+    rows, bins = len(a_rows), len(a_rows[0])
+    h, w = min(step_window, rows), min(channel_window, bins)
+    area = Fraction(h * w)
+    grid = [[Fraction(_f32_scalar(v)) for v in row] for row in a_rows]
+
+    def window_mean(field: list[list[Fraction]]) -> list[list[Fraction]]:
+        return [
+            [
+                sum(
+                    (
+                        field[i][j]
+                        for i in range(max(0, t - h + 1), t + 1)
+                        for j in range(max(0, c - w + 1), c + 1)
+                    ),
+                    Fraction(0),
+                )
+                / area
+                for c in range(bins)
+            ]
+            for t in range(rows)
+        ]
+
+    mean_a = window_mean(grid)
+    sq_diff = [
+        [(grid[t][c] - mean_a[t][c]) ** 2 for c in range(bins)]
+        for t in range(rows)
+    ]
+    return mean_a, window_mean(sq_diff)
+
+
+def _google_window_mean_f32(
+    field: list[list[float]], step_window: int = 8, channel_window: int = 5
+) -> list[list[float]]:
+    """Scalar binary32 replay of Google C++ WindowMean (cpp/zimt/zimtohrli.h:395-481)."""
+    rows, bins = len(field), len(field[0])
+    h, w = min(step_window, rows), min(channel_window, bins)
+    prefix = [[_f32_scalar(v) for v in field[0]]]
+    for t in range(1, rows):
+        prefix.append([_f32_scalar(_f32_scalar(field[t][c]) + prefix[t - 1][c]) for c in range(bins)])
+    step_sums = [list(prefix[t]) for t in range(h)]
+    for t in range(h, rows):
+        step_sums.append([_f32_scalar(prefix[t][c] - prefix[t - h][c]) for c in range(bins)])
+    reciprocal = _f32_scalar(1.0 / (h * w))
+    out: list[list[float]] = []
+    for t in range(rows):
+        row_prefix = [step_sums[t][0]]
+        for c in range(1, bins):
+            row_prefix.append(_f32_scalar(row_prefix[c - 1] + step_sums[t][c]))
+        row_win = list(row_prefix[:w])
+        for c in range(w, bins):
+            row_win.append(_f32_scalar(row_prefix[c] - row_prefix[c - w]))
+        out.append([_f32_scalar(v * reciprocal) for v in row_win])
+    return out
+
+
+def _google_moments_f32(
+    a_rows: list[list[float]], step_window: int = 8, channel_window: int = 5
+) -> tuple[list[list[float]], list[list[float]]]:
+    mean_a = _google_window_mean_f32(a_rows, step_window, channel_window)
+    sq_diff = [
+        [_f32_scalar(_f32_scalar(_f32_scalar(a_rows[t][c]) - mean_a[t][c]) ** 2) for c in range(len(a_rows[0]))]
+        for t in range(len(a_rows))
+    ]
+    return mean_a, _google_window_mean_f32(sq_diff, step_window, channel_window)
+
+
+def _paired_history_tensors(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    g = torch.Generator().manual_seed(289)
+    base_a = torch.rand(1, 32, 8, generator=g, dtype=torch.float32) * 0.5
+    base_b = torch.rand(1, 32, 8, generator=g, dtype=torch.float32) * 0.5
+    h0 = base_a.clone()
+    h0[:, 0, :] = 0.0
+    h1 = base_a.clone()
+    h1[:, 0, :] = 1e4
+    return h0.to(device), h1.to(device), base_b.to(device)
+
+
+def test_trailing_sum_prefix_cancellation_matches_google_reference_and_local_derivatives(monkeypatch):
+    # Witness 1 (torchzimtohrli#289 / verifyzimtohrli/tests/budgets.rs):
+    # 16x1 leading-spike sequence with step 0 = 1e4 and alternating {1, 0} tail,
+    # paired against an anti-correlated quiet tail so post-spike var_a / cov
+    # cancellation visibly alters structure and final NSIM.
+    values16 = [1e4] + [1.0 if i % 2 == 1 else 0.0 for i in range(1, 16)]
+    anti16 = [0.0] + [0.0 if i % 2 == 1 else 1.0 for i in range(1, 16)]
+    a16 = torch.tensor(values16, dtype=torch.float32).reshape(1, 16, 1)
+    b16 = torch.tensor(anti16, dtype=torch.float32).reshape(1, 16, 1)
+    path16 = torch.arange(16).repeat(1, 2, 1).transpose(1, 2)
+    length16 = torch.tensor([16])
+
+    _, exact_va16 = _fraction_window_moments([[v] for v in values16], 8, 5)
+    assert exact_va16[15][0] == Fraction(1, 4)
+
+    google_ma16, google_va16 = _google_moments_f32([[v] for v in values16], 8, 5)
+    assert google_va16[15][0] == 0.0
+
+    trace16 = {}
+    sim16 = nsim(a16, b16, path16, length16, trace=trace16)
+    torch.testing.assert_close(
+        trace16["mean_a"][0], torch.tensor(google_ma16, dtype=torch.float32), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        trace16["var_a"][0], torch.tensor(google_va16, dtype=torch.float32), rtol=0, atol=0
+    )
+    assert _f32_word(trace16["var_a"][0, 15, 0].item()) == 0x00000000
+    assert trace16["cov"][0, 15, 0].item() == -0.25
+    assert trace16["structure_base"][0, 15, 0].item() > 0.85
+
+    # Planted negative control: substituting direct active-window summation recovers
+    # the exact Fraction variance 0.25 and breaks parity with pinned Google C++ WindowMean.
+    def direct_trailing_sum(values: torch.Tensor, width: int, dim: int) -> torch.Tensor:
+        return _nsim._window_sum(values, width, dim, leading=False)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_nsim, "_trailing_sum", direct_trailing_sum)
+        direct_trace = {}
+        direct_sim = nsim(a16, b16, path16, length16, trace=direct_trace)
+    assert direct_trace["var_a"][0, 15, 0].item() == 0.25
+    assert direct_trace["cov"][0, 15, 0].item() == -0.25
+    assert direct_trace["structure_base"][0, 15, 0].item() < 0.80
+    assert abs(direct_sim.item() - sim16.item()) > 1e-3
+    # Restoring _trailing_sum recovers exact Google C++ parity.
+    assert torch.equal(nsim(a16, b16, path16, length16), sim16)
+
+    # Witness 2: 32x8 paired-history metamorphic check (H0 vs H1 differ only at t = 0).
+    h0, h1, b32 = _paired_history_tensors(torch.device("cpu"))
+    path32 = torch.arange(32).repeat(1, 2, 1).transpose(1, 2)
+    length32 = torch.tensor([32])
+    exact_ma0, exact_va0 = _fraction_window_moments(h0[0].tolist(), 8, 5)
+    exact_ma1, exact_va1 = _fraction_window_moments(h1[0].tolist(), 8, 5)
+    assert all(
+        exact_ma0[t][c] == exact_ma1[t][c] and exact_va0[t][c] == exact_va1[t][c]
+        for t in range(16, 32)
+        for c in range(8)
+    )
+
+    tr0, tr1 = {}, {}
+    sim0 = nsim(h0, b32, path32, length32, trace=tr0)
+    sim1 = nsim(h1, b32, path32, length32, trace=tr1)
+    google_ma1, google_va1 = _google_moments_f32(h1[0].tolist(), 8, 5)
+    torch.testing.assert_close(
+        tr1["mean_a"][0], torch.tensor(google_ma1, dtype=torch.float32), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        tr1["var_a"][0], torch.tensor(google_va1, dtype=torch.float32), rtol=0, atol=0
+    )
+    assert sim0.item() > sim1.item() + 0.1
+    corrupted = int((tr1["var_a"][0, 16:] != tr0["var_a"][0, 16:]).sum().item())
+    assert corrupted == 128
+    assert tr1["var_a"][0, 16:].min().item() == 0.0
+    assert (tr1["var_a"][0, 16:] - tr0["var_a"][0, 16:]).abs().max().item() > 0.03
+
+    # Reverse-mode (VJP) and forward-mode (JVP) derivatives remain strictly local
+    # and match bit-for-bit between H0 and H1 despite the expired 1e4 leading spike.
+    x0 = h0.clone().requires_grad_(True)
+    x1 = h1.clone().requires_grad_(True)
+    grad_out = torch.zeros_like(h0)
+    grad_out[:, 16:, :] = 1.0
+    _nsim._trailing_sum(x0, 8, 1).backward(grad_out)
+    _nsim._trailing_sum(x1, 8, 1).backward(grad_out)
+    assert torch.equal(x0.grad, x1.grad)
+
+    tangent = torch.zeros_like(h0)
+    tangent[:, 16:, :] = 1.0
+    with torch.autograd.forward_ad.dual_level():
+        _, jvp0 = torch.autograd.forward_ad.unpack_dual(
+            _nsim._trailing_sum(torch.autograd.forward_ad.make_dual(h0, tangent), 8, 1)
+        )
+        _, jvp1 = torch.autograd.forward_ad.unpack_dual(
+            _nsim._trailing_sum(torch.autograd.forward_ad.make_dual(h1, tangent), 8, 1)
+        )
+    assert torch.equal(jvp0, jvp1)
+
+
+def test_trailing_sum_fraction_oracle_property_sweep():
+    # Deterministic seeded property sweep covering both extreme leading spikes
+    # (exact 0-ULP match to Google C++ WindowMean, non-negative var_a, finite NSIM)
+    # and valid-audio perceptual ranges [6, 60] (tight agreement with Fraction oracle).
+    gen = torch.Generator().manual_seed(2890)
+    for case in range(16):
+        rows = int(torch.randint(9, 25, (1,), generator=gen).item())
+        bins = int(torch.randint(1, 7, (1,), generator=gen).item())
+        step_w = int(torch.randint(3, 9, (1,), generator=gen).item())
+        chan_w = int(torch.randint(1, 6, (1,), generator=gen).item())
+        path = torch.arange(rows).repeat(1, 2, 1).transpose(1, 2)
+        length = torch.tensor([rows])
+
+        # 1) Leading-spike regime: exact 0-ULP match with scalar Google WindowMean.
+        a_spike = torch.rand(1, rows, bins, generator=gen, dtype=torch.float32) * 0.5
+        b_spike = torch.rand(1, rows, bins, generator=gen, dtype=torch.float32) * 0.5
+        spike_mag = float(10.0 ** (2 + (case % 3)))
+        a_spike[:, 0, :] = spike_mag
+        tr_spike = {}
+        sim_spike = nsim(
+            a_spike, b_spike, path, length, step_window=step_w, channel_window=chan_w, trace=tr_spike
+        )
+        g_ma, g_va = _google_moments_f32(a_spike[0].tolist(), step_w, chan_w)
+        torch.testing.assert_close(
+            tr_spike["mean_a"][0], torch.tensor(g_ma, dtype=torch.float32), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            tr_spike["var_a"][0], torch.tensor(g_va, dtype=torch.float32), rtol=0, atol=0
+        )
+        assert tr_spike["var_a"].min().item() >= 0.0
+        assert torch.isfinite(sim_spike).all() and 0.0 <= sim_spike.item() <= 1.0
+
+        # 2) Valid-audio perceptual range [6, 60]: tight match with exact Fraction oracle.
+        a_valid = 6.0 + torch.rand(1, rows, bins, generator=gen, dtype=torch.float32) * 54.0
+        b_valid = 6.0 + torch.rand(1, rows, bins, generator=gen, dtype=torch.float32) * 54.0
+        tr_valid = {}
+        sim_valid = nsim(
+            a_valid, b_valid, path, length, step_window=step_w, channel_window=chan_w, trace=tr_valid
+        )
+        f_ma, f_va = _fraction_window_moments(a_valid[0].tolist(), step_w, chan_w)
+        ma_oracle = torch.tensor([[float(v) for v in row] for row in f_ma], dtype=torch.float32)
+        va_oracle = torch.tensor([[float(v) for v in row] for row in f_va], dtype=torch.float32)
+        torch.testing.assert_close(tr_valid["mean_a"][0], ma_oracle, rtol=1e-5, atol=1e-4)
+        torch.testing.assert_close(tr_valid["var_a"][0], va_oracle, rtol=1e-4, atol=2e-3)
+        assert tr_valid["var_a"].min().item() >= 0.0
+        assert torch.isfinite(sim_valid).all() and 0.0 <= sim_valid.item() <= 1.0
+
+    # 3) Valid [-1, 1] burst + quiet-tail waveform pair through public distance().
+    burst = torch.rand(1128, generator=gen, dtype=torch.float32) * 2.0 - 1.0
+    ref = torch.cat((burst, torch.zeros(4512, dtype=torch.float32)))
+    est = torch.cat((burst, torch.full((4512,), 1e-3, dtype=torch.float32)))
+    score = distance(ref, est)
+    assert torch.isfinite(score) and 0.0 <= score.item() <= 1.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, CUDA prefix-sum parity unmeasured")
+def test_cuda_trailing_sum_prefix_cancellation_matches_cpu():
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    values16 = [1e4] + [1.0 if i % 2 == 1 else 0.0 for i in range(1, 16)]
+    anti16 = [0.0] + [0.0 if i % 2 == 1 else 1.0 for i in range(1, 16)]
+    a16_cpu = torch.tensor(values16, dtype=torch.float32).reshape(1, 16, 1)
+    b16_cpu = torch.tensor(anti16, dtype=torch.float32).reshape(1, 16, 1)
+    p16_cpu = torch.arange(16).repeat(1, 2, 1).transpose(1, 2)
+    l16_cpu = torch.tensor([16])
+    tr16_c, tr16_g = {}, {}
+    sim16_c = nsim(a16_cpu, b16_cpu, p16_cpu, l16_cpu, trace=tr16_c)
+    sim16_g = nsim(
+        a16_cpu.to(device), b16_cpu.to(device), p16_cpu.to(device), l16_cpu.to(device), trace=tr16_g
+    )
+    for field in ("mean_a", "var_a", "cov"):
+        assert torch.equal(tr16_c[field], tr16_g[field].cpu()), field
+    assert _f32_word(tr16_g["var_a"][0, 15, 0].item()) == 0x00000000
+    assert tr16_g["cov"][0, 15, 0].item() == -0.25
+    torch.testing.assert_close(sim16_g.cpu(), sim16_c, atol=2e-7, rtol=0)
+
+    h0_cpu, h1_cpu, b32_cpu = _paired_history_tensors(torch.device("cpu"))
+    h0_gpu, h1_gpu, b32_gpu = h0_cpu.to(device), h1_cpu.to(device), b32_cpu.to(device)
+    p_cpu = torch.arange(32).repeat(1, 2, 1).transpose(1, 2)
+    l_cpu = torch.tensor([32])
+    p_gpu, l_gpu = p_cpu.to(device), l_cpu.to(device)
+    for x_cpu, x_gpu in ((h0_cpu, h0_gpu), (h1_cpu, h1_gpu)):
+        tr_c, tr_g = {}, {}
+        sim_c = nsim(x_cpu, b32_cpu, p_cpu, l_cpu, trace=tr_c)
+        sim_g = nsim(x_gpu, b32_gpu, p_gpu, l_gpu, trace=tr_g)
+        for field in ("mean_a", "var_a", "var_b", "cov"):
+            assert torch.equal(tr_c[field], tr_g[field].cpu()), field
+        torch.testing.assert_close(sim_g.cpu(), sim_c, atol=2e-7, rtol=0)
+
+    x0 = h0_gpu.clone().requires_grad_(True)
+    x1 = h1_gpu.clone().requires_grad_(True)
+    grad_out = torch.zeros_like(h0_gpu)
+    grad_out[:, 16:, :] = 1.0
+    _nsim._trailing_sum(x0, 8, 1).backward(grad_out)
+    _nsim._trailing_sum(x1, 8, 1).backward(grad_out)
+    assert torch.equal(x0.grad, x1.grad)
+
+    tangent = torch.zeros_like(h0_gpu)
+    tangent[:, 16:, :] = 1.0
+    with torch.autograd.forward_ad.dual_level():
+        _, jvp0 = torch.autograd.forward_ad.unpack_dual(
+            _nsim._trailing_sum(torch.autograd.forward_ad.make_dual(h0_gpu, tangent), 8, 1)
+        )
+        _, jvp1 = torch.autograd.forward_ad.unpack_dual(
+            _nsim._trailing_sum(torch.autograd.forward_ad.make_dual(h1_gpu, tangent), 8, 1)
+        )
+    assert torch.equal(jvp0, jvp1)
