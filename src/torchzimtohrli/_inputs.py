@@ -17,6 +17,13 @@ def _cuda_device_guard(device: torch.device) -> AbstractContextManager[None]:
     return nullcontext()
 
 
+def _autocast_disabled(device: torch.device) -> AbstractContextManager[None]:
+    """Disable caller autocast only when active so non-autocast calls avoid extra guards."""
+    if device.type in ("cpu", "cuda") and torch.is_autocast_enabled(device.type):
+        return torch.amp.autocast(device_type=device.type, enabled=False)
+    return nullcontext()
+
+
 def check_extent(lanes: int, samples: int) -> None:
     # A full ODAQ trial can span 782,947 samples. Keep the maximum input
     # allocation below the existing 64 x 384,000 bound for long calls.
@@ -89,8 +96,17 @@ def _check_pair(reference: Tensor, estimate: Tensor) -> tuple[int, int]:
             raise TypeError(f"{name} must have dtype torch.float32")
     if reference.device != estimate.device:
         raise ValueError("reference and estimate must be on the same device")
+    if reference.device.type == "mps":
+        raise ValueError(
+            "waveforms must be on CPU or CUDA; Apple Silicon MPS is currently "
+            "unsupported because zimtohrli requires float64 alignment arithmetic "
+            "— move waveforms with .cpu() before scoring"
+        )
     if reference.device.type not in ("cpu", "cuda"):
-        raise ValueError("waveforms must be on CPU or CUDA")
+        raise ValueError(
+            f"waveforms must be on CPU or CUDA, got {reference.device.type!r}; "
+            "move waveforms with .cpu() before scoring"
+        )
 
     samples = reference.shape[-1]
     lanes = reference.numel() // samples
