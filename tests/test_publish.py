@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -120,3 +121,20 @@ class Promotion(unittest.TestCase):
                 changed, changed_pin, _ = candidate(**change)
                 verify_pair(changed, changed_pin, COMMIT)
         self.assertEqual(verify_pair(bundle, pin, COMMIT), hashes)
+
+    def test_served_retry_window_exceeds_fastly_negative_cache(self):
+        workflow = (dist.ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
+        _, sep, served = workflow.partition("\n  served:\n")
+        self.assertTrue(sep, "missing served job in publish.yml")
+        match = re.search(r"delays=\(([^)]+)\)", served)
+        self.assertIsNotNone(match, "missing stepped backoff delays array in served job")
+        delays = [int(value) for value in match.group(1).split()]
+        self.assertGreaterEqual(len(delays), 2)
+        self.assertEqual(delays[-1], 0, "final served attempt should not sleep afterwards")
+        sleeps = delays[:-1]
+        self.assertTrue(all(step > 0 for step in sleeps))
+        self.assertEqual(sleeps, sorted(sleeps), "backoff delays should be non-decreasing")
+        self.assertGreaterEqual(sum(sleeps), 180)
+        self.assertIn('elif [[ "$code" != 404 ]]; then exit 1; fi', served)
+        self.assertIn('test "$code" = 200', served)
+        self.assertIn("jq -e '.urls | length == 2' index.json", served)
