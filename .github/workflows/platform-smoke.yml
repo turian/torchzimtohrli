@@ -80,8 +80,10 @@ jobs:
           "$SMOKE_PY" -I - <<'PYTHON'
           import os
           import platform
+          import statistics
+          import subprocess
           import sys
-          import time
+          import textwrap
           import torch
 
           expected_torch = os.environ["SMOKE_TORCH"]
@@ -91,19 +93,40 @@ jobs:
           assert torch.version.cuda is None, f"expected CPU build, got cuda={torch.version.cuda}"
           assert "torch._dynamo" not in sys.modules
 
-          t0 = time.perf_counter()
-          import torchzimtohrli
-          elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-          assert "torch._dynamo" not in sys.modules
-          assert "torchmetrics" not in sys.modules
-          assert elapsed_ms < 100.0, f"warm import took {elapsed_ms:.1f} ms (limit 100 ms)"
+          probe = textwrap.dedent(
+              """
+              import sys, time, torch
+              assert "torch._dynamo" not in sys.modules
+              t0 = time.perf_counter()
+              import torchzimtohrli
+              elapsed_ms = (time.perf_counter() - t0) * 1000.0
+              assert "torch._dynamo" not in sys.modules
+              assert "torchmetrics" not in sys.modules
+              print(f"{elapsed_ms:.6f}")
+              """
+          )
+          samples_ms = []
+          for _ in range(3):
+              proc = subprocess.run(
+                  [sys.executable, "-I", "-c", probe],
+                  capture_output=True,
+                  text=True,
+                  timeout=60,
+                  check=False,
+              )
+              assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+              samples_ms.append(float(proc.stdout.strip()))
+          median_ms = statistics.median(samples_ms)
+          assert median_ms < 100.0, (
+              f"median warm import took {median_ms:.1f} ms across runs {samples_ms} (limit 100 ms)"
+          )
 
           mps_avail = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
           print(
               f"platform={platform.platform()} machine={platform.machine()} "
               f"python={platform.python_version()} torch={torch.__version__} "
-              f"mps_available={mps_avail} warm_import_ms={elapsed_ms:.2f}"
+              f"mps_available={mps_avail} warm_import_median_ms={median_ms:.2f} "
+              f"samples_ms={[round(x, 2) for x in samples_ms]}"
           )
           PYTHON
           "$SMOKE_PY" -m pytest -q \

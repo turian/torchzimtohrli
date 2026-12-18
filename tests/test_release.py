@@ -65,6 +65,13 @@ def test_manifest_rejects_wrong_version_archive_names(manifest):
     }
     ref, python = manifest["commit"], manifest["build"]["python"]
     sdist, wheel = manifest["artifacts"]
+    valid_receipt = release.check_manifest(
+        installation_log(manifest, []), ref, python, expected_lock_sha256=LOCK
+    )
+    assert valid_receipt["archives"] == {
+        sdist["filename"]: sdist["sha256"],
+        wheel["filename"]: wheel["sha256"],
+    }
     for wrong in ("0.9.2", "0.9.4"):
         bad_sdist = sdist | {"filename": f"torchzimtohrli-{wrong}.tar.gz"}
         bad_wheel = wheel | {"filename": f"torchzimtohrli-{wrong}-py3-none-any.whl"}

@@ -149,7 +149,8 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
     if versions != [f'version: "{version}"']:
         raise ValueError(f"CITATION.cff version must match {metadata} version {version}")
     if (
-        fields.get_all("Name") != [NAME]
+        project["version"] != VERSION
+        or fields.get_all("Name") != [NAME]
         or fields.get_all("Summary") != [project["description"]]
         or fields.get_all("Version") != [VERSION]
         or fields.get_all("Author") != ["Joseph Turian"]
@@ -277,8 +278,8 @@ def audit(archive: Path) -> dict:
 PROBE = """
 import hashlib, importlib.metadata, importlib.util, json, sys, sysconfig
 from pathlib import Path
-if len(sys.argv) > 3:
-    sys.path.insert(0, sys.argv[3])
+if len(sys.argv) > 4:
+    sys.path.insert(0, sys.argv[4])
 path = Path(importlib.util.find_spec("torchzimtohrli").origin).resolve()
 expected = Path(sysconfig.get_path("purelib")).resolve() / "torchzimtohrli" / "__init__.py"
 if path != expected:
@@ -298,7 +299,7 @@ if has_metrics != expect_metrics:
 import torch, torchzimtohrli
 if "torchmetrics" in sys.modules:
     sys.exit("torchmetrics imported eagerly by torchzimtohrli")
-if importlib.metadata.version("torchzimtohrli") != "0.9.3":
+if importlib.metadata.version("torchzimtohrli") != sys.argv[3]:
     sys.exit("installed version changed")
 if expect_metrics:
     import torchmetrics
@@ -322,11 +323,12 @@ def _check_installed_modules(
     probe = [*command, "-c", PROBE]
     digests = json.dumps(hashes)
     flag = "1" if expect_metrics else "0"
-    subprocess.run([*probe, digests, flag], cwd=work, env=env, check=True)
+    subprocess.run([*probe, digests, flag, VERSION], cwd=work, env=env, check=True)
     stale = hashes | {"metric.py": hashlib.sha256(b"").hexdigest()}
     for args, reason in [
-        ((digests, flag, ROOT / "src"), f"checkout shadow: {ROOT / 'src'}"),
-        ((json.dumps(stale), flag), "installed module digest mismatch: metric.py"),
+        ((digests, flag, VERSION, ROOT / "src"), f"checkout shadow: {ROOT / 'src'}"),
+        ((json.dumps(stale), flag, VERSION), "installed module digest mismatch: metric.py"),
+        ((digests, flag, f"{VERSION}.wrong"), "installed version changed"),
     ]:
         try:
             subprocess.run([*probe, *args], cwd=work, env=env, check=True, capture_output=True, text=True)
@@ -397,7 +399,7 @@ def _mutant_install(archive: Path, env: dict, deps: tuple, run: tuple) -> dict[s
     uv(*deps)
     uv("pip", "install", "--python", python, "--no-deps", wheel)
     uv("pip", "check", "--python", python)
-    uv(*run, "-c", PROBE, json.dumps(expected), "0")
+    uv(*run, "-c", PROBE, json.dumps(expected), "0", VERSION)
     return {
         "TORCHZIMTOHRLI_TIE_MUTANT_PYTHON": str(python),
         "TORCHZIMTOHRLI_TIE_MUTANT_WHEEL": str(wheel),
@@ -510,7 +512,7 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
     uv(*run, "examples/tensors.py")
 
     uv(*deps, "--inexact", "--extra", "metrics", "--group", "test")
-    uv(*run, "-c", PROBE, json.dumps(receipt["module_sha256"]), "1")
+    uv(*run, "-c", PROBE, json.dumps(receipt["module_sha256"]), "1", VERSION)
     mode = "sdist" if archive.suffix != ".whl" else "pristine"
     if mode == "pristine" and sys.version_info[:2] == (3, 13):
         mode = "wheel"
@@ -524,6 +526,7 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
         TORCHZIMTOHRLI_TIE_ARCHIVE=str(archive),
         TORCHZIMTOHRLI_TIE_ARCHIVE_SHA256=receipt["sha256"],
         TORCHZIMTOHRLI_TIE_COMMIT=commit,
+        TORCHZIMTOHRLI_TIE_VERSION=VERSION,
         TORCHZIMTOHRLI_ALIGNMENT_SHA256=receipt["module_sha256"]["_alignment.py"],
     )
     # The tie replay emits its own receipt. Preserve the v1 manifest's three suite keys.

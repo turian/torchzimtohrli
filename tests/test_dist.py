@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools.check_dist import (
-    ARCHIVES, INFO, LICENSES, MODULES, NAME, PACKAGE_DATA, PREFIX, ROOT, SCHEMA, VERSION,
+    ARCHIVES, INFO, LICENSES, MODULES, NAME, PACKAGE_DATA, PREFIX, PROBE, ROOT, SCHEMA, VERSION,
     _change_tie, _check_reviewed_modules, _direction_receipt, _executed_tests, _module_hashes,
     _package_fields, _stage_archive, _stage_installed_tests, _wheel_files, check_retrieval,
     validate, validate_wheel, verify_manifest,
@@ -79,6 +79,7 @@ class DistributionChecks(unittest.TestCase):
     def test_validate_rejects_wrong_archive_version(self):
         self.assertEqual(VERSION, "0.9.3")
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        self.assertEqual(VERSION, project["version"])
         citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
 
         def build_files(*, wheel: bool, version: str) -> dict[str, bytes]:
@@ -143,6 +144,67 @@ class DistributionChecks(unittest.TestCase):
                     bad = build_files(wheel=wheel, version=wrong)
                     with self.assertRaisesRegex(ValueError, "invalid package metadata"):
                         validate(bad, wheel=wheel, citation=matching_citation)
+
+    def test_installed_probe_rejects_wrong_version(self):
+        self.assertEqual(VERSION, "0.9.3")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            purelib = root / "purelib"
+            pkg = purelib / NAME
+            pkg.mkdir(parents=True)
+            init_source = (
+                "def __getattr__(name):\n"
+                "    if name == 'Zimtohrli':\n"
+                "        raise ModuleNotFoundError(\n"
+                "            'Install torchzimtohrli[metrics]', name='torchmetrics'\n"
+                "        )\n"
+                "    raise AttributeError(name)\n"
+            )
+            (pkg / "__init__.py").write_text(init_source, encoding="utf-8")
+            (pkg / "py.typed").write_bytes(b"")
+            (purelib / "torch.py").write_text("__version__ = '2.14.1+cpu'\n", encoding="utf-8")
+            digests = json.dumps({
+                "__init__.py": hashlib.sha256((pkg / "__init__.py").read_bytes()).hexdigest()
+            })
+
+            runner = (
+                "import sys, sysconfig\n"
+                "purelib = sys.argv.pop(1)\n"
+                "sys.path.insert(0, purelib)\n"
+                "orig_get_path = sysconfig.get_path\n"
+                "sysconfig.get_path = lambda name, *a, **kw: "
+                "purelib if name == 'purelib' else orig_get_path(name, *a, **kw)\n"
+                "exec(sys.argv.pop(1), {'__name__': '__main__'})\n"
+            )
+
+            def run_with_installed_version(installed: str) -> subprocess.CompletedProcess[str]:
+                for existing in purelib.glob("*.dist-info"):
+                    for child in existing.iterdir():
+                        child.unlink()
+                    existing.rmdir()
+                dist_info = purelib / f"{NAME}-{installed}.dist-info"
+                dist_info.mkdir()
+                (dist_info / "METADATA").write_text(
+                    f"Metadata-Version: 2.1\nName: {NAME}\nVersion: {installed}\n",
+                    encoding="utf-8",
+                )
+                return subprocess.run(
+                    [sys.executable, "-I", "-S", "-c", runner, str(purelib), PROBE, digests, "0", VERSION],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+
+            ok = run_with_installed_version("0.9.3")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("no-torchmetrics", ok.stdout)
+            for wrong in ("0.9.2", "0.9.4"):
+                with self.subTest(installed=wrong):
+                    bad = run_with_installed_version(wrong)
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertIn("installed version changed", bad.stderr)
 
     def test_count_only_executed_installed_tests(self):
         cases = (

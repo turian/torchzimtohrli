@@ -8,6 +8,7 @@ import io
 import json
 import re
 import sys
+import tomllib
 import warnings
 from collections import defaultdict
 from dataclasses import dataclass
@@ -33,7 +34,9 @@ if TYPE_CHECKING:
     import torch
 
 GOOGLE_PIN = "bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94"
-CANDIDATE = "0.9.3"
+CANDIDATE = tomllib.loads(
+    (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8")
+)["project"]["version"]
 METRIC = f"torchzimtohrli_{CANDIDATE.replace('.', '_')}_{GOOGLE_PIN}"
 FIELDS = {
     "pair_key", "item_key", "role",

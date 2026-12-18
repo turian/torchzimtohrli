@@ -125,8 +125,10 @@ def check_workflow(workflow, filename):
                 continue
             match = re.fullmatch(r"([\w.-]+/[\w.-]+)@([0-9a-f]{40})", ref)
             require(match, f"Expected a pinned action in {filename}")
-            actions.add(match.groups())
-            if ref.startswith("astral-sh/setup-uv@"):
+            repo, sha = match.groups()
+            repo_lower = repo.lower()
+            actions.add((repo_lower, sha))
+            if repo_lower == "astral-sh/setup-uv":
                 _check_setup_uv_checksum(step, container, filename)
                 version = step["with"].get("version")
                 require(
@@ -201,7 +203,7 @@ def inventory(root):
         for group in entry.get("groups", {}).values():
             require(group.get("applies-to") == "version-updates", "Keep security proposals separate")
     require(packages and actions, "Empty dependency inventory")
-    require(len(actions) == len({repo for repo, _ in actions}), "Align action pins across workflows")
+    require(len(actions) == len({repo.lower() for repo, _ in actions}), "Align action pins across workflows")
     return packages, actions
 
 
