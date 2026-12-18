@@ -328,6 +328,164 @@ def test_check_workflow_rejects_top_level_checksum_matrix_with_uncovered_include
         dependencies.check_workflow(uncovered_include, ".github/workflows/matrix.yml")
 
 
+def test_check_workflow_rejects_top_level_checksum_matrix_include_override_with_non_hex():
+    base_matrix = {
+        "os": ["ubuntu-latest", "macos-latest"],
+        "uv_checksum": [VALID_CHECKSUM_A],
+    }
+
+    def workflow_with_include(include_rows: list[dict[str, object]]) -> dict[str, object]:
+        return {
+            "jobs": {
+                "smoke": {
+                    "strategy": {
+                        "matrix": {
+                            **base_matrix,
+                            "include": include_rows,
+                        }
+                    },
+                    "steps": [
+                        {
+                            "uses": SETUP_UV_REF,
+                            "with": {"version": "0.13.10", "checksum": "${{ matrix.uv_checksum }}"},
+                        }
+                    ],
+                }
+            }
+        }
+
+    # Positive control: valid hex include row alongside top-level uv_checksum axis passes.
+    packages, _ = dependencies.check_workflow(
+        workflow_with_include([{"os": "macos-latest", "uv_checksum": VALID_CHECKSUM_B}]),
+        ".github/workflows/matrix.yml",
+    )
+    assert ("PyPI", "uv", "0.13.10") in packages
+
+    # Planted negative control: top-level uv_checksum axis with an include entry overriding an
+    # existing os row with a non-hex value must be rejected.
+    for bad_value in ("not-a-hex-checksum", "g" * 64, VALID_CHECKSUM_B.upper(), "", None, 123):
+        with pytest.raises(SystemExit, match=r"matrix\.uv_checksum"):
+            dependencies.check_workflow(
+                workflow_with_include([{"os": "macos-latest", "uv_checksum": bad_value}]),
+                ".github/workflows/matrix.yml",
+            )
+
+    # Planted negative control: an include entry setting a non-hex checksum on an existing axis
+    # row is rejected even if a subsequent include entry overwrites it with a valid checksum.
+    shadowed_override = {
+        "jobs": {
+            "smoke": {
+                "strategy": {
+                    "matrix": {
+                        "os": ["ubuntu-latest", "macos-latest"],
+                        "include": [
+                            {"os": "ubuntu-latest", "uv_checksum": VALID_CHECKSUM_A},
+                            {"os": "macos-latest", "uv_checksum": "not-a-hex-checksum"},
+                            {"os": "macos-latest", "uv_checksum": VALID_CHECKSUM_B},
+                        ],
+                    }
+                },
+                "steps": [
+                    {
+                        "uses": SETUP_UV_REF,
+                        "with": {"version": "0.13.10", "checksum": "${{ matrix.uv_checksum }}"},
+                    }
+                ],
+            }
+        }
+    }
+    with pytest.raises(SystemExit, match=r"matrix\.uv_checksum"):
+        dependencies.check_workflow(shadowed_override, ".github/workflows/matrix.yml")
+
+
+def test_check_workflow_normalizes_action_names_for_pin_alignment():
+    sha_a = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    sha_b = "0" * 40
+
+    # Positive control: mixed-case references to the same action and SHA collapse to one lowercase entry.
+    aligned = {
+        "jobs": {
+            "a": {"steps": [{"uses": f"actions/checkout@{sha_a}"}]},
+            "b": {"steps": [{"uses": f"Actions/Checkout@{sha_a}"}]},
+        }
+    }
+    _, actions = dependencies.check_workflow(aligned, ".github/workflows/ci.yml")
+    assert actions == {("actions/checkout", sha_a)}
+
+    # Planted negative control: mixed-case references with distinct SHAs both normalize to lowercase,
+    # exposing the duplicate action key directly from check_workflow().
+    mismatched = {
+        "jobs": {
+            "a": {"steps": [{"uses": f"actions/checkout@{sha_a}"}]},
+            "b": {"steps": [{"uses": f"Actions/Checkout@{sha_b}"}]},
+        }
+    }
+    _, mismatch_actions = dependencies.check_workflow(mismatched, ".github/workflows/ci.yml")
+    assert mismatch_actions == {("actions/checkout", sha_a), ("actions/checkout", sha_b)}
+    assert len({repo for repo, _ in mismatch_actions}) == 1
+
+
+def test_inventory_pin_alignment_defends_against_mixed_case_actions_independently(
+    tmp_path, monkeypatch
+):
+    if importlib.util.find_spec("yaml") is None:
+        monkeypatch.setitem(sys.modules, "yaml", types.SimpleNamespace(safe_load=json.loads))
+
+    real_check_output = subprocess.check_output
+
+    def fake_check_output(cmd, *args, **kwargs):
+        if cmd == ["uv", "--version"]:
+            return "uv 0.13.10\n"
+        return real_check_output(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(dependencies.subprocess, "check_output", fake_check_output)
+
+    repo = tmp_path / "repo"
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    dependabot = {
+        "version": 2,
+        "updates": [
+            {
+                "package-ecosystem": "github-actions",
+                "directory": "/",
+                "schedule": {"interval": "weekly"},
+                "cooldown": {"default-days": 14},
+            }
+        ],
+    }
+    (repo / ".github" / "dependabot.yml").write_text(json.dumps(dependabot), encoding="utf-8")
+    (repo / ".github" / "workflows" / "ci.yml").write_text("{}", encoding="utf-8")
+    (repo / ".github" / "workflows" / "other.yml").write_text("{}", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+
+    sha_a = "3d3c42e5aac5ba805825da76410c181273ba90b1"
+    sha_b = "0" * 40
+
+    # Bypass check_workflow()'s own lowercasing so inventory()'s defensive .lower() is tested directly.
+    def stub_check_workflow(other_action: tuple[str, str]):
+        def _fake(_workflow, filename):
+            if filename.endswith("ci.yml"):
+                return {("PyPI", "uv", "0.13.10")}, {
+                    ("astral-sh/setup-uv", SETUP_UV_SHA),
+                    ("actions/checkout", sha_a),
+                }
+            return set(), {other_action}
+
+        return _fake
+
+    # Positive control: consistent lowercase action pin passes.
+    monkeypatch.setattr(dependencies, "check_workflow", stub_check_workflow(("actions/checkout", sha_a)))
+    _, actions = dependencies.inventory(repo)
+    assert ("actions/checkout", sha_a) in actions
+
+    # Negative controls: mixed-case action pins (different SHA or un-normalized casing) fail in inventory().
+    for bad_other in (("Actions/Checkout", sha_b), ("Actions/Checkout", sha_a)):
+        monkeypatch.setattr(dependencies, "check_workflow", stub_check_workflow(bad_other))
+        with pytest.raises(SystemExit, match="Align action pins across workflows"):
+            dependencies.inventory(repo)
+
+
 def test_inventory_enforces_setup_uv_checksum_and_case_insensitive_pin_alignment(
     tmp_path, monkeypatch
 ):
