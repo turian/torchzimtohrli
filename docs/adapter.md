@@ -7,7 +7,7 @@ The pinned application registers two native builds. This third command is
 opt-in for an isolated replay. It leaves both registered columns unchanged.
 
 The worker writes one series named
-`torchzimtohrli_0_9_1_bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94`.
+`torchzimtohrli_0_9_2_bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94`.
 The suffix identifies the proposed [Google distance profile](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670).
 We have yet to establish numerical compatibility.
 

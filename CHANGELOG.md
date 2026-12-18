@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.9.2] - 2026-12-18
+
+### Numerical precision and stateful metric hardening
+
+- We evaluated the filterbank window exponential in IEEE-754 binary64 before
+  rounding to binary32, matching the pinned reference rounding across CPU and
+  CUDA ([#297](https://github.com/turian/torchzimtohrli/pull/297)).
+- We evaluated binary32 NSIM and RMS `sqrt` operations in binary64 before
+  binary32 rounding for IEEE-754 fidelity across platforms
+  ([#307](https://github.com/turian/torchzimtohrli/pull/307)).
+- We hardened `Zimtohrli._load_from_state_dict` to preserve `float64`/`int64`
+  accumulator dtypes and reject invalid serialized state, and added an
+  unpackaged metric-state observer for paired checkpoint verification
+  ([#305](https://github.com/turian/torchzimtohrli/pull/305),
+  [#311](https://github.com/turian/torchzimtohrli/pull/311)).
+
+### CUDA execution contracts, multi-GPU safety and verification tooling
+
+- We hardened the `torch.compile` boundary with `@torch.compiler.disable`,
+  explicit `Zimtohrli` dtype casts, 16-thread cold NVRTC module locks,
+  `compute-sanitizer --tool synccheck` coverage, and 32-bit CUDA index-bound
+  guards ([#316](https://github.com/turian/torchzimtohrli/pull/316)).
+- We enforced CUDA boundary device guards across public and internal scoring
+  entry points and added an `L4:2` multi-GPU audit suite
+  ([#321](https://github.com/turian/torchzimtohrli/pull/321)).
+- We added a device-independent constants parity check and a Modal L4
+  `cuda_audit.py` runner with `compute-sanitizer` coverage
+  ([#299](https://github.com/turian/torchzimtohrli/pull/299)).
+- We added a persistent `Hypothesis` differential fuzzer against pinned Google
+  C++ `Pyohrli` ([#314](https://github.com/turian/torchzimtohrli/pull/314)).
+
+### Release workflows and documentation
+
+- We extended the `publish.yml` post-upload PyPI `/json` verification retry
+  window to 185 seconds so Fastly negative-cache 404 responses expire cleanly
+  ([#324](https://github.com/turian/torchzimtohrli/pull/324)).
+- We clarified perceptual dissimilarity terminology and API naming in
+  `README.md` ([#323](https://github.com/turian/torchzimtohrli/pull/323)).
+
 ## [0.9.1] - 2026-12-17
 
 ### Packaging and optional dependencies
