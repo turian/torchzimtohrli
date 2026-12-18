@@ -19,7 +19,7 @@ except ModuleNotFoundError as exc:
     raise
 
 from ._api import _compiler_disable
-from ._inputs import _cuda_device_guard
+from ._inputs import _autocast_disabled, _cuda_device_guard
 from .functional import _check_backend, _check_fs, _prepare_waveforms, zimtohrli
 
 
@@ -187,11 +187,12 @@ class Zimtohrli(Metric):
             super().reset()
 
     def _check_metric_device(self, preds: Tensor, target: Tensor) -> None:
-        # Leave non-tensors and mismatched pairs to the functional validator.
+        # Leave non-tensors, mismatched pairs, and unsupported MPS inputs to the functional validator.
         if (
             isinstance(preds, Tensor)
             and isinstance(target, Tensor)
             and preds.device == target.device
+            and preds.device.type != "mps"
             and preds.device != self.sum_distance.device
         ):
             raise RuntimeError(
@@ -415,7 +416,7 @@ class Zimtohrli(Metric):
     def update(self, preds: Tensor, target: Tensor) -> None:
         """Accumulate a sum and count without retaining the individual results."""
         self._check_metric_device(preds, target)
-        with self._device_guard():
+        with self._device_guard(), _autocast_disabled(self.sum_distance.device):
             values = zimtohrli(preds, target, self.fs, backend=self.backend)
             batch_sum = values.sum(dtype=self.sum_distance.dtype)
             count = values.numel()
@@ -437,5 +438,5 @@ class Zimtohrli(Metric):
 
     def compute(self) -> Tensor:
         """Return the global mean as float32, or NaN when no waveforms have been observed."""
-        with self._device_guard():
+        with self._device_guard(), _autocast_disabled(self.sum_distance.device):
             return (self.sum_distance / self.total).to(torch.float32)

@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
+import warnings
 
 import pytest
 import torch
@@ -227,7 +228,8 @@ def test_loader_decision_table_and_mutant_controls(monkeypatch):
                 fused._kernels.__wrapped__(device, walk=False)
             assert calls == []
 
-    # Unsupported compute capability (12.1 not in supported archs) must fail closed.
+    # Unsupported compute capability (12.1 not in supported archs) must fail closed
+    # with an actionable message naming arch, NVRTC version, and driver version.
     nvrtc, _ = _fake_nvrtc(version=(13, 2), archs=(89, 90, 100, 120), with_cubin=True)
     driver = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13020))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (12, 1))
@@ -236,7 +238,11 @@ def test_loader_decision_table_and_mutant_controls(monkeypatch):
         sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=pytest.fail)
     )
     assert not fused.available.__wrapped__(device)
-    assert fused._unavailable_reason(device) == fused._UNAVAILABLE
+    arch_reason = fused._unavailable_reason(device)
+    assert arch_reason is not None
+    assert "sm_121" in arch_reason and "13.2" in arch_reason and "backend='torch'" in arch_reason
+    with pytest.raises(RuntimeError, match=r"sm_121.*13\.2.*backend='torch'"):
+        fused._kernels.__wrapped__(device, walk=False)
 
     # Explicit mutant controls: confirm the decision table rejects every broken rule.
     expected = [(d, n, c, ok) for d, n, c, ok in _DECISION_TABLE]
@@ -565,18 +571,62 @@ def test_automatic_call_surfaces_compiler_and_loader_failures(monkeypatch):
     # Each attempt must reach the compiler even if another test warmed the cache.
     monkeypatch.setattr(fused, "_kernels", fused._kernels.__wrapped__)
     signal = torch.linspace(-0.5, 0.5, 4096, device="cuda")
-    with monkeypatch.context() as patch:
-        patch.setattr(fused, "available", lambda device: False)
-        with pytest.raises(RuntimeError, match="requires compatible CUDA bindings, NVRTC and PyTorch"):
-            zimtohrli(signal, signal, backend="cuda_fused")
-    with monkeypatch.context() as patch:
-        patch.setattr(fused, "_BANK", "\n#error intentional_compile_fault\n")
-        with pytest.raises(RuntimeError, match="NVRTC returned .*intentional_compile_fault"):
-            zimtohrli(signal, signal)
-    with monkeypatch.context() as patch:
-        patch.setattr(_utils, "_cuda_load_module", _raising(RuntimeError("loader fault")))
-        with pytest.raises(RuntimeError, match="loader fault"):
-            zimtohrli(signal, signal)
+    baseline = zimtohrli(signal, signal, backend="torch")
+    major, minor = torch.cuda.get_device_capability(signal.device)
+    arch = f"sm_{major}{minor}"
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(fused, "available", lambda device: False)
+            with pytest.raises(RuntimeError, match="requires compatible CUDA bindings, NVRTC and PyTorch"):
+                zimtohrli(signal, signal, backend="cuda_fused")
+
+        # Strict mode (TORCHZIMTOHRLI_STRICT_CUDA_FUSED=1): automatic calls fail closed.
+        with monkeypatch.context() as patch:
+            patch.setenv(fused._STRICT_ENV, "1")
+            patch.setattr(fused, "_BANK", "\n#error intentional_compile_fault\n")
+            with pytest.raises(RuntimeError, match="NVRTC returned .*intentional_compile_fault"):
+                zimtohrli(signal, signal)
+        with monkeypatch.context() as patch:
+            patch.setenv(fused._STRICT_ENV, "1")
+            patch.setattr(_utils, "_cuda_load_module", _raising(RuntimeError("loader fault")))
+            with pytest.raises(RuntimeError, match="loader fault"):
+                zimtohrli(signal, signal)
+
+        # Default mode: automatic calls fall back cleanly to eager PyTorch CUDA with
+        # a single UserWarning naming arch, driver version, and NVRTC version, and cache
+        # the failure so repeat calls do not recompile or warn again.
+        fused.available.cache_clear()
+        with monkeypatch.context() as patch:
+            patch.delenv(fused._STRICT_ENV, raising=False)
+            load_calls = 0
+
+            def failing_load(binary, names):
+                nonlocal load_calls
+                load_calls += 1
+                raise RuntimeError("CUDA error: the provided PTX was compiled with an unsupported toolchain")
+
+            patch.setattr(_utils, "_cuda_load_module", failing_load)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                first = zimtohrli(signal, signal, backend="auto")
+                second = zimtohrli(signal, signal, backend="auto")
+            assert torch.equal(first, baseline) and torch.equal(second, baseline)
+            assert load_calls == 1
+            assert not fused.available(signal.device)
+            user_warnings = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
+            assert len(user_warnings) == 1
+            assert arch in user_warnings[0] and "CUDA driver" in user_warnings[0] and "NVRTC" in user_warnings[0]
+            assert "unsupported toolchain" in user_warnings[0]
+            with pytest.raises(RuntimeError, match="unsupported toolchain"):
+                zimtohrli(signal, signal, backend="cuda_fused")
+            patch.setenv(fused._STRICT_ENV, "1")
+            with pytest.raises(RuntimeError, match="unsupported toolchain"):
+                zimtohrli(signal, signal, backend="auto")
+    finally:
+        fused._available_cache_clear()
+        fused._kernels_cache_clear()
+
     assert zimtohrli(signal, signal, backend="cuda_fused").isfinite()
 
 
@@ -659,23 +709,58 @@ def test_real_cuda_incompatible_driver_falls_back_in_auto_and_refuses_explicit(m
     nvrtc_major, nvrtc_minor = fused._nvrtc_version(nvrtc)
     signal = torch.linspace(-0.5, 0.5, 4096, device="cuda")
     baseline = zimtohrli(signal, signal, backend="torch")
+    major, minor = torch.cuda.get_device_capability(signal.device)
+    arch = f"sm_{major}{minor}"
 
-    monkeypatch.setattr(fused, "available", fused.available.__wrapped__)
-    monkeypatch.setattr(fused, "_kernels", fused._kernels.__wrapped__)
-    monkeypatch.setattr(fused, "_driver_cuda_version", lambda: (nvrtc_major - 1, 8))
+    try:
+        fused.available.cache_clear()
+        monkeypatch.delenv(fused._STRICT_ENV, raising=False)
+        monkeypatch.setattr(fused, "available", fused.available.__wrapped__)
+        monkeypatch.setattr(fused, "_kernels", fused._kernels.__wrapped__)
+        monkeypatch.setattr(fused, "_driver_cuda_version", lambda: (nvrtc_major - 1, 8))
 
-    assert not fused.available(signal.device)
-    torch.testing.assert_close(zimtohrli(signal, signal, backend="auto"), baseline, atol=0, rtol=0)
-    pattern = rf"{nvrtc_major - 1}\.8.*{nvrtc_major}\.{nvrtc_minor}.*backend='torch'"
-    with pytest.raises(RuntimeError, match=pattern):
-        zimtohrli(signal, signal, backend="cuda_fused")
+        assert not fused.available(signal.device)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            first = zimtohrli(signal, signal, backend="auto")
+            second = zimtohrli(signal, signal, backend="auto")
+        torch.testing.assert_close(first, baseline, atol=0, rtol=0)
+        torch.testing.assert_close(second, baseline, atol=0, rtol=0)
+        user_warnings = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
+        assert len(user_warnings) == 1
+        assert (
+            f"{nvrtc_major - 1}.8" in user_warnings[0]
+            and f"{nvrtc_major}.{nvrtc_minor}" in user_warnings[0]
+            and arch in user_warnings[0]
+        )
 
-    # Unreadable driver version (None) also fails closed in auto and explicit modes.
-    monkeypatch.setattr(fused, "_driver_cuda_version", lambda: None)
-    assert not fused.available(signal.device)
-    torch.testing.assert_close(zimtohrli(signal, signal, backend="auto"), baseline, atol=0, rtol=0)
-    with pytest.raises(RuntimeError, match=r"driver version.*backend='torch'"):
-        zimtohrli(signal, signal, backend="cuda_fused")
+        pattern = rf"{nvrtc_major - 1}\.8.*{nvrtc_major}\.{nvrtc_minor}.*{arch}.*backend='torch'"
+        with pytest.raises(RuntimeError, match=pattern):
+            zimtohrli(signal, signal, backend="cuda_fused")
+        with monkeypatch.context() as patch:
+            patch.setenv(fused._STRICT_ENV, "1")
+            with pytest.raises(RuntimeError, match=pattern):
+                zimtohrli(signal, signal, backend="auto")
+
+        # Unreadable driver version (None) also falls back with one warning in auto
+        # and fails closed in explicit and strict modes.
+        fused._available_cache_clear()
+        monkeypatch.setattr(fused, "_driver_cuda_version", lambda: None)
+        assert not fused.available(signal.device)
+        with warnings.catch_warnings(record=True) as caught_none:
+            warnings.simplefilter("always")
+            torch.testing.assert_close(zimtohrli(signal, signal, backend="auto"), baseline, atol=0, rtol=0)
+        none_warnings = [str(w.message) for w in caught_none if issubclass(w.category, UserWarning)]
+        assert len(none_warnings) == 1 and "driver version" in none_warnings[0] and arch in none_warnings[0]
+        with pytest.raises(RuntimeError, match=rf"driver version.*{arch}.*backend='torch'"):
+            zimtohrli(signal, signal, backend="cuda_fused")
+        with monkeypatch.context() as patch:
+            patch.setenv(fused._STRICT_ENV, "1")
+            with pytest.raises(RuntimeError, match=rf"driver version.*{arch}.*backend='torch'"):
+                zimtohrli(signal, signal, backend="auto")
+    finally:
+        fused._available_cache_clear()
+        fused._kernels_cache_clear()
 
 
 @cuda
@@ -857,3 +942,163 @@ def test_real_cuda_concurrent_cold_load_calls_loader_once(monkeypatch, walk):
     assert load_count == 1
     assert all(item is results[0] for item in results)
     assert fused._kernels.cache_info().misses == 1
+
+
+def test_mocked_older_driver_ptx_and_unsupported_arch_fallback_warning_and_strict_mode(monkeypatch):
+    """CPU-runnable check of auto eager fallback + one-time UserWarning vs strict mode."""
+    from torchzimtohrli import _api
+
+    target = torch.device("cuda", 0)
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+        @property
+        def device(self) -> torch.device:
+            return target
+
+    pcm = torch.zeros((2, 4096), dtype=torch.float32).as_subclass(_FakeCudaTensor)
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setitem(
+        sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError)
+    )
+    monkeypatch.setitem(
+        sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=pytest.fail)
+    )
+
+    try:
+        # 1. Older-driver PTX incompatibility (driver 13.0 vs NVRTC 13.2 without CUBIN on sm_90).
+        fused.available.cache_clear()
+        monkeypatch.delenv(fused._STRICT_ENV, raising=False)
+        nvrtc_ptx, _ = _fake_nvrtc(version=(13, 2), archs=(90,), with_cubin=False)
+        driver_130 = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13000))
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
+        monkeypatch.setitem(
+            sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc_ptx, driver=driver_130)
+        )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert _api._forward_backend(pcm, None) == "torch"
+            assert _api._forward_backend(pcm, None) == "torch"
+        msgs = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
+        assert len(msgs) == 1
+        assert "13.0" in msgs[0] and "13.2" in msgs[0] and "sm_90" in msgs[0]
+        assert "TORCHZIMTOHRLI_STRICT_CUDA_FUSED=1" in msgs[0]
+
+        with monkeypatch.context() as patch:
+            patch.setenv(fused._STRICT_ENV, "1")
+            with pytest.raises(RuntimeError, match=r"13\.0.*13\.2.*sm_90"):
+                _api._forward_backend(pcm, None)
+
+        # 2. Unsupported arch (sm_121 not in nvrtcGetSupportedArchs) falls back with one warning.
+        fused.available.cache_clear()
+        nvrtc_cubin, _ = _fake_nvrtc(version=(13, 2), archs=(89, 90, 100, 120), with_cubin=True)
+        driver_132 = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13020))
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (12, 1))
+        monkeypatch.setitem(
+            sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc_cubin, driver=driver_132)
+        )
+
+        with warnings.catch_warnings(record=True) as caught_arch:
+            warnings.simplefilter("always")
+            assert _api._forward_backend(pcm, None) == "torch"
+            assert _api._forward_backend(pcm, None) == "torch"
+        arch_msgs = [str(w.message) for w in caught_arch if issubclass(w.category, UserWarning)]
+        assert len(arch_msgs) == 1
+        assert "sm_121" in arch_msgs[0] and "13.2" in arch_msgs[0] and "CUDA driver 13.2" in arch_msgs[0]
+
+        with monkeypatch.context() as patch:
+            patch.setenv(fused._STRICT_ENV, "1")
+            with pytest.raises(RuntimeError, match=r"sm_121.*13\.2.*CUDA driver 13\.2"):
+                _api._forward_backend(pcm, None)
+    finally:
+        fused._available_cache_clear()
+        fused._kernels_cache_clear()
+
+
+def test_mocked_runtime_ptx_load_failure_falls_back_in_auto_and_fails_in_strict(monkeypatch):
+    """Runtime PTX/driver load error after passing probe falls back cleanly in auto and fails in strict."""
+    from torchzimtohrli import _api
+
+    target = torch.device("cuda", 0)
+    plain_ref = torch.linspace(-0.5, 0.5, 4096, dtype=torch.float32).view(1, 1, -1)
+    plain_est = (plain_ref * 0.7).contiguous()
+    expected, _ = _api._score(plain_ref, plain_est, backend="torch")
+
+    # Exercise _score's _KernelLoadError fallback path on CPU tensors by simulating
+    # a CUDA frontend load error during backend="auto" without needing a physical GPU.
+    load_attempts = 0
+
+    def failing_frontend(pcm):
+        nonlocal load_attempts
+        load_attempts += 1
+        raise fused._KernelLoadError(
+            "cuda_fused failed to compile or load kernels for sm_90 "
+            "(CUDA driver 13.0, NVRTC 13.2): CUDA_ERROR_UNSUPPORTED_PTX_VERSION"
+        )
+
+    try:
+        fused.available.cache_clear()
+        monkeypatch.delenv(fused._STRICT_ENV, raising=False)
+        monkeypatch.setattr(_api, "_forward_backend", lambda pcm, chunk_size: "cuda_fused")
+        monkeypatch.setattr(fused, "frontend", failing_frontend)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            actual, _ = _api._score(plain_ref, plain_est, backend="auto")
+            actual_again, _ = _api._score(plain_ref, plain_est, backend="auto")
+        assert torch.equal(actual, expected) and torch.equal(actual_again, expected)
+        assert load_attempts == 2  # _forward_backend was stubbed; real probe caches failure below.
+        msgs = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
+        assert len(msgs) == 1
+        assert (
+            "sm_90" in msgs[0]
+            and "CUDA driver 13.0" in msgs[0]
+            and "NVRTC 13.2" in msgs[0]
+            and "CUDA_ERROR_UNSUPPORTED_PTX_VERSION" in msgs[0]
+        )
+
+        # Explicit backend="cuda_fused" still raises even in non-strict mode.
+        with pytest.raises(RuntimeError, match="CUDA_ERROR_UNSUPPORTED_PTX_VERSION"):
+            _api._score(plain_ref, plain_est, backend="cuda_fused")
+
+        # Strict mode raises on backend="auto" too.
+        with monkeypatch.context() as patch:
+            patch.setenv(fused._STRICT_ENV, "1")
+            with pytest.raises(RuntimeError, match="CUDA_ERROR_UNSUPPORTED_PTX_VERSION"):
+                _api._score(plain_ref, plain_est, backend="auto")
+
+        # Verify _compile_kernels itself wraps a PTX load RuntimeError into _KernelLoadError
+        # naming arch, driver version, and NVRTC version.
+        fused.available.cache_clear()
+        nvrtc_ptx, _ = _fake_nvrtc(version=(13, 2), archs=(90,), with_cubin=False)
+        driver_132 = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13020))
+        monkeypatch.setattr(torch.version, "cuda", "13.2")
+        monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
+        monkeypatch.setitem(
+            sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc_ptx, driver=driver_132)
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "torch.cuda._utils",
+            SimpleNamespace(
+                _cuda_load_module=_raising(
+                    RuntimeError("CUDA error: the provided PTX was compiled with an unsupported toolchain")
+                )
+            ),
+        )
+        with pytest.raises(
+            fused._KernelLoadError,
+            match=r"sm_90.*CUDA driver 13\.2.*NVRTC 13\.2.*unsupported toolchain",
+        ):
+            fused._compile_kernels(target, walk=False)
+    finally:
+        fused._available_cache_clear()
+        fused._kernels_cache_clear()

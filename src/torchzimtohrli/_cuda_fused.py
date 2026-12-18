@@ -7,9 +7,11 @@
 
 import ctypes
 from functools import wraps
+import os
 import sys
 import threading
 from typing import NamedTuple
+import warnings
 
 import torch
 from torch import Tensor
@@ -116,10 +118,36 @@ extern "C" __global__ void bank(
 
 
 _UNAVAILABLE = "cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch"
+_STRICT_ENV = "TORCHZIMTOHRLI_STRICT_CUDA_FUSED"
 _GRAPH_CAPTURE_UNSUPPORTED = (
     "torchzimtohrli does not support CUDA graph capture; "
     "run eagerly outside graph capture"
 )
+
+
+class _KernelLoadError(RuntimeError):
+    """Non-OOM NVRTC compile or CUDA module load failure for cuda_fused."""
+
+
+def _strict_cuda_fused() -> bool:
+    """Return True when automatic CUDA dispatch must fail closed on fused-kernel errors."""
+    return os.environ.get(_STRICT_ENV, "").strip().lower() in ("1", "true", "yes")
+
+
+def _format_version(version: tuple[int, int] | None) -> str:
+    return f"{version[0]}.{version[1]}" if version is not None else "unknown"
+
+
+def _unsupported_arch_reason(
+    arch: str,
+    driver_version: tuple[int, int] | None,
+    nvrtc_version: tuple[int, int],
+) -> str:
+    return (
+        f"cuda_fused GPU architecture {arch} is not supported by NVRTC "
+        f"{_format_version(nvrtc_version)} (CUDA driver {_format_version(driver_version)}); "
+        f"update CUDA/NVRTC or pass backend='torch'"
+    )
 
 
 def _checked(result):
@@ -202,11 +230,14 @@ def _version_incompatibility(
     nvrtc_version: tuple[int, int],
     *,
     use_cubin: bool,
+    arch: str | None = None,
 ) -> str | None:
+    arch_note = f" on {arch}" if arch else ""
     if driver_version is None:
         return (
-            "cuda_fused could not determine the host CUDA driver version; "
-            "update or verify the NVIDIA driver, or pass backend='torch'"
+            f"cuda_fused could not determine the host CUDA driver version "
+            f"(NVRTC {_format_version(nvrtc_version)}{arch_note}); "
+            f"update or verify the NVIDIA driver, or pass backend='torch'"
         )
     d_maj, d_min = driver_version
     n_maj, n_min = nvrtc_version
@@ -214,22 +245,24 @@ def _version_incompatibility(
         if d_maj < n_maj:
             return (
                 f"cuda_fused CUDA driver version {d_maj}.{d_min} is incompatible with "
-                f"NVRTC {n_maj}.{n_min} for SASS/CUBIN compilation; update the NVIDIA "
+                f"NVRTC {n_maj}.{n_min} for SASS/CUBIN compilation{arch_note}; update the NVIDIA "
                 f"driver to CUDA {n_maj}.x or newer, or pass backend='torch'"
             )
     elif driver_version < nvrtc_version:
         return (
             f"cuda_fused CUDA driver version {d_maj}.{d_min} is older than "
-            f"NVRTC {n_maj}.{n_min} and cannot JIT-compile PTX; use SASS/CUBIN "
+            f"NVRTC {n_maj}.{n_min} and cannot JIT-compile PTX{arch_note}; use SASS/CUBIN "
             f"compilation, update the NVIDIA driver to CUDA {n_maj}.{n_min} or "
             f"newer, or pass backend='torch'"
         )
     return None
 
 
-def _driver_incompatibility(nvrtc, *, use_cubin: bool) -> str | None:
+def _driver_incompatibility(
+    nvrtc, *, use_cubin: bool, arch: str | None = None
+) -> str | None:
     return _version_incompatibility(
-        _driver_cuda_version(), _nvrtc_version(nvrtc), use_cubin=use_cubin
+        _driver_cuda_version(), _nvrtc_version(nvrtc), use_cubin=use_cubin, arch=arch
     )
 
 
@@ -241,6 +274,9 @@ def _unavailable_reason(device: torch.device) -> str | None:
         if not torch.cuda.is_available():
             return _UNAVAILABLE
         device = _normalize_device(device)
+    cached_failure = _load_failure_cache.get(device)
+    if cached_failure is not None:
+        return cached_failure
     try:
         from cuda.pathfinder import DynamicLibNotFoundError
     except (ImportError, OSError):
@@ -263,14 +299,17 @@ def _unavailable_reason(device: torch.device) -> str | None:
             return _UNAVAILABLE
         # The binding can defer loading the shared library to its first call.
         architectures = _checked(nvrtc.nvrtcGetSupportedArchs())
-        reason = _driver_incompatibility(nvrtc, use_cubin=has_cubin)
+        nvrtc_ver = _nvrtc_version(nvrtc)
+        driver_ver = _driver_cuda_version()
     except (ImportError, OSError, DynamicLibNotFoundError):
         return _UNAVAILABLE
+    major, minor = torch.cuda.get_device_capability(device)
+    arch = f"sm_{major}{minor}"
+    reason = _version_incompatibility(driver_ver, nvrtc_ver, use_cubin=has_cubin, arch=arch)
     if reason is not None:
         return reason
-    major, minor = torch.cuda.get_device_capability(device)
     if 10 * major + minor not in architectures:
-        return _UNAVAILABLE
+        return _unsupported_arch_reason(arch, driver_ver, nvrtc_ver)
     return None
 
 
@@ -287,10 +326,33 @@ class _CacheInfo(NamedTuple):
 
 
 _available_cache: dict[torch.device, bool] = {}
+_load_failure_cache: dict[torch.device, str] = {}
+_fallback_warned: set[torch.device] = set()
 _available_locks_guard = threading.Lock()
 _available_locks: dict[torch.device, threading.Lock] = {}
 _available_hits = 0
 _available_misses = 0
+
+
+def _record_load_failure(device: torch.device, reason: str) -> None:
+    normalized = _normalize_device(device)
+    with _available_locks_guard:
+        _load_failure_cache[normalized] = reason
+        _available_cache[normalized] = False
+
+
+def _warn_fallback_once(device: torch.device, reason: str) -> None:
+    normalized = _normalize_device(device)
+    with _available_locks_guard:
+        if normalized in _fallback_warned:
+            return
+        _fallback_warned.add(normalized)
+    warnings.warn(
+        f"{reason}; falling back to eager PyTorch CUDA backend. "
+        f"Set {_STRICT_ENV}=1 to raise instead of falling back.",
+        UserWarning,
+        stacklevel=3,
+    )
 
 
 def _available_key_lock(device: torch.device) -> threading.Lock:
@@ -305,6 +367,8 @@ def _available_cache_clear() -> None:
     global _available_hits, _available_misses
     with _available_locks_guard:
         _available_cache.clear()
+        _load_failure_cache.clear()
+        _fallback_warned.clear()
         _available_hits = 0
         _available_misses = 0
 
@@ -384,13 +448,19 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
     use_cubin = _supports_cubin(nvrtc)
     if not use_cubin and not _supports_ptx(nvrtc):
         raise RuntimeError(_UNAVAILABLE)
-    reason = _driver_incompatibility(nvrtc, use_cubin=use_cubin)
-    if reason is not None:
-        raise RuntimeError(reason)
 
     device = _normalize_device(device)
+    nvrtc_ver = _nvrtc_version(nvrtc)
+    driver_ver = _driver_cuda_version()
     with torch.cuda.device(device):
         major, minor = torch.cuda.get_device_capability(device)
+        arch = f"sm_{major}{minor}"
+        reason = _version_incompatibility(driver_ver, nvrtc_ver, use_cubin=use_cubin, arch=arch)
+        if reason is not None:
+            raise _KernelLoadError(reason)
+        architectures = _checked(nvrtc.nvrtcGetSupportedArchs())
+        if 10 * major + minor not in architectures:
+            raise _KernelLoadError(_unsupported_arch_reason(arch, driver_ver, nvrtc_ver))
         if walk:
             from ._alignment import _WALK_SOURCE
 
@@ -398,39 +468,50 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
         else:
             source, filename = _FIR + _RESONATE + _BANK, b"frontend.cu"
             names = ["fir", "resonate", "bank"]
-        program = _checked(nvrtc.nvrtcCreateProgram(source.encode(), filename, 0, [], []))
         try:
-            # Prefer device SASS (CUBIN) so hosts whose driver is older than
-            # NVRTC within the same CUDA major release need no PTX JIT step.
-            # Keep the FIR and phase products separate. Other FMAs are explicit.
-            arch = f"sm_{major}{minor}" if use_cubin else f"compute_{major}{minor}"
-            flags = [f"--gpu-architecture={arch}".encode(), b"--fmad=false"]
-            _compile(nvrtc, program, flags)
-            if use_cubin:
-                size = _checked(nvrtc.nvrtcGetCUBINSize(program))
-                if size <= 0:
-                    raise RuntimeError("cuda_fused NVRTC produced an empty CUBIN")
-                binary = bytearray(size)
-                _checked(nvrtc.nvrtcGetCUBIN(program, binary))
-            else:
-                size = _checked(nvrtc.nvrtcGetPTXSize(program))
-                if size <= 0:
-                    raise RuntimeError("cuda_fused NVRTC produced empty PTX")
-                binary = bytearray(size)
-                _checked(nvrtc.nvrtcGetPTX(program, binary))
-        finally:
-            _checked(nvrtc.nvrtcDestroyProgram(program))
-        if (
-            isinstance(torch.cuda.device, type)
-            and torch.cuda.is_available()
-            and device.index is not None
-            and 0 <= device.index < torch.cuda.device_count()
-        ):
-            # Ensure the target device's primary CUDA context is bound to the
-            # calling thread before cuModuleLoadData runs on a fresh OS thread.
-            torch.cuda.Event().record(torch.cuda.current_stream(device))
-        module = _cuda_load_module(bytes(binary), names)
-        return tuple(module[name] for name in names)
+            program = _checked(nvrtc.nvrtcCreateProgram(source.encode(), filename, 0, [], []))
+            try:
+                # Prefer device SASS (CUBIN) so hosts whose driver is older than
+                # NVRTC within the same CUDA major release need no PTX JIT step.
+                # Keep the FIR and phase products separate. Other FMAs are explicit.
+                target_arch = arch if use_cubin else f"compute_{major}{minor}"
+                flags = [f"--gpu-architecture={target_arch}".encode(), b"--fmad=false"]
+                _compile(nvrtc, program, flags)
+                if use_cubin:
+                    size = _checked(nvrtc.nvrtcGetCUBINSize(program))
+                    if size <= 0:
+                        raise RuntimeError("cuda_fused NVRTC produced an empty CUBIN")
+                    binary = bytearray(size)
+                    _checked(nvrtc.nvrtcGetCUBIN(program, binary))
+                else:
+                    size = _checked(nvrtc.nvrtcGetPTXSize(program))
+                    if size <= 0:
+                        raise RuntimeError("cuda_fused NVRTC produced empty PTX")
+                    binary = bytearray(size)
+                    _checked(nvrtc.nvrtcGetPTX(program, binary))
+            finally:
+                _checked(nvrtc.nvrtcDestroyProgram(program))
+            if (
+                isinstance(torch.cuda.device, type)
+                and torch.cuda.is_available()
+                and device.index is not None
+                and 0 <= device.index < torch.cuda.device_count()
+            ):
+                # Ensure the target device's primary CUDA context is bound to the
+                # calling thread before cuModuleLoadData runs on a fresh OS thread.
+                torch.cuda.Event().record(torch.cuda.current_stream(device))
+            module = _cuda_load_module(bytes(binary), names)
+            return tuple(module[name] for name in names)
+        except (torch.OutOfMemoryError, torch.cuda.OutOfMemoryError):
+            raise
+        except (RuntimeError, OSError) as exc:
+            if isinstance(exc, _KernelLoadError):
+                raise
+            raise _KernelLoadError(
+                f"cuda_fused failed to compile or load kernels for {arch} "
+                f"(CUDA driver {_format_version(driver_ver)}, "
+                f"NVRTC {_format_version(nvrtc_ver)}): {exc}"
+            ) from exc
 
 
 def _check_not_capturing(device: torch.device) -> None:
@@ -461,6 +542,11 @@ def _kernels_cache_clear() -> None:
         _kernel_cache.clear()
         _kernel_hits = 0
         _kernel_misses = 0
+    with _available_locks_guard:
+        for device in _load_failure_cache:
+            _available_cache.pop(device, None)
+        _load_failure_cache.clear()
+        _fallback_warned.clear()
 
 
 def _kernels_cache_info() -> _CacheInfo:

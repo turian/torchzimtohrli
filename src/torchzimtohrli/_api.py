@@ -9,7 +9,7 @@ from torch import Tensor
 
 from ._alignment import align
 from ._filterbank import frame_energy
-from ._inputs import _cuda_device_guard, prepare_pair
+from ._inputs import _autocast_disabled, _cuda_device_guard, prepare_pair
 from ._nsim import nsim, reduce_channels
 from ._perceptual import perceptual, scale_pair
 from ._resonator import drive
@@ -39,9 +39,23 @@ def _forward_backend(pcm: Tensor, chunk_size: int | None) -> str:
     """Avoid compilation for small calls and preserve both modes of autograd."""
     if not pcm.is_cuda or pcm.shape[-1] < 4096 or chunk_size is not None:
         return "torch"
-    from ._cuda_fused import available, needs_grad
+    from ._cuda_fused import (
+        _UNAVAILABLE,
+        _strict_cuda_fused,
+        _unavailable_reason,
+        _warn_fallback_once,
+        available,
+        needs_grad,
+    )
 
-    if needs_grad(pcm) or not available(pcm.device):
+    if needs_grad(pcm):
+        return "torch"
+    if not available(pcm.device):
+        reason = _unavailable_reason(pcm.device)
+        if _strict_cuda_fused():
+            raise RuntimeError(reason or _UNAVAILABLE)
+        if reason is not None and reason != _UNAVAILABLE:
+            _warn_fallback_once(pcm.device, reason)
         return "torch"
     return "cuda_fused"
 
@@ -58,25 +72,38 @@ def _score(
     if reference.device != estimate.device:
         raise ValueError("reference and estimate must be on the same device")
     batch, channels, samples = reference.shape
+    auto = backend == "auto"
     # A caller's mixed-precision context must not silently alter the profile.
-    with _cuda_device_guard(reference.device), torch.autocast(
-        device_type=reference.device.type, enabled=False
-    ):
+    with _cuda_device_guard(reference.device), _autocast_disabled(reference.device):
         combined = torch.cat((reference.flatten(0, 1), estimate.flatten(0, 1)))
-        if backend == "auto":
+        if auto:
             backend = _forward_backend(combined, chunk_size)
         if backend == "cuda_fused":
-            from ._cuda_fused import frontend
+            from ._cuda_fused import (
+                _KernelLoadError,
+                _record_load_failure,
+                _strict_cuda_fused,
+                _warn_fallback_once,
+                frontend,
+            )
 
             if chunk_size is not None:
                 raise ValueError("cuda_fused requires complete waveforms")
-            signal, energy = frontend(combined)
-            del combined
-        elif backend == "torch":
+            try:
+                signal, energy = frontend(combined)
+            except _KernelLoadError as exc:
+                if not auto or _strict_cuda_fused():
+                    raise
+                _record_load_failure(combined.device, str(exc))
+                _warn_fallback_once(combined.device, str(exc))
+                backend = "torch"
+            else:
+                del combined
+        if backend == "torch":
             signal = drive(combined, chunk_size=chunk_size)
             del combined
             energy = frame_energy(signal, chunk_size=chunk_size)
-        else:
+        elif backend != "cuda_fused":
             raise ValueError("backend must be 'auto', 'torch' or 'cuda_fused'")
         a, b = perceptual(energy, samples).chunk(2)
         scaled_a, scaled_b = scale_pair(a, b)
@@ -84,7 +111,21 @@ def _score(
         # scaled tensors, including any repeated positions along the route.
         with torch.no_grad():
             if backend == "cuda_fused":
-                paths, lengths = align(scaled_a, scaled_b, fused=True)
+                from ._cuda_fused import (
+                    _KernelLoadError,
+                    _record_load_failure,
+                    _strict_cuda_fused,
+                    _warn_fallback_once,
+                )
+
+                try:
+                    paths, lengths = align(scaled_a, scaled_b, fused=True)
+                except _KernelLoadError as exc:
+                    if not auto or _strict_cuda_fused():
+                        raise
+                    _record_load_failure(scaled_a.device, str(exc))
+                    _warn_fallback_once(scaled_a.device, str(exc))
+                    paths, lengths = align(scaled_a, scaled_b)
             else:
                 paths, lengths = align(scaled_a, scaled_b)
         similarity = nsim(scaled_a, scaled_b, paths, lengths)
@@ -122,7 +163,7 @@ def _distance(
     a, b = prepare_pair(
         reference, estimate, batched=batched, sample_rate=sample_rate, reduction=reduction
     )
-    with _cuda_device_guard(a.device):
+    with _cuda_device_guard(a.device), _autocast_disabled(a.device):
         distances, _ = _score(a, b)
         result = reduce_channels(distances, reduction)
         return result if batched else result[0]

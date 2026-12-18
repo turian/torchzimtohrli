@@ -336,3 +336,197 @@ def test_cpu_bfloat16_autocast_preserves_scoring_state_and_gradients():
     batch_val.backward()
     assert pred_grad.grad is not None
     assert pred_grad.grad.isfinite().all() and pred_grad.grad.abs().amax() > 0
+
+
+def _uneven_dataset(samples: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Nine mono pairs and seven stereo pairs with distinct, non-uniform distances."""
+    g = torch.Generator().manual_seed(332)
+    t = torch.arange(samples, dtype=torch.float32)
+    sine_lo = 0.75 * torch.sin(2 * torch.pi * 440.0 * t / 48_000.0)
+    sine_hi = 0.75 * torch.sin(2 * torch.pi * 1760.0 * t / 48_000.0)
+    noise = torch.rand(samples, generator=g) * 1.6 - 0.8
+    ramp = torch.linspace(-0.8, 0.8, samples)
+
+    # First 6 examples have larger distortions; final 3 have small/zero distortions so
+    # an unweighted average of per-rank means or per-batch means diverges sharply.
+    mono_targets = torch.stack([
+        noise,
+        sine_hi,
+        ramp,
+        sine_lo,
+        noise.roll(19),
+        sine_hi.roll(11),
+        sine_lo,
+        ramp,
+        noise,
+    ])
+    mono_preds = torch.stack([
+        torch.zeros_like(noise),
+        torch.zeros_like(sine_hi),
+        -ramp * 0.9,
+        torch.zeros_like(sine_lo),
+        -noise.roll(19) * 0.8,
+        sine_hi * 0.25,
+        sine_lo.roll(3) * 0.98,
+        ramp * 0.99,
+        noise.clone(),
+    ])
+
+    # Seven stereo pairs [7, 2, samples] for post-reset evaluation.
+    stereo_targets = torch.stack([
+        torch.stack([noise, sine_hi]),
+        torch.stack([sine_lo, ramp]),
+        torch.stack([ramp, noise]),
+        torch.stack([sine_hi, sine_lo]),
+        torch.stack([noise.roll(7), ramp.roll(5)]),
+        torch.stack([sine_lo, sine_lo]),
+        torch.stack([ramp, ramp]),
+    ])
+    stereo_preds = torch.stack([
+        torch.stack([torch.zeros_like(noise), torch.zeros_like(sine_hi)]),
+        torch.stack([torch.zeros_like(sine_lo), -ramp * 0.85]),
+        torch.stack([-ramp * 0.75, torch.zeros_like(noise)]),
+        torch.stack([sine_hi * 0.2, sine_lo * 0.3]),
+        torch.stack([torch.zeros_like(noise), ramp * 0.4]),
+        torch.stack([sine_lo * 0.99, sine_lo.clone()]),
+        torch.stack([ramp.clone(), ramp * 0.98]),
+    ])
+    return mono_preds, mono_targets, stereo_preds, stereo_targets
+
+
+def _uneven_ddp_worker(rank: int, world_size: int, port: int, backend: str, samples: int) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    if backend == "gloo" and "GLOO_SOCKET_IFNAME" not in os.environ:
+        if sys.platform == "darwin":
+            os.environ["GLOO_SOCKET_IFNAME"] = "lo0"
+        elif sys.platform.startswith("linux"):
+            os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    if backend == "nccl":
+        device = torch.device("cuda", rank)
+        torch.cuda.set_device(device)
+    else:
+        device = torch.device("cpu")
+
+    init_kwargs: dict[str, object] = {
+        "backend": backend,
+        "init_method": f"tcp://127.0.0.1:{port}",
+        "rank": rank,
+        "world_size": world_size,
+    }
+    if backend == "nccl":
+        init_kwargs["device_id"] = device
+    dist.init_process_group(**init_kwargs)
+    try:
+        mono_p, mono_t, stereo_p, stereo_t = _uneven_dataset(samples)
+        mono_p, mono_t = mono_p.to(device), mono_t.to(device)
+        stereo_p, stereo_t = stereo_p.to(device), stereo_t.to(device)
+
+        # Single-process reference over the full datasets.
+        mono_ref = zimtohrli(mono_p, mono_t, backend="auto")
+        expected_mono = mono_ref.double().mean().to(torch.float32)
+        stereo_ref = zimtohrli(stereo_p, stereo_t, backend="auto")
+        expected_stereo = stereo_ref.double().mean().to(torch.float32)
+
+        # Uneven multi-batch sharding with partial final batches AND unequal step counts:
+        # Rank 0 gets 6 examples in 3 batches [3, 2, 1]; rank 1 gets 3 examples in 2 batches [2, 1].
+        mono_batches = (
+            [(0, 3), (3, 5), (5, 6)] if rank == 0 else [(6, 8), (8, 9)]
+        )
+        # Confirm naive unweighted rank mean and batch mean both diverge from true mean.
+        rank0_mean = mono_ref[:6].double().mean()
+        rank1_mean = mono_ref[6:].double().mean()
+        naive_rank_mean = ((rank0_mean + rank1_mean) / 2.0).to(torch.float32)
+        all_batch_means = torch.stack([
+            mono_ref[a:b].double().mean() for a, b in [(0, 3), (3, 5), (5, 6), (6, 8), (8, 9)]
+        ])
+        naive_batch_mean = all_batch_means.mean().to(torch.float32)
+        assert abs(expected_mono.item() - naive_rank_mean.item()) > 1e-4
+        assert abs(expected_mono.item() - naive_batch_mean.item()) > 1e-4
+
+        # Epoch 1 (dist_sync_on_step=False): uneven steps + partial final batches.
+        metric = Zimtohrli(backend="auto", dist_sync_on_step=False).to(device)
+        for start, stop in mono_batches:
+            metric.update(mono_p[start:stop], mono_t[start:stop])
+        assert metric.total.item() == (6 if rank == 0 else 3)
+        computed_mono = metric.compute()
+        assert computed_mono.dtype == torch.float32
+        torch.testing.assert_close(computed_mono, expected_mono, rtol=1e-6, atol=1e-6)
+
+        # Reset and evaluate Epoch 2 on uneven stereo dataset (rank 0: [3, 2] = 10 waveforms;
+        # rank 1: [2] = 4 waveforms) under active autocast on CUDA to prove combined safety.
+        metric.reset()
+        assert metric.total.item() == 0 and metric.sum_distance.item() == 0.0
+        stereo_batches = [(0, 3), (3, 5)] if rank == 0 else [(5, 7)]
+        stereo_rank0_mean = stereo_ref[:5].double().mean()
+        stereo_rank1_mean = stereo_ref[5:].double().mean()
+        assert abs(expected_stereo.item() - ((stereo_rank0_mean + stereo_rank1_mean) / 2.0).item()) > 1e-4
+
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if backend == "nccl"
+            else torch.amp.autocast("cpu", dtype=torch.bfloat16)
+        )
+        with amp_ctx:
+            for start, stop in stereo_batches:
+                metric.update(stereo_p[start:stop], stereo_t[start:stop])
+            computed_stereo = metric.compute()
+        assert computed_stereo.dtype == torch.float32
+        assert metric.sum_distance.dtype == torch.float64 and metric.total.dtype == torch.int64
+        torch.testing.assert_close(computed_stereo, expected_stereo, rtol=1e-6, atol=1e-6)
+
+        # Step-synced mode (dist_sync_on_step=True): equal step count (2 steps) with unequal
+        # per-rank batch sizes and partial final batches, followed by reset() and repeat.
+        step_metric = Zimtohrli(backend="auto", dist_sync_on_step=True).to(device)
+        step_slices = [(0, 3), (5, 8)] if rank == 0 else [(3, 5), (8, 9)]
+        step_expected = [
+            mono_ref[:5].double().mean().to(torch.float32),
+            mono_ref[5:9].double().mean().to(torch.float32),
+        ]
+        for (start, stop), exp_step in zip(step_slices, step_expected, strict=True):
+            val = step_metric(mono_p[start:stop], mono_t[start:stop])
+            assert val.dtype == torch.float32
+            torch.testing.assert_close(val, exp_step, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(step_metric.compute(), expected_mono, rtol=1e-6, atol=1e-6)
+
+        # Reset and repeat in reverse order to prove no stale state persists.
+        step_metric.reset()
+        assert step_metric.total.item() == 0
+        for (start, stop), exp_step in zip(reversed(step_slices), reversed(step_expected), strict=True):
+            val = step_metric(mono_p[start:stop], mono_t[start:stop])
+            torch.testing.assert_close(val, exp_step, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(step_metric.compute(), expected_mono, rtol=1e-6, atol=1e-6)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_gloo_uneven_multi_batch_and_partial_final_batches():
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("torch.distributed gloo backend unavailable")
+    port = _free_port()
+    mp.spawn(
+        _uneven_ddp_worker,
+        args=(2, port, "gloo", 96),
+        nprocs=2,
+        join=True,
+    )
+
+
+@pytest.mark.skipif(
+    not (
+        torch.cuda.is_available()
+        and torch.cuda.device_count() >= 2
+        and dist.is_available()
+        and dist.is_nccl_available()
+    ),
+    reason="requires >= 2 CUDA GPUs and NCCL",
+)
+def test_two_rank_nccl_uneven_multi_batch_and_partial_final_batches():
+    port = _free_port()
+    mp.spawn(
+        _uneven_ddp_worker,
+        args=(2, port, "nccl", 4096),
+        nprocs=2,
+        join=True,
+    )
