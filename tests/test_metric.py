@@ -5,6 +5,7 @@ import warnings
 
 import pytest
 import torch
+import torch.utils.checkpoint
 
 pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
 
