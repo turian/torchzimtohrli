@@ -261,6 +261,37 @@ gradients. See [backend selection](https://github.com/turian/torchzimtohrli/blob
 We keep [earlier eager timings](https://github.com/turian/torchzimtohrli/blob/main/docs/benchmark.md#measured-forward-times)
 separate from the fused CUDA runs above.
 
+### Speed and memory frontier
+
+We also measured `torchzimtohrli==0.9.2` (`48 kHz` mono) alongside pinned
+Google C++ `Pyohrli` (`bca3c9cd`, single-core Highway dynamic SIMD and portable
+SSE2) in ephemeral Modal containers (`NVIDIA L4 sm_89`, `8` vCPU / `16 GiB`
+RAM, `torch 2.16.0+cu132`; wall-clock latency, throughput `RTF = B × D /
+wall_s`, and reported GPU memory `MEASURED` in
+[verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948)):
+
+| Implementation / device | `B=1, 1 s` | `B=1, 5 s` | `B=1, 10 s` | `B=64, 1 s` | `B=64, 5 s` | `B=64, 10 s` |
+| --- | --- | --- | --- | --- | --- | --- |
+| torchzimtohrli L4 CUDA (`cuda_fused`) | `55.8 ms` (`17.9x`, `2.6 MiB`) | `205.8 ms` (`24.3x`, `13.1 MiB`) | `396.6 ms` (`25.2x`, `26.3 MiB`) | **`73.2 ms` (`874.5x`, `165.7 MiB`)** | **`374.2 ms` (`855.2x`, `823.9 MiB`)** | `ValueError` (`>384k` samp/ch cap) |
+| torchzimtohrli CPU (`8` threads) | `3,578 ms` (`0.28x`) | `18,168 ms` (`0.28x`) | `36,583 ms` (`0.27x`) | `6,818 ms` (`9.39x`) | `36,318 ms` (`8.81x`) | `ValueError` (`>384k` samp/ch cap) |
+| torchzimtohrli CPU (`1` thread) | `3,537 ms` (`0.28x`) | `18,047 ms` (`0.28x`) | `36,160 ms` (`0.28x`) | — | — | — |
+| C++ `Pyohrli` Highway SIMD (`1` thread) | `8.96 ms` (`111.6x`) | `55.3 ms` (`90.5x`) | `143.8 ms` (`69.6x`) | — | — | — |
+| C++ `Pyohrli` SSE2 (`1` thread) | `24.5 ms` (`40.9x`) | `135.9 ms` (`36.8x`) | `293.2 ms` (`34.1x`) | — | — | — |
+
+- **Batched GPU beats native single-core C++ by `~7.8–9.5×`:** `cuda_fused`
+  peaks at `874.5x` RTF (`B = 64 × 1 s`, `165.7 MiB` GPU memory) and `855.2x`
+  RTF (`B = 64 × 5 s`, `823.9 MiB` GPU memory).
+- **Single-item GPU and PyTorch CPU trail native C++:** unbatched `B = 1` L4
+  CUDA (`17.9x–25.2x` RTF) is `2.8–6.2×` slower than native Highway C++
+  (`69.6x–111.6x` RTF), and single-item PyTorch CPU (`0.28x` RTF) is `~326×`
+  slower at `5 s` (`18,047 ms` vs. `55.3 ms`).
+- **Operational caps (`OBSERVED`):** `check_extent` rejects `B = 32 × 10 s` and
+  `B = 64 × 10 s` (more than `384,000` samples/ch above `28` channel pairs) and
+  rejects `24` real stereo clips exceeding `17.0 s` (`816,000` samples/ch) in
+  `ODAQ-Collection`. Forward+backward autograd on L4 CUDA at the maximum allowed
+  `B = 1, T = 16,384` (`0.341 s`) takes `12,560 ms` (`0.027x` RTF, `49.7 MiB`
+  GPU memory) because autograd falls back to un-fused PyTorch.
+
 ### What changes for training?
 
 We parallelize the [filter states](https://github.com/turian/torchzimtohrli/blob/main/docs/recurrence.md) across channels and
@@ -271,6 +302,71 @@ differentiable operations so PyTorch can retain the required intermediates.
 For training we can [backpropagate through short windows](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows).
 We cannot yet differentiate one eight-second stereo pair.
 
+## Psychoacoustic blind spots and cross-corpus summary
+
+Across `69` deterministic `48 kHz` psychoacoustic probes (`MEASURED` in
+[verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948);
+reference classifications in
+[verifyzimtohrli's reference ledger](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md)),
+`torchzimtohrli==0.9.2` CPU matches pinned C++ `Pyohrli` `bca3c9cd` SSE2 to
+`0.00e+00` on `65/69` probes (max `5.96e-08`, 1 ULP `f32`), and L4 CUDA
+`cuda_fused` matches CPU to `0.00e+00` on all `69/69` probes. The scorer is
+strictly monotonic on AWGN SNR (`60 → 0 dB`), low-pass cutoff
+(`16 → 3.5 kHz`), and hard clipping (`-9 → -18 dBFS`), shows strong
+simultaneous masking (`1.05 kHz` in-band `0.000004` vs. `4.0 kHz` out-of-band
+`0.011692`, `>2,600×`), and catches silent-reference injection
+`(0, x) → 0.050722`. Practitioners should account for four measured blind spots
+and non-metric behaviors inherited from Google's scorer:
+
+- **Polarity invariance (mono and single-channel stereo):** `polarity_invert
+  (x, -x)` and `stereo_single_ch_polarity (L, -R)` both score `0.000000`
+  because the scorer compares squared band energies, which a sign flip leaves
+  unchanged, and scores each channel independently, so flipping one channel is
+  also invisible.
+- **Level and SPL dependence:** jointly scaling a fixed `20 dB SNR` pair from
+  `-12 dBFS` down to `-48 dBFS` drops dissimilarity `17×` (`0.014614` at
+  `-12 dBFS` → `0.007133` at `-36 dBFS` → `0.000872` at `-48 dBFS`) as energy
+  sinks into the absolute loudness bias floor.
+- **Non-monotonic pure-delay response near the `11.75 ms` stride:** a `240`-sample
+  (`5.0 ms`) delay scores `0.000862`, whereas a `480`-sample (`10.0 ms`) delay
+  drops `3.9×` to `0.000223` (our untested hypothesis is that `480` samples
+  aligns closer to one `564`-sample / `11.75 ms` Zimtohrli frame stride for DTW
+  than `240` samples; we have not traced the alignment paths on these probes).
+- **Triangle-inequality violations:** on `tri2_snr`,
+  `d(x, 20 dB) + d(20 dB, 10 dB) = 0.018883 < d(x, 10 dB) = 0.023715` (`+25.6%`);
+  on `tri3_gain`,
+  `d(x, 0.9x) + d(0.9x, 0.5x) = 0.000346 < d(x, 0.5x) = 0.000414` (`+19.7%`).
+
+On open human-listening corpora (`MEASURED` in
+[verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948)
+and [verifyzimtohrli#368](https://github.com/turian/verifyzimtohrli/issues/368#issuecomment-7835767822)):
+
+- **Time-aligned speech codecs (`mcernak/EARS-EMO-OpenACE`, `N = 144`, strictly held-out):**
+  ties torch2fmodel in global `|ρ|` (`0.7437` vs. `0.7437`; torchzimtohrli
+  `95% CI [0.677, 0.802]`; paired `Δ|ρ| = -0.0001`, `95% CI [-0.070, +0.058]`),
+  with P.1401 `r = 0.7949` (vs. `0.7929` for torch2fmodel), while torch2fmodel
+  leads within-trial (`0.7889` vs. `0.7000`).
+- **Simulated VoIP and packet-loss speech (`NISQA_TEST_FOR` & `NISQA_TEST_P501`, `N = 240` each, strictly held-out):**
+  global `|ρ| = 0.6392` (`80/240` length-mismatched pairs) and `0.7007`
+  (`96/240` length-mismatched pairs), outperforming torch2fmodel by `+0.306`
+  and `+0.311` Spearman. This advantage is consistent with torchzimtohrli's
+  smaller delay penalty in the delay probe above (whereas torch2fmodel drops to
+  `74.30` and `60.98` at `240` and `480` samples), though the corpus comparison
+  does not isolate timing jitter from length mismatches or other VoIP
+  degradations.
+- **Source separation (`SEBASS-DB`, overlap-marked global `|ρ|` point estimates; CIs `UNMEASURED`):**
+  higher on `SAOC` (`0.8044` vs. `0.7838`) and `PEASS-DB` (`0.5202` vs.
+  `0.4393`) and lower on `SASSEC` (`0.8797` vs. `0.8999`, exposed calibration
+  corpus for torch2fmodel), `SiSEC08` (`0.8414` vs. `0.8737`), and `SiSEC18`
+  (`0.6858` vs. `0.7957`); historical 210-trial ODAQ baseline `|ρ| = 0.8369` is
+  recorded in
+  [verifyzimtohrli#368](https://github.com/turian/verifyzimtohrli/issues/368#issuecomment-7835767822).
+- **`UNMEASURED`:** `WASPAA 2025 Metrics Bake-Off` (Zenodo returned `HTTP 403`
+  to Modal cloud egress), full four-cohort `ODAQ-Collection` statistics,
+  temporal forward/backward masking offsets, resampler variance (`soxr` vs.
+  `torchaudio` vs. `scipy`), and targeted 1-ULP DTW tie-break discontinuity
+  audits.
+
 ## What we check
 
 We target the [pinned Google dissimilarity scorer](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670) (`Zimtohrli::Distance`).
@@ -280,7 +376,8 @@ We track the [optional MSR Challenge profile](https://github.com/turian/torchzim
 We report [installed checks, CPU and A100 comparisons, and gradient limits](https://github.com/turian/verifyzimtohrli#what-we-have-tested)
 in the companion verifier. We describe the [numerical budgets](https://github.com/turian/verifyzimtohrli/blob/main/docs/budgets.md)
 and [release qualification](https://github.com/turian/torchzimtohrli/blob/main/docs/release.md).
-We have not measured listener preference or training benefit.
+Cross-corpus results above measure retrospective correlation on public corpora;
+we have not measured training benefit or conducted new listener tests.
 
 ## Citation and license
 
