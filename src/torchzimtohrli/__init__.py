@@ -10,7 +10,6 @@ if TYPE_CHECKING:
 __all__ = [
     "Zimtohrli",
     "ZimtohrliDetails",
-    "__version__",
     "zimtohrli",
     "zimtohrli_details",
     "zimtohrli_to_mos",
@@ -29,11 +28,11 @@ def __getattr__(name: str) -> Any:
         try:
             ver = metadata.version("torchzimtohrli")
         except metadata.PackageNotFoundError:
-            ver = "0.9.3"
+            ver = "0+unknown"
         globals()["__version__"] = ver
         return ver
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(__all__)
+    return sorted([*__all__, "__version__"])

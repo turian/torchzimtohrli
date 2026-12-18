@@ -113,13 +113,26 @@ def main() -> None:
     cmd = [sys.executable, *(["-I"] if sys.flags.isolated else [])]
     with tempfile.TemporaryDirectory() as work:
         store_path = os.path.join(work, "dist_eval_store")
-        procs = [
-            subprocess.Popen([*cmd, script, "--worker", str(rank), store_path], env=env)
-            for rank in range(2)
-        ]
-        codes = [proc.wait(timeout=60) for proc in procs]
-        if any(code != 0 for code in codes):
-            raise SystemExit(f"Distributed worker exited non-zero: {codes}")
+        procs: list[subprocess.Popen[bytes]] = []
+        try:
+            for rank in range(2):
+                procs.append(
+                    subprocess.Popen([*cmd, script, "--worker", str(rank), store_path], env=env)
+                )
+            codes = [proc.wait(timeout=60) for proc in procs]
+            if any(code != 0 for code in codes):
+                raise SystemExit(f"Distributed worker exited non-zero: {codes}")
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.terminate()
+            for proc in procs:
+                if proc.poll() is None:
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

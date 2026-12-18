@@ -24,11 +24,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_ALL = [
     "Zimtohrli",
     "ZimtohrliDetails",
-    "__version__",
     "zimtohrli",
     "zimtohrli_details",
     "zimtohrli_to_mos",
 ]
+EXPECTED_DIR = sorted([*EXPECTED_ALL, "__version__"])
 
 REMOVED_LEGACY_ATTRS = (
     "distance",
@@ -46,13 +46,14 @@ def _sig_spec(callable_obj) -> list[tuple[str, inspect._ParameterKind, object]]:
 class PublicApiSnapshot(unittest.TestCase):
     def test_exact_all_dir_and_version(self):
         self.assertEqual(sorted(tz.__all__), EXPECTED_ALL)
-        self.assertEqual(dir(tz), EXPECTED_ALL)
+        self.assertNotIn("__version__", tz.__all__)
+        self.assertEqual(dir(tz), EXPECTED_DIR)
         self.assertIsInstance(tz.__version__, str)
         self.assertTrue(tz.__version__)
         try:
             installed_version = metadata.version("torchzimtohrli")
         except metadata.PackageNotFoundError:
-            pass
+            self.assertEqual(tz.__version__, "0+unknown")
         else:
             self.assertEqual(tz.__version__, installed_version)
 
@@ -213,6 +214,31 @@ class PublicApiSnapshot(unittest.TestCase):
         self.assertTrue(torch.isfinite(deg_grad.grad).all())
         self.assertGreater(deg_grad.grad.abs().max().item(), 0.0)
 
+        # torch.func transforms (grad, jacrev, jvp) work cleanly on zimtohrli_details.
+        grad_det = torch.func.grad(
+            lambda d: tz.zimtohrli_details(
+                reference=ref, degraded=d, fs=48_000, channel_dim=-2, channel_reduction="rms"
+            ).distance
+        )(deg)
+        torch.testing.assert_close(grad_det, deg_grad.grad, rtol=1e-5, atol=1e-6)
+        jac_mos = torch.func.jacrev(
+            lambda d: tz.zimtohrli_details(
+                reference=ref, degraded=d, fs=48_000, channel_dim=-2
+            ).mos
+        )(deg)
+        self.assertEqual(jac_mos.shape, deg.shape)
+        self.assertTrue(torch.isfinite(jac_mos).all())
+        tangent = torch.ones_like(deg)
+        primal_mos, jvp_mos = torch.func.jvp(
+            lambda d: tz.zimtohrli_details(
+                reference=ref, degraded=d, fs=48_000, channel_dim=-2
+            ).mos,
+            (deg,),
+            (tangent,),
+        )
+        self.assertTrue(torch.isfinite(primal_mos).all() and torch.isfinite(jvp_mos).all())
+        torch.testing.assert_close(jvp_mos, (jac_mos * tangent).sum(), rtol=1e-4, atol=1e-5)
+
         # Metric with channel_dim=-2 matches functional pooled mean and counts stereo examples.
         if HAS_TORCHMETRICS:
             metric = tz.Zimtohrli(fs=48_000, channel_dim=-2, channel_reduction="rms")
@@ -284,11 +310,12 @@ assert elapsed_ms < 100.0, f"warm import took {elapsed_ms:.1f} ms"
 assert sorted(torchzimtohrli.__all__) == [
     "Zimtohrli",
     "ZimtohrliDetails",
-    "__version__",
     "zimtohrli",
     "zimtohrli_details",
     "zimtohrli_to_mos",
 ]
+assert "__version__" not in torchzimtohrli.__all__
+assert dir(torchzimtohrli) == sorted([*torchzimtohrli.__all__, "__version__"])
 assert not hasattr(torchzimtohrli, "distance")
 assert not hasattr(torchzimtohrli, "distance_batch")
 """

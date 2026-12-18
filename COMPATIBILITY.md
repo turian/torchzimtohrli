@@ -6,8 +6,10 @@ migration guide from `0.9.x`.
 
 ## Public API surface
 
-The stable public namespace of torchzimtohrli consists strictly of the six names
-exported in `torchzimtohrli.__all__`:
+The stable public namespace of torchzimtohrli consists of the five names
+exported in `torchzimtohrli.__all__` plus the lazily resolved module attribute
+`torchzimtohrli.__version__` (kept outside `__all__` so `from torchzimtohrli import *`
+never overwrites a caller's `__version__`):
 
 | Symbol | Kind | Contract |
 | --- | --- | --- |
