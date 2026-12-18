@@ -218,9 +218,13 @@ def zimtohrli(
     """
     _check_channel_reduction(channel_reduction)
     _check_backend(backend)
-    reference, estimate, example_shape, _ = _prepare_lanes(
-        preds, target, fs, channel_dim=channel_dim
-    )
+    if channel_dim is None:
+        reference, estimate = _prepare_waveforms(preds, target, fs)
+        example_shape = tuple(preds.shape[:-1])
+    else:
+        reference, estimate, example_shape, _ = _prepare_lanes(
+            preds, target, fs, channel_dim=channel_dim
+        )
     with _cuda_device_guard(reference.device), _autocast_disabled(reference.device):
         values, _ = _score(reference, estimate, backend=backend)
         if channel_dim is not None:
