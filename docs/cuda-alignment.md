@@ -79,7 +79,10 @@ read from `torch.empty`, `racecheck` missing `__syncthreads()` barrier, and
 `synccheck` invalid active-lane `__syncwarp(mask)` barrier with `-G` line info,
 plus explicit scope probes documenting `initcheck` on `__shared__` memory and
 `synccheck` on divergent `__syncthreads()` under Volta+ independent thread
-scheduling), runs all four sanitizer tools against `_cuda_fused.py` and
+scheduling — on `sm_89` with Compute Sanitizer `2025.3.1.0`, the divergent
+`__syncthreads()` probe compiled with `-lineinfo` empirically reports `0 errors`,
+while the `-G` invalid-mask `__syncwarp` control exits `42` and `walk.cu`'s sole
+`__syncthreads()` sits outside every thread-divergent branch), runs all four sanitizer tools against `_cuda_fused.py` and
 `_alignment._WALK_SOURCE`, checks planted `--fmad=true` and off-by-one `_FIR`
 stride controls, compares fused and unfused CUDA (`0 ULP`), CPU and CUDA
 energy/distance, six non-contiguous or special views, eight-lane heterogeneous

@@ -47,6 +47,7 @@ def _run_compile_subprocess(code: str) -> None:
 _FUNCTIONAL_COMPILE_SCRIPT = r"""
 import torch
 from torchzimtohrli import distance, distance_batch, zimtohrli
+from torchzimtohrli._api import _COMPILE_DISABLE_REASON
 
 ref = torch.linspace(-0.75, 0.75, 16, dtype=torch.float32)
 est = (ref.roll(5) * 0.65).contiguous()
@@ -99,8 +100,10 @@ for name, fn in [
     try:
         compiled_fg(est, ref)
     except torch._dynamo.exc.Unsupported as exc:
-        msg = str(exc).lower()
-        assert "disable" in msg or "torchzimtohrli" in msg, f"{name}: unexpected error {exc!r}"
+        msg = str(exc)
+        assert "torch.compiler.disable" in msg and _COMPILE_DISABLE_REASON in msg, (
+            f"{name}: expected torch.compiler.disable graph-break reason, got {exc!r}"
+        )
     else:
         raise AssertionError(f"{name}: expected torch._dynamo.exc.Unsupported under fullgraph=True")
 """
@@ -109,6 +112,7 @@ for name, fn in [
 _METRIC_COMPILE_SCRIPT = r"""
 import torch
 from torchzimtohrli import Zimtohrli
+from torchzimtohrli._api import _COMPILE_DISABLE_REASON
 
 ref = torch.linspace(-0.75, 0.75, 16, dtype=torch.float32)
 est = (ref.roll(5) * 0.65).contiguous()
@@ -169,8 +173,10 @@ for label, fn in [
     try:
         compiled_fg(est, ref)
     except torch._dynamo.exc.Unsupported as exc:
-        msg = str(exc).lower()
-        assert "disable" in msg or "torchzimtohrli" in msg, f"Zimtohrli.{label}: unexpected {exc!r}"
+        msg = str(exc)
+        assert "torch.compiler.disable" in msg and _COMPILE_DISABLE_REASON in msg, (
+            f"Zimtohrli.{label}: expected torch.compiler.disable graph-break reason, got {exc!r}"
+        )
     else:
         raise AssertionError(f"Zimtohrli.{label}: expected Unsupported under fullgraph=True")
 """

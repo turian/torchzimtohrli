@@ -154,8 +154,7 @@ class Zimtohrli(Metric):
     def _apply(self, fn: Callable, *args: Any, **kwargs: Any) -> Any:
         # Preserve float64 sum_distance, int64 total, and float32 cached outputs
         # across direct, parent, .half(), .bfloat16(), .float(), .to(dtype=...),
-        # .type(...), and set_dtype(...) casts while still honoring device moves
-        # and keeping inference-tensor status aligned.
+        # .type(...), and set_dtype(...) casts while still honoring device moves.
         def convert(tensor: Tensor) -> Tensor:
             converted = fn(tensor)
             if converted.dtype != tensor.dtype:
@@ -164,18 +163,6 @@ class Zimtohrli(Metric):
 
         out = super()._apply(convert, *args, **kwargs)
         out._dtype = out.sum_distance.dtype
-        if torch.is_inference(out.sum_distance) != torch.is_inference(out.total):
-            mode = torch.is_inference_mode_enabled()
-            if torch.is_inference(out.sum_distance) != mode:
-                out.sum_distance = out.sum_distance.to(device=out.sum_distance.device, copy=True)
-                out._defaults["sum_distance"] = out._defaults["sum_distance"].to(
-                    device=out.sum_distance.device, copy=True
-                )
-            if torch.is_inference(out.total) != mode:
-                out.total = out.total.to(device=out.total.device, copy=True)
-                out._defaults["total"] = out._defaults["total"].to(
-                    device=out.total.device, copy=True
-                )
         return out
 
     def _copy_state_dict(self) -> dict[str, Any]:
