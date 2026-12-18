@@ -10,7 +10,8 @@ import pytest
 import torch
 
 from tools.probe_gradients import clamp_boundary_zero, waveform_pair
-from torchzimtohrli import _nsim, _perceptual, distance, distance_batch
+from torchzimtohrli import _nsim, _perceptual, zimtohrli_details
+from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._inputs import prepare_pair
 from torchzimtohrli.functional import zimtohrli
@@ -389,6 +390,9 @@ def test_vmap_is_rejected_with_a_clear_package_error():
         "vmap(grad(zimtohrli))": lambda: torch.func.vmap(
             torch.func.grad(lambda e, r: zimtohrli(e, r))
         )(estimate, reference),
+        "vmap(zimtohrli_details)": lambda: torch.func.vmap(
+            lambda e, r: zimtohrli_details(reference=r, degraded=e).distance
+        )(estimate, reference),
         "vmap(single-batched-arg)": lambda: torch.func.vmap(lambda e: distance(a, e))(estimate),
     }
     if HAS_TORCHMETRICS:
@@ -398,7 +402,7 @@ def test_vmap_is_rejected_with_a_clear_package_error():
             estimate, reference
         )
     for name, call in calls.items():
-        with pytest.raises(ValueError, match=r"vmap.*distance_batch") as raised:
+        with pytest.raises(ValueError, match=r"vmap.*zimtohrli_details") as raised:
             call()
         assert "zimtohrli" in str(raised.value), name
 

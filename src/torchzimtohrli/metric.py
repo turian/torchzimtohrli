@@ -20,7 +20,14 @@ except ModuleNotFoundError as exc:
 
 from ._api import _compiler_disable
 from ._inputs import _autocast_disabled, _cuda_device_guard
-from .functional import _check_backend, _check_fs, _prepare_waveforms, zimtohrli
+from .functional import (
+    _check_backend,
+    _check_channel_dim_arg,
+    _check_channel_reduction,
+    _check_fs,
+    _prepare_waveforms,
+    zimtohrli,
+)
 
 
 def _exit_inference() -> AbstractContextManager[None]:
@@ -120,16 +127,24 @@ def _run_wrapped_update(
 
 
 class Zimtohrli(Metric):
-    """Mean raw distance, weighted by waveform count across updates.
+    """Mean full-reference Zimtohrli psychoacoustic dissimilarity across updates.
 
-    Call with (preds, target) for the current batch mean. Use compute() for
-    the accumulated mean and reset() to clear it. Move the metric to the
-    inputs' device before use. Each leading index counts as one waveform.
-    Gradients through forward are local to the selected alignment. Running
-    totals stay in float64 (sum) and int64 (count) across module dtype
-    conversions and state_dict loads, while compute() returns float32. Backward
-    recomputation under activation checkpointing skips persistent state
-    accumulation so each waveform is counted once.
+    Follows the TorchMetrics ``(preds, target)`` argument order (predicted or
+    degraded audio first, clean reference second) with
+    ``higher_is_better = False``.
+
+    Call with ``(preds, target)`` for the current batch mean. Use ``compute()``
+    for the accumulated mean and ``reset()`` to clear it. Move the metric to
+    the inputs' device before use. When ``channel_dim is None`` (default), each
+    leading index counts as one independent waveform; pass ``channel_dim=-2``
+    for ``(B, C, T)`` stereo batches to pool channels per example with
+    ``channel_reduction`` (``"mean"`` or ``"rms"``) before averaging across
+    examples. Gradients through ``forward`` are local to the selected
+    alignment. Running totals stay in ``float64`` (``sum_distance``) and
+    ``int64`` (``total``) across module dtype conversions and ``state_dict``
+    loads, while ``compute()`` returns ``float32``. Backward recomputation
+    under activation checkpointing skips persistent state accumulation so each
+    example is counted once.
     """
 
     full_state_update = False
@@ -138,11 +153,23 @@ class Zimtohrli(Metric):
     sum_distance: Tensor
     total: Tensor
 
-    def __init__(self, fs: int = 48_000, *, backend: str = "auto", **kwargs: Any) -> None:
+    def __init__(
+        self,
+        fs: int = 48_000,
+        *,
+        channel_dim: int | None = None,
+        channel_reduction: str = "mean",
+        backend: str = "auto",
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         _check_fs(fs)
+        _check_channel_dim_arg(channel_dim)
+        _check_channel_reduction(channel_reduction)
         _check_backend(backend)
         self.fs = fs
+        self.channel_dim = channel_dim
+        self.channel_reduction = channel_reduction
         self.backend = backend
         # Keep full-precision accumulation even under reduced default or model dtypes,
         # and keep state tensors outside inference mode even if constructed inside it.
@@ -210,7 +237,7 @@ class Zimtohrli(Metric):
         grad_enabled = torch.is_grad_enabled()
         try:
             with _exit_inference(), torch.enable_grad():
-                _prepare_waveforms(preds, target, self.fs)
+                _prepare_waveforms(preds, target, self.fs, channel_dim=self.channel_dim)
         except BaseException:
             torch.set_grad_enabled(grad_enabled)
             raise
@@ -417,7 +444,14 @@ class Zimtohrli(Metric):
         """Accumulate a sum and count without retaining the individual results."""
         self._check_metric_device(preds, target)
         with self._device_guard(), _autocast_disabled(self.sum_distance.device):
-            values = zimtohrli(preds, target, self.fs, backend=self.backend)
+            values = zimtohrli(
+                preds,
+                target,
+                self.fs,
+                channel_dim=self.channel_dim,
+                channel_reduction=self.channel_reduction,
+                backend=self.backend,
+            )
             batch_sum = values.sum(dtype=self.sum_distance.dtype)
             count = values.numel()
             if self._enable_grad:

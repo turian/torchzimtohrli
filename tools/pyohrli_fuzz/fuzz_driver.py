@@ -764,7 +764,7 @@ def _evaluate_pair(
 ) -> None:
     import numpy as np
     import torch
-    from torchzimtohrli import distance as public_distance
+    from torchzimtohrli._api import distance as public_distance
     from torchzimtohrli.functional import zimtohrli
 
     channels, samples = int(ref_ct.shape[0]), int(ref_ct.shape[1])

@@ -8,7 +8,7 @@ import torch
 from torch.autograd import forward_ad
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from torchzimtohrli import distance
+from torchzimtohrli._api import distance
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import _sqrt, _trailing_sum, nsim, reduce_channels
 from torchzimtohrli._perceptual import (

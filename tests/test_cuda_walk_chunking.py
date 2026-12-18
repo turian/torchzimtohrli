@@ -8,7 +8,8 @@ import torch
 
 from benchmarks.cuda_walk import _expect_walks
 from test_alignment import _prefix, _walk
-from torchzimtohrli import _alignment, _api, distance_batch
+from torchzimtohrli import _alignment, _api
+from torchzimtohrli._api import distance_batch
 from torchzimtohrli._alignment import align
 from torchzimtohrli._nsim import nsim
 

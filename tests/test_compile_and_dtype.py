@@ -10,7 +10,8 @@ import pytest
 import torch
 import torch.nn as nn
 
-from torchzimtohrli import distance, distance_batch, zimtohrli
+from torchzimtohrli import zimtohrli, zimtohrli_details
+from torchzimtohrli._api import distance, distance_batch
 
 _HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
 _REQUIRES_METRICS = pytest.mark.skipif(
@@ -67,8 +68,11 @@ ref = torch.linspace(-0.75, 0.75, 16, dtype=torch.float32)
 est = (ref.roll(5) * 0.65).contiguous()
 
 _ = torchzimtohrli.zimtohrli(est, ref)
-_ = torchzimtohrli.distance(ref, est)
-_ = torchzimtohrli.distance_batch(ref[None, None, :], est[None, None, :])
+_ = torchzimtohrli.zimtohrli_details(reference=ref, degraded=est)
+_ = torchzimtohrli.zimtohrli_to_mos(torch.tensor(0.01))
+from torchzimtohrli._api import distance, distance_batch
+_ = distance(ref, est)
+_ = distance_batch(ref[None, None, :], est[None, None, :])
 assert "torch._dynamo" not in sys.modules, "eager functional calls loaded torch._dynamo"
 assert list(warnings.filters) == filters_before, "eager functional calls mutated warnings.filters"
 
@@ -98,8 +102,8 @@ _FUNCTIONAL_COMPILE_SCRIPT = r"""
 import inspect
 import sys
 import torch
-from torchzimtohrli import distance, distance_batch, zimtohrli
-from torchzimtohrli._api import _COMPILE_DISABLE_REASON
+from torchzimtohrli import zimtohrli, zimtohrli_details
+from torchzimtohrli._api import _COMPILE_DISABLE_REASON, distance, distance_batch
 
 _HAS_DISABLE_REASON = "reason" in inspect.signature(torch.compiler.disable).parameters
 
@@ -118,6 +122,9 @@ def outer_pre(x):
 def run_zimtohrli(x, target):
     return zimtohrli(outer_pre(x), target) * 2.5 + 0.125
 
+def run_zimtohrli_details(x, target):
+    return zimtohrli_details(reference=target, degraded=outer_pre(x)).distance * 2.5 + 0.125
+
 def run_distance(x, target):
     return distance(target, outer_pre(x)) * 2.5 + 0.125
 
@@ -127,6 +134,7 @@ def run_distance_batch(x, target):
 # 1. aot_eager forward + backward bitwise parity with eager
 for name, fn, x_base, r_base in [
     ("zimtohrli", run_zimtohrli, est, ref),
+    ("zimtohrli_details", run_zimtohrli_details, est, ref),
     ("distance", run_distance, est, ref),
     ("distance_batch", run_distance_batch, est[None, None, :], ref[None, None, :]),
 ]:
@@ -161,6 +169,7 @@ assert torch.equal(ctrl_compiled(est, ref), unguarded_control(est, ref))
 # 3. fullgraph=True rejects every disabled functional entry point naming that entry point
 for name, expected_fn, fn in [
     ("zimtohrli", "zimtohrli", lambda x, r: zimtohrli(torch.tanh(x * 0.9), r)),
+    ("zimtohrli_details", "zimtohrli_details", lambda x, r: zimtohrli_details(reference=r, degraded=torch.tanh(x * 0.9)).distance),
     ("distance", "distance", lambda x, r: distance(r, torch.tanh(x * 0.9))),
     ("distance_batch", "distance_batch", lambda x, r: distance_batch(r[None, None, :], torch.tanh(x * 0.9)[None, None, :])),
 ]:
@@ -274,7 +283,7 @@ def test_public_entries_carry_compiler_disable_marker():
     """Every public scoring entry point carries lazy @torch.compiler.disable metadata (all Pythons)."""
     from torchzimtohrli._api import _COMPILE_DISABLE_REASON
 
-    entries = [zimtohrli, distance, distance_batch]
+    entries = [zimtohrli, zimtohrli_details, distance, distance_batch]
     if _HAS_TORCHMETRICS:
         from torchzimtohrli import metric as metric_module
 

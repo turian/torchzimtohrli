@@ -92,15 +92,14 @@ identify the tested wheel, reference builds and devices.
 
 ## Score a batch
 
-We require Python `>=3.11,<3.16` and `torch>=2.4.0` for the functional scorers
-(`zimtohrli`, `distance` and `distance_batch`). The stateful `Zimtohrli` class
-uses TorchMetrics and is an optional extra: use
-`pip install "torchzimtohrli[metrics]"` to import it. Published `0.9.0` on PyPI
-still installs `torchmetrics>=1.9` unconditionally; starting in `0.9.1`,
+We require Python `>=3.11,<3.16` and `torch>=2.4.0` for the functional API
+(`zimtohrli`, `zimtohrli_details`, `ZimtohrliDetails`, and `zimtohrli_to_mos`).
+The stateful `Zimtohrli` class uses TorchMetrics and is an optional extra: use
+`pip install "torchzimtohrli[metrics]"` to import it. Starting in `0.9.1`,
 `torchmetrics` is an optional `metrics` extra, `Zimtohrli` is imported lazily,
 and accessing it without the `metrics` extra raises `ModuleNotFoundError`
 naming `torchzimtohrli[metrics]`. See
-[the changelog](https://github.com/turian/torchzimtohrli/blob/main/CHANGELOG.md).
+[the compatibility policy and `0.9.x → 1.0` migration guide](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md).
 
 We tested this locked CPU example with uv 0.13.10 on Linux x86-64 (Python
 `>=3.12`). The lockfile also covers macOS arm64, and CI runs fast CPU smoke
@@ -119,20 +118,20 @@ See [Python and Torch compatibility](https://github.com/turian/torchzimtohrli/bl
 [PyTorch advisory](https://github.com/pytorch/pytorch/security/advisories/GHSA-v32g-mr63-3j83)
 when choosing a runtime.
 
-We follow the [TorchMetrics Audio interface](https://lightning.ai/docs/torchmetrics/stable/audio/perceptual_evaluation_speech_quality)
-for the optional `Zimtohrli` class (`pip install "torchzimtohrli[metrics]"`).
-We pass predictions first and keep time on the last axis.
-
-> [!WARNING]
-> **Argument order differs between the two interfaces, and swapping arguments can silently change the score.**
-> `zimtohrli(preds, target)` and `Zimtohrli()(preds, target)` take the **estimate first** (TorchMetrics convention).
-> `distance(reference, estimate)`, `distance_batch(reference, estimate)`, and `examples/score_wav.py` take the **reference first** (Google `Pyohrli` convention).
-> Because Zimtohrli perceptual dissimilarity is not symmetric in general, swapping the two waveforms succeeds without error and can silently change the score.
+We unify all public positional tensor scoring on the
+[TorchMetrics Audio](https://lightning.ai/docs/torchmetrics/stable/audio/perceptual_evaluation_speech_quality)
+**`(preds, target)`** convention (degraded/estimate first, clean reference
+second, with time on the last axis and `higher_is_better=False`). For DSP
+workflows that prefer explicit reference and degraded labels, we provide the
+strictly keyword-only diagnostic helper `zimtohrli_details(reference=..., degraded=...)`,
+which rejects positional arguments (`TypeError`) so asymmetric inputs cannot be
+silently swapped. See
+[COMPATIBILITY.md](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md)
+for the SemVer `1.x` contract and `0.9.x → 1.0` migration table.
 
 ```python
 import torch
-from torchzimtohrli import Zimtohrli
-from torchzimtohrli.functional import zimtohrli
+from torchzimtohrli import Zimtohrli, zimtohrli, zimtohrli_details, zimtohrli_to_mos
 
 t = torch.arange(192, dtype=torch.float32)  # 192 samples (1 frame) for a minimal smoke test; use > 564 samples (564 samples/frame) for multi-frame DTW
 target = (0.5 * torch.sin(2 * torch.pi * 440 * t / 48_000)).repeat(2, 1)
@@ -141,6 +140,10 @@ preds = torch.stack((target[0], 0.6 * target[1].roll(23))).requires_grad_()
 scores = zimtohrli(preds, target, fs=48_000)   # [2]
 assert scores.shape == (2,) and torch.isfinite(scores).all()
 scores[1].backward()                           # local to the selected path
+
+details = zimtohrli_details(reference=target, degraded=preds.detach(), fs=48_000)
+assert torch.equal(details.distance, scores.detach())
+assert torch.equal(details.mos, zimtohrli_to_mos(scores.detach()))
 
 metric = Zimtohrli(fs=48_000)
 metric.update(preds[:1], target[:1])
@@ -151,23 +154,33 @@ metric.reset()
 
 | Call | What we get |
 | --- | --- |
-| `zimtohrli(preds, target)` | A tensor shaped `[...]` for inputs shaped `[..., time]`. One waveform returns a scalar. |
-| `metric(preds, target)` | The current batch mean. The call also updates the running sum and count. |
-| `metric.compute()` | The mean over all waveforms since reset, weighted by waveform count. With no observations it returns NaN. |
+| `zimtohrli(preds, target)` | A tensor shaped `[...]` for inputs shaped `[..., time]`. One waveform returns a scalar. Pass `channel_dim=-2` for `[B, 2, T]` stereo batches to return `[B]` (using `channel_reduction="mean"` or `"rms"`). |
+| `zimtohrli_details(reference=..., degraded=...)` | Keyword-only helper returning `ZimtohrliDetails(distance, mos, channel_distances, sample_rate)`. Rejects positional arguments with `TypeError`. |
+| `zimtohrli_to_mos(distance)` | Maps non-negative dissimilarity to Google's approximate 1–5 MOS scale (`cpp/zimt/mos.h`, pinned `bca3c9cd`). |
+| `metric(preds, target)` | The current batch mean (`Zimtohrli` optional extra). The call also updates the running sum and count. |
+| `metric.compute()` | The mean over all examples since reset, weighted by example count. With no observations it returns NaN. |
+
+Runnable offline recipes live under `examples/`:
+[examples/evaluate.py](https://github.com/turian/torchzimtohrli/blob/main/examples/evaluate.py)
+(stereo mean/RMS evaluation and approximate MOS),
+[examples/train.py](https://github.com/turian/torchzimtohrli/blob/main/examples/train.py)
+(short-window differentiable waveform optimization), and
+[examples/distributed_eval.py](https://github.com/turian/torchzimtohrli/blob/main/examples/distributed_eval.py)
+(uneven-shard distributed `Zimtohrli` evaluation).
 
 If we pass a batch with an invalid shape, dtype, device or sample value, we
 can correct it and continue. The rejected batch leaves the running mean,
-waveform count and successful update count unchanged. When we only need
+example count and successful update count unchanged. When we only need
 the running mean, we use `metric.update` to avoid the additional input
 validation before TorchMetrics computes a batch result.
 
-For stereo batches shaped `[B, 2, T]` the function returns `[B, 2]`.
-Each channel has its own alignment. We can take `scores.mean(-1)` for a
-channel mean per example. The [explicit channel helpers](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md)
-`torchzimtohrli.distance(reference, estimate)` and `torchzimtohrli.distance_batch(reference, estimate)`
-use **reference first** for application compatibility and offer
-`reduction="mean"`, `"rms"` or `"none"`. For the [ODAQ comparison](https://github.com/turian/verifyzimtohrli/blob/main/docs/odaq.md#what-we-measure)
-we use stereo RMS.
+For stereo batches shaped `[B, 2, T]`, `zimtohrli(preds, target)` returns
+`[B, 2]` (each channel has its own alignment), whereas
+`zimtohrli(preds, target, channel_dim=-2)` returns `[B]` pooled by
+`channel_reduction="mean"` (default) or `channel_reduction="rms"` (Google CLI
+and [ODAQ comparison](https://github.com/turian/verifyzimtohrli/blob/main/docs/odaq.md#what-we-measure)
+convention). See [the API reference](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md)
+for details.
 
 ## Inputs and limits
 
@@ -213,8 +226,7 @@ alignment, and long shared silent tails can dilute dissimilarity.
 We use **eight seconds at 48 kHz** for our checkpoint benchmark. That is
 384,000 samples per channel. Our primary forward workload is 14 aligned
 pairs, shaped `[14, 384000]` for mono or `[14, 2, 384000]` for stereo with
-the functional API. The reference-first `distance_batch` always takes a
-channel axis, including `[14, 1, 384000]` for mono.
+`zimtohrli(preds, target, channel_dim=-2)`.
 
 We group shorter pairs by their actual sample count or score them separately.
 We never append silence to reach eight seconds: trailing zero-padding can
@@ -280,7 +292,13 @@ wall_s`, and reported GPU memory `MEASURED` in
 
 - **Batched GPU beats native single-core C++ by `~7.8–9.5×`:** `cuda_fused`
   peaks at `874.5x` RTF (`B = 64 × 1 s`, `165.7 MiB` GPU memory) and `855.2x`
-  RTF (`B = 64 × 5 s`, `823.9 MiB` GPU memory).
+  RTF (`B = 64 × 5 s`, `823.9 MiB` GPU memory). The ~2.2× gap between this
+  `~855` ch-s/s mono 5 s frontier and the earlier 32 stereo 8 s pairs table
+  (`195.1` stereo audio-s/s = `~390` ch-s/s) reflects both the shorter 5 s
+  alignment grid (quadratic DTW cost scales with frame count squared,
+  425 vs. 681 frames) and the earlier run's end-to-end host transfer and
+  validation overhead on a 4-vCPU `torch 2.14.1+cu130` guest versus the
+  8-vCPU `torch 2.16.0+cu132` Modal container.
 - **Single-item GPU and PyTorch CPU trail native C++:** unbatched `B = 1` L4
   CUDA (`17.9x–25.2x` RTF) is `2.8–6.2×` slower than native Highway C++
   (`69.6x–111.6x` RTF), and single-item PyTorch CPU (`0.28x` RTF) is `~326×`
@@ -314,7 +332,7 @@ reference classifications in
 strictly monotonic on AWGN SNR (`60 → 0 dB`), low-pass cutoff
 (`16 → 3.5 kHz`), and hard clipping (`-9 → -18 dBFS`), shows strong
 simultaneous masking (`1.05 kHz` in-band `0.000004` vs. `4.0 kHz` out-of-band
-`0.011692`, `>2,600×`), and catches silent-reference injection
+`0.011692`, `~2,600×`), and catches silent-reference injection
 `(0, x) → 0.050722`. Practitioners should account for four measured blind spots
 and non-metric behaviors inherited from Google's scorer:
 
@@ -350,7 +368,8 @@ and [verifyzimtohrli#368](https://github.com/turian/verifyzimtohrli/issues/368#i
   global `|ρ| = 0.6392` (`80/240` length-mismatched pairs) and `0.7007`
   (`96/240` length-mismatched pairs), outperforming torch2fmodel by `+0.306`
   and `+0.311` Spearman. This advantage is consistent with torchzimtohrli's
-  smaller delay penalty in the delay probe above (whereas torch2fmodel drops to
+  smaller delay penalty in the delay probe above (whereas torch2fmodel, which
+  scores on a 0–100 higher-is-better scale, drops to
   `74.30` and `60.98` at `240` and `480` samples), though the corpus comparison
   does not isolate timing jitter from length mismatches or other VoIP
   degradations.

@@ -1,37 +1,46 @@
-# Reference-first channel dissimilarity
+# Public API and runtime contracts
 
-For application code that needs explicit mono or stereo handling, we use
-`distance(reference, estimate)` or `distance_batch(reference, estimate)`.
-**The reference comes first in these two helpers.** For the optional TorchMetrics
-interface (`Zimtohrli`) and functional `zimtohrli(preds, target)`, we pass the
-estimate as `preds` and the reference as `target`. We keep these argument
-conventions separate because swapping the inputs can change the order of
-alignment decisions.
+We unify all public positional tensor scoring on the PyTorch/TorchMetrics
+**`(preds, target)`** convention: `zimtohrli(preds, target, fs=48_000)` and
+`Zimtohrli(fs=48_000)(preds, target)` take the predicted/degraded audio first
+and the clean reference second (`higher_is_better=False`). For DSP workflows
+that prefer explicit reference and degraded roles, we expose the strictly
+keyword-only diagnostic helper
+`zimtohrli_details(*, reference, degraded, fs=48_000, channel_dim=None, channel_reduction="mean", backend="auto")`,
+which rejects positional arguments (`TypeError`) and returns a typed
+`ZimtohrliDetails(distance, mos, channel_distances, sample_rate)` named tuple.
+We also expose `zimtohrli_to_mos(distance)` for Google's approximate 1–5 MOS
+curve from pinned `cpp/zimt/mos.h` (`bca3c9cd`).
 
-> [!WARNING]
-> **Argument order differs between the two interfaces, and swapping arguments can silently change the score.**
-> `distance(reference, estimate)`, `distance_batch(reference, estimate)`, and `examples/score_wav.py` take the **reference first** (Google `Pyohrli` convention).
-> `zimtohrli(preds, target)` and `Zimtohrli()(preds, target)` take the **estimate first** (TorchMetrics convention).
-> Because Zimtohrli perceptual dissimilarity is not symmetric in general, passing arguments in the opposite order succeeds without error and can silently change the score.
+The legacy reference-first helpers `distance` and `distance_batch` are no
+longer exported from top-level `torchzimtohrli` (they remain in internal
+`torchzimtohrli._api` for repository tests and verification harnesses without
+a SemVer stability guarantee). See
+[COMPATIBILITY.md](../COMPATIBILITY.md) for the `1.0` SemVer contract and
+`0.9.x → 1.0` migration table.
 
-The functional helpers (`zimtohrli`, `distance`, `distance_batch`) require only
-PyTorch. `Zimtohrli` is imported lazily and requires the optional `metrics` extra
-(`pip install "torchzimtohrli[metrics]"`). Published `0.9.0` on PyPI still
-installs `torchmetrics>=1.9` unconditionally; starting in `0.9.1`,
-`torchmetrics` is an optional `metrics` extra and accessing `Zimtohrli`
-without `torchmetrics` installed raises `ModuleNotFoundError` naming
-`torchzimtohrli[metrics]`.
+The functional API (`zimtohrli`, `zimtohrli_details`, `ZimtohrliDetails`, and
+`zimtohrli_to_mos`) requires only PyTorch. `Zimtohrli` is imported lazily and
+requires the optional `metrics` extra (`pip install "torchzimtohrli[metrics]"`).
+Accessing `Zimtohrli` without `torchmetrics` installed raises
+`ModuleNotFoundError` naming `torchzimtohrli[metrics]`.
 
 ```python
 import torch
-from torchzimtohrli import distance, distance_batch
+from torchzimtohrli import zimtohrli, zimtohrli_details, zimtohrli_to_mos
 
 reference = torch.linspace(-0.75, 0.75, 96)
-estimate = reference.roll(13) * 0.5
-score = distance(reference, estimate, sample_rate=48000)
-pairs = torch.stack((reference, estimate))[:, None, :]
-channels = distance_batch(pairs, pairs.flip(0), reduction="none")
-assert score.shape == () and channels.shape == (2, 1)
+degraded = reference.roll(13) * 0.5
+score = zimtohrli(degraded, reference, fs=48_000)
+details = zimtohrli_details(reference=reference, degraded=degraded, fs=48_000)
+assert score.shape == () and torch.equal(details.distance, score)
+assert torch.equal(details.mos, zimtohrli_to_mos(score))
+
+pairs_ref = torch.stack((reference, degraded))[:, None, :]
+pairs_deg = pairs_ref.flip(0)
+channels = zimtohrli(pairs_deg, pairs_ref, fs=48_000)
+pooled = zimtohrli(pairs_deg, pairs_ref, fs=48_000, channel_dim=-2, channel_reduction="rms")
+assert channels.shape == (2, 1) and pooled.shape == (2,)
 ```
 
 ## Automatic execution
@@ -44,7 +53,7 @@ share this selection. We use ordinary PyTorch on CPU, for smaller clips,
 for explicit chunking and while tracking reverse or forward derivatives.
 We never move a waveform to the CPU to select an implementation.
 
-For a controlled comparison both `zimtohrli` and `Zimtohrli` accept
+For a controlled comparison `zimtohrli`, `zimtohrli_details`, and `Zimtohrli` accept
 keyword-only `backend="auto"`, `backend="torch"` or `backend="cuda_fused"`
 (validated eagerly on `Zimtohrli(..., backend=...)`). The latter requires CUDA
 and rejects active gradient tracking. We use the CUDA bindings shipped with the tested
@@ -71,13 +80,15 @@ errors always propagate without warning or cache poisoning. We launch on the
 current stream. CUDA
 graph capture (`torch.cuda.graph` and `torch.cuda.make_graphed_callables`) is
 unsupported on every backend because scoring synchronizes with the host during
-validation; every public scoring entry point (`zimtohrli`, `distance`,
-`distance_batch` and `Zimtohrli`), as well as the internal `cuda_fused` entry
-points, checks `torch.cuda.is_current_stream_capturing()` on the input device
+validation; every public scoring entry point (`zimtohrli`, `zimtohrli_details`,
+and `Zimtohrli`, along with the internal `_api.distance`, `_api.distance_batch`,
+and `cuda_fused` entry
+points) checks `torch.cuda.is_current_stream_capturing()` on the input device
 and raises a `RuntimeError` instructing the caller to run eagerly outside
-graph capture. Every public scoring entry point (`zimtohrli`, `distance`,
-`distance_batch`, `Zimtohrli.forward`, and the internal update and compute
-helpers invoked through `Zimtohrli._wrap_update` and `Zimtohrli._wrap_compute`)
+graph capture. Every public scoring entry point (`zimtohrli`, `zimtohrli_details`,
+`Zimtohrli.forward`, and the internal update and compute
+helpers invoked through `Zimtohrli._wrap_update` and `Zimtohrli._wrap_compute`,
+as well as internal `_api.distance` and `_api.distance_batch`)
 is also decorated with `@torch.compiler.disable`: under
 `torch.compile(..., fullgraph=False)` (the default), outer model and loss
 operations compile around a clean graph break while torchzimtohrli executes
@@ -96,17 +107,17 @@ views, including repeated references. We preserve the input values, channel
 order and connection to autograd. We leave decoding and any resampling to
 the caller.
 
-| Helper | Shape of both arguments | `reduction="none"` | `"mean"` or `"rms"` |
+| Call | Shape of both arguments | `channel_dim=None` | `channel_dim=-2` (`"mean"` or `"rms"`) |
 | --- | --- | --- | --- |
-| `distance` | `[T]` | `[1]` | scalar |
-| `distance` | `[C,T]` | `[C]` | scalar |
-| `distance_batch` | `[B,C,T]` | `[B,C]` | `[B]` |
+| `zimtohrli(preds, target)` | `[T]` | scalar | `ValueError` (no channel axis) |
+| `zimtohrli(preds, target)` | `[C, T]` | `[C]` | scalar |
+| `zimtohrli(preds, target)` | `[B, C, T]` | `[B, C]` | `[B]` |
+| `zimtohrli_details(reference=..., degraded=...)` | `[B, C, T]` | `distance` `[B, C]`, `channel_distances` `[B, C, 1]` | `distance` `[B]`, `channel_distances` `[B, C]` |
 
-Each axis must be nonempty and `C` must be 1 or 2. We interpret a matrix
-in `distance` as one multichannel signal. For a batch of mono signals we
-insert the channel dimension explicitly. All results are float32 tensors
-on the input device. Both `sample_rate=48000` and `reduction="mean"` are
-keyword-only defaults.
+Each axis must be nonempty and, when `channel_dim` is set, the selected axis
+must precede time and have size 1 or 2. All dissimilarity and MOS tensors are
+`float32` on the input device. `fs=48_000`, `channel_dim=None`,
+`channel_reduction="mean"`, and `backend="auto"` are defaults.
 
 We compute the [raw perceptual dissimilarity](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670)
 as `1 - NSIM` on each channel (named `Zimtohrli::Distance` in Google’s API, not
@@ -144,12 +155,11 @@ the metric average. A rejected update leaves the sum and count unchanged.
 ## Errors and development limits
 
 We raise `TypeError` for a non-tensor argument, unsupported tensor layout
-or dtype, a non-integer rate or a non-string reduction. We raise `ValueError`
-for an unsupported rate, reduction, shape, device, sample value, request
-size or `torch.func.vmap` call in the reference-first helpers. Both `zimtohrli` and the metric raise
-`RuntimeError` for mismatched shapes. They raise `ValueError` for an empty
-axis, unsupported rate, invalid device, sample value, request size or
-`torch.func.vmap` call.
+or dtype, a non-integer `fs`, or a non-string `channel_reduction` / `backend`.
+`zimtohrli`, `zimtohrli_details`, and `Zimtohrli` raise `RuntimeError` for
+mismatched shapes and `ValueError` for an empty axis, unsupported `fs`,
+invalid `channel_dim` / `channel_reduction`, invalid device, out-of-range or
+non-finite sample value, request size, or `torch.func.vmap` call.
 The metric also raises `RuntimeError` if it is on a different device from
 the input pair. We check the reference samples before the estimate samples. A
 nonfinite channel result raises `FloatingPointError`. The helpers neither
@@ -182,8 +192,8 @@ We support single-call `torch.func` transforms (`grad`, `vjp`, `jacrev`,
 `torch.func.vmap` (including `vmap(grad(...))`) with a `ValueError` because
 sample validation and alignment routes are data-dependent. Because batch and
 channel lanes are independent to the bit, we compute per-example gradients in
-one backward pass through `distance_batch(reference, estimate).sum()` (or
-`zimtohrli(preds, target).sum()`).
+one backward pass through `zimtohrli(preds, target).sum()` (or
+`zimtohrli(preds, target, channel_dim=-2).sum()`).
 
 The following storage estimates explain the limits. We write `L=B*C`
 and use `F` allocated frames per waveform.

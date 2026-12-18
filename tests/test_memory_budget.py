@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 import torch
 
-from torchzimtohrli import _filterbank, distance_batch
+from torchzimtohrli import _filterbank
+from torchzimtohrli._api import distance_batch
 from torchzimtohrli._inputs import _MAX_GRAD_LANE_SAMPLES
 from torchzimtohrli._perceptual import spectrogram_steps
 

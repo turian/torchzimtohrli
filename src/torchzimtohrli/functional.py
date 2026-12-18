@@ -1,10 +1,44 @@
-"""Functional audio metric with the TorchMetrics (..., time) convention."""
+"""Prediction-first functional scoring, keyword-only diagnostics, and MOS mapping."""
+
+import math
+from typing import NamedTuple, overload
 
 import torch
 from torch import Tensor
 
 from ._api import _compiler_disable, _score
-from ._inputs import _check_pair, _cuda_device_guard
+from ._inputs import _autocast_disabled, _check_pair, _cuda_device_guard, _is_vmap_tensor
+from ._nsim import reduce_channels
+
+# Google Zimtohrli approximate MOS mapping from pinned cpp/zimt/mos.h
+# (google/zimtohrli bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94, Apache-2.0):
+#   mos_params = {1.000e+00, -6.799e-09, 6.487e+01}
+#   sigmoid(x) = a / (b + exp(c * x))
+#   MOS(d) = 1.0 + 4.0 * sigmoid(d) / sigmoid(0)
+# Rewritten as 1.0 + 4.0 * ((1.0 + b) * exp(-c * d)) / (1.0 + b * exp(-c * d))
+# so large non-negative distances decay smoothly to 1.0 without exp overflow
+# or NaN backward gradients.
+_MOS_B = -6.799e-9
+_MOS_C = 64.87
+_MOS_ZERO_CROSSING_RECIPROCAL = 1.0 + _MOS_B
+
+
+class ZimtohrliDetails(NamedTuple):
+    """Detailed Zimtohrli dissimilarity, approximate MOS, and per-channel scores.
+
+    Returned by :func:`zimtohrli_details` (strictly keyword-only
+    ``reference=...``, ``degraded=...``). ``distance`` and ``mos`` share the
+    leading example shape (scalar for a single clip, ``(B,)`` for ``(B, C, T)``
+    with ``channel_dim=-2``). ``channel_distances`` preserves the unreduced
+    per-channel dissimilarity tensor (shape ``(..., C)`` when ``channel_dim``
+    is specified, or ``(..., 1)`` when ``channel_dim is None``).
+    ``sample_rate`` records the validated sample rate in Hz (``48_000``).
+    """
+
+    distance: Tensor
+    mos: Tensor
+    channel_distances: Tensor
+    sample_rate: int
 
 
 def _check_fs(fs: int) -> None:
@@ -14,6 +48,18 @@ def _check_fs(fs: int) -> None:
         raise ValueError("fs must be 48000 Hz")
 
 
+def _check_channel_dim_arg(channel_dim: int | None) -> None:
+    if channel_dim is not None and (type(channel_dim) is not int or channel_dim == -1):
+        raise ValueError("channel_dim must be None or an integer axis other than -1")
+
+
+def _check_channel_reduction(channel_reduction: str) -> None:
+    if not isinstance(channel_reduction, str):
+        raise TypeError("channel_reduction must be a string")
+    if channel_reduction not in ("mean", "rms"):
+        raise ValueError("channel_reduction must be 'mean' or 'rms'")
+
+
 def _check_backend(backend: str) -> None:
     if not isinstance(backend, str):
         raise TypeError("backend must be a string")
@@ -21,51 +67,208 @@ def _check_backend(backend: str) -> None:
         raise ValueError("backend must be 'auto', 'torch' or 'cuda_fused'")
 
 
-@_compiler_disable
-def zimtohrli(
-    preds: Tensor, target: Tensor, fs: int = 48_000, *, backend: str = "auto"
-) -> Tensor:
-    """Return raw distances between predictions and references, lower is closer.
+@overload
+def zimtohrli_to_mos(distance: Tensor) -> Tensor: ...
 
-    Both inputs must have the same shape (..., time), device and float32
-    dtype, with finite samples in [-1, 1]. Every leading index identifies an
-    independent waveform. The result preserves all leading dimensions.
-    For shape (batch, channels, time), use .mean(-1) on the result for one
-    arithmetic channel mean per example.
 
-    The default "auto" uses fused CUDA kernels for compatible forward calls
-    with at least 4096 samples. CPU, shorter clips and gradient tracking use
-    "torch". Explicit "cuda_fused" requires CUDA and rejects gradient tracking.
-    Kernels compile once per device on first use. Under ``torch.compile``,
-    scoring executes eagerly across a clean graph break (``fullgraph=True``
-    raises an unsupported graph-break error).
+@overload
+def zimtohrli_to_mos(distance: float) -> float: ...
+
+
+def zimtohrli_to_mos(distance: Tensor | float) -> Tensor | float:
+    """Map non-negative Zimtohrli dissimilarity to Google's approximate 1-5 MOS scale.
+
+    Implements the monotonic logistic curve from pinned Google C++ ``cpp/zimt/mos.h``
+    (``bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94``): ``0.0`` maps to ``5.0`` and
+    larger dissimilarities decay smoothly toward ``1.0``.
+
+    This mapping is an approximate reference curve calibrated on upstream v0.1.5
+    settings. For corpus evaluation or statistical reporting, prefer raw
+    ``1 - NSIM`` scores with rank-order metrics (Spearman) or ITU-T P.1401
+    monotonic fitting.
     """
-    _check_backend(backend)
-    reference, estimate = _prepare_waveforms(preds, target, fs)
-    with _cuda_device_guard(reference.device):
-        values, _ = _score(reference, estimate, backend=backend)
-        return values.reshape(preds.shape[:-1])
+    if isinstance(distance, bool):
+        raise TypeError("distance must be a floating-point torch.Tensor or real number")
+    if isinstance(distance, (int, float)):
+        value = float(distance)
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError("distance must be finite and non-negative")
+        exp_neg = math.exp(-_MOS_C * value)
+        return 1.0 + 4.0 * (_MOS_ZERO_CROSSING_RECIPROCAL * exp_neg) / (1.0 + _MOS_B * exp_neg)
+    if not isinstance(distance, Tensor) or distance.is_nested or distance.layout != torch.strided:
+        raise TypeError("distance must be a dense strided floating-point torch.Tensor or real number")
+    if not distance.is_floating_point():
+        raise TypeError("distance must have a floating-point dtype")
+    if distance.device.type == "mps":
+        raise ValueError(
+            "distance must be on CPU or CUDA; Apple Silicon MPS is currently "
+            "unsupported because zimtohrli_to_mos uses float64 arithmetic "
+            "— move tensors with .cpu() before mapping"
+        )
+    if distance.device.type not in ("cpu", "cuda"):
+        raise ValueError(
+            f"distance must be on CPU or CUDA, got {distance.device.type!r}; "
+            "move tensors with .cpu() before mapping"
+        )
+    with _cuda_device_guard(distance.device), _autocast_disabled(distance.device):
+        if distance.numel() == 0:
+            return distance.clone()
+        if not _is_vmap_tensor(distance) and not torch.compiler.is_compiling():
+            primal = torch.autograd.forward_ad.unpack_dual(distance).primal.detach()
+            lo, hi = torch.aminmax(primal)
+            if not (torch.isfinite(lo) & torch.isfinite(hi)) or not (lo >= 0):
+                raise ValueError("distance must be finite and non-negative")
+        exp_neg = torch.exp((-_MOS_C) * distance.double())
+        mos = 1.0 + 4.0 * (_MOS_ZERO_CROSSING_RECIPROCAL * exp_neg) / (1.0 + _MOS_B * exp_neg)
+        return mos.to(dtype=distance.dtype)
 
 
-def _prepare_waveforms(preds: Tensor, target: Tensor, fs: int) -> tuple[Tensor, Tensor]:
-    """Check public operands and return reference-first mono lanes."""
+def _prepare_waveforms(
+    preds: Tensor,
+    target: Tensor,
+    fs: int,
+    *,
+    channel_dim: int | None = None,
+    preds_name: str = "preds (estimate)",
+    target_name: str = "target (reference)",
+    roles: str = "target = reference, preds = estimate",
+) -> tuple[Tensor, Tensor, tuple[int, ...], int]:
+    """Check public operands and return reference-first [B, C, T] lanes, example shape, and channels."""
     _check_fs(fs)
-    for name, signal in (("preds (estimate)", preds), ("target (reference)", target)):
+    _check_channel_dim_arg(channel_dim)
+    for name, signal in ((preds_name, preds), (target_name, target)):
         if not isinstance(signal, Tensor) or signal.is_nested or signal.layout != torch.strided:
             raise TypeError(f"{name} must be a dense strided tensor")
         if signal.ndim == 0 or signal.numel() == 0:
             raise ValueError(f"{name} must have nonempty shape (..., time)")
     if preds.shape != target.shape:
-        raise RuntimeError("preds (estimate) and target (reference) must have the same shape")
+        raise RuntimeError(f"{preds_name} and {target_name} must have the same shape")
+    if channel_dim is not None:
+        if (
+            not -preds.ndim <= channel_dim < preds.ndim
+            or channel_dim % preds.ndim == preds.ndim - 1
+            or preds.size(channel_dim) not in (1, 2)
+        ):
+            raise ValueError("channel_dim must select one or two channels before the time axis")
+        preds_view = preds.movedim(channel_dim, -2)
+        target_view = target.movedim(channel_dim, -2)
+        example_shape = tuple(preds_view.shape[:-2])
+        channels = int(preds_view.shape[-2])
+    else:
+        preds_view = preds
+        target_view = target
+        example_shape = tuple(preds.shape[:-1])
+        channels = 1
     try:
         # Validate dtype, device, extent, gradient budget and sample bounds before reshape.
-        _, samples = _check_pair(target, preds)
-        return target.reshape(-1, 1, samples), preds.reshape(-1, 1, samples)
+        _, samples = _check_pair(target_view, preds_view)
+        batch = math.prod(example_shape)
+        return (
+            target_view.reshape(batch, channels, samples),
+            preds_view.reshape(batch, channels, samples),
+            example_shape,
+            channels,
+        )
     except (TypeError, ValueError) as error:
         # Preserve the original object, including any specialized constructor.
-        roles = "target = reference, preds = estimate"
         if type(error) in (TypeError, ValueError):
             error.args = (f"{error} ({roles})",)
         else:
             error.add_note(roles)
         raise
+
+
+@_compiler_disable
+def zimtohrli(
+    preds: Tensor,
+    target: Tensor,
+    fs: int = 48_000,
+    *,
+    channel_dim: int | None = None,
+    channel_reduction: str = "mean",
+    backend: str = "auto",
+) -> Tensor:
+    """Return full-reference Zimtohrli psychoacoustic dissimilarity scores (lower is closer).
+
+    Follows the PyTorch/TorchMetrics ``(preds, target)`` positional convention:
+    pass the predicted/degraded audio first and the clean reference second
+    (``higher_is_better=False``).
+
+    Both inputs must have the same shape ``(..., time)``, device (CPU or CUDA),
+    and ``float32`` dtype, with finite samples in ``[-1, 1]`` at 48,000 Hz.
+    When ``channel_dim is None`` (default), every leading index identifies an
+    independent mono waveform and the result preserves all leading dimensions.
+    When ``channel_dim`` selects a 1- or 2-channel axis before the time axis
+    (for example ``channel_dim=-2`` for ``(B, C, T)`` stereo batches), each
+    channel is scored independently and pooled per example with
+    ``channel_reduction`` (``"mean"`` or ``"rms"``), removing the channel axis.
+
+    The default ``backend="auto"`` uses fused CUDA kernels for compatible
+    forward calls with at least 4,096 samples. CPU, shorter clips, and gradient
+    tracking use ``"torch"``. Explicit ``"cuda_fused"`` requires CUDA and
+    rejects gradient tracking. Under ``torch.compile``, scoring executes
+    eagerly across a clean graph break (``fullgraph=True`` raises an
+    unsupported graph-break error).
+    """
+    _check_channel_reduction(channel_reduction)
+    _check_backend(backend)
+    reference, estimate, example_shape, _ = _prepare_waveforms(
+        preds, target, fs, channel_dim=channel_dim
+    )
+    with _cuda_device_guard(reference.device), _autocast_disabled(reference.device):
+        values, _ = _score(reference, estimate, backend=backend)
+        if channel_dim is not None:
+            values = reduce_channels(values, channel_reduction)
+        return values.reshape(example_shape)
+
+
+@_compiler_disable
+def zimtohrli_details(
+    *,
+    reference: Tensor,
+    degraded: Tensor,
+    fs: int = 48_000,
+    channel_dim: int | None = None,
+    channel_reduction: str = "mean",
+    backend: str = "auto",
+) -> ZimtohrliDetails:
+    """Return detailed Zimtohrli dissimilarity, approximate MOS, and per-channel scores.
+
+    All arguments are strictly keyword-only (``reference=...``,
+    ``degraded=...``) so DSP callers cannot accidentally swap the asymmetric
+    reference and degraded signals positionally. Inputs follow the same
+    48,000 Hz dense ``float32`` ``[-1, 1]`` contract as :func:`zimtohrli`.
+
+    Returns a :class:`ZimtohrliDetails` named tuple with fields ``distance``,
+    ``mos``, ``channel_distances``, and ``sample_rate``. When ``channel_dim``
+    selects a 1- or 2-channel axis (for example ``channel_dim=-2`` on
+    ``(B, 2, T)``), ``distance`` and ``mos`` have shape ``(B,)`` pooled with
+    ``channel_reduction`` (``"mean"`` or ``"rms"``), while ``channel_distances``
+    retains the unreduced ``(B, 2)`` per-channel dissimilarities.
+    """
+    _check_channel_reduction(channel_reduction)
+    _check_backend(backend)
+    ref_lanes, est_lanes, example_shape, channels = _prepare_waveforms(
+        degraded,
+        reference,
+        fs,
+        channel_dim=channel_dim,
+        preds_name="degraded (estimate)",
+        target_name="reference",
+        roles="reference = reference, degraded = estimate",
+    )
+    with _cuda_device_guard(ref_lanes.device), _autocast_disabled(ref_lanes.device):
+        values, _ = _score(ref_lanes, est_lanes, backend=backend)
+        channel_distances = values.reshape((*example_shape, channels))
+        pooled = (
+            reduce_channels(values, channel_reduction).reshape(example_shape)
+            if channel_dim is not None
+            else values.reshape(example_shape)
+        )
+        mos = zimtohrli_to_mos(pooled)
+        return ZimtohrliDetails(
+            distance=pooled,
+            mos=mos,
+            channel_distances=channel_distances,
+            sample_rate=fs,
+        )

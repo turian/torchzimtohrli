@@ -1,23 +1,39 @@
-"""Native PyTorch audio distances with an optional TorchMetrics interface."""
+"""Native PyTorch Zimtohrli perceptual audio dissimilarity with optional TorchMetrics."""
 
 from typing import TYPE_CHECKING, Any
 
-from ._api import distance, distance_batch
-from .functional import zimtohrli
+from .functional import ZimtohrliDetails, zimtohrli, zimtohrli_details, zimtohrli_to_mos
 
 if TYPE_CHECKING:
     from .metric import Zimtohrli
 
-__all__ = ["Zimtohrli", "zimtohrli", "distance", "distance_batch"]
+__all__ = [
+    "Zimtohrli",
+    "ZimtohrliDetails",
+    "__version__",
+    "zimtohrli",
+    "zimtohrli_details",
+    "zimtohrli_to_mos",
+]
 
 
 def __getattr__(name: str) -> Any:
     if name == "Zimtohrli":
         from .metric import Zimtohrli
 
+        globals()["Zimtohrli"] = Zimtohrli
         return Zimtohrli
+    if name == "__version__":
+        from importlib import metadata
+
+        try:
+            ver = metadata.version("torchzimtohrli")
+        except metadata.PackageNotFoundError:
+            ver = "0.9.3"
+        globals()["__version__"] = ver
+        return ver
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__))
+    return sorted(__all__)

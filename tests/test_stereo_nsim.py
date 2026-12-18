@@ -7,7 +7,8 @@ import struct
 import pytest
 import torch
 
-from torchzimtohrli import _api, distance_batch
+from torchzimtohrli import _api
+from torchzimtohrli._api import distance_batch
 from torchzimtohrli._perceptual import scale_pair
 
 

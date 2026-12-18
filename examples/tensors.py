@@ -2,8 +2,7 @@
 
 import torch
 
-from torchzimtohrli import Zimtohrli
-from torchzimtohrli.functional import zimtohrli
+from torchzimtohrli import Zimtohrli, zimtohrli
 
 
 def main(device: str = "cpu") -> None:

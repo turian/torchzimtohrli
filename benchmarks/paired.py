@@ -95,7 +95,7 @@ def run(args, stack, native):
 
     import torch
     import torchzimtohrli
-    from torchzimtohrli import distance, distance_batch
+    from torchzimtohrli._api import distance, distance_batch
     from torchzimtohrli._cuda_fused import available
     from torchzimtohrli.functional import zimtohrli
 

@@ -8,7 +8,7 @@ channel exchange on the estimate only and noncontiguous gains.
 
 import torch
 
-from torchzimtohrli import distance, distance_batch
+from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli.functional import zimtohrli
 
 SAMPLES = 600  # One complete 564-sample block and a partial tail.

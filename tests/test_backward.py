@@ -21,7 +21,8 @@ from tools.probe_gradients import (
     verdict,
     waveform_pair,
 )
-from torchzimtohrli import _filterbank, _perceptual, distance_batch
+from torchzimtohrli import _filterbank, _perceptual
+from torchzimtohrli._api import distance_batch
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._filterbank import _coefficients, _flush, _initial_state, _process
 from torchzimtohrli.functional import zimtohrli

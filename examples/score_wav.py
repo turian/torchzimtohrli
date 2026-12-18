@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from torchzimtohrli.functional import zimtohrli
+from torchzimtohrli import zimtohrli
 
 
 def read_pcm16(path: Path) -> torch.Tensor:

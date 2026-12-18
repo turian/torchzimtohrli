@@ -8,7 +8,8 @@ import pytest
 import torch
 
 from tools.probe_gradients import replay_settings, waveform_pair
-from torchzimtohrli import _api, _filterbank, distance, distance_batch
+from torchzimtohrli import _api, _filterbank
+from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._alignment import align
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import nsim

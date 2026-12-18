@@ -1,0 +1,346 @@
+"""Lock the unified SemVer 1.0 public API snapshot, signatures, and runnable recipes."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+from importlib import metadata
+import importlib.util
+import inspect
+from io import StringIO
+import math
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import unittest
+
+import torch
+import torch.distributed as dist
+import torchzimtohrli as tz
+
+HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+EXPECTED_ALL = [
+    "Zimtohrli",
+    "ZimtohrliDetails",
+    "__version__",
+    "zimtohrli",
+    "zimtohrli_details",
+    "zimtohrli_to_mos",
+]
+
+REMOVED_LEGACY_ATTRS = (
+    "distance",
+    "distance_batch",
+)
+
+
+def _sig_spec(callable_obj) -> list[tuple[str, inspect._ParameterKind, object]]:
+    return [
+        (param.name, param.kind, param.default)
+        for param in inspect.signature(callable_obj).parameters.values()
+    ]
+
+
+class PublicApiSnapshot(unittest.TestCase):
+    def test_exact_all_dir_and_version(self):
+        self.assertEqual(sorted(tz.__all__), EXPECTED_ALL)
+        self.assertEqual(dir(tz), EXPECTED_ALL)
+        self.assertIsInstance(tz.__version__, str)
+        self.assertTrue(tz.__version__)
+        try:
+            installed_version = metadata.version("torchzimtohrli")
+        except metadata.PackageNotFoundError:
+            pass
+        else:
+            self.assertEqual(tz.__version__, installed_version)
+
+    def test_removed_legacy_exports_absent_from_top_level(self):
+        for name in REMOVED_LEGACY_ATTRS:
+            with self.subTest(removed=name):
+                self.assertNotIn(name, tz.__all__)
+                self.assertNotIn(name, dir(tz))
+                self.assertFalse(hasattr(tz, name))
+                with self.assertRaises(AttributeError):
+                    getattr(tz, name)
+
+    def test_exact_public_signatures(self):
+        empty = inspect.Parameter.empty
+        pos_or_kw = inspect.Parameter.POSITIONAL_OR_KEYWORD
+        kw_only = inspect.Parameter.KEYWORD_ONLY
+        var_kw = inspect.Parameter.VAR_KEYWORD
+
+        self.assertEqual(
+            _sig_spec(tz.zimtohrli),
+            [
+                ("preds", pos_or_kw, empty),
+                ("target", pos_or_kw, empty),
+                ("fs", pos_or_kw, 48_000),
+                ("channel_dim", kw_only, None),
+                ("channel_reduction", kw_only, "mean"),
+                ("backend", kw_only, "auto"),
+            ],
+        )
+        self.assertEqual(
+            _sig_spec(tz.zimtohrli_details),
+            [
+                ("reference", kw_only, empty),
+                ("degraded", kw_only, empty),
+                ("fs", kw_only, 48_000),
+                ("channel_dim", kw_only, None),
+                ("channel_reduction", kw_only, "mean"),
+                ("backend", kw_only, "auto"),
+            ],
+        )
+        self.assertEqual(
+            tz.ZimtohrliDetails._fields,
+            ("distance", "mos", "channel_distances", "sample_rate"),
+        )
+        self.assertEqual(
+            _sig_spec(tz.ZimtohrliDetails),
+            [(name, pos_or_kw, empty) for name in tz.ZimtohrliDetails._fields],
+        )
+        self.assertEqual(
+            _sig_spec(tz.zimtohrli_to_mos),
+            [("distance", pos_or_kw, empty)],
+        )
+
+        if HAS_TORCHMETRICS:
+            cls = tz.Zimtohrli
+            self.assertIs(cls.higher_is_better, False)
+            self.assertIs(cls.is_differentiable, True)
+            self.assertIs(cls.full_state_update, False)
+            self.assertEqual(
+                _sig_spec(cls.__init__),
+                [
+                    ("self", pos_or_kw, empty),
+                    ("fs", pos_or_kw, 48_000),
+                    ("channel_dim", kw_only, None),
+                    ("channel_reduction", kw_only, "mean"),
+                    ("backend", kw_only, "auto"),
+                    ("kwargs", var_kw, empty),
+                ],
+            )
+            self.assertEqual(
+                _sig_spec(cls.forward),
+                [
+                    ("self", pos_or_kw, empty),
+                    ("preds", pos_or_kw, empty),
+                    ("target", pos_or_kw, empty),
+                ],
+            )
+            self.assertEqual(
+                _sig_spec(cls.update),
+                [
+                    ("self", pos_or_kw, empty),
+                    ("preds", pos_or_kw, empty),
+                    ("target", pos_or_kw, empty),
+                ],
+            )
+            self.assertEqual(
+                _sig_spec(cls.compute),
+                [("self", pos_or_kw, empty)],
+            )
+
+    def test_details_rejects_positional_arguments(self):
+        x = torch.zeros(64, dtype=torch.float32)
+        with self.assertRaises(TypeError):
+            tz.zimtohrli_details(x, x)  # type: ignore[misc]
+        with self.assertRaises(TypeError):
+            tz.zimtohrli_details(x, degraded=x)  # type: ignore[misc]
+
+    def test_preds_target_parity_and_argument_order_asymmetry(self):
+        # Asymmetric directional-tie witness from tests/test_batch.py ("first").
+        wave = torch.zeros(2, 2820, dtype=torch.float32)
+        a, b = wave
+        a[564] = b[1128] = 2**-21
+        a[2202] = 0.5
+        b.view(torch.int32)[2512] = 0x3F2C1860
+
+        d_ba = tz.zimtohrli(b, a, fs=48_000)
+        d_ab = tz.zimtohrli(a, b, fs=48_000)
+        self.assertGreater(abs(d_ba.item() - d_ab.item()), 1e-4)
+
+        det_ba = tz.zimtohrli_details(reference=a, degraded=b, fs=48_000)
+        det_ab = tz.zimtohrli_details(reference=b, degraded=a, fs=48_000)
+        self.assertIsInstance(det_ba, tz.ZimtohrliDetails)
+        self.assertEqual(det_ba.sample_rate, 48_000)
+        self.assertEqual(det_ba.distance.shape, ())
+        self.assertEqual(det_ba.mos.shape, ())
+        self.assertEqual(det_ba.channel_distances.shape, (1,))
+        torch.testing.assert_close(det_ba.distance, d_ba, rtol=0, atol=0)
+        torch.testing.assert_close(det_ab.distance, d_ab, rtol=0, atol=0)
+        torch.testing.assert_close(det_ba.channel_distances[0], d_ba, rtol=0, atol=0)
+        torch.testing.assert_close(det_ba.mos, tz.zimtohrli_to_mos(d_ba), rtol=0, atol=0)
+        self.assertGreater(det_ba.mos.item(), det_ab.mos.item())
+
+    def test_stereo_channel_dim_reductions_autograd_and_vmap_rejection(self):
+        t = torch.arange(192, dtype=torch.float32) / 48_000
+        ch0 = 0.4 * torch.sin(2.0 * torch.pi * 440.0 * t)
+        ch1 = 0.3 * torch.sin(2.0 * torch.pi * 660.0 * t)
+        ref = torch.stack((ch0, ch1))
+        deg = torch.stack((ch0, ch1.roll(19) * 0.5))
+        ref_batch = torch.stack((ref, ref))
+        deg_batch = torch.stack((deg, deg.flip(0)))
+
+        # channel_dim=None preserves [B, 2]; channel_dim=-2 pools to [B].
+        per_channel = tz.zimtohrli(deg_batch, ref_batch, fs=48_000)
+        self.assertEqual(per_channel.shape, (2, 2))
+        pooled_mean = tz.zimtohrli(deg_batch, ref_batch, fs=48_000, channel_dim=-2)
+        pooled_rms = tz.zimtohrli(
+            deg_batch, ref_batch, fs=48_000, channel_dim=-2, channel_reduction="rms"
+        )
+        self.assertEqual(pooled_mean.shape, (2,))
+        self.assertEqual(pooled_rms.shape, (2,))
+        torch.testing.assert_close(pooled_mean, per_channel.mean(dim=-1), rtol=0, atol=0)
+        torch.testing.assert_close(
+            pooled_rms, per_channel.square().mean(dim=-1).sqrt(), rtol=1e-6, atol=1e-7
+        )
+
+        # Single stereo pair with channel_dim=0 or channel_dim=-2 returns scalar distance + [2] channels.
+        deg_grad = deg.clone().requires_grad_()
+        det = tz.zimtohrli_details(
+            reference=ref, degraded=deg_grad, fs=48_000, channel_dim=-2, channel_reduction="rms"
+        )
+        self.assertEqual(det.distance.shape, ())
+        self.assertEqual(det.mos.shape, ())
+        self.assertEqual(det.channel_distances.shape, (2,))
+        torch.testing.assert_close(det.distance, pooled_rms[0], rtol=0, atol=0)
+        torch.testing.assert_close(det.channel_distances, per_channel[0], rtol=0, atol=0)
+        det.distance.backward()
+        self.assertIsNotNone(deg_grad.grad)
+        self.assertTrue(torch.isfinite(deg_grad.grad).all())
+        self.assertGreater(deg_grad.grad.abs().max().item(), 0.0)
+
+        # Metric with channel_dim=-2 matches functional pooled mean and counts stereo examples.
+        if HAS_TORCHMETRICS:
+            metric = tz.Zimtohrli(fs=48_000, channel_dim=-2, channel_reduction="rms")
+            metric.update(deg_batch, ref_batch)
+            self.assertEqual(metric.total.item(), 2)
+            torch.testing.assert_close(metric.compute(), pooled_rms.mean())
+
+        # vmap rejection on zimtohrli_details.
+        with self.assertRaisesRegex(ValueError, r"vmap.*zimtohrli_details"):
+            torch.func.vmap(
+                lambda d: tz.zimtohrli_details(reference=ch0, degraded=d).distance
+            )(torch.stack((ch0, ch1)))
+
+        # Invalid channel_dim / channel_reduction / fs rejected eagerly.
+        with self.assertRaisesRegex(ValueError, "48000"):
+            tz.zimtohrli_details(reference=None, degraded=None, fs=44_100)  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "channel_reduction"):
+            tz.zimtohrli_details(reference=None, degraded=None, channel_reduction="l2")  # type: ignore[arg-type]
+        with self.assertRaisesRegex(ValueError, "channel_dim"):
+            tz.zimtohrli(deg, ref, channel_dim=-1)
+        with self.assertRaisesRegex(ValueError, "channel_dim"):
+            tz.zimtohrli(ch0, ch0, channel_dim=0)
+
+    def test_zimtohrli_to_mos_curve_gradients_and_validation(self):
+        # Exact reference formula from pinned google/zimtohrli cpp/zimt/mos.h (bca3c9cd).
+        b, c = -6.799e-9, 64.87
+
+        def ref_mos(d: float) -> float:
+            exp_neg = math.exp(-c * d)
+            return 1.0 + 4.0 * ((1.0 + b) * exp_neg) / (1.0 + b * exp_neg)
+
+        self.assertEqual(tz.zimtohrli_to_mos(0.0), 5.0)
+        self.assertEqual(tz.zimtohrli_to_mos(-0.0), 5.0)
+        for d in (0.0, 0.005, 0.01, 0.05, 0.1, 1.0, 100.0):
+            self.assertAlmostEqual(tz.zimtohrli_to_mos(d), ref_mos(d), places=12)
+
+        xs = torch.tensor([0.0, 0.005, 0.01, 0.05, 0.1, 1.0, 100.0], dtype=torch.float32, requires_grad=True)
+        ys = tz.zimtohrli_to_mos(xs)
+        self.assertEqual(ys.dtype, torch.float32)
+        self.assertEqual(ys.shape, xs.shape)
+        self.assertEqual(ys[0].item(), 5.0)
+        self.assertEqual(ys[-1].item(), 1.0)
+        self.assertTrue((ys[:-1] >= ys[1:]).all())
+        ys.sum().backward()
+        self.assertIsNotNone(xs.grad)
+        self.assertTrue(torch.isfinite(xs.grad).all())
+        self.assertLess(xs.grad[2].item(), 0.0)
+        self.assertEqual(xs.grad[-1].item(), 0.0)
+
+        for bad_val in (-1e-6, float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                tz.zimtohrli_to_mos(bad_val)
+            with self.assertRaises(ValueError):
+                tz.zimtohrli_to_mos(torch.tensor([0.0, bad_val], dtype=torch.float32))
+        for bad_type in (True, "0.1", None, torch.tensor([0, 1], dtype=torch.int64)):
+            with self.assertRaises(TypeError):
+                tz.zimtohrli_to_mos(bad_type)  # type: ignore[arg-type]
+
+    def test_warm_import_stays_fast_and_avoids_dynamo_and_torchmetrics(self):
+        script = r"""
+import sys, time, torch
+assert "torch._dynamo" not in sys.modules
+t0 = time.perf_counter()
+import torchzimtohrli
+elapsed_ms = (time.perf_counter() - t0) * 1000.0
+assert "torch._dynamo" not in sys.modules
+assert "torchmetrics" not in sys.modules
+assert elapsed_ms < 100.0, f"warm import took {elapsed_ms:.1f} ms"
+assert sorted(torchzimtohrli.__all__) == [
+    "Zimtohrli",
+    "ZimtohrliDetails",
+    "__version__",
+    "zimtohrli",
+    "zimtohrli_details",
+    "zimtohrli_to_mos",
+]
+assert not hasattr(torchzimtohrli, "distance")
+assert not hasattr(torchzimtohrli, "distance_batch")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+
+
+class RunnableExamplesSmoke(unittest.TestCase):
+    def test_evaluate_recipe(self):
+        out = StringIO()
+        with redirect_stdout(out):
+            ns = runpy.run_path(str(REPO_ROOT / "examples/evaluate.py"), run_name="__main__")
+        text = out.getvalue()
+        self.assertIn("Stereo mean dissimilarity (preds, target):", text)
+        self.assertIn("Approximate MOS (1-5):", text)
+        summary = ns["evaluate_batch"](*ns["make_synthetic_batch"]())
+        d = summary["distance_mean"]
+        self.assertLess(d[0], d[1])
+        self.assertLess(d[1], d[2])
+
+    def test_train_recipe(self):
+        out = StringIO()
+        with redirect_stdout(out):
+            ns = runpy.run_path(str(REPO_ROOT / "examples/train.py"), run_name="__main__")
+        self.assertIn("Initial Zimtohrli dissimilarity:", out.getvalue())
+        res = ns["run_training_demo"](steps=4)
+        self.assertLess(res["final_distance"], res["initial_distance"])
+        self.assertGreater(res["final_mos"], res["initial_mos"])
+
+    @unittest.skipUnless(
+        HAS_TORCHMETRICS and dist.is_available() and dist.is_gloo_available() and sys.platform != "win32",
+        "requires torchzimtohrli[metrics] and POSIX gloo",
+    )
+    def test_distributed_eval_recipe(self):
+        cmd = [sys.executable]
+        if sys.flags.isolated:
+            cmd.append("-I")
+        cmd.append(str(REPO_ROOT / "examples/distributed_eval.py"))
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"distributed_eval.py failed\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        self.assertIn("Distributed stereo Zimtohrli mean (2 ranks):", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

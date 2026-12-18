@@ -8,7 +8,7 @@ from ctypes import c_float
 import pytest
 import torch
 
-from torchzimtohrli import distance
+from torchzimtohrli._api import distance
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._alignment import align, alignment_trace
 from torchzimtohrli._nsim import nsim
