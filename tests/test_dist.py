@@ -1,5 +1,6 @@
 """Small metadata controls in addition to the archive and installation checks."""
 
+import base64
 import hashlib
 import io
 import json
@@ -9,16 +10,17 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 from tools.check_dist import (
-    ARCHIVES, INFO, MODULES, NAME, PACKAGE_DATA, PREFIX, SCHEMA, VERSION,
+    ARCHIVES, INFO, LICENSES, MODULES, NAME, PACKAGE_DATA, PREFIX, ROOT, SCHEMA, VERSION,
     _change_tie, _check_reviewed_modules, _direction_receipt, _executed_tests, _module_hashes,
     _package_fields, _stage_archive, _stage_installed_tests, _wheel_files, check_retrieval,
-    validate_wheel, verify_manifest,
+    validate, validate_wheel, verify_manifest,
 )
 
 
@@ -73,6 +75,74 @@ class DistributionChecks(unittest.TestCase):
                 no_extra = original.replace(b"Provides-Extra: metrics\n", b"")
                 with self.assertRaisesRegex(ValueError, "invalid optional extras"):
                     _package_fields({name: no_extra}, wheel=wheel)
+
+    def test_validate_rejects_wrong_archive_version(self):
+        self.assertEqual(VERSION, "0.9.3")
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
+
+        def build_files(*, wheel: bool, version: str) -> dict[str, bytes]:
+            headers = [
+                f"Name: {NAME}",
+                f"Version: {version}",
+                f"Summary: {project['description']}",
+                "Author: Joseph Turian",
+                "Maintainer: Joseph Turian",
+                "License-Expression: Apache-2.0",
+                *(f"License-File: {name}" for name in sorted(LICENSES)),
+                f"Requires-Python: {project['requires-python']}",
+                f"Keywords: {','.join(project['keywords'])}",
+                *(f"Classifier: {value}" for value in project["classifiers"]),
+                *(f"Project-URL: {label}, {url}" for label, url in project["urls"].items()),
+                "Provides-Extra: metrics",
+                "Requires-Dist: torch>=2.4.0",
+                'Requires-Dist: torchmetrics>=1.9; extra == "metrics"',
+            ]
+            metadata_bytes = ("\n".join(headers) + "\n\n").encode("utf-8")
+            sources = {f"{NAME}/{module}.py" for module in MODULES} | {
+                f"{NAME}/{name}" for name in PACKAGE_DATA
+            }
+            files = {
+                (name if wheel else f"src/{name}"): (ROOT / "src" / name).read_bytes()
+                for name in sources
+            }
+            for license_file in LICENSES:
+                key = f"{INFO}/licenses/{license_file}" if wheel else license_file
+                files[key] = (ROOT / license_file).read_bytes()
+            if wheel:
+                files[f"{INFO}/METADATA"] = metadata_bytes
+                files[f"{INFO}/WHEEL"] = (
+                    b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+                )
+                record_key = f"{INFO}/RECORD"
+                rows = []
+                for name, data in sorted(files.items()):
+                    digest = (
+                        base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+                    )
+                    rows.append(f"{name},sha256={digest},{len(data)}")
+                rows.append(f"{record_key},,")
+                files[record_key] = ("\n".join(rows) + "\n").encode("utf-8")
+            else:
+                files["PKG-INFO"] = metadata_bytes
+                pyproject_bytes = (ROOT / "pyproject.toml").read_bytes()
+                files["pyproject.toml"] = pyproject_bytes
+                files["pyproject.toml.orig"] = pyproject_bytes
+                files["README.md"] = (ROOT / "README.md").read_bytes()
+            return files
+
+        for wheel in (False, True):
+            valid = build_files(wheel=wheel, version=VERSION)
+            self.assertEqual(validate(valid, wheel=wheel, citation=citation)["version"], VERSION)
+            for wrong in ("0.9.2", "0.9.4"):
+                with self.subTest(wheel=wheel, wrong=wrong):
+                    matching_citation = citation.replace(
+                        f'\nversion: "{VERSION}"', f'\nversion: "{wrong}"', 1
+                    )
+                    self.assertNotEqual(matching_citation, citation)
+                    bad = build_files(wheel=wheel, version=wrong)
+                    with self.assertRaisesRegex(ValueError, "invalid package metadata"):
+                        validate(bad, wheel=wheel, citation=matching_citation)
 
     def test_count_only_executed_installed_tests(self):
         cases = (
