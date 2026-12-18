@@ -1,5 +1,6 @@
 """TorchMetrics Audio conventions exercised through the installed package."""
 
+import inspect
 import warnings
 
 import pytest
@@ -532,6 +533,11 @@ def test_metric_backend_validation_and_forwarding(monkeypatch):
     assert fused.total.item() == 0 and fused.update_count == 0
 
 
+_HAS_CHECKPOINT_EARLY_STOP = (
+    "early_stop" in inspect.signature(torch.utils.checkpoint.checkpoint).parameters
+)
+
+
 @pytest.mark.parametrize(
     ("use_reentrant", "ckpt_kwargs", "post_square"),
     [
@@ -540,7 +546,15 @@ def test_metric_backend_validation_and_forwarding(monkeypatch):
         (False, {}, True),
         (False, {"debug": True}, True),
         (False, {}, False),
-        (False, {"early_stop": False}, False),
+        pytest.param(
+            False,
+            {"early_stop": False},
+            False,
+            marks=pytest.mark.skipif(
+                not _HAS_CHECKPOINT_EARLY_STOP,
+                reason="torch.utils.checkpoint.checkpoint early_stop requires PyTorch >= 2.9",
+            ),
+        ),
     ],
     ids=[
         "reentrant-square",

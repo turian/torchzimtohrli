@@ -202,11 +202,24 @@ def test_ambient_setting_leaves_the_score_bitwise_unchanged(name):
     assert _bits(scores) == BASELINE
 
 
+def _clamp_boundary_zero() -> bool:
+    """Return True when torch.clamp(0, 1) emits subgradient 0 at x == 1.0 (PyTorch >= 2.14)."""
+    probe = torch.tensor(1.0, requires_grad=True)
+    return torch.autograd.grad(probe.clamp(0, 1), probe)[0].item() == 0.0
+
+
+_CLAMP_BOUNDARY_ZERO = _clamp_boundary_zero()
+
+
 def test_default_device_catches_a_factory_without_a_device(monkeypatch):
     # Negative control for default-device-meta: drop one explicit device.
     arange = torch.arange
     monkeypatch.setattr(torch, "arange", lambda *a, device=None, **k: arange(*a, **k))
-    with torch.device("meta"), pytest.raises((RuntimeError, NotImplementedError)):
+    # PyTorch <= 2.8 lazily imports sympy on first meta-device dispatch, which
+    # prepends a SymPyDeprecationWarning filter. Restore filters after the probe.
+    with warnings.catch_warnings(), torch.device("meta"), pytest.raises(
+        (RuntimeError, NotImplementedError)
+    ):
         _bits(_score())
 
 
@@ -270,7 +283,11 @@ def test_inference_tensors_and_parameters_score_like_plain_inputs():
     same = REFERENCE[:1].clone().requires_grad_()
     zero = distance_batch(same, same)
     zero.sum().backward()
-    assert zero.eq(0).all() and same.grad.eq(0).all()
+    assert zero.eq(0).all() and torch.isfinite(same.grad).all()
+    if _CLAMP_BOUNDARY_ZERO:
+        assert same.grad.eq(0).all()
+    else:
+        assert same.grad.abs().max() < 1e-6
 
 
 def test_scoring_leaves_process_settings_unchanged():

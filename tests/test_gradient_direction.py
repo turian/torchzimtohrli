@@ -24,6 +24,15 @@ ROUTE_XFAIL_REASON = (
 CLAMP_ISSUE = "https://github.com/turian/torchzimtohrli/issues/212"
 
 
+def _clamp_boundary_zero() -> bool:
+    """Return True when torch.clamp(0, 1) emits subgradient 0 at x == 1.0 (PyTorch >= 2.14)."""
+    probe = torch.tensor(1.0, requires_grad=True)
+    return torch.autograd.grad(probe.clamp(0, 1), probe)[0].item() == 0.0
+
+
+_CLAMP_BOUNDARY_ZERO = _clamp_boundary_zero()
+
+
 def _rng(seed: int) -> torch.Generator:
     return torch.Generator().manual_seed(seed)
 
@@ -390,13 +399,21 @@ def test_a_tenth_of_a_decibel_rounds_the_similarity_to_one(
     # derivative toward the reference is nonzero, while the clamp's derivative
     # at its upper bound is zero.
     reference, estimate, d0, g = tenth_db_case(name)
-    assert d0 == 0 and torch.count_nonzero(g) == 0
     similarity, before = tenth_db_pre_clamp(name)
-    assert similarity == 1.0
+    assert d0 == 0 and similarity == 1.0
     assert before.double() @ (reference - estimate).double() < 0
+    if _CLAMP_BOUNDARY_ZERO:
+        assert torch.count_nonzero(g) == 0
+    else:
+        assert torch.equal(g, before)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=CLAMP_ISSUE)
+@pytest.mark.xfail(
+    condition=_CLAMP_BOUNDARY_ZERO,
+    strict=True,
+    raises=AssertionError,
+    reason=CLAMP_ISSUE,
+)
 def test_a_tenth_of_a_decibel_has_a_descent_direction(tenth_db_case):
     # Subject to the same binary32 clamp-bound rounding as above; noise stays
     # dead through 0.25 dB on macOS arm64.

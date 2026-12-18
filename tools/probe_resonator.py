@@ -275,12 +275,20 @@ def _publish(record, destination):
     payload = json.dumps(record, allow_nan=False, separators=(",", ":")).encode("utf-8")
     # A hard link publishes the complete, closed file exclusively, even if a
     # second writer claimed the destination or left a dangling symlink.
-    with tempfile.NamedTemporaryFile(dir=destination.parent, delete_on_close=False) as out:
-        os.fchmod(out.fileno(), 0o600)
-        if out.write(payload) != len(payload):
-            raise OSError("short diagnostic write")
-        out.close()
-        os.link(out.name, destination)
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as out:
+            temp_name = out.name
+            os.fchmod(out.fileno(), 0o600)
+            if out.write(payload) != len(payload):
+                raise OSError("short diagnostic write")
+        os.link(temp_name, destination)
+    finally:
+        if temp_name is not None:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
     return hashlib.sha256(payload).hexdigest()
 
 
