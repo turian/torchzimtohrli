@@ -1,7 +1,17 @@
 """Hosted controls using the installed CPU wheel and short synthetic stereo inputs."""
 
 import hashlib
-from itertools import batched
+try:
+    from itertools import batched
+except ImportError:
+    from itertools import islice
+
+    def batched(iterable, n):
+        if n < 1:
+            raise ValueError("n must be at least one")
+        iterator = iter(iterable)
+        while batch := tuple(islice(iterator, n)):
+            yield batch
 import json
 import os
 from pathlib import Path

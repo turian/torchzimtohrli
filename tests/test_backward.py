@@ -289,11 +289,13 @@ def test_replay_settings_describe_the_current_device(gradient_device):
         == torch.is_deterministic_algorithms_warn_only_enabled()
     )
     assert settings["autocast_enabled"] == torch.is_autocast_enabled(gradient_device)
-    assert settings["fp32_precision"] == torch.backends.fp32_precision
+    assert settings["fp32_precision"] == getattr(torch.backends, "fp32_precision", None)
     if gradient_device == "cuda":
         assert settings["cudnn_deterministic"] == torch.backends.cudnn.deterministic
         assert settings["cudnn_benchmark"] == torch.backends.cudnn.benchmark
-        assert settings["cuda_matmul_fp32_precision"] == torch.backends.cuda.matmul.fp32_precision
+        assert settings["cuda_matmul_fp32_precision"] == getattr(
+            torch.backends.cuda.matmul, "fp32_precision", None
+        )
     else:
         assert "cudnn_deterministic" not in settings
 

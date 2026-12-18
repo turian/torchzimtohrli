@@ -9,7 +9,17 @@ import stat
 import sys
 from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from itertools import batched
+try:
+    from itertools import batched
+except ImportError:
+    from itertools import islice
+
+    def batched(iterable, n):
+        if n < 1:
+            raise ValueError("n must be at least one")
+        iterator = iter(iterable)
+        while batch := tuple(islice(iterator, n)):
+            yield batch
 from math import ceil
 from pathlib import Path
 from tempfile import NamedTemporaryFile

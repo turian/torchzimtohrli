@@ -284,14 +284,14 @@ def replay_settings(device: str) -> dict:
         "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
         "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
         "autocast_enabled": torch.is_autocast_enabled(device),
-        "fp32_precision": torch.backends.fp32_precision,
+        "fp32_precision": getattr(torch.backends, "fp32_precision", None),
         "intraop_threads": torch.get_num_threads(),
         "interop_threads": torch.get_num_interop_threads(),
     }
     if device == "cuda":
         settings.update(
-            cuda_matmul_fp32_precision=torch.backends.cuda.matmul.fp32_precision,
-            cudnn_fp32_precision=torch.backends.cudnn.fp32_precision,
+            cuda_matmul_fp32_precision=getattr(torch.backends.cuda.matmul, "fp32_precision", None),
+            cudnn_fp32_precision=getattr(torch.backends.cudnn, "fp32_precision", None),
             cudnn_deterministic=torch.backends.cudnn.deterministic,
             cudnn_benchmark=torch.backends.cudnn.benchmark,
         )
