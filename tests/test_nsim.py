@@ -537,6 +537,31 @@ def _google_moments_f32(
     return mean_a, _google_window_mean_f32(sq_diff, step_window, channel_window)
 
 
+def _local_window_sum_oracle(
+    values: torch.Tensor, width: int, *, leading: bool
+) -> torch.Tensor:
+    """Independent scalar local-window sum along dim=1 for [1, T, C] inputs."""
+    rows, bins = values.shape[1], values.shape[2]
+    grid = values[0].tolist()
+    out: list[list[float]] = []
+    for t in range(rows):
+        lo, hi = (t, min(rows, t + width)) if leading else (max(0, t - width + 1), t + 1)
+        out.append([sum(grid[i][c] for i in range(lo, hi)) for c in range(bins)])
+    return torch.tensor([out], dtype=values.dtype)
+
+
+def _derivative_probes(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Distinct exact-integer upstream gradients and tangents on active steps t=16..31."""
+    steps = torch.arange(1, 17, dtype=torch.float32)[:, None]
+    bins = torch.arange(1, 9, dtype=torch.float32)[None, :]
+    active = steps * bins
+    grad_out = torch.zeros(1, 32, 8, dtype=torch.float32)
+    grad_out[0, 16:] = active
+    tangent = torch.zeros(1, 32, 8, dtype=torch.float32)
+    tangent[0, 16:] = active.flip(0)
+    return grad_out.to(device), tangent.to(device)
+
+
 def _paired_history_tensors(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     g = torch.Generator().manual_seed(289)
     base_a = torch.rand(1, 32, 8, generator=g, dtype=torch.float32) * 0.5
@@ -622,18 +647,24 @@ def test_trailing_sum_prefix_cancellation_matches_google_reference_and_local_der
     assert tr1["var_a"][0, 16:].min().item() == 0.0
     assert (tr1["var_a"][0, 16:] - tr0["var_a"][0, 16:]).abs().max().item() > 0.03
 
-    # Reverse-mode (VJP) and forward-mode (JVP) derivatives remain strictly local
-    # and match bit-for-bit between H0 and H1 despite the expired 1e4 leading spike.
+    # Reverse-mode (VJP) and forward-mode (JVP) derivatives match independently
+    # calculated nonzero local-window sums and stay bit-identical between H0 and H1
+    # despite the expired 1e4 leading spike.
+    grad_out, tangent = _derivative_probes(torch.device("cpu"))
+    expected_vjp = _local_window_sum_oracle(grad_out, width=8, leading=True)
+    expected_jvp = _local_window_sum_oracle(tangent, width=8, leading=False)
+    assert expected_vjp[0, 9:].min().item() > 0.0
+    assert expected_vjp[0, :9].count_nonzero() == 0
+    assert expected_jvp[0, 16:].min().item() > 0.0
+    assert expected_jvp[0, :16].count_nonzero() == 0
+
     x0 = h0.clone().requires_grad_(True)
     x1 = h1.clone().requires_grad_(True)
-    grad_out = torch.zeros_like(h0)
-    grad_out[:, 16:, :] = 1.0
     _nsim._trailing_sum(x0, 8, 1).backward(grad_out)
     _nsim._trailing_sum(x1, 8, 1).backward(grad_out)
-    assert torch.equal(x0.grad, x1.grad)
+    assert torch.equal(x0.grad, expected_vjp)
+    assert torch.equal(x1.grad, expected_vjp)
 
-    tangent = torch.zeros_like(h0)
-    tangent[:, 16:, :] = 1.0
     with torch.autograd.forward_ad.dual_level():
         _, jvp0 = torch.autograd.forward_ad.unpack_dual(
             _nsim._trailing_sum(torch.autograd.forward_ad.make_dual(h0, tangent), 8, 1)
@@ -641,7 +672,8 @@ def test_trailing_sum_prefix_cancellation_matches_google_reference_and_local_der
         _, jvp1 = torch.autograd.forward_ad.unpack_dual(
             _nsim._trailing_sum(torch.autograd.forward_ad.make_dual(h1, tangent), 8, 1)
         )
-    assert torch.equal(jvp0, jvp1)
+    assert torch.equal(jvp0, expected_jvp)
+    assert torch.equal(jvp1, expected_jvp)
 
 
 def test_trailing_sum_fraction_oracle_property_sweep():
@@ -733,21 +765,27 @@ def test_cuda_trailing_sum_prefix_cancellation_matches_cpu():
             assert torch.equal(tr_c[field], tr_g[field].cpu()), field
         torch.testing.assert_close(sim_g.cpu(), sim_c, atol=2e-7, rtol=0)
 
-    x0 = h0_gpu.clone().requires_grad_(True)
-    x1 = h1_gpu.clone().requires_grad_(True)
-    grad_out = torch.zeros_like(h0_gpu)
-    grad_out[:, 16:, :] = 1.0
-    _nsim._trailing_sum(x0, 8, 1).backward(grad_out)
-    _nsim._trailing_sum(x1, 8, 1).backward(grad_out)
-    assert torch.equal(x0.grad, x1.grad)
+    grad_out_cpu, tangent_cpu = _derivative_probes(torch.device("cpu"))
+    grad_out_gpu, tangent_gpu = grad_out_cpu.to(device), tangent_cpu.to(device)
+    expected_vjp = _local_window_sum_oracle(grad_out_cpu, width=8, leading=True)
+    expected_jvp = _local_window_sum_oracle(tangent_cpu, width=8, leading=False)
+    assert expected_vjp[0, 9:].min().item() > 0.0
+    assert expected_jvp[0, 16:].min().item() > 0.0
 
-    tangent = torch.zeros_like(h0_gpu)
-    tangent[:, 16:, :] = 1.0
-    with torch.autograd.forward_ad.dual_level():
-        _, jvp0 = torch.autograd.forward_ad.unpack_dual(
-            _nsim._trailing_sum(torch.autograd.forward_ad.make_dual(h0_gpu, tangent), 8, 1)
-        )
-        _, jvp1 = torch.autograd.forward_ad.unpack_dual(
-            _nsim._trailing_sum(torch.autograd.forward_ad.make_dual(h1_gpu, tangent), 8, 1)
-        )
-    assert torch.equal(jvp0, jvp1)
+    for x_cpu, x_gpu in ((h0_cpu, h0_gpu), (h1_cpu, h1_gpu)):
+        leaf_cpu = x_cpu.clone().requires_grad_(True)
+        leaf_gpu = x_gpu.clone().requires_grad_(True)
+        _nsim._trailing_sum(leaf_cpu, 8, 1).backward(grad_out_cpu)
+        _nsim._trailing_sum(leaf_gpu, 8, 1).backward(grad_out_gpu)
+        assert torch.equal(leaf_cpu.grad, expected_vjp)
+        assert torch.equal(leaf_gpu.grad.cpu(), leaf_cpu.grad)
+
+        with torch.autograd.forward_ad.dual_level():
+            _, jvp_cpu = torch.autograd.forward_ad.unpack_dual(
+                _nsim._trailing_sum(torch.autograd.forward_ad.make_dual(x_cpu, tangent_cpu), 8, 1)
+            )
+            _, jvp_gpu = torch.autograd.forward_ad.unpack_dual(
+                _nsim._trailing_sum(torch.autograd.forward_ad.make_dual(x_gpu, tangent_gpu), 8, 1)
+            )
+        assert torch.equal(jvp_cpu, expected_jvp)
+        assert torch.equal(jvp_gpu.cpu(), jvp_cpu)

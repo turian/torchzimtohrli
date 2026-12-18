@@ -136,14 +136,16 @@ On a `16 x 1` stage witness with `step 0 = 1e4` followed by an alternating
 `{0, 1}` tail and an eight-step window, both pinned Google C++ `WindowMean`
 and `_TrailingSum` (CPU and CUDA) collapse the final `var_a` to `0.0`
 instead of the exact `fractions.Fraction` active-window value `0.25`, while
-matching each other to `0 ULP`. On valid 17-second (`816,000`-sample)
-unit-range waveforms, the same prefix-sum mechanism shifts final distance by
-up to `4.77e-7` (`8` ULPs of similarity) relative to direct active-window
-summation while matching pinned Google C++ to `0 ULP`. Replacing
-`_TrailingSum` with a direct active-window sum would therefore break
-upstream reference parity, so we preserve sequential float32 prefix-sum
-subtraction in forward evaluation and keep direct local window sums in
-`backward` and `jvp` so gradients remain strictly local.
+matching each other to `0 ULP`. On the reported 17-second (`816,000`-sample)
+unit-range witness (`A2_4` in `torchzimtohrli#289`), direct active-window
+summation differed from pinned Google C++ by `4.77e-7` (`8` ULPs of
+similarity) while `_TrailingSum` matched pinned Google C++ to `0 ULP` (a
+measured witness rather than a general upper bound or a measured figure for
+widened accumulation). Replacing `_TrailingSum` with a direct active-window
+sum would therefore break upstream reference parity, so we preserve
+sequential float32 prefix-sum subtraction in forward evaluation and keep
+direct local window sums in `backward` and `jvp` so gradients remain
+strictly local.
 SIMD fused operations, powers and reduction order can change rounding. We
 still require native traces and frozen tolerances for
 [numerical qualification](https://github.com/turian/torchzimtohrli/issues/21).
