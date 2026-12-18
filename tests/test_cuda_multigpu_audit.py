@@ -19,7 +19,8 @@ import sys
 import pytest
 import torch
 
-from torchzimtohrli import _alignment, _api, _cuda_fused, _inputs, _nsim, distance, distance_batch, zimtohrli
+from torchzimtohrli import _alignment, _api, _cuda_fused, _inputs, _nsim, zimtohrli
+from torchzimtohrli._api import distance, distance_batch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src" / "torchzimtohrli"

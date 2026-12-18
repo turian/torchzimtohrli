@@ -12,7 +12,7 @@ import torch
 from scipy.io import wavfile
 
 from integrations.audio_factors import score_pairs as worker
-from torchzimtohrli import distance, distance_batch
+from torchzimtohrli._api import distance, distance_batch
 
 
 EXPECTED_OUTPUT_KEYS = {

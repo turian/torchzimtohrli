@@ -5,7 +5,7 @@ import torch
 
 from test_batch import _BATCH_ATOL
 from tools.probe_gradients import waveform_pair
-from torchzimtohrli import distance
+from torchzimtohrli._api import distance
 from torchzimtohrli.functional import _prepare_waveforms, zimtohrli
 
 

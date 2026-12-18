@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from tools.probe_gradients import clamp_boundary_zero
-from torchzimtohrli import distance, distance_batch
+from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._resonator import drive
 from torchzimtohrli.functional import zimtohrli
 
@@ -325,7 +325,7 @@ with warnings.catch_warnings(record=True) as caught:
         import torchzimtohrli.metric
 after_import = snapshot()
 reference, estimate = (torch.tensor(v) for v in json.loads(sys.stdin.read()))
-scores = torchzimtohrli.distance_batch(reference, estimate, reduction="none")
+scores = torchzimtohrli.zimtohrli(estimate, reference)
 after_score = snapshot()
 print(json.dumps({
     "keys": sorted(before),

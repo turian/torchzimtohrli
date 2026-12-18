@@ -12,7 +12,7 @@ import subprocess
 import torch
 from torch import Tensor
 
-from torchzimtohrli import distance
+from torchzimtohrli import zimtohrli
 from torchzimtohrli._alignment import alignment_trace
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import STRUCTURE_FLOOR, nsim
@@ -85,7 +85,7 @@ def valid_path(path: list[list[int]], rows: int, columns: int) -> bool:
 def observe(reference: Tensor, x: Tensor, score: Tensor | None = None) -> dict:
     """Replay the exact public result with inspectable decisions on one channel."""
     if score is None:
-        score = distance(reference, x)
+        score = zimtohrli(x, reference)
     score = score.detach()
     trace = _diagnose(reference[None, None], x[None, None])
     scale = scale_fingerprint(trace.reference, trace.estimate)
@@ -161,7 +161,7 @@ def stable(a: dict, b: dict) -> bool:
 
 def gradient_at(reference: Tensor, x: Tensor) -> tuple[dict, Tensor]:
     estimate = x.detach().requires_grad_()
-    score = distance(reference, estimate)
+    score = zimtohrli(estimate, reference)
     (g,) = torch.autograd.grad(score, estimate)
     return observe(reference, estimate, score), g
 

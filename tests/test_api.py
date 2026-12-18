@@ -3,43 +3,63 @@
 import pytest
 import torch
 
-from torchzimtohrli import distance, distance_batch
-from torchzimtohrli.functional import zimtohrli
+import torchzimtohrli
+from torchzimtohrli import (
+    ZimtohrliDetails,
+    zimtohrli,
+    zimtohrli_details,
+    zimtohrli_to_mos,
+)
 
 
 def test_signed_pair_mono_and_batch_shapes():
-    x = torch.linspace(-0.75, 0.75, 96)
-    y = x.roll(13) * 0.5
-    score = distance(x, y, sample_rate=48000)
+    target = torch.linspace(-0.75, 0.75, 96)
+    preds = target.roll(13) * 0.5
+    score = zimtohrli(preds, target, fs=48_000)
     assert score.shape == ()
-    assert score.device == x.device and score.dtype == torch.float32
+    assert score.device == target.device and score.dtype == torch.float32
     assert torch.isfinite(score) and score > 0
-    for a, b in ((x, y), (x[None], y[None])):
-        channels = distance(a, b, reduction="none")
-        assert channels.shape == (1,)
-        torch.testing.assert_close(channels[0], score)
-    batch = distance_batch(x[None, None], y[None, None])
+    assert isinstance(torchzimtohrli.__version__, str) and torchzimtohrli.__version__
+    assert not hasattr(torchzimtohrli, "distance")
+    assert not hasattr(torchzimtohrli, "distance_batch")
+
+    details = zimtohrli_details(reference=target, degraded=preds, fs=48_000)
+    assert isinstance(details, ZimtohrliDetails)
+    assert details.sample_rate == 48_000
+    assert details.channel_distances.shape == (1,)
+    torch.testing.assert_close(details.distance, score, rtol=0, atol=0)
+    torch.testing.assert_close(details.channel_distances[0], score, rtol=0, atol=0)
+    torch.testing.assert_close(details.mos, zimtohrli_to_mos(score), rtol=0, atol=0)
+
+    batch = zimtohrli(preds[None, None], target[None, None], channel_dim=-2)
     assert batch.shape == (1,)
     torch.testing.assert_close(batch[0], score)
     with pytest.raises(ValueError, match="48000 Hz"):
-        distance(x, y, sample_rate=16000)
+        zimtohrli(preds, target, fs=16_000)
+    with pytest.raises(TypeError):
+        zimtohrli_details(target, preds)  # type: ignore[misc]
 
 
 def test_channel_swap_is_visible_before_folding():
     x = torch.linspace(-0.8, 0.8, 64)
     reference = x.expand(2, -1)
     estimate = torch.stack((x, torch.zeros_like(x)))
-    channels = distance(reference, estimate, reduction="none")
+    channels = zimtohrli(estimate, reference)
     assert channels.shape == (2,)
     assert channels[0] <= 1e-6 and channels[1] > channels[0]
     swapped = estimate.flip(0)
-    reordered = distance(reference, swapped, reduction="none")
+    reordered = zimtohrli(swapped, reference)
     torch.testing.assert_close(reordered, channels.flip(0))
-    torch.testing.assert_close(distance(reference, estimate), channels.mean())
-    torch.testing.assert_close(distance(reference, swapped), channels.mean())
-    rms = distance(reference, estimate, reduction="rms")
+    torch.testing.assert_close(zimtohrli(estimate, reference, channel_dim=-2), channels.mean())
+    torch.testing.assert_close(zimtohrli(swapped, reference, channel_dim=-2), channels.mean())
+    rms = zimtohrli(estimate, reference, channel_dim=-2, channel_reduction="rms")
     torch.testing.assert_close(rms, (channels.square().sum() / 2).sqrt())
     assert rms > channels.mean()
+    details = zimtohrli_details(
+        reference=reference, degraded=estimate, channel_dim=-2, channel_reduction="rms"
+    )
+    torch.testing.assert_close(details.distance, rms, rtol=0, atol=0)
+    torch.testing.assert_close(details.channel_distances, channels, rtol=0, atol=0)
 
 
 def test_empty_waveform_identifies_operand_before_shape_mismatch():
@@ -57,19 +77,21 @@ def test_silence_one_sample_and_final_impulse():
     silence = torch.zeros(33)
     impulse = silence.clone()
     impulse[-1] = 1
-    baseline = distance(silence, silence)
+    baseline = zimtohrli(silence, silence)
     assert 0 <= baseline <= 1e-6
-    torch.testing.assert_close(distance(silence[-1:], impulse[-1:]), baseline)
     torch.testing.assert_close(zimtohrli(impulse[-1:], silence[-1:]), baseline)
-    assert distance(silence, impulse) > baseline
+    torch.testing.assert_close(
+        zimtohrli_details(reference=silence[-1:], degraded=impulse[-1:]).distance, baseline
+    )
+    assert zimtohrli(impulse, silence) > baseline
 
 
 def test_noncontiguous_inputs_and_independent_calls():
     storage = torch.linspace(-1, 1, 130)
     before = storage.clone()
     reference, estimate = storage[::2], storage[1::2]
-    first = distance(reference, estimate)
-    distance(estimate, torch.zeros_like(estimate))
-    torch.testing.assert_close(distance(reference, estimate), first, rtol=0, atol=0)
-    torch.testing.assert_close(distance(reference.clone(), estimate.clone()), first)
+    first = zimtohrli(estimate, reference)
+    zimtohrli(torch.zeros_like(estimate), estimate)
+    torch.testing.assert_close(zimtohrli(estimate, reference), first, rtol=0, atol=0)
+    torch.testing.assert_close(zimtohrli(estimate.clone(), reference.clone()), first)
     assert torch.equal(storage.view(torch.int32), before.view(torch.int32))

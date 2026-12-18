@@ -17,7 +17,7 @@ import argparse
 import torch
 from torch import Tensor
 
-from torchzimtohrli.functional import zimtohrli
+from torchzimtohrli import zimtohrli
 
 
 def backward_batch(preds: Tensor, target: Tensor, *, max_pairs: int = 32) -> Tensor:

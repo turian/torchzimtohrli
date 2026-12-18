@@ -9,18 +9,32 @@ import pytest
 import torch
 
 import torchzimtohrli
-from torchzimtohrli import distance, distance_batch, zimtohrli
+from torchzimtohrli import (
+    ZimtohrliDetails,
+    zimtohrli,
+    zimtohrli_details,
+    zimtohrli_to_mos,
+)
 
 _LAZY_SUBPROCESS = r"""
 import sys
 import torchzimtohrli
-from torchzimtohrli import distance, distance_batch, zimtohrli
+from torchzimtohrli import (
+    ZimtohrliDetails,
+    zimtohrli,
+    zimtohrli_details,
+    zimtohrli_to_mos,
+)
 
 assert "torchmetrics" not in sys.modules
 assert "torchzimtohrli.metric" not in sys.modules
 assert "Zimtohrli" in torchzimtohrli.__all__
 assert "Zimtohrli" in dir(torchzimtohrli)
-assert callable(distance) and callable(distance_batch) and callable(zimtohrli)
+assert not hasattr(torchzimtohrli, "distance")
+assert not hasattr(torchzimtohrli, "distance_batch")
+assert callable(zimtohrli) and callable(zimtohrli_details) and callable(zimtohrli_to_mos)
+assert ZimtohrliDetails._fields == ("distance", "mos", "channel_distances", "sample_rate")
+assert isinstance(torchzimtohrli.__version__, str) and torchzimtohrli.__version__
 try:
     _ = torchzimtohrli.does_not_exist
 except AttributeError:
@@ -45,7 +59,12 @@ sys.meta_path.insert(0, _BlockTorchMetrics())
 
 import torch
 import torchzimtohrli
-from torchzimtohrli import distance, distance_batch, zimtohrli
+from torchzimtohrli import (
+    ZimtohrliDetails,
+    zimtohrli,
+    zimtohrli_details,
+    zimtohrli_to_mos,
+)
 
 assert "torchmetrics" not in sys.modules
 assert "torchzimtohrli.metric" not in sys.modules
@@ -53,10 +72,11 @@ assert "torchzimtohrli.metric" not in sys.modules
 reference = torch.linspace(-0.5, 0.5, 64)
 estimate = reference.roll(7) * 0.5
 d_func = zimtohrli(estimate, reference, fs=48_000)
-d_pair = distance(reference, estimate, sample_rate=48_000)
-d_batch = distance_batch(reference[None, None], estimate[None, None], sample_rate=48_000)
-assert torch.isfinite(d_func) and torch.isfinite(d_pair) and torch.isfinite(d_batch).all()
-assert torch.equal(d_func, d_pair) and torch.equal(d_batch[0], d_pair)
+details = zimtohrli_details(reference=reference, degraded=estimate, fs=48_000)
+mos = zimtohrli_to_mos(d_func)
+assert isinstance(details, ZimtohrliDetails)
+assert torch.isfinite(d_func) and torch.isfinite(details.distance) and torch.isfinite(mos)
+assert torch.equal(d_func, details.distance) and torch.equal(details.mos, mos)
 assert "torchmetrics" not in sys.modules
 assert "torchzimtohrli.metric" not in sys.modules
 
@@ -128,11 +148,11 @@ def test_direct_environment_matches_torchmetrics_availability():
     reference = torch.linspace(-0.5, 0.5, 64)
     estimate = reference.roll(7) * 0.5
     score = zimtohrli(estimate, reference, fs=48_000)
+    details = zimtohrli_details(reference=reference, degraded=estimate, fs=48_000)
+    assert isinstance(details, ZimtohrliDetails)
     assert torch.isfinite(score)
-    torch.testing.assert_close(score, distance(reference, estimate))
-    torch.testing.assert_close(
-        distance_batch(reference[None, None], estimate[None, None])[0], score
-    )
+    torch.testing.assert_close(score, details.distance, rtol=0, atol=0)
+    torch.testing.assert_close(details.mos, zimtohrli_to_mos(score), rtol=0, atol=0)
 
     if importlib.util.find_spec("torchmetrics") is None:
         with pytest.raises(ModuleNotFoundError, match=r"torchzimtohrli\[metrics\]") as exc_info:

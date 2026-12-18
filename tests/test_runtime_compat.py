@@ -11,8 +11,8 @@ import numpy as np
 import pytest
 import torch
 
-from torchzimtohrli import _inputs, distance, distance_batch
-from torchzimtohrli.functional import zimtohrli
+from torchzimtohrli import _inputs, zimtohrli, zimtohrli_details, zimtohrli_to_mos
+from torchzimtohrli._api import distance, distance_batch
 
 _HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
 _CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
@@ -53,6 +53,7 @@ def test_cpu_autocast_has_zero_drift_and_preserves_gradients_and_metric(amp_dtyp
     ref_b, est_b = ref.unsqueeze(0), est.unsqueeze(0)
 
     base_z = zimtohrli(est, ref)
+    base_det = zimtohrli_details(reference=ref, degraded=est, channel_dim=-2, channel_reduction="rms")
     base_d = {r: distance(ref, est, reduction=r) for r in ("mean", "rms", "none")}
     base_db = {r: distance_batch(ref_b, est_b, reduction=r) for r in ("mean", "rms", "none")}
 
@@ -71,6 +72,8 @@ def test_cpu_autocast_has_zero_drift_and_preserves_gradients_and_metric(amp_dtyp
         assert torch.is_autocast_enabled("cpu")
 
         amp_z = zimtohrli(est_amp, ref)
+        amp_det = zimtohrli_details(reference=ref, degraded=est, channel_dim=-2, channel_reduction="rms")
+        amp_mos = zimtohrli_to_mos(base_det.distance)
         amp_d = {r: distance(ref, est, reduction=r) for r in ("mean", "rms", "none")}
         amp_db = {r: distance_batch(ref_b, est_b, reduction=r) for r in ("mean", "rms", "none")}
         amp_z.sum().backward()
@@ -81,6 +84,10 @@ def test_cpu_autocast_has_zero_drift_and_preserves_gradients_and_metric(amp_dtyp
 
     assert amp_z.dtype == torch.float32
     assert torch.equal(amp_z.detach(), base_z)
+    assert torch.equal(amp_det.distance, base_det.distance)
+    assert torch.equal(amp_det.mos, base_det.mos)
+    assert torch.equal(amp_det.channel_distances, base_det.channel_distances)
+    assert torch.equal(amp_mos, base_det.mos)
     assert est_amp.grad is not None and torch.equal(est_amp.grad, base_grad)
     for r in ("mean", "rms", "none"):
         assert amp_d[r].dtype == torch.float32 and torch.equal(amp_d[r], base_d[r]), r
@@ -191,6 +198,8 @@ def test_mps_tensors_raise_actionable_value_error_across_public_apis():
     with pytest.raises(ValueError, match=pattern):
         zimtohrli(wave, wave)
     with pytest.raises(ValueError, match=pattern):
+        zimtohrli_details(reference=wave, degraded=wave)
+    with pytest.raises(ValueError, match=pattern):
         distance(wave, wave)
     with pytest.raises(ValueError, match=pattern):
         distance_batch(batch, batch)
@@ -213,6 +222,8 @@ def test_real_mps_tensors_raise_actionable_value_error():
     pattern = r"CPU or CUDA.*MPS.*unsupported.*\.cpu\(\)"
     with pytest.raises(ValueError, match=pattern):
         zimtohrli(wave, wave)
+    with pytest.raises(ValueError, match=pattern):
+        zimtohrli_details(reference=wave, degraded=wave)
     with pytest.raises(ValueError, match=pattern):
         distance(wave, wave)
 
@@ -347,7 +358,8 @@ def test_autocast_disabled_scoring_keeps_torch_dynamo_unloaded():
 import sys
 import torch
 import torchzimtohrli
-from torchzimtohrli import distance, distance_batch, zimtohrli
+from torchzimtohrli import zimtohrli, zimtohrli_details
+from torchzimtohrli._api import distance, distance_batch
 
 assert "torch._dynamo" not in sys.modules
 ref = torch.linspace(-0.5, 0.5, 64, dtype=torch.float32)
@@ -356,9 +368,11 @@ base = zimtohrli(est, ref)
 assert "torch._dynamo" not in sys.modules
 with torch.amp.autocast("cpu", dtype=torch.bfloat16):
     amp_z = zimtohrli(est, ref)
+    amp_det = zimtohrli_details(reference=ref, degraded=est)
     amp_d = distance(ref, est)
     amp_db = distance_batch(ref[None, None], est[None, None])
 assert torch.equal(amp_z, base)
+assert torch.equal(amp_det.distance, base)
 assert torch.isfinite(amp_d).all() and torch.isfinite(amp_db).all()
 assert "torch._dynamo" not in sys.modules
 """

@@ -337,7 +337,8 @@ def test_single_flight_available_and_kernel_cache_under_16_threads_with_planted_
 _CUDA_INDUCTOR_CHILD = r"""
 import importlib.util
 import torch
-from torchzimtohrli import distance, zimtohrli
+from torchzimtohrli import zimtohrli
+from torchzimtohrli._api import distance
 
 # 1. Differentiable outer loop (torch backend)
 ref = torch.linspace(-0.75, 0.75, 96, device="cuda", dtype=torch.float32)

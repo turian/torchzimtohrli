@@ -290,7 +290,8 @@ def test_loader_decision_table_and_mutant_controls(monkeypatch):
 
 
 def test_cuda_graph_capture_guard_checks_target_device_stream(monkeypatch):
-    from torchzimtohrli import _alignment, distance, distance_batch
+    from torchzimtohrli import _alignment
+    from torchzimtohrli._api import distance, distance_batch
 
     target = torch.device("cuda", 1)
     active_device = [None]
@@ -843,7 +844,7 @@ def test_cuda_graph_capture_refuses_cold_and_warm_with_negative_control(monkeypa
 
 @cuda
 def test_public_scoring_refuses_cuda_graph_capture_across_backends():
-    from torchzimtohrli import distance, distance_batch
+    from torchzimtohrli._api import distance, distance_batch
 
     device = torch.device("cuda", torch.cuda.current_device())
     gen = torch.Generator(device=device).manual_seed(264)

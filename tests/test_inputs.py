@@ -5,7 +5,7 @@ import struct
 import pytest
 import torch
 
-from torchzimtohrli import distance, distance_batch
+from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._inputs import prepare_pair
 
 

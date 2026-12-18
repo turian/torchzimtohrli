@@ -13,7 +13,8 @@ import pytest
 import torch
 
 from tools.probe_gradients import waveform_pair
-from torchzimtohrli import _filterbank, _nsim, _perceptual, _resonator, distance
+from torchzimtohrli import _filterbank, _nsim, _perceptual, _resonator
+from torchzimtohrli._api import distance
 from torchzimtohrli._alignment import align
 
 

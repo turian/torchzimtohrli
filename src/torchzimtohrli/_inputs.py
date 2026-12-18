@@ -77,8 +77,8 @@ def _check_vmap(reference: object, estimate: object) -> None:
     ):
         raise ValueError(
             "torch.func.vmap is not supported because zimtohrli uses data-dependent "
-            "validation and alignment routes; use distance_batch or zimtohrli on "
-            "batched tensors for per-example gradients"
+            "validation and alignment routes; pass batched tensors directly to "
+            "zimtohrli or zimtohrli_details for per-example gradients"
         )
 
 

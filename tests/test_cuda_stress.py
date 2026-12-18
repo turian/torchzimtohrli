@@ -19,7 +19,8 @@ import torch
 
 from test_cuda import _decisions
 from test_gradient_direction import _advanced_noise, _clipped_tone, _sign_step, chirp, noise, tones
-from torchzimtohrli import _alignment, _cuda_fused, distance, distance_batch
+from torchzimtohrli import _alignment, _cuda_fused
+from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._api import _diagnose, _score
 from torchzimtohrli.functional import zimtohrli
 
@@ -337,7 +338,7 @@ def test_vmap_fails_with_the_cpu_error_on_the_device():
     # Issue 218 on this device: vmap is rejected with the same package ValueError as on CPU.
     reference, estimate = (torch.stack(p) for p in zip(*list(_fixtures().values())[:2]))
     per_example = torch.func.vmap(torch.func.grad(lambda e, r: distance(r, e)))
-    with pytest.raises(ValueError, match=r"vmap.*distance_batch") as error:
+    with pytest.raises(ValueError, match=r"vmap.*zimtohrli_details") as error:
         per_example(estimate.to(DEVICE), reference.to(DEVICE))
     _emit("vmap", error=str(error.value)[:120])
 

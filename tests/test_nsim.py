@@ -8,7 +8,8 @@ import pytest
 import torch
 
 from tools.probe_gradients import waveform_pair
-from torchzimtohrli import _api, _nsim, distance, zimtohrli
+from torchzimtohrli import _api, _nsim, zimtohrli
+from torchzimtohrli._api import distance
 from torchzimtohrli._nsim import nsim, reduce_channels
 from torchzimtohrli._perceptual import scale_pair
 

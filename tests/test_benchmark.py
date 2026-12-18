@@ -191,6 +191,7 @@ def test_measurement_requires_every_sequential_dispatch_and_restores_selector(mo
     from torchzimtohrli import _api
 
     selector = _api._forward_backend
+    orig_distance = _api.distance
     args = ["sequential", "--batch", "2", "--warmup", "0", "--repeats", "1"]
     calls = 0
 
@@ -200,10 +201,10 @@ def test_measurement_requires_every_sequential_dispatch_and_restores_selector(mo
         if calls == 4:
             # Identical CPU computation, but no auto selection on the final pair.
             return _api._score(reference[None], estimate[None], backend="torch")[0][0]
-        return _api.distance(reference, estimate, **kwargs)
+        return orig_distance(reference, estimate, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr("torchzimtohrli.distance", bypass_one)
+        patch.setattr("torchzimtohrli._api.distance", bypass_one)
         assert measure.main(args) == 1
     failed = json.loads(capsys.readouterr().out)
     assert failed["reason"] == "missing or extra forward dispatch"

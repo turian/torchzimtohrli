@@ -25,8 +25,8 @@ SAMPLES = {"latency": 512, "checkpoint": 8 * RATE, "stress": 10 * RATE}
 NATIVE = {"google": "pyohrli", "challenge": "zimtohrli"}
 TORCH_APIS = {
     "functional": "torchzimtohrli.functional.zimtohrli",
-    "batch": "torchzimtohrli.distance_batch",
-    "sequential": "torchzimtohrli.distance",
+    "batch": "torchzimtohrli._api.distance_batch",
+    "sequential": "torchzimtohrli._api.distance",
 }
 WRAPPER = "60e5b898692db1a81c3167b8f79fc83dd1493d71638571beec390f8d3cc57c27"
 CHALLENGE = "12ff9334b8ea5685fd058411a198263cfad5c7220ff56eb7e35646f955e27dfd"
@@ -202,7 +202,7 @@ def torch_call(args, x, y, stack, report):
 
     import torch
     import torchzimtohrli
-    from torchzimtohrli import distance, distance_batch
+    from torchzimtohrli._api import distance, distance_batch
     from torchzimtohrli.functional import zimtohrli
 
     device = torch.device(args.device)

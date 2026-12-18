@@ -315,7 +315,8 @@ def _emit_subcell(name: str, payload: dict[str, Any]) -> None:
 
 def _subcell_p0_1() -> dict[str, Any]:
     import torch
-    from torchzimtohrli import Zimtohrli, _alignment, _cuda_fused, distance, distance_batch, zimtohrli
+    from torchzimtohrli import Zimtohrli, _alignment, _cuda_fused, zimtohrli
+    from torchzimtohrli._api import distance, distance_batch
     from torchzimtohrli._nsim import _TrailingSum
 
     _verify_two_distinct_gpus()
@@ -736,7 +737,8 @@ def _subcell_p0_2_census_and_replay() -> dict[str, Any]:
     from torch.utils._python_dispatch import TorchDispatchMode
     from torch.utils._pytree import tree_flatten, tree_map
     from torch.overrides import TorchFunctionMode
-    from torchzimtohrli import Zimtohrli, distance, distance_batch, zimtohrli
+    from torchzimtohrli import Zimtohrli, zimtohrli
+    from torchzimtohrli._api import distance, distance_batch
 
     _verify_two_distinct_gpus()
     dev0, dev1 = torch.device("cuda", 0), torch.device("cuda", 1)
@@ -1003,7 +1005,8 @@ def _subcell_p0_2_ldexp_control() -> dict[str, Any]:
 
 def _subcell_p0_3() -> dict[str, Any]:
     import torch
-    from torchzimtohrli import Zimtohrli, _alignment, _cuda_fused, distance, distance_batch, zimtohrli
+    from torchzimtohrli import Zimtohrli, _alignment, _cuda_fused, zimtohrli
+    from torchzimtohrli._api import distance, distance_batch
 
     _verify_two_distinct_gpus()
     dev0, dev1 = torch.device("cuda", 0), torch.device("cuda", 1)
@@ -1226,7 +1229,8 @@ def _subcell_p0_3() -> dict[str, Any]:
 
 def _subcell_p0_4() -> dict[str, Any]:
     import torch
-    from torchzimtohrli import Zimtohrli, _inputs, distance, distance_batch, zimtohrli
+    from torchzimtohrli import Zimtohrli, _inputs, zimtohrli
+    from torchzimtohrli._api import distance, distance_batch
 
     _verify_two_distinct_gpus()
     dev0, dev1 = torch.device("cuda", 0), torch.device("cuda", 1)

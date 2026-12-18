@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 
-from torchzimtohrli import distance, distance_batch
+from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli.functional import zimtohrli
 
 _HOP = 564  # Samples per emitted frame in the filterbank.

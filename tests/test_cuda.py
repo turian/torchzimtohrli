@@ -8,7 +8,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 
 from tools.probe_gradients import waveform_pair
-from torchzimtohrli import distance, distance_batch
+from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._perceptual import scale_fingerprint
 from torchzimtohrli.functional import zimtohrli

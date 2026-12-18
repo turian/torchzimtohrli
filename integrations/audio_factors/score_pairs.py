@@ -214,14 +214,14 @@ def _missing(channels: int, status: str, reason: str) -> list[dict]:
 def _score(group, device: str) -> list[list[dict]]:
     """Isolate a failed call by retrying its members individually on the same device."""
     import torch
-    from torchzimtohrli import distance_batch
+    from torchzimtohrli import zimtohrli
 
     channels = group[0][1].shape[0]
     try:
         with torch.inference_mode():
             ref = torch.stack([a for _, a, _ in group]).to(device)
             est = torch.stack([b for _, _, b in group]).to(device)
-            values = distance_batch(ref, est, sample_rate=48_000, reduction="none").cpu()
+            values = zimtohrli(est, ref, fs=48_000).cpu()
     except (ValueError, RuntimeError, FloatingPointError) as error:
         print(f"scoring failed for {[key for key, _, _ in group]!r}: {error}", file=sys.stderr)
         if len(group) == 1:
@@ -229,7 +229,7 @@ def _score(group, device: str) -> list[list[dict]]:
     else:
         if values.shape != (len(group), channels):
             raise ValueError("unexpected candidate result shape")
-        # distance_batch raises FloatingPointError for any nonfinite lane.
+        # zimtohrli raises FloatingPointError for any nonfinite lane.
         # Only the native workers can report an undefined upstream measurement.
         return [
             [_scored(value) for value in row]

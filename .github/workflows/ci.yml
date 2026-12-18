@@ -84,8 +84,16 @@ jobs:
           if importlib.util.find_spec("torchmetrics") is not None:
               raise SystemExit("torchmetrics must not be installed in the Torch-only environment")
           import torchzimtohrli
-          from torchzimtohrli import distance, distance_batch, zimtohrli
-          assert callable(distance) and callable(distance_batch) and callable(zimtohrli)
+          from torchzimtohrli import (
+              ZimtohrliDetails,
+              zimtohrli,
+              zimtohrli_details,
+              zimtohrli_to_mos,
+          )
+          assert callable(zimtohrli) and callable(zimtohrli_details) and callable(zimtohrli_to_mos)
+          assert isinstance(torchzimtohrli.__version__, str) and torchzimtohrli.__version__
+          assert not hasattr(torchzimtohrli, "distance") and not hasattr(torchzimtohrli, "distance_batch")
+          assert ZimtohrliDetails._fields == ("distance", "mos", "channel_distances", "sample_rate")
           try:
               _ = torchzimtohrli.Zimtohrli
           except ModuleNotFoundError as exc:

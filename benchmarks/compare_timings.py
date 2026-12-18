@@ -17,12 +17,15 @@ from array import array
 from pathlib import Path
 
 # Reviewed measure.py and native pins. Recheck the schema when the harness changes.
-HARNESS = "bcc7d2e06d972a6f8bde5285112196c007e1c85b9aa0959f7b937fdea2470905"
+HARNESS = "2b15fadac05fea6749e76be61dfc7dcf3b50a9fc98bb625d3b9453c9d90083f5"
+PREVIOUS_DISPATCH = "bcc7d2e06d972a6f8bde5285112196c007e1c85b9aa0959f7b937fdea2470905"
 BEFORE_DISPATCH = "cd14f90454d55f84526ab4c70ef9e27982f33e4de8d113221456accc28068c0a"
 PREVIOUS_HARNESS = "ae3ab4acc7eb61809061b7d4f26480455af39dcc25bdea0276b06cea8aa6a404"
+DISPATCH_HARNESSES = {PREVIOUS_DISPATCH, HARNESS}
 BATCHES_BY_HARNESS = {
     PREVIOUS_HARNESS: (1, 2, 8, 14, 32),
     BEFORE_DISPATCH: (1, 2, 8, 14, 16, 32),
+    PREVIOUS_DISPATCH: (1, 2, 8, 14, 16, 32),
     HARNESS: (1, 2, 8, 14, 16, 32),
 }
 WRAPPER = "60e5b898692db1a81c3167b8f79fc83dd1493d71638571beec390f8d3cc57c27"
@@ -109,7 +112,7 @@ def _validate(row, *, google):
     case = row.get("case")
     _require(isinstance(case, str) and samples == SAMPLES.get(case), "case length")
     _require(samples <= 384_000 or batch * channels <= 28, "stress extent")
-    if not google and harness == HARNESS:
+    if not google and harness in DISPATCH_HARNESSES:
         fixed["backend"] = "auto"
         # The reviewed automatic selector always uses eager Torch for short inputs.
         allowed = ("torch",) if samples < 4096 else ("torch", "cuda_fused")
@@ -226,7 +229,7 @@ def compare(google, functional):
         "numerical_parity": "UNMEASURED",
         "speedup": "BLOCKED",
     }
-    if functional["harness_sha256"] == HARNESS:
+    if functional["harness_sha256"] in DISPATCH_HARNESSES:
         result.update(
             backend=functional["backend"], resolved_backend=functional["resolved_backend"]
         )

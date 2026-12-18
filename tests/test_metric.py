@@ -11,8 +11,7 @@ pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
 
 from torchmetrics import Metric
 
-from torchzimtohrli import Zimtohrli, distance, distance_batch
-from torchzimtohrli.functional import zimtohrli
+from torchzimtohrli import Zimtohrli, zimtohrli, zimtohrli_details
 
 
 def pairs():
@@ -28,14 +27,26 @@ def test_waveform_and_all_leading_dimensions():
     for i in range(3):
         scalar = zimtohrli(preds[i], target[i])
         assert scalar.shape == ()
-        torch.testing.assert_close(scalar, distance(reference=target[i], estimate=preds[i]))
+        torch.testing.assert_close(
+            scalar, zimtohrli_details(reference=target[i], degraded=preds[i]).distance
+        )
         torch.testing.assert_close(values[i], scalar)
     p = torch.stack([preds, preds.flip(0)]).transpose(0, 1)
     t = target[:, None, :].expand_as(p)
     channels = zimtohrli(p, t)
     assert channels.shape == (3, 2)
-    torch.testing.assert_close(channels, distance_batch(t, p, reduction="none"))
+    torch.testing.assert_close(
+        channels, zimtohrli_details(reference=t, degraded=p, channel_dim=-2).channel_distances
+    )
     torch.testing.assert_close(zimtohrli(p[None], t[None])[0], channels)
+
+    stereo_metric = Zimtohrli(fs=48_000, channel_dim=-2, channel_reduction="rms")
+    stereo_metric.update(p, t)
+    assert stereo_metric.total.item() == 3
+    torch.testing.assert_close(
+        stereo_metric.compute(),
+        zimtohrli(p, t, channel_dim=-2, channel_reduction="rms").mean(),
+    )
 
 
 def test_streamed_mean_weights_samples_and_resets():
@@ -260,10 +271,12 @@ def test_argument_roles_reach_pcm_validation():
             zimtohrli(preds, target)
         with pytest.raises(ValueError, match=tensor_message):
             Zimtohrli().update(preds, target)
-        with pytest.raises(ValueError, match=message):
-            distance(target[0], preds[0])
-        with pytest.raises(ValueError, match=message):
-            distance_batch(target, preds)
+        details_arg = "reference" if role == "reference" else "degraded"
+        details_message = f"{message}.*{details_arg} = {role}"
+        with pytest.raises(ValueError, match=details_message):
+            zimtohrli_details(reference=target[0], degraded=preds[0])
+        with pytest.raises(ValueError, match=details_message):
+            zimtohrli_details(reference=target, degraded=preds, channel_dim=-2)
 
 
 def test_reference_priority_can_change_the_distance_on_a_tie():
@@ -514,14 +527,21 @@ def test_metric_backend_validation_and_forwarding(monkeypatch):
     seen = []
     real_zimtohrli = zimtohrli
 
-    def spy(p, t, fs=48_000, *, backend="auto"):
-        seen.append(backend)
-        return real_zimtohrli(p, t, fs, backend=backend)
+    def spy(p, t, fs=48_000, *, channel_dim=None, channel_reduction="mean", backend="auto"):
+        seen.append((channel_dim, channel_reduction, backend))
+        return real_zimtohrli(
+            p,
+            t,
+            fs,
+            channel_dim=channel_dim,
+            channel_reduction=channel_reduction,
+            backend=backend,
+        )
 
     monkeypatch.setattr("torchzimtohrli.metric.zimtohrli", spy)
     batch = metric(preds[:2], target[:2])
     metric.update(preds[2:], target[2:])
-    assert seen == ["torch", "torch"]
+    assert seen == [(None, "mean", "torch"), (None, "mean", "torch")]
     torch.testing.assert_close(batch, real_zimtohrli(preds[:2], target[:2], backend="torch").mean())
     torch.testing.assert_close(metric.compute(), real_zimtohrli(preds, target, backend="torch").mean())
     assert metric.clone().backend == "torch"

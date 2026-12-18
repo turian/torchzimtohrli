@@ -24,7 +24,8 @@ from torch.autograd import forward_ad
 
 from examples.batched_backward import backward_batch
 from integrations.audio_factors import score_pairs as worker
-from torchzimtohrli import _alignment, _cuda_fused, _filterbank, distance, distance_batch
+from torchzimtohrli import _alignment, _cuda_fused, _filterbank
+from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli.functional import zimtohrli
 
 HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None

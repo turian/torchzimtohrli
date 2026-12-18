@@ -12,7 +12,8 @@ import pytest
 import torch
 
 from tools.probe_gradients import clamp_boundary_zero
-from torchzimtohrli import _api, _perceptual, distance, distance_batch
+from torchzimtohrli import _api, _perceptual
+from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import nsim
 
