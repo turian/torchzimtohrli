@@ -18,8 +18,8 @@ def _cuda_device_guard(device: torch.device) -> AbstractContextManager[None]:
 
 
 def _autocast_disabled(device: torch.device) -> AbstractContextManager[None]:
-    """Disable caller autocast on supported devices so exact scoring precision is preserved."""
-    if device.type in ("cpu", "cuda"):
+    """Disable caller autocast only when active so non-autocast calls avoid extra guards."""
+    if device.type in ("cpu", "cuda") and torch.is_autocast_enabled(device.type):
         return torch.amp.autocast(device_type=device.type, enabled=False)
     return nullcontext()
 
