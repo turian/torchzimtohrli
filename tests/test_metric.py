@@ -527,14 +527,21 @@ def test_metric_backend_validation_and_forwarding(monkeypatch):
     seen = []
     real_zimtohrli = zimtohrli
 
-    def spy(p, t, fs=48_000, *, backend="auto"):
-        seen.append(backend)
-        return real_zimtohrli(p, t, fs, backend=backend)
+    def spy(p, t, fs=48_000, *, channel_dim=None, channel_reduction="mean", backend="auto"):
+        seen.append((channel_dim, channel_reduction, backend))
+        return real_zimtohrli(
+            p,
+            t,
+            fs,
+            channel_dim=channel_dim,
+            channel_reduction=channel_reduction,
+            backend=backend,
+        )
 
     monkeypatch.setattr("torchzimtohrli.metric.zimtohrli", spy)
     batch = metric(preds[:2], target[:2])
     metric.update(preds[2:], target[2:])
-    assert seen == ["torch", "torch"]
+    assert seen == [(None, "mean", "torch"), (None, "mean", "torch")]
     torch.testing.assert_close(batch, real_zimtohrli(preds[:2], target[:2], backend="torch").mean())
     torch.testing.assert_close(metric.compute(), real_zimtohrli(preds, target, backend="torch").mean())
     assert metric.clone().backend == "torch"
