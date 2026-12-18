@@ -1,10 +1,13 @@
 # What does the gradient measure?
 
-We differentiate the raw channel distance with respect to the estimate
-samples. Autograd follows the selected ordered frame pairs, including
-repeats. We retain the continuous path through the filter state, both
-channel maxima and the two scaling factors. A changed alignment or maximum
-winner can change the derivative. We make no inference about listener
+We differentiate the raw channel perceptual dissimilarity (`1 - NSIM`, named
+`Distance` in Google’s API) with respect to the estimate samples. Autograd
+produces branch-conditioned local derivatives—holding the selected DTW
+alignment path, the winning peak `argmax` coordinates, and the NSIM clamp
+branches fixed—and follows the selected ordered frame pairs, including repeats.
+We retain the continuous path through the filter state, both channel maxima and
+the two scaling factors. A changed alignment path, maximum winner, or clamp
+branch can change the derivative. We make no inference about listener
 preferences or training performance.
 
 ## Reproduce a development probe
