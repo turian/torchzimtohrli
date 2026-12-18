@@ -37,10 +37,11 @@ def clamp_boundary_zero() -> bool:
         probe = torch.tensor(1.0, dtype=torch.float32, device="cpu", requires_grad=True)
         grad = torch.autograd.grad(probe.clamp(0, 1), probe)[0].item()
     expected = 0.0 if version >= (2, 14) else 1.0
-    assert grad == expected, (
-        f"torch {torch.__version__}: expected clamp(0, 1) boundary subgradient "
-        f"{expected} at x=1.0, got {grad}"
-    )
+    if grad != expected:
+        raise AssertionError(
+            f"torch {torch.__version__}: expected clamp(0, 1) boundary subgradient "
+            f"{expected} at x=1.0, got {grad}"
+        )
     return expected == 0.0
 
 
