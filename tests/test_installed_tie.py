@@ -12,9 +12,20 @@ from pathlib import Path
 
 import pytest
 
+EXPECTED_VERSION = "0.9.3"
+
 
 def _sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _check_version(observed_version, env_version, archive_name):
+    assert env_version == EXPECTED_VERSION
+    assert observed_version == EXPECTED_VERSION
+    assert archive_name in (
+        f"torchzimtohrli-{EXPECTED_VERSION}.tar.gz",
+        f"torchzimtohrli-{EXPECTED_VERSION}-py3-none-any.whl",
+    )
 
 
 def _observe(directory, run, python, archive, digest, module_digest):
@@ -30,7 +41,8 @@ def _observe(directory, run, python, archive, digest, module_digest):
     assert observed["schema"] == "installed-tie-v1"
     assert observed["module"] == "torchzimtohrli/_alignment.py"
     assert observed["module_sha256"] == module_digest
-    assert observed["version"] == os.environ["TORCHZIMTOHRLI_TIE_VERSION"] and observed["device"] == "cpu"
+    _check_version(observed["version"], os.environ["TORCHZIMTOHRLI_TIE_VERSION"], archive.name)
+    assert observed["device"] == "cpu"
     assert observed["python"] == platform.python_version()
     assert observed["torch"]
     receipt = {
@@ -120,6 +132,20 @@ def test_reject_altered_tie_observations():
     with pytest.raises(AssertionError, match=r"zero-features-3x128 path\[2\]"):
         _check(original | {"rows": [changed, unique]})
     _check(original)
+
+    _check_version(EXPECTED_VERSION, EXPECTED_VERSION, f"torchzimtohrli-{EXPECTED_VERSION}.tar.gz")
+    _check_version(
+        EXPECTED_VERSION, EXPECTED_VERSION, f"torchzimtohrli-{EXPECTED_VERSION}-py3-none-any.whl"
+    )
+    for bad_observed, bad_env, bad_archive in (
+        ("0.9.2", EXPECTED_VERSION, f"torchzimtohrli-{EXPECTED_VERSION}-py3-none-any.whl"),
+        (EXPECTED_VERSION, "0.9.2", f"torchzimtohrli-{EXPECTED_VERSION}-py3-none-any.whl"),
+        # Simultaneous tamper of observed metadata, env var, and archive name still fails against EXPECTED_VERSION.
+        ("0.9.2", "0.9.2", "torchzimtohrli-0.9.2-py3-none-any.whl"),
+        (EXPECTED_VERSION, EXPECTED_VERSION, "torchzimtohrli-0.9.4-py3-none-any.whl"),
+    ):
+        with pytest.raises(AssertionError):
+            _check_version(bad_observed, bad_env, bad_archive)
 
 
 def test_strict_axial_winner_reuses_the_reference_frame():

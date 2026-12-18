@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -80,6 +81,13 @@ class DistributionChecks(unittest.TestCase):
         self.assertEqual(VERSION, "0.9.3")
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
         self.assertEqual(VERSION, project["version"])
+        tie_spec = importlib.util.spec_from_file_location(
+            "_torchzimtohrli_test_installed_tie", ROOT / "tests" / "test_installed_tie.py"
+        )
+        assert tie_spec is not None and tie_spec.loader is not None
+        tie_module = importlib.util.module_from_spec(tie_spec)
+        tie_spec.loader.exec_module(tie_module)
+        self.assertEqual(tie_module.EXPECTED_VERSION, VERSION)
         citation = (ROOT / "CITATION.cff").read_text(encoding="utf-8")
 
         def build_files(*, wheel: bool, version: str) -> dict[str, bytes]:

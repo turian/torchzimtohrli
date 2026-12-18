@@ -5,6 +5,7 @@ import json
 import struct
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -396,3 +397,50 @@ def test_score_pairs_rejects_wrong_installed_version(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match=r"requires torchzimtohrli 0\.9\.3"):
             worker.score_pairs(pairs, scores)
         assert scores.read_text() == "original"
+
+
+def test_load_candidate_version_rejects_standalone_or_foreign_checkout(tmp_path):
+    assert worker._load_candidate_version(Path(worker.__file__)) == worker.CANDIDATE == "0.9.3"
+
+    # Synthetic checkout layout passes with matching torchzimtohrli project metadata.
+    synthetic_repo = tmp_path / "repo"
+    synthetic_script = synthetic_repo / "integrations" / "audio_factors" / "score_pairs.py"
+    synthetic_script.parent.mkdir(parents=True)
+    synthetic_script.write_text("", encoding="utf-8")
+    (synthetic_repo / "pyproject.toml").write_text(
+        '[project]\nname = "torchzimtohrli"\nversion = "0.9.3"\n', encoding="utf-8"
+    )
+    assert worker._load_candidate_version(synthetic_script) == "0.9.3"
+
+    # Planted standalone copy with no pyproject.toml raises a clear FileNotFoundError.
+    standalone_script = tmp_path / "standalone" / "a" / "b" / "score_pairs.py"
+    standalone_script.parent.mkdir(parents=True)
+    standalone_script.write_text("", encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="missing torchzimtohrli pyproject.toml"):
+        worker._load_candidate_version(standalone_script)
+
+    # Planted shallow path (< 3 parents) raises FileNotFoundError rather than IndexError.
+    for shallow in (Path("/score_pairs.py"), Path("/no_such_dir/score_pairs.py")):
+        with pytest.raises(FileNotFoundError, match="missing torchzimtohrli pyproject.toml"):
+            worker._load_candidate_version(shallow)
+
+    # Planted copy nested two levels inside another project is rejected rather than misread.
+    foreign_repo = tmp_path / "foreign"
+    foreign_script = foreign_repo / "metric_environments" / "zimtohrli" / "score_pairs.py"
+    foreign_script.parent.mkdir(parents=True)
+    foreign_script.write_text("", encoding="utf-8")
+    (foreign_repo / "pyproject.toml").write_text(
+        '[project]\nname = "audio-factors"\nversion = "1.2.3"\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match=r"project\.name == 'torchzimtohrli'"):
+        worker._load_candidate_version(foreign_script)
+
+    # Planted missing/empty/non-string project.version is rejected.
+    for bad_toml in (
+        '[project]\nname = "torchzimtohrli"\n',
+        '[project]\nname = "torchzimtohrli"\nversion = ""\n',
+        '[project]\nname = "torchzimtohrli"\nversion = 93\n',
+    ):
+        (synthetic_repo / "pyproject.toml").write_text(bad_toml, encoding="utf-8")
+        with pytest.raises(ValueError, match=r"project\.version"):
+            worker._load_candidate_version(synthetic_script)

@@ -33,10 +33,34 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import torch
 
+
+def _load_candidate_version(script_path: Path) -> str:
+    """Read the torchzimtohrli version from the enclosing checkout's pyproject.toml."""
+    resolved = script_path.resolve()
+    if len(resolved.parents) <= 2:
+        raise FileNotFoundError(
+            f"{resolved}: missing torchzimtohrli pyproject.toml; run score_pairs.py from a torchzimtohrli checkout"
+        )
+    pyproject_path = resolved.parents[2] / "pyproject.toml"
+    if not pyproject_path.is_file():
+        raise FileNotFoundError(
+            f"{pyproject_path}: missing torchzimtohrli pyproject.toml; run score_pairs.py from a torchzimtohrli checkout"
+        )
+    project = tomllib.loads(pyproject_path.read_text(encoding="utf-8")).get("project")
+    if (
+        not isinstance(project, dict)
+        or project.get("name") != "torchzimtohrli"
+        or not isinstance(project.get("version"), str)
+        or not project["version"]
+    ):
+        raise ValueError(
+            f"{pyproject_path}: expected project.name == 'torchzimtohrli' with a non-empty string project.version"
+        )
+    return project["version"]
+
+
 GOOGLE_PIN = "bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94"
-CANDIDATE = tomllib.loads(
-    (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(encoding="utf-8")
-)["project"]["version"]
+CANDIDATE = _load_candidate_version(Path(__file__))
 METRIC = f"torchzimtohrli_{CANDIDATE.replace('.', '_')}_{GOOGLE_PIN}"
 FIELDS = {
     "pair_key", "item_key", "role",
