@@ -746,7 +746,7 @@ def test_cuda_graph_capture_refuses_cold_and_warm_with_negative_control(monkeypa
     # _cuda_walk to capture and replay silently, proving the guard is load-bearing.
     static_local = local.clone()
     with monkeypatch.context() as patch:
-        patch.setattr(fused, "_check_not_capturing", lambda: None)
+        patch.setattr(fused, "_check_not_capturing", lambda *_args, **_kwargs: None)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured_paths, captured_lengths, _ = _alignment._cuda_walk(static_local)

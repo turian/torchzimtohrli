@@ -1,11 +1,20 @@
 """Validate waveforms before any scoring allocation or change of shape."""
 
+from contextlib import AbstractContextManager, nullcontext
+
 import torch
 from torch import Tensor
 
 # Development limits for the eager recurrence. See docs/api.md for the estimates.
 _MAX_LANES = 64
 _MAX_GRAD_LANE_SAMPLES = 16_384
+
+
+def _cuda_device_guard(device: torch.device) -> AbstractContextManager[None]:
+    """Activate CUDA device context when targeting CUDA and CUDA is available."""
+    if device.type == "cuda" and torch.cuda.is_available():
+        return torch.cuda.device(device)
+    return nullcontext()
 
 
 def check_extent(lanes: int, samples: int) -> None:
@@ -92,14 +101,14 @@ def _check_pair(reference: Tensor, estimate: Tensor) -> tuple[int, int]:
     ):
         raise ValueError(f"autograd requires B*C*T <= {_MAX_GRAD_LANE_SAMPLES}")
 
-    if reference.device.type == "cuda" and torch.cuda.is_available():
-        from ._cuda_fused import _check_not_capturing
+    with _cuda_device_guard(reference.device):
+        if reference.device.type == "cuda" and torch.cuda.is_available():
+            from ._cuda_fused import _check_not_capturing
 
-        with torch.cuda.device(reference.device):
-            _check_not_capturing()
+            _check_not_capturing(reference.device)
 
-    _check_samples("reference", reference)
-    _check_samples("estimate", estimate)
+        _check_samples("reference", reference)
+        _check_samples("estimate", estimate)
     return lanes, samples
 
 

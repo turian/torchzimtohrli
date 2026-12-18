@@ -19,6 +19,7 @@ except ModuleNotFoundError as exc:
     raise
 
 from ._api import _compiler_disable
+from ._inputs import _cuda_device_guard
 from .functional import _check_backend, _check_fs, _prepare_waveforms, zimtohrli
 
 
@@ -97,12 +98,13 @@ class _RestoreOnError:
 def _run_wrapped_compute(
     metric: "Zimtohrli", synced: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> Tensor:
-    if metric._computed is not None or not metric._to_sync:
-        return synced(*args, **kwargs)
-    # A failed gather can leave a partial sync cache even when
-    # TorchMetrics has yet to set its synchronized flag.
-    with metric._restore_on_error():
-        return synced(*args, **kwargs)
+    with metric._device_guard():
+        if metric._computed is not None or not metric._to_sync:
+            return synced(*args, **kwargs)
+        # A failed gather can leave a partial sync cache even when
+        # TorchMetrics has yet to set its synchronized flag.
+        with metric._restore_on_error():
+            return synced(*args, **kwargs)
 
 
 @_compiler_disable
@@ -113,7 +115,7 @@ def _run_wrapped_update(
         return
     # An interrupt can arrive after update has replaced the totals,
     # so we restore the totals together with the count and cache.
-    with metric._restore_on_error():
+    with metric._device_guard(), metric._restore_on_error():
         counted(*args, **kwargs)
 
 
@@ -165,17 +167,23 @@ class Zimtohrli(Metric):
         out._dtype = out.sum_distance.dtype
         return out
 
+    def _device_guard(self) -> AbstractContextManager[None]:
+        state = getattr(self, "sum_distance", None)
+        if isinstance(state, Tensor):
+            return _cuda_device_guard(state.device)
+        return nullcontext()
+
     def _copy_state_dict(self) -> dict[str, Any]:
-        with _exit_inference():
+        with self._device_guard(), _exit_inference():
             return super()._copy_state_dict()
 
     def _detach_state(self) -> None:
-        with _exit_inference():
+        with self._device_guard(), _exit_inference():
             self.sum_distance = self.sum_distance.detach().clone()
             self.total = self.total.detach().clone()
 
     def reset(self) -> None:
-        with _exit_inference():
+        with self._device_guard(), _exit_inference():
             super().reset()
 
     def _check_metric_device(self, preds: Tensor, target: Tensor) -> None:
@@ -207,7 +215,7 @@ class Zimtohrli(Metric):
             raise
         recomputing = _in_autograd_backward()
         guard = _RestoreOnError(self, always_restore=True) if recomputing else self._restore_on_error()
-        with guard:
+        with self._device_guard(), guard:
             value = super().forward(preds, target)
             if not recomputing:
                 if isinstance(self._forward_cache, Tensor):
@@ -257,7 +265,7 @@ class Zimtohrli(Metric):
             )
         target_device = value.device if assign else current.device
 
-        with _exit_inference():
+        with _cuda_device_guard(target_device), _exit_inference():
             if target_device.type == "meta":
                 canonical = torch.empty((), dtype=expected_dtype, device="meta")
             else:
@@ -327,7 +335,7 @@ class Zimtohrli(Metric):
                 self._defaults["sum_distance"].device != target_device
                 or self._defaults["total"].device != target_device
             ):
-                with _exit_inference():
+                with _cuda_device_guard(target_device), _exit_inference():
                     self._defaults["sum_distance"] = torch.zeros(
                         (), dtype=torch.float64, device=target_device
                     )
@@ -378,7 +386,7 @@ class Zimtohrli(Metric):
         # TorchMetrics adds one state at a time, and PyTorch promotes 0-D CPU + CUDA
         # sums onto CUDA. Normalize incoming state tensors onto self's device first,
         # inside _restore_on_error so a missing state, meta error or interrupt rolls back.
-        with self._restore_on_error():
+        with self._device_guard(), self._restore_on_error():
             normalized = self._normalize_merge_state(incoming_state)
             self._computed = None
             super().merge_state(normalized)
@@ -407,25 +415,27 @@ class Zimtohrli(Metric):
     def update(self, preds: Tensor, target: Tensor) -> None:
         """Accumulate a sum and count without retaining the individual results."""
         self._check_metric_device(preds, target)
-        values = zimtohrli(preds, target, self.fs, backend=self.backend)
-        batch_sum = values.sum(dtype=self.sum_distance.dtype)
-        count = values.numel()
-        if self._enable_grad:
-            # Forward call: preserve reverse/forward AD for batch compute() only.
-            new_sum = (self.sum_distance + batch_sum).to(self.sum_distance)
-            self.sum_distance, self.total = new_sum, self.total + count
-        else:
-            # Strip reverse/forward AD and inference mode from persistent state.
-            # Compute both replacements before changing either running total.
-            # Enter inference_mode(False) only when inference mode is active:
-            # inside TorchMetrics' set_grad_enabled(False) wrapper, an orphaned
-            # _InferenceMode guard's destructor would otherwise restore grad=False
-            # after _RestoreOnError restores the caller's grad=True.
-            with _exit_inference():
-                new_sum = (self.sum_distance.detach() + batch_sum.detach()).to(self.sum_distance).clone()
-                new_total = (self.total.detach() + count).clone()
-            self.sum_distance, self.total = new_sum, new_total
+        with self._device_guard():
+            values = zimtohrli(preds, target, self.fs, backend=self.backend)
+            batch_sum = values.sum(dtype=self.sum_distance.dtype)
+            count = values.numel()
+            if self._enable_grad:
+                # Forward call: preserve reverse/forward AD for batch compute() only.
+                new_sum = (self.sum_distance + batch_sum).to(self.sum_distance)
+                self.sum_distance, self.total = new_sum, self.total + count
+            else:
+                # Strip reverse/forward AD and inference mode from persistent state.
+                # Compute both replacements before changing either running total.
+                # Enter inference_mode(False) only when inference mode is active:
+                # inside TorchMetrics' set_grad_enabled(False) wrapper, an orphaned
+                # _InferenceMode guard's destructor would otherwise restore grad=False
+                # after _RestoreOnError restores the caller's grad=True.
+                with _exit_inference():
+                    new_sum = (self.sum_distance.detach() + batch_sum.detach()).to(self.sum_distance).clone()
+                    new_total = (self.total.detach() + count).clone()
+                self.sum_distance, self.total = new_sum, new_total
 
     def compute(self) -> Tensor:
         """Return the global mean as float32, or NaN when no waveforms have been observed."""
-        return (self.sum_distance / self.total).to(torch.float32)
+        with self._device_guard():
+            return (self.sum_distance / self.total).to(torch.float32)

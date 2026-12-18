@@ -4,7 +4,7 @@ import torch
 from torch import Tensor
 
 from ._api import _compiler_disable, _score
-from ._inputs import _check_pair
+from ._inputs import _check_pair, _cuda_device_guard
 
 
 def _check_fs(fs: int) -> None:
@@ -42,8 +42,9 @@ def zimtohrli(
     """
     _check_backend(backend)
     reference, estimate = _prepare_waveforms(preds, target, fs)
-    values, _ = _score(reference, estimate, backend=backend)
-    return values.reshape(preds.shape[:-1])
+    with _cuda_device_guard(reference.device):
+        values, _ = _score(reference, estimate, backend=backend)
+        return values.reshape(preds.shape[:-1])
 
 
 def _prepare_waveforms(preds: Tensor, target: Tensor, fs: int) -> tuple[Tensor, Tensor]:
