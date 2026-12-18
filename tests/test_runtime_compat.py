@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -337,3 +339,34 @@ def test_strict_rejection_of_nonfinite_and_one_ulp_beyond_range(
         distance(clean, strided_bad)
     with pytest.raises(ValueError, match=expected_match):
         distance_batch(clean[None, None], strided_bad[None, None])
+
+
+def test_autocast_disabled_scoring_keeps_torch_dynamo_unloaded():
+    """Verify eager scoring outside and inside autocast does not import torch._dynamo."""
+    script = r"""
+import sys
+import torch
+import torchzimtohrli
+from torchzimtohrli import distance, distance_batch, zimtohrli
+
+assert "torch._dynamo" not in sys.modules
+ref = torch.linspace(-0.5, 0.5, 64, dtype=torch.float32)
+est = (ref * 0.7).contiguous()
+base = zimtohrli(est, ref)
+assert "torch._dynamo" not in sys.modules
+with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+    amp_z = zimtohrli(est, ref)
+    amp_d = distance(ref, est)
+    amp_db = distance_batch(ref[None, None], est[None, None])
+assert torch.equal(amp_z, base)
+assert torch.isfinite(amp_d).all() and torch.isfinite(amp_db).all()
+assert "torch._dynamo" not in sys.modules
+"""
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

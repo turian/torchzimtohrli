@@ -130,6 +130,7 @@ def _chunked_walk(
 def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, Tensor | None]:
     """Consume finite interior binary64 deltas. Borders are never read."""
     from ._cuda_fused import (
+        _KernelLoadError,
         _UNAVAILABLE,
         _check_not_capturing,
         _kernels,
@@ -148,6 +149,8 @@ def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, T
         raise ValueError("expected strided CUDA costs")
     if not available(local.device):
         reason = _unavailable_reason(local.device)
+        if reason is not None and reason != _UNAVAILABLE:
+            raise _KernelLoadError(reason)
         raise RuntimeError(reason or _UNAVAILABLE)
     with torch.cuda.device(local.device):
         _check_not_capturing(local.device)

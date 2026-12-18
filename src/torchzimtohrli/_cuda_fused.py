@@ -119,6 +119,7 @@ extern "C" __global__ void bank(
 
 _UNAVAILABLE = "cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch"
 _STRICT_ENV = "TORCHZIMTOHRLI_STRICT_CUDA_FUSED"
+_NVRTC_ERROR_OUT_OF_MEMORY = 1
 _GRAPH_CAPTURE_UNSUPPORTED = (
     "torchzimtohrli does not support CUDA graph capture; "
     "run eagerly outside graph capture"
@@ -127,6 +128,20 @@ _GRAPH_CAPTURE_UNSUPPORTED = (
 
 class _KernelLoadError(RuntimeError):
     """Non-OOM NVRTC compile or CUDA module load failure for cuda_fused."""
+
+
+class _NvrtcOutOfMemoryError(RuntimeError):
+    """Transient NVRTC_ERROR_OUT_OF_MEMORY; must propagate without caching fallback."""
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    return (
+        isinstance(
+            exc,
+            (MemoryError, torch.OutOfMemoryError, torch.cuda.OutOfMemoryError, _NvrtcOutOfMemoryError),
+        )
+        or "out of memory" in str(exc).lower()
+    )
 
 
 def _strict_cuda_fused() -> bool:
@@ -153,6 +168,8 @@ def _unsupported_arch_reason(
 def _checked(result):
     status, *values = result
     if status != 0:
+        if int(status) == _NVRTC_ERROR_OUT_OF_MEMORY:
+            raise _NvrtcOutOfMemoryError(f"cuda_fused NVRTC returned {status} (out of memory)")
         raise RuntimeError(f"cuda_fused NVRTC returned {status}")
     if not values:
         return None
@@ -418,6 +435,8 @@ def _compile(nvrtc, program, flags):
     status, = nvrtc.nvrtcCompileProgram(program, len(flags), flags)
     if status == 0:
         return
+    if int(status) == _NVRTC_ERROR_OUT_OF_MEMORY:
+        raise _NvrtcOutOfMemoryError(f"cuda_fused NVRTC returned {status} (out of memory)")
     failure = f"cuda_fused NVRTC returned {status}"
     try:
         size = _checked(nvrtc.nvrtcGetProgramLogSize(program))
@@ -430,6 +449,8 @@ def _compile(nvrtc, program, flags):
             detail = "".join(c if c.isprintable() else " " for c in text).strip()
         else:
             detail = "compiler log omitted (invalid or excessive size)"
+    except _NvrtcOutOfMemoryError:
+        raise
     except (AttributeError, OSError, RuntimeError) as error:
         raise RuntimeError(f"{failure} (compiler log unavailable)") from error
     raise RuntimeError(f"{failure}: {detail or 'empty compiler log'}")
@@ -493,21 +514,30 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
                     _checked(nvrtc.nvrtcGetPTX(program, binary))
             finally:
                 _checked(nvrtc.nvrtcDestroyProgram(program))
-            if (
-                isinstance(torch.cuda.device, type)
-                and torch.cuda.is_available()
-                and device.index is not None
-                and 0 <= device.index < torch.cuda.device_count()
-            ):
-                # Ensure the target device's primary CUDA context is bound to the
-                # calling thread before cuModuleLoadData runs on a fresh OS thread.
-                torch.cuda.Event().record(torch.cuda.current_stream(device))
+        except (RuntimeError, OSError) as exc:
+            if isinstance(exc, _KernelLoadError) or _is_oom_error(exc):
+                raise
+            raise _KernelLoadError(
+                f"cuda_fused failed to compile or load kernels for {arch} "
+                f"(CUDA driver {_format_version(driver_ver)}, "
+                f"NVRTC {_format_version(nvrtc_ver)}): {exc}"
+            ) from exc
+
+        if (
+            isinstance(torch.cuda.device, type)
+            and torch.cuda.is_available()
+            and device.index is not None
+            and 0 <= device.index < torch.cuda.device_count()
+        ):
+            # Ensure the target device's primary CUDA context is bound to the
+            # calling thread before cuModuleLoadData runs on a fresh OS thread.
+            torch.cuda.Event().record(torch.cuda.current_stream(device))
+
+        try:
             module = _cuda_load_module(bytes(binary), names)
             return tuple(module[name] for name in names)
-        except (torch.OutOfMemoryError, torch.cuda.OutOfMemoryError):
-            raise
         except (RuntimeError, OSError) as exc:
-            if isinstance(exc, _KernelLoadError):
+            if isinstance(exc, _KernelLoadError) or _is_oom_error(exc):
                 raise
             raise _KernelLoadError(
                 f"cuda_fused failed to compile or load kernels for {arch} "
@@ -566,13 +596,25 @@ def _kernels(device: torch.device, *, walk: bool = False):
         with _kernel_locks_guard:
             _kernel_hits += 1
         return cached
+    failed = _load_failure_cache.get(normalized)
+    if failed is not None:
+        raise _KernelLoadError(failed)
     with _key_lock(key):
         cached = _kernel_cache.get(key)
         if cached is not None:
             with _kernel_locks_guard:
                 _kernel_hits += 1
             return cached
-        compiled = _compile_kernels(normalized, walk=bool(walk))
+        failed = _load_failure_cache.get(normalized)
+        if failed is not None:
+            raise _KernelLoadError(failed)
+        try:
+            compiled = _compile_kernels(normalized, walk=bool(walk))
+        except _KernelLoadError as exc:
+            # Publish the failure before releasing the per-key lock so waiting
+            # threads reuse the cached failure instead of repeating compilation.
+            _record_load_failure(normalized, str(exc))
+            raise
         with _kernel_locks_guard:
             _kernel_cache[key] = compiled
             _kernel_misses += 1
@@ -598,6 +640,8 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
     check_extent(lanes // 2, samples)
     if not available(pcm.device):
         reason = _unavailable_reason(pcm.device)
+        if reason is not None and reason != _UNAVAILABLE:
+            raise _KernelLoadError(reason)
         raise RuntimeError(reason or _UNAVAILABLE)
     with torch.cuda.device(pcm.device):
         _check_not_capturing(pcm.device)
