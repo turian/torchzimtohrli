@@ -20,10 +20,12 @@ mean lower-is-closer perceptual dissimilarity.
 - Zimtohrli aligns auditory representations of the two recordings in time.
   The [C++ scorer](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670)
   returns one minus their similarity. Pinned Google C++ `bca3c9cd` (which
-  torchzimtohrli reproduces) uses two parallel 32-tap FIR filters driving a
-  linear second-order resonator, with nonlinearity entering downstream, rather
-  than the cubic/saturation recurrence written in *JASA Express Letters*
-  Eqs. 3–4 (tracked in
+  torchzimtohrli reproduces) applies two parallel 32-tap FIR filters: one feeds
+  a linear second-order resonator, and the other filter’s output bypasses the
+  resonator and is added to the resonator output before driving the rotator
+  bank (with nonlinearity entering downstream), rather than the
+  cubic/saturation recurrence written in *JASA Express Letters* Eqs. 3–4
+  (tracked in
   [verifyzimtohrli#367](https://github.com/turian/verifyzimtohrli/issues/367)).
 - Across listening benchmarks in
   [Table 1 of the preprint](https://arxiv.org/pdf/2509.26133v1#page=4),
@@ -36,17 +38,18 @@ mean lower-is-closer perceptual dissimilarity.
 offers neither GPU-accelerated batch scoring nor backpropagation in PyTorch.
 We found no published formal verification of Google’s specification or reference code.
 
-[verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the published model and Google’s implementation, separating genuine algorithmic pathologies from expected psychoacoustic behavior:
+[verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the published model and Google’s implementation, separating algorithmic pathologies from non-metric behavior documented as practitioner guardrails:
 
 - **DTW algorithmic pathology:** Removing a single-sample pulse at 25% of full
   scale [gave a dissimilarity score of exactly zero](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502)
   because Google’s forward greedy walk stopped at the boundary and skipped the
   only frame that changed.
-- **Expected psychoacoustic non-metricity (practitioner guardrails, not claims that a perceptual model should be a metric):**
-  Auditory masking is inherently asymmetric, and stacking just-noticeable
-  differences (JNDs) violates the triangle inequality. We document concrete
-  witnesses so downstream callers do not assume mathematical metric axioms:
-  swapping two waveforms
+- **Non-metric behavior (practitioner guardrails, not claims that a perceptual model should be a metric):**
+  Human auditory masking and perceptual thresholds do not generally require
+  symmetry or the triangle inequality. Separately, our repository witnesses
+  demonstrate concrete numerical failures of those metric axioms in Google’s
+  scorer (for example, reference-first axial tie-breaking priority in
+  alignment): swapping two waveforms
   [changed Google’s dissimilarity score from 0.01363 to 0.00958](https://github.com/turian/torchzimtohrli/issues/180),
   and three waveforms
   [violated the triangle inequality](https://github.com/turian/verifyzimtohrli/pull/213).
@@ -118,10 +121,10 @@ for the optional `Zimtohrli` class (`pip install "torchzimtohrli[metrics]"`).
 We pass predictions first and keep time on the last axis.
 
 > [!WARNING]
-> **Argument order differs between the two interfaces, and swapping arguments silently changes scores.**
+> **Argument order differs between the two interfaces, and swapping arguments can silently change the score.**
 > `zimtohrli(preds, target)` and `Zimtohrli()(preds, target)` take the **estimate first** (TorchMetrics convention).
 > `distance(reference, estimate)`, `distance_batch(reference, estimate)`, and `examples/score_wav.py` take the **reference first** (Google `Pyohrli` convention).
-> Because Zimtohrli perceptual dissimilarity is asymmetric, swapping the two waveforms succeeds without error while returning a different score.
+> Because Zimtohrli perceptual dissimilarity is not symmetric in general, swapping the two waveforms succeeds without error and can silently change the score.
 
 ```python
 import torch
@@ -199,8 +202,8 @@ standalone C++ `compare.cc` CLI, which defaults to 80 dB playback-level
 normalization). Because `LoudnessDb` adds a fixed band-specific noise floor to
 each frame energy before taking the logarithm, scores remain sensitive to
 overall input level even after pair energy rescaling. We avoid trailing
-zero-padding to match batch lengths: silent frames enter the alignment and
-dilute the NSIM average toward zero dissimilarity.
+zero-padding to match batch lengths because it can change frame energies and
+alignment, and long shared silent tails can dilute dissimilarity.
 
 ### Standard batch length
 
@@ -211,8 +214,8 @@ the functional API. The reference-first `distance_batch` always takes a
 channel axis, including `[14, 1, 384000]` for mono.
 
 We group shorter pairs by their actual sample count or score them separately.
-We never append silence to reach eight seconds. Trailing zero-padding changes
-which frames enter the alignment and dilutes the NSIM average toward zero
+We never append silence to reach eight seconds: trailing zero-padding can
+change frame energies and alignment, and long shared silent tails can dilute
 dissimilarity. For excerpts of longer recordings we choose the same start
 sample on both sides. We report excerpt scores separately from whole
 recordings. The current gradient limit is much shorter.

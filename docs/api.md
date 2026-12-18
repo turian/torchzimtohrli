@@ -9,10 +9,10 @@ conventions separate because swapping the inputs can change the order of
 alignment decisions.
 
 > [!WARNING]
-> **Argument order differs between the two interfaces, and swapping arguments silently changes scores.**
+> **Argument order differs between the two interfaces, and swapping arguments can silently change the score.**
 > `distance(reference, estimate)`, `distance_batch(reference, estimate)`, and `examples/score_wav.py` take the **reference first** (Google `Pyohrli` convention).
 > `zimtohrli(preds, target)` and `Zimtohrli()(preds, target)` take the **estimate first** (TorchMetrics convention).
-> Because Zimtohrli perceptual dissimilarity is asymmetric, passing arguments in the opposite order succeeds without error while returning a different score.
+> Because Zimtohrli perceptual dissimilarity is not symmetric in general, passing arguments in the opposite order succeeds without error and can silently change the score.
 
 The functional helpers (`zimtohrli`, `distance`, `distance_batch`) require only
 PyTorch. `Zimtohrli` is imported lazily and requires the optional `metrics` extra
@@ -103,9 +103,11 @@ keyword-only defaults.
 
 We compute the [raw perceptual dissimilarity](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670)
 as `1 - NSIM` on each channel (named `Zimtohrli::Distance` in Google’s API, not
-a mathematical metric). Smaller values indicate greater perceptual similarity;
-asymmetry and triangle-inequality violations are expected properties of a
-psychoacoustic model rather than guarantees of metric axioms. The channel fold
+a mathematical metric). Smaller values indicate greater similarity under this
+scorer. Perceptual models do not generally require symmetry or the triangle
+inequality, and our repository witnesses demonstrate concrete numerical
+failures of both axioms (for example, from reference-first axial tie-breaking
+in alignment), so callers should not assume metric-axiom guarantees. The channel fold
 is a wrapper policy. For channel dissimilarities 0.3 and 0.4 we get a mean of
 0.35 and an RMS of about 0.35355. An unnormalized L2 norm would give 0.5. We
 keep the
@@ -118,9 +120,9 @@ We apply no internal SPL gain scaling: matching Google’s `Pyohrli` library,
 `LoudnessDb` (unlike Google’s standalone `compare.cc` CLI, which defaults to
 80 dB playback-level normalization). Because `LoudnessDb` adds a fixed
 band-specific noise floor before the logarithm, scores remain level-sensitive
-even after pair energy rescaling. Trailing zero-padding to match batch lengths
-adds silent frames that enter alignment and dilute the NSIM average toward zero
-dissimilarity.
+even after pair energy rescaling. We avoid trailing zero-padding to match
+batch lengths because it can change frame energies and alignment, and long
+shared silent tails can dilute dissimilarity.
 
 We process silence and sub-frame signals through the same stages as longer
 signals. With one sample the [rotators](filterbank.md) inject the drive
