@@ -89,8 +89,10 @@ def perceptual(energy: Tensor, num_samples: int) -> Tensor:
     allocated = spectrogram_steps(num_samples)
     # A one-step error in the CUDA float32 log can break a peak tie.
     # Keep the floor addition and gain multiplication in float32.
-    power = energy[:, :allocated] + energy.new_tensor(_NOISE)
-    bins = power.double().log().float() * energy.new_tensor(_GAIN)
+    power = energy[:, :allocated] + torch.tensor(_NOISE, dtype=energy.dtype, device=energy.device)
+    bins = power.double().log().float() * torch.tensor(
+        _GAIN, dtype=energy.dtype, device=energy.device
+    )
     # Analyze copies emitted, mapped frames and fills any excess rows with
     # literal zeros. An unfilled row differs from the loudness of silence.
     if allocated > emitted:

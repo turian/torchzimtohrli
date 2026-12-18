@@ -81,7 +81,7 @@ def test_small_public_cpu_replay(monkeypatch, capsys):
         report["harness_sha256"]
         == hashlib.sha256(Path(measure.__file__).read_bytes()).hexdigest()
     )
-    assert report["fp32_precision"] == torch.backends.fp32_precision
+    assert report["fp32_precision"] == getattr(torch.backends, "fp32_precision", None)
     assert report["deterministic_algorithms"] == torch.are_deterministic_algorithms_enabled()
     assert (
         report["deterministic_warn_only"]
@@ -133,7 +133,9 @@ def test_cuda_evidence_or_explicit_block(monkeypatch, capsys):
     assert report["resolved_backend"] == "torch"  # The latency case has 512 samples.
     assert report["gpu"] == torch.cuda.get_device_name()
     assert tuple(report["gpu_capability"]) == torch.cuda.get_device_capability()
-    assert report["cuda_matmul_fp32_precision"] == torch.backends.cuda.matmul.fp32_precision
+    assert report["cuda_matmul_fp32_precision"] == getattr(
+        torch.backends.cuda.matmul, "fp32_precision", None
+    )
     assert report["cudnn_deterministic"] == torch.backends.cudnn.deterministic
     assert report["synchronization"].startswith("torch.cuda.synchronize")
     assert report["peak_allocated_bytes"] > report["baseline_allocated_bytes"]

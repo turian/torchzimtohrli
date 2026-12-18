@@ -11,6 +11,7 @@ from contextlib import AbstractContextManager, contextmanager
 import pytest
 import torch
 
+from tools.probe_gradients import clamp_boundary_zero
 from torchzimtohrli import distance, distance_batch
 from torchzimtohrli._resonator import drive
 from torchzimtohrli.functional import zimtohrli
@@ -202,11 +203,18 @@ def test_ambient_setting_leaves_the_score_bitwise_unchanged(name):
     assert _bits(scores) == BASELINE
 
 
+_CLAMP_BOUNDARY_ZERO = clamp_boundary_zero()
+
+
 def test_default_device_catches_a_factory_without_a_device(monkeypatch):
     # Negative control for default-device-meta: drop one explicit device.
     arange = torch.arange
     monkeypatch.setattr(torch, "arange", lambda *a, device=None, **k: arange(*a, **k))
-    with torch.device("meta"), pytest.raises((RuntimeError, NotImplementedError)):
+    # PyTorch <= 2.8 lazily imports sympy on first meta-device dispatch, which
+    # prepends a SymPyDeprecationWarning filter. Restore filters after the probe.
+    with warnings.catch_warnings(), torch.device("meta"), pytest.raises(
+        (RuntimeError, NotImplementedError)
+    ):
         _bits(_score())
 
 
@@ -270,7 +278,11 @@ def test_inference_tensors_and_parameters_score_like_plain_inputs():
     same = REFERENCE[:1].clone().requires_grad_()
     zero = distance_batch(same, same)
     zero.sum().backward()
-    assert zero.eq(0).all() and same.grad.eq(0).all()
+    assert zero.eq(0).all() and torch.isfinite(same.grad).all()
+    if _CLAMP_BOUNDARY_ZERO:
+        assert same.grad.eq(0).all()
+    else:
+        assert same.grad.abs().max() < 1e-6
 
 
 def test_scoring_leaves_process_settings_unchanged():

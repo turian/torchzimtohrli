@@ -150,7 +150,7 @@ def test_checkpoint_coefficient_replay():
         "probe_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "cpu_dispatch": torch.backends.cpu.get_cpu_capability(), "threads": torch.get_num_threads(),
         "deterministic": torch.are_deterministic_algorithms_enabled(),
-        "fp32_precision": torch.backends.fp32_precision,
+        "fp32_precision": getattr(torch.backends, "fp32_precision", None),
     }
     try:
         if requested == "cuda":

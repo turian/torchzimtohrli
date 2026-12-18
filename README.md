@@ -92,17 +92,20 @@ identify the tested wheel, reference builds and devices.
 
 ## Score a batch
 
-We require only PyTorch for the functional scorers (`zimtohrli`, `distance` and
-`distance_batch`). The stateful `Zimtohrli` class uses TorchMetrics and is an
-optional extra: use `pip install "torchzimtohrli[metrics]"` to import it.
-Published `0.9.0` on PyPI still installs `torchmetrics>=1.9` unconditionally;
-starting in `0.9.1`, `torchmetrics` is an optional `metrics` extra,
-`Zimtohrli` is imported lazily, and accessing it without the `metrics` extra
-raises `ModuleNotFoundError` naming `torchzimtohrli[metrics]`. See
+We require Python `>=3.11,<3.16` and `torch>=2.4.0` for the functional scorers
+(`zimtohrli`, `distance` and `distance_batch`). The stateful `Zimtohrli` class
+uses TorchMetrics and is an optional extra: use
+`pip install "torchzimtohrli[metrics]"` to import it. Published `0.9.0` on PyPI
+still installs `torchmetrics>=1.9` unconditionally; starting in `0.9.1`,
+`torchmetrics` is an optional `metrics` extra, `Zimtohrli` is imported lazily,
+and accessing it without the `metrics` extra raises `ModuleNotFoundError`
+naming `torchzimtohrli[metrics]`. See
 [the changelog](https://github.com/turian/torchzimtohrli/blob/main/CHANGELOG.md).
 
-We tested this CPU example with uv 0.13.10 on Linux x86-64.
-The lockfile also covers macOS arm64.
+We tested this locked CPU example with uv 0.13.10 on Linux x86-64 (Python
+`>=3.12`). The lockfile also covers macOS arm64, and CI runs fast CPU smoke
+checks on Linux x86-64 (Python 3.11 with Torch 2.4.0), macOS arm64, Windows
+x86-64 and Linux arm64.
 
 ```sh
 git clone https://github.com/turian/torchzimtohrli.git

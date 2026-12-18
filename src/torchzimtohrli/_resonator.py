@@ -88,7 +88,7 @@ def _run(
     traces: list[DriveTrace] | None,
 ) -> Tensor:
     """Consume [lanes, time] chunks in order, with exactly one final flush."""
-    kernels = template.new_tensor((_RESONATOR, _LINEAR))
+    kernels = torch.tensor((_RESONATOR, _LINEAR), dtype=template.dtype, device=template.device)
     lanes = template.shape[0]
     x = template.new_zeros((lanes,))
     y = template.new_zeros((lanes,))

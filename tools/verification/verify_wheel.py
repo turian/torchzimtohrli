@@ -133,7 +133,7 @@ def main():
             fields.defects
             or fields.get_all("Provides-Extra", []) != ["metrics"]
             or len(reqs) != 2
-            or not any(re.fullmatch(r"torch\s*>=\s*2\.14\.1", r) for r in reqs)
+            or not any(re.fullmatch(r"torch\s*>=\s*2\.4\.0", r) for r in reqs)
             or not any(
                 re.fullmatch(
                     r"""torchmetrics\s*>=\s*1\.9\s*;\s*(?:extra\s*==\s*(['"])metrics\1|\(\s*extra\s*==\s*(['"])metrics\2\s*\))""",

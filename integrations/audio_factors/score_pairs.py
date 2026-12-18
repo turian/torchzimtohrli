@@ -12,7 +12,17 @@ import warnings
 from collections import defaultdict
 from dataclasses import dataclass
 from importlib.metadata import version
-from itertools import batched
+try:
+    from itertools import batched
+except ImportError:
+    from itertools import islice
+
+    def batched(iterable, n):
+        if n < 1:
+            raise ValueError("n must be at least one")
+        iterator = iter(iterable)
+        while batch := tuple(islice(iterator, n)):
+            yield batch
 from pathlib import Path
 from stat import S_ISREG
 from tempfile import TemporaryDirectory

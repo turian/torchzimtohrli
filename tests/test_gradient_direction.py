@@ -11,6 +11,7 @@ import math
 import pytest
 import torch
 
+from tools.probe_gradients import clamp_boundary_zero
 from torchzimtohrli import _api, _perceptual, distance, distance_batch
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import nsim
@@ -22,6 +23,7 @@ ROUTE_XFAIL_REASON = (
     "an XPASS means the witness moved, not that the discontinuity was resolved"
 )
 CLAMP_ISSUE = "https://github.com/turian/torchzimtohrli/issues/212"
+_CLAMP_BOUNDARY_ZERO = clamp_boundary_zero()
 
 
 def _rng(seed: int) -> torch.Generator:
@@ -390,13 +392,21 @@ def test_a_tenth_of_a_decibel_rounds_the_similarity_to_one(
     # derivative toward the reference is nonzero, while the clamp's derivative
     # at its upper bound is zero.
     reference, estimate, d0, g = tenth_db_case(name)
-    assert d0 == 0 and torch.count_nonzero(g) == 0
     similarity, before = tenth_db_pre_clamp(name)
-    assert similarity == 1.0
+    assert d0 == 0 and similarity == 1.0
     assert before.double() @ (reference - estimate).double() < 0
+    if _CLAMP_BOUNDARY_ZERO:
+        assert torch.count_nonzero(g) == 0
+    else:
+        assert torch.equal(g, before)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=CLAMP_ISSUE)
+@pytest.mark.xfail(
+    condition=_CLAMP_BOUNDARY_ZERO,
+    strict=True,
+    raises=AssertionError,
+    reason=CLAMP_ISSUE,
+)
 def test_a_tenth_of_a_decibel_has_a_descent_direction(tenth_db_case):
     # Subject to the same binary32 clamp-bound rounding as above; noise stays
     # dead through 0.25 dB on macOS arm64.

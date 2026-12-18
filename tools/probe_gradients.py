@@ -27,6 +27,23 @@ CASES = {
 }
 
 
+def clamp_boundary_zero() -> bool:
+    """Probe torch.clamp(0, 1) subgradient at 1.0 and assert it matches the PyTorch version range."""
+    match = re.match(r"^(\d+)\.(\d+)", torch.__version__)
+    if match is None:
+        raise AssertionError(f"cannot parse PyTorch version {torch.__version__!r}")
+    version = (int(match.group(1)), int(match.group(2)))
+    with torch.enable_grad():
+        probe = torch.tensor(1.0, dtype=torch.float32, device="cpu", requires_grad=True)
+        grad = torch.autograd.grad(probe.clamp(0, 1), probe)[0].item()
+    expected = 0.0 if version >= (2, 14) else 1.0
+    assert grad == expected, (
+        f"torch {torch.__version__}: expected clamp(0, 1) boundary subgradient "
+        f"{expected} at x=1.0, got {grad}"
+    )
+    return expected == 0.0
+
+
 def waveform_pair(samples: int) -> tuple[Tensor, Tensor]:
     # Integer arithmetic fixes both signed waveforms before device transfer.
     t = torch.arange(samples)
@@ -284,14 +301,14 @@ def replay_settings(device: str) -> dict:
         "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
         "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
         "autocast_enabled": torch.is_autocast_enabled(device),
-        "fp32_precision": torch.backends.fp32_precision,
+        "fp32_precision": getattr(torch.backends, "fp32_precision", None),
         "intraop_threads": torch.get_num_threads(),
         "interop_threads": torch.get_num_interop_threads(),
     }
     if device == "cuda":
         settings.update(
-            cuda_matmul_fp32_precision=torch.backends.cuda.matmul.fp32_precision,
-            cudnn_fp32_precision=torch.backends.cudnn.fp32_precision,
+            cuda_matmul_fp32_precision=getattr(torch.backends.cuda.matmul, "fp32_precision", None),
+            cudnn_fp32_precision=getattr(torch.backends.cudnn, "fp32_precision", None),
             cudnn_deterministic=torch.backends.cudnn.deterministic,
             cudnn_benchmark=torch.backends.cudnn.benchmark,
         )

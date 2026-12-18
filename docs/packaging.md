@@ -33,22 +33,39 @@ We keep the primary job name `CPU compatibility` stable across patch
 updates. We check and print the actual interpreter, Torch and TorchMetrics
 versions before testing.
 
-The [lock](../uv.lock) selects Torch 2.14.1+cpu from the
+The [lock](../uv.lock) covers Linux x86-64 and macOS arm64 on CPython `>=3.12`
+and selects Torch 2.14.1+cpu from the
 [CPU index](https://download.pytorch.org/whl/cpu/torch/) on Linux and
 TorchMetrics 1.9.0 from PyPI. For CPython 3.15 we also take the macOS arm64
 Torch wheel from the CPU index. The [PyPI release](https://pypi.org/project/torch/2.14.1/#files)
 provides wheels through CPython 3.14. When installing our archives on
 3.15 outside the locked project, first install the matching Torch wheel
 from the CPU index. The source selection in uv does not travel in wheel
-metadata. We make no macOS or CUDA qualification claim from Linux CI.
+metadata. Separately from the locked Linux x86-64 suite, the
+[cross-platform smoke workflow](../.github/workflows/platform-smoke.yml)
+verifies installation, warm import speed and core CPU smoke tests on Linux
+x86-64 at the minimum floor (Python 3.11 and Torch 2.4.0), macOS arm64
+(including the MPS rejection guard), Windows x86-64 and Linux arm64. These
+smoke runs establish cross-platform installation and API sanity rather than
+full numerical qualification against Google’s C++ reference on every platform
+or CUDA driver.
 
-### Which Torch versions can we install?
+### Which Python and Torch versions can we install?
 
-Published `0.9.0` on PyPI still installs `torchmetrics>=1.9` unconditionally.
-Starting in `0.9.1`, we publish
-`torch>=2.14.1` as the sole required dependency and `torchmetrics>=1.9` under
-the optional `metrics` extra (`pip install "torchzimtohrli[metrics]"`). The
-bounds on our
+We require Python `>=3.11,<3.16` (`BaseException.add_note` in role-annotated
+validation errors requires Python 3.11+, and PyTorch wheels currently span
+through Python 3.15). Published `0.9.0` on PyPI still installs
+`torchmetrics>=1.9` unconditionally, and `0.9.1`–`0.9.2` pinned
+`torch>=2.14.1`. We now publish `torch>=2.4.0` as the sole required
+dependency and `torchmetrics>=1.9` under the optional `metrics` extra
+(`pip install "torchzimtohrli[metrics]"`). PyTorch 2.4.0 is the lowest release
+that provides the device-typed `torch.is_autocast_enabled(device_type)`,
+CPU `float16` autocast and `torch.OutOfMemoryError` APIs used by our guards
+while passing the full CPU test suite on Python 3.11. Two upstream PyTorch
+differences apply below 2.14: `torch.compiler.disable` does not accept
+`reason=` before PyTorch 2.8 (we fall back to `torch.compiler.disable(fn)`),
+and `torch.clamp(0, 1)` returns subgradient 1 at the boundary `1.0` on PyTorch
+2.4–2.13 versus subgradient 0 on PyTorch 2.14+. The bounds on our
 [locked environment](../pyproject.toml) apply to development and replay.
 As in [TorchMetrics](https://github.com/Lightning-AI/torchmetrics/blob/1802f1d2798181cb3deca1fb9c406e0c1dcd4b52/setup.py#L46-L75),
 we let applications resolve newer dependencies. We would add an upper

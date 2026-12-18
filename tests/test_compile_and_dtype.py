@@ -95,10 +95,13 @@ if sys.version_info < (3, 15):
 
 
 _FUNCTIONAL_COMPILE_SCRIPT = r"""
+import inspect
 import sys
 import torch
 from torchzimtohrli import distance, distance_batch, zimtohrli
 from torchzimtohrli._api import _COMPILE_DISABLE_REASON
+
+_HAS_DISABLE_REASON = "reason" in inspect.signature(torch.compiler.disable).parameters
 
 assert "torch._dynamo" not in sys.modules, "torch._dynamo loaded before torch.compile"
 
@@ -166,9 +169,11 @@ for name, expected_fn, fn in [
         compiled_fg(est, ref)
     except torch._dynamo.exc.Unsupported as exc:
         msg = str(exc)
+        has_disable = "torch.compiler.disable" in msg or "torch._dynamo.disable" in msg
+        has_reason = (not _HAS_DISABLE_REASON) or (_COMPILE_DISABLE_REASON in msg)
         assert (
-            "torch.compiler.disable" in msg
-            and _COMPILE_DISABLE_REASON in msg
+            has_disable
+            and has_reason
             and f"<function {expected_fn} at" in msg
         ), f"{name}: expected torch.compiler.disable graph-break naming {expected_fn}, got {exc!r}"
     else:
@@ -177,10 +182,13 @@ for name, expected_fn, fn in [
 
 
 _METRIC_COMPILE_SCRIPT = r"""
+import inspect
 import sys
 import torch
 from torchzimtohrli import Zimtohrli
 from torchzimtohrli._api import _COMPILE_DISABLE_REASON
+
+_HAS_DISABLE_REASON = "reason" in inspect.signature(torch.compiler.disable).parameters
 
 assert "torch._dynamo" not in sys.modules, "torch._dynamo loaded before torch.compile"
 
@@ -245,9 +253,11 @@ for label, expected_fn, fn in [
         compiled_fg(est, ref)
     except torch._dynamo.exc.Unsupported as exc:
         msg = str(exc)
+        has_disable = "torch.compiler.disable" in msg or "torch._dynamo.disable" in msg
+        has_reason = (not _HAS_DISABLE_REASON) or (_COMPILE_DISABLE_REASON in msg)
         assert (
-            "torch.compiler.disable" in msg
-            and _COMPILE_DISABLE_REASON in msg
+            has_disable
+            and has_reason
             and f"<function {expected_fn} at" in msg
         ), f"Zimtohrli.{label}: expected graph-break naming {expected_fn}, got {exc!r}"
     else:
