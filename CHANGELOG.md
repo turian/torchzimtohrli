@@ -1,5 +1,59 @@
 # Changelog
 
+## [0.9.2] - 2026-12-18
+
+### Numerical precision and stateful metric hardening
+
+- We evaluated the filterbank window exponential in IEEE-754 binary64 before
+  rounding to binary32, matching the pinned reference rounding across CPU and
+  CUDA, and evaluated binary32 NSIM and RMS `sqrt` operations in binary64
+  before binary32 rounding for IEEE-754 fidelity across platforms; some
+  distances and gradients differ from `0.9.1` in the last bits
+  ([#297](https://github.com/turian/torchzimtohrli/pull/297),
+  [#307](https://github.com/turian/torchzimtohrli/pull/307)).
+- We hardened `Zimtohrli._load_from_state_dict` to preserve `float64`/`int64`
+  accumulator dtypes and reject invalid serialized state, updated
+  `Zimtohrli.merge_state` to raise `TypeError` for state that is not
+  `float64`/`int64`, and added an unpackaged metric-state observer for paired
+  checkpoint verification
+  ([#305](https://github.com/turian/torchzimtohrli/pull/305),
+  [#311](https://github.com/turian/torchzimtohrli/pull/311)).
+
+### CUDA execution contracts, multi-GPU safety and verification tooling
+
+- Public scorers (`zimtohrli`, `distance`, `distance_batch` and `Zimtohrli`)
+  now run eagerly behind `@torch.compiler.disable`. Under `torch.compile`, the
+  surrounding model compiles around a graph break (`fullgraph=False`); with
+  `fullgraph=True`, TorchDynamo raises `torch._dynamo.exc.Unsupported`. Because
+  this loads `torch._dynamo`, `import torchzimtohrli` takes about 0.8 s on CPU
+  instead of a few milliseconds
+  ([#316](https://github.com/turian/torchzimtohrli/pull/316); a lazy import is
+  tracked in [#320](https://github.com/turian/torchzimtohrli/issues/320)).
+- Concurrent first calls on a device now probe CUDA availability once, under a
+  per-device lock ([#316](https://github.com/turian/torchzimtohrli/pull/316)).
+- We added tests that lock existing `Zimtohrli` state dtypes under module
+  casts, static and runtime checks of the existing 32-bit CUDA index-bound caps
+  (`check_extent` and `_fits_walk`), and `compute-sanitizer --tool synccheck`
+  coverage ([#316](https://github.com/turian/torchzimtohrli/pull/316)).
+- We added defensive CUDA boundary device guards across public and internal
+  scoring entry points (`main` already passed five of six multi-GPU checks) and
+  an `L4:2` multi-GPU audit suite
+  ([#321](https://github.com/turian/torchzimtohrli/pull/321)).
+- We added a device-independent constants parity check and a Modal L4
+  `cuda_audit.py` runner with `compute-sanitizer` coverage
+  ([#299](https://github.com/turian/torchzimtohrli/pull/299)).
+- We added a persistent `Hypothesis` differential fuzzer against pinned Google
+  C++ `Pyohrli` ([#314](https://github.com/turian/torchzimtohrli/pull/314)).
+
+### Release workflows and documentation
+
+- We extended the `publish.yml` post-upload PyPI `/json` verification retry
+  window to 200 seconds across 18 attempts so Fastly negative-cache 404
+  responses expire cleanly
+  ([#324](https://github.com/turian/torchzimtohrli/pull/324)).
+- We clarified perceptual dissimilarity terminology in `README.md`
+  ([#323](https://github.com/turian/torchzimtohrli/pull/323)).
+
 ## [0.9.1] - 2026-12-17
 
 ### Packaging and optional dependencies
