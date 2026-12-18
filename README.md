@@ -263,10 +263,11 @@ separate from the fused CUDA runs above.
 
 ### Speed and memory frontier
 
-We also measured `torchzimtohrli==0.9.2` (`48 kHz` mono, warm medians) alongside
-pinned Google C++ `Pyohrli` (`bca3c9cd`, single-core Highway dynamic SIMD and
-portable SSE2) in ephemeral Modal containers (`NVIDIA L4 sm_89`, `8` vCPU /
-`16 GiB` RAM, `torch 2.16.0+cu132`, `MEASURED` in
+We also measured `torchzimtohrli==0.9.2` (`48 kHz` mono) alongside pinned
+Google C++ `Pyohrli` (`bca3c9cd`, single-core Highway dynamic SIMD and portable
+SSE2) in ephemeral Modal containers (`NVIDIA L4 sm_89`, `8` vCPU / `16 GiB`
+RAM, `torch 2.16.0+cu132`; wall-clock latency, throughput `RTF = B × D /
+wall_s`, and reported GPU memory `MEASURED` in
 [verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948)):
 
 | Implementation / device | `B=1, 1 s` | `B=1, 5 s` | `B=1, 10 s` | `B=64, 1 s` | `B=64, 5 s` | `B=64, 10 s` |
@@ -277,9 +278,9 @@ portable SSE2) in ephemeral Modal containers (`NVIDIA L4 sm_89`, `8` vCPU /
 | C++ `Pyohrli` Highway SIMD (`1` thread) | `8.96 ms` (`111.6x`) | `55.3 ms` (`90.5x`) | `143.8 ms` (`69.6x`) | — | — | — |
 | C++ `Pyohrli` SSE2 (`1` thread) | `24.5 ms` (`40.9x`) | `135.9 ms` (`36.8x`) | `293.2 ms` (`34.1x`) | — | — | — |
 
-- **Batched GPU beats native single-core C++ by `8–10×`:** `cuda_fused` peaks at
-  `874.5x` RTF (`B = 64 × 1 s`, `165.7 MiB` peak CUDA VRAM) and `855.2x` RTF
-  (`B = 64 × 5 s`, `823.9 MiB` VRAM).
+- **Batched GPU beats native single-core C++ by `~7.8–9.5×`:** `cuda_fused`
+  peaks at `874.5x` RTF (`B = 64 × 1 s`, `165.7 MiB` GPU memory) and `855.2x`
+  RTF (`B = 64 × 5 s`, `823.9 MiB` GPU memory).
 - **Single-item GPU and PyTorch CPU trail native C++:** unbatched `B = 1` L4
   CUDA (`17.9x–25.2x` RTF) is `2.8–6.2×` slower than native Highway C++
   (`111.6x–69.6x` RTF), and single-item PyTorch CPU (`0.28x` RTF) is `~326×`
@@ -289,7 +290,7 @@ portable SSE2) in ephemeral Modal containers (`NVIDIA L4 sm_89`, `8` vCPU /
   rejects `24` real stereo clips exceeding `17.0 s` (`816,000` samples/ch) in
   `ODAQ-Collection`. Forward+backward autograd on L4 CUDA at the maximum allowed
   `B = 1, T = 16,384` (`0.341 s`) takes `12,560 ms` (`0.027x` RTF, `49.7 MiB`
-  VRAM) because autograd falls back to un-fused PyTorch.
+  GPU memory) because autograd falls back to un-fused PyTorch.
 
 ### What changes for training?
 
@@ -339,19 +340,29 @@ On open human-listening corpora (`MEASURED` in
 and [verifyzimtohrli#368](https://github.com/turian/verifyzimtohrli/issues/368#issuecomment-7835767822)):
 
 - **Time-aligned speech codecs (`mcernak/EARS-EMO-OpenACE`, `N = 144`, strictly held-out):**
-  global `|ρ| = 0.7437` (`95% CI [0.677, 0.802]`), P.1401 `r = 0.7949`, tying
-  torch2fmodel globally (`Δ|ρ| = -0.0001`).
+  ties torch2fmodel in global `|ρ|` (`0.7437` vs. `0.7437`, `95% CI
+  [0.677, 0.802]`, `Δ|ρ| = -0.0001`), with P.1401 `r = 0.7949` (vs. `0.7929`
+  for torch2fmodel), while torch2fmodel leads within-trial (`0.7889` vs.
+  `0.7000`).
 - **Simulated VoIP and packet-loss speech (`NISQA_TEST_FOR` & `NISQA_TEST_P501`, `N = 240` each, strictly held-out):**
-  `|ρ| = 0.6392` and `0.7007`, outperforming torch2fmodel by `+0.306` and
-  `+0.311` Spearman because DTW tolerates VoIP timing jitter.
-- **Source separation (`SEBASS-DB`, overlap-marked global `|ρ|`):** `SASSEC`
-  `0.8797`, `SiSEC08` `0.8414`, `SiSEC18` `0.6858`, `SAOC` `0.8044`, and
-  `PEASS-DB` `0.5202`; historical 210-trial ODAQ baseline `|ρ| = 0.8369` is
-  recorded in [verifyzimtohrli#368](https://github.com/turian/verifyzimtohrli/issues/368#issuecomment-7835767822).
+  global `|ρ| = 0.6392` (`80/240` length-mismatched pairs) and `0.7007`
+  (`96/240` length-mismatched pairs), outperforming torch2fmodel by `+0.306`
+  and `+0.311` Spearman. This advantage is consistent with DTW's greater
+  tolerance to sample delays in the delay probe above, though the corpus
+  comparison does not isolate timing jitter from length mismatches or other
+  VoIP degradations.
+- **Source separation (`SEBASS-DB`, overlap-marked global `|ρ|`):** leads
+  torch2fmodel on `SAOC` (`0.8044` vs. `0.7838`) and `PEASS-DB` (`0.5202` vs.
+  `0.4393`), while trailing on `SASSEC` (`0.8797` vs. `0.8999`, exposed
+  calibration corpus for torch2fmodel), `SiSEC08` (`0.8414` vs. `0.8737`), and
+  `SiSEC18` (`0.6858` vs. `0.7957`); historical 210-trial ODAQ baseline
+  `|ρ| = 0.8369` is recorded in
+  [verifyzimtohrli#368](https://github.com/turian/verifyzimtohrli/issues/368#issuecomment-7835767822).
 - **`UNMEASURED`:** `WASPAA 2025 Metrics Bake-Off` (Zenodo returned `HTTP 403`
   to Modal cloud egress), full four-cohort `ODAQ-Collection` statistics,
-  temporal forward/backward masking offsets, and resampler variance (`soxr` vs.
-  `torchaudio` vs. `scipy`).
+  temporal forward/backward masking offsets, resampler variance (`soxr` vs.
+  `torchaudio` vs. `scipy`), and targeted 1-ULP DTW tie-break discontinuity
+  audits.
 
 ## What we check
 

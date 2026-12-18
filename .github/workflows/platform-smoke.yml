@@ -25,18 +25,22 @@ jobs:
             os: ubuntu-latest
             python: "3.11"
             torch: "2.4.0"
+            uv_checksum: bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
           - label: macOS arm64 (Python 3.13, Torch 2.14.1)
             os: macos-latest
             python: "3.13"
             torch: "2.14.1"
+            uv_checksum: e419bf07533bdbf48795fc793601c834dd79db57a8c49ce8e25cfe3a8639958d
           - label: Windows x86-64 (Python 3.13, Torch 2.14.1)
             os: windows-latest
             python: "3.13"
             torch: "2.14.1"
+            uv_checksum: 297b3881fe1adfb922becc2c1613202abb41dc83ea5ff43d472aa087ca1f8683
           - label: Linux arm64 (Python 3.13, Torch 2.14.1)
             os: ubuntu-24.04-arm
             python: "3.13"
             torch: "2.14.1"
+            uv_checksum: 14590f644805a6234ffe071154340669e38137f38e60aa9629690119704107d2
     env:
       OMP_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
@@ -50,6 +54,7 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.10"
+          checksum: ${{ matrix.uv_checksum }}
           enable-cache: false
       - name: Install torchzimtohrli and smoke test dependencies
         shell: bash
