@@ -9,8 +9,12 @@ It supports GPU-accelerated batch scoring and experimental [backpropagation](#wh
 [Zimtohrli](https://github.com/google/zimtohrli)
 ([Alakuijala et al., 2025](https://arxiv.org/abs/2509.26133v1))
 estimates perceptual dissimilarity between two audio recordings.
+Alakuijala et al. describe it as a psychoacoustic audio similarity metric in the
+evaluation sense, while Google’s C++ and Python APIs (`Zimtohrli::Distance` and
+`Pyohrli.distance`) name `1 - NSIM` as a distance to mean lower-is-closer
+dissimilarity.
 
-- Lower Zimtohrli distances indicate greater perceptual similarity.
+- Lower Zimtohrli dissimilarity scores indicate greater perceptual similarity.
 - Zimtohrli aligns auditory representations of the two recordings in time.
   The [C++ scorer](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670) returns one minus their similarity.
 - On the SQAM-POP-MUSIC benchmark, Alakuijala et al. reported a
@@ -23,10 +27,10 @@ We found no published formal verification of Google’s specification or referen
 
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the published model and Google’s implementation.
 
-- Removing a single-sample pulse at 25% of full scale [gave a distance of exactly zero](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502).
+- Removing a single-sample pulse at 25% of full scale [gave a dissimilarity score of exactly zero](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502).
   Alignment skipped the only frame that changed.
 - Three waveforms [violated the triangle inequality](https://github.com/turian/verifyzimtohrli/pull/213).
-- Swapping two waveforms [changed Google’s distance from 0.01363 to 0.00958](https://github.com/turian/torchzimtohrli/issues/180).
+- Swapping two waveforms [changed Google’s dissimilarity score from 0.01363 to 0.00958](https://github.com/turian/torchzimtohrli/issues/180).
 
 ## Our contribution
 
@@ -41,8 +45,8 @@ unresolved.
 In [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) we
 use [Lean proofs](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md)
 and executable tests to find discrepancies between the paper,
-Google’s reference code, and common-sense assumptions (such as
-whether the score satisfies the metric axioms).
+Google’s reference code, and downstream practitioner assumptions (such as
+whether the dissimilarity score satisfies mathematical metric axioms).
 
 [Verification results for 0.9.0](https://github.com/turian/verifyzimtohrli/issues/9)
 identify the tested wheel, reference builds and devices.
@@ -100,9 +104,9 @@ t = torch.arange(192, dtype=torch.float32)
 target = (0.5 * torch.sin(2 * torch.pi * 440 * t / 48_000)).repeat(2, 1)
 preds = torch.stack((target[0], 0.6 * target[1].roll(23))).requires_grad_()
 
-distances = zimtohrli(preds, target, fs=48_000)  # [2]
-assert distances.shape == (2,) and torch.isfinite(distances).all()
-distances[1].backward()                        # local to the selected path
+scores = zimtohrli(preds, target, fs=48_000)   # [2]
+assert scores.shape == (2,) and torch.isfinite(scores).all()
+scores[1].backward()                           # local to the selected path
 
 metric = Zimtohrli(fs=48_000)
 metric.update(preds[:1], target[:1])
@@ -124,9 +128,9 @@ the running mean, we use `metric.update` to avoid the additional input
 validation before TorchMetrics computes a batch result.
 
 For stereo batches shaped `[B, 2, T]` the function returns `[B, 2]`.
-Each channel has its own alignment. We can take `distances.mean(-1)` for a
+Each channel has its own alignment. We can take `scores.mean(-1)` for a
 channel mean per example. The [explicit channel helpers](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md)
-`distance(reference, estimate)` and `distance_batch(reference, estimate)`
+`torchzimtohrli.distance(reference, estimate)` and `torchzimtohrli.distance_batch(reference, estimate)`
 use **reference first** for application compatibility and offer
 `reduction="mean"`, `"rms"` or `"none"`. For the [ODAQ comparison](https://github.com/turian/verifyzimtohrli/blob/main/docs/odaq.md#what-we-measure)
 we use stereo RMS.
@@ -219,7 +223,7 @@ We cannot yet differentiate one eight-second stereo pair.
 
 ## What we check
 
-We target the [pinned Google distance](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670).
+We target the [pinned Google dissimilarity scorer](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670) (`Zimtohrli::Distance`).
 We track the [optional MSR Challenge profile](https://github.com/turian/torchzimtohrli/issues/29) separately. Our
 [development guide](https://github.com/turian/torchzimtohrli/blob/main/docs/omnibus.md) links the filter, alignment,
 [derivative checks](https://github.com/turian/torchzimtohrli/blob/main/docs/backward.md) and [installation checks](https://github.com/turian/torchzimtohrli/blob/main/docs/packaging.md).
