@@ -25,7 +25,7 @@ from .functional import (
     _check_channel_dim_arg,
     _check_channel_reduction,
     _check_fs,
-    _prepare_waveforms,
+    _prepare_lanes,
     zimtohrli,
 )
 
@@ -237,7 +237,7 @@ class Zimtohrli(Metric):
         grad_enabled = torch.is_grad_enabled()
         try:
             with _exit_inference(), torch.enable_grad():
-                _prepare_waveforms(preds, target, self.fs, channel_dim=self.channel_dim)
+                _prepare_lanes(preds, target, self.fs, channel_dim=self.channel_dim)
         except BaseException:
             torch.set_grad_enabled(grad_enabled)
             raise

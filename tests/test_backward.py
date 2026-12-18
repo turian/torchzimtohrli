@@ -305,18 +305,18 @@ def test_settings_change_during_backward_is_visible_after_replay(monkeypatch):
     a, x = waveform_pair(32)
     baseline = replay_settings("cpu")
     enabled = baseline["deterministic_algorithms"]
-    distance = probe_gradients.distance
+    score_fn = probe_gradients.zimtohrli
 
-    def change_on_backward(reference, estimate):
+    def change_on_backward(estimate, reference):
         def change(_gradient):
             torch.use_deterministic_algorithms(not enabled, warn_only=True)
 
         estimate.register_hook(change)
-        return distance(reference, estimate)
+        return score_fn(estimate, reference)
 
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(probe_gradients, "distance", change_on_backward)
+            patch.setattr(probe_gradients, "zimtohrli", change_on_backward)
             _, _, snapshots = replay_gradient(a, x)
     finally:
         torch.use_deterministic_algorithms(enabled, warn_only=baseline["deterministic_warn_only"])

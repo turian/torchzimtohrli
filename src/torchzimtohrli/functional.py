@@ -123,7 +123,7 @@ def zimtohrli_to_mos(distance: Tensor | float) -> Tensor | float:
         return mos.to(dtype=distance.dtype)
 
 
-def _prepare_waveforms(
+def _prepare_lanes(
     preds: Tensor,
     target: Tensor,
     fs: int,
@@ -178,6 +178,12 @@ def _prepare_waveforms(
         raise
 
 
+def _prepare_waveforms(preds: Tensor, target: Tensor, fs: int) -> tuple[Tensor, Tensor]:
+    """Check public operands and return reference-first mono lanes."""
+    reference, estimate, _, _ = _prepare_lanes(preds, target, fs)
+    return reference, estimate
+
+
 @_compiler_disable
 def zimtohrli(
     preds: Tensor,
@@ -212,7 +218,7 @@ def zimtohrli(
     """
     _check_channel_reduction(channel_reduction)
     _check_backend(backend)
-    reference, estimate, example_shape, _ = _prepare_waveforms(
+    reference, estimate, example_shape, _ = _prepare_lanes(
         preds, target, fs, channel_dim=channel_dim
     )
     with _cuda_device_guard(reference.device), _autocast_disabled(reference.device):
@@ -248,7 +254,7 @@ def zimtohrli_details(
     """
     _check_channel_reduction(channel_reduction)
     _check_backend(backend)
-    ref_lanes, est_lanes, example_shape, channels = _prepare_waveforms(
+    ref_lanes, est_lanes, example_shape, channels = _prepare_lanes(
         degraded,
         reference,
         fs,
