@@ -10,6 +10,8 @@ from itertools import accumulate
 import torch
 from torch import Tensor
 
+from ._inputs import _cuda_device_guard
+
 STRUCTURE_FLOOR = 0.6325126087671703
 
 
@@ -40,13 +42,14 @@ class _TrailingSum(torch.autograd.Function):
     def forward(values: Tensor, width: int, dim: int) -> Tensor:
         # Keep the left-to-right float32 addition order of WindowMean. A scan
         # that widens or reassociates additions changes the prefix differences.
-        prefix = torch.stack(tuple(accumulate(values.unbind(dim))), dim=dim)
-        if width >= values.size(dim):
-            return prefix
-        head = prefix.narrow(dim, 0, width)
-        tail = prefix.narrow(dim, width, values.size(dim) - width)
-        past = prefix.narrow(dim, 0, values.size(dim) - width)
-        return torch.cat((head, tail - past), dim=dim)
+        with _cuda_device_guard(values.device):
+            prefix = torch.stack(tuple(accumulate(values.unbind(dim))), dim=dim)
+            if width >= values.size(dim):
+                return prefix
+            head = prefix.narrow(dim, 0, width)
+            tail = prefix.narrow(dim, width, values.size(dim) - width)
+            past = prefix.narrow(dim, 0, values.size(dim) - width)
+            return torch.cat((head, tail - past), dim=dim)
 
     @staticmethod
     def setup_context(ctx, inputs, output) -> None:
@@ -58,7 +61,8 @@ class _TrailingSum(torch.autograd.Function):
     def backward(ctx, grad_output: Tensor) -> tuple[Tensor, None, None]:
         # Differentiate strictly over the local window so large or non-finite
         # gradients at causally disconnected frames cannot cancel or poison.
-        return _window_sum(grad_output, ctx.width, ctx.dim, leading=True), None, None
+        with _cuda_device_guard(grad_output.device):
+            return _window_sum(grad_output, ctx.width, ctx.dim, leading=True), None, None
 
     @staticmethod
     def jvp(
@@ -66,7 +70,8 @@ class _TrailingSum(torch.autograd.Function):
     ) -> Tensor | None:
         if grad_values is None:
             return None
-        return _window_sum(grad_values, ctx.width, ctx.dim, leading=False)
+        with _cuda_device_guard(grad_values.device):
+            return _window_sum(grad_values, ctx.width, ctx.dim, leading=False)
 
 
 def _trailing_sum(values: Tensor, width: int, dim: int) -> Tensor:
@@ -114,8 +119,38 @@ def nsim(
     """
     lanes, steps, _ = paths.shape
     bins = reference.size(-1)
+    if len({reference.device, estimate.device, paths.device, lengths.device}) != 1:
+        raise ValueError("nsim requires all inputs on the same device")
     if step_window < 0 or channel_window < 0:
         raise ValueError("step_window and channel_window must be non-negative")
+    with _cuda_device_guard(reference.device):
+        return _nsim_impl(
+            reference,
+            estimate,
+            paths,
+            lengths,
+            lanes=lanes,
+            steps=steps,
+            bins=bins,
+            step_window=step_window,
+            channel_window=channel_window,
+            trace=trace,
+        )
+
+
+def _nsim_impl(
+    reference: Tensor,
+    estimate: Tensor,
+    paths: Tensor,
+    lengths: Tensor,
+    *,
+    lanes: int,
+    steps: int,
+    bins: int,
+    step_window: int,
+    channel_window: int,
+    trace: dict[str, Tensor] | None,
+) -> Tensor:
     invalid_lengths = (lengths < 0) | (lengths > steps)
     host_checked = (
         lengths.device.type == "cpu"

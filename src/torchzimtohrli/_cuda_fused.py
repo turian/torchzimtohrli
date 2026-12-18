@@ -433,9 +433,11 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
         return tuple(module[name] for name in names)
 
 
-def _check_not_capturing() -> None:
-    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(_GRAPH_CAPTURE_UNSUPPORTED)
+def _check_not_capturing(device: torch.device) -> None:
+    if device.type == "cuda" and torch.cuda.is_available():
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(_GRAPH_CAPTURE_UNSUPPORTED)
 
 
 _kernel_cache: dict[tuple[torch.device, bool], tuple] = {}
@@ -510,7 +512,7 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
         reason = _unavailable_reason(pcm.device)
         raise RuntimeError(reason or _UNAVAILABLE)
     with torch.cuda.device(pcm.device):
-        _check_not_capturing()
+        _check_not_capturing(pcm.device)
         pcm = pcm.resolve_neg()
         taps = pcm.new_tensor((_resonator._RESONATOR, _resonator._LINEAR))
         feedback = pcm.new_tensor((_resonator._MUL0, _resonator._MUL1))

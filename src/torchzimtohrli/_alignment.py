@@ -9,6 +9,8 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from ._inputs import _cuda_device_guard
+
 # The C++ exponent is a float promoted to double in std::pow.
 _POWER = 0.32264041900634765625  # binary32(0.32264042946823823)
 _DISCOUNT = 0.90394786214451761
@@ -148,7 +150,7 @@ def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, T
         reason = _unavailable_reason(local.device)
         raise RuntimeError(reason or _UNAVAILABLE)
     with torch.cuda.device(local.device):
-        _check_not_capturing()
+        _check_not_capturing(local.device)
         local = local.resolve_neg().contiguous()
         paths = local.new_zeros((lanes, _capacity(rows, cols), 2), dtype=torch.long)
         lengths = local.new_empty((lanes,), dtype=torch.long)
@@ -172,6 +174,8 @@ def _delta_pass(a: Tensor, b: Tensor, *, once: bool, grid: Tensor | None = None)
     _check(a, b)
     if a.shape != b.shape:
         raise ValueError("delta grid requires equal frame counts")
+    if grid is not None and grid.device != a.device:
+        raise ValueError("delta grid must be on the same device as inputs")
     n = a.size(1)
     if grid is not None:
         grid.fill_(torch.nan)
@@ -274,32 +278,34 @@ def _rolling(
 def align(reference: Tensor, estimate: Tensor, *, fused: bool = False) -> tuple[Tensor, Tensor]:
     """Return padded long [L,P,2] paths and [L] valid lengths, including (0,0)."""
     _check(reference, estimate)
-    chunks = _fused_chunks(reference, estimate, fused=fused)
-    if chunks:
-        return _chunked_walk(reference, estimate, chunks)
-    return _rolling(reference, estimate)
+    with _cuda_device_guard(reference.device):
+        chunks = _fused_chunks(reference, estimate, fused=fused)
+        if chunks:
+            return _chunked_walk(reference, estimate, chunks)
+        return _rolling(reference, estimate)
 
 
 def alignment_trace(reference: Tensor, estimate: Tensor) -> AlignmentTrace:
     """Replay with full grids. NaN denotes unused deltas and absent successors."""
     _check(reference, estimate)
-    shape = (reference.shape[0], reference.shape[1], estimate.shape[1])
-    deltas = reference.new_full(shape, torch.nan, dtype=torch.float64)
-    costs = torch.full_like(deltas, _BORDER)
-    costs[:, 0, 0] = 0
-    paths, lengths = _rolling(reference, estimate, (deltas, costs))
+    with _cuda_device_guard(reference.device):
+        shape = (reference.shape[0], reference.shape[1], estimate.shape[1])
+        deltas = reference.new_full(shape, torch.nan, dtype=torch.float64)
+        costs = torch.full_like(deltas, _BORDER)
+        costs[:, 0, 0] = 0
+        paths, lengths = _rolling(reference, estimate, (deltas, costs))
 
-    i, j = paths.unbind(dim=-1)
-    lane = torch.arange(shape[0], device=costs.device)[:, None]
-    down = (i + 1).clamp_max(shape[1] - 1)
-    right = (j + 1).clamp_max(shape[2] - 1)
-    successors = torch.stack(
-        (costs[lane, down, right], costs[lane, down, j], costs[lane, i, right]),
-        dim=-1,
-    )
-    steps = torch.arange(paths.shape[1], device=costs.device)
-    absent = steps >= lengths[:, None] - 1
-    successors.masked_fill_(absent[..., None], torch.nan)
-    ordered = successors.sort(dim=-1).values
-    margins = ordered[..., 1] - ordered[..., 0]
-    return AlignmentTrace(paths, lengths, deltas, costs, successors, margins)
+        i, j = paths.unbind(dim=-1)
+        lane = torch.arange(shape[0], device=costs.device)[:, None]
+        down = (i + 1).clamp_max(shape[1] - 1)
+        right = (j + 1).clamp_max(shape[2] - 1)
+        successors = torch.stack(
+            (costs[lane, down, right], costs[lane, down, j], costs[lane, i, right]),
+            dim=-1,
+        )
+        steps = torch.arange(paths.shape[1], device=costs.device)
+        absent = steps >= lengths[:, None] - 1
+        successors.masked_fill_(absent[..., None], torch.nan)
+        ordered = successors.sort(dim=-1).values
+        margins = ordered[..., 1] - ordered[..., 0]
+        return AlignmentTrace(paths, lengths, deltas, costs, successors, margins)

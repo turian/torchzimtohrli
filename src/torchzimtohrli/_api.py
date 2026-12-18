@@ -8,7 +8,7 @@ from torch import Tensor
 
 from ._alignment import align
 from ._filterbank import frame_energy
-from ._inputs import prepare_pair
+from ._inputs import _cuda_device_guard, prepare_pair
 from ._nsim import nsim, reduce_channels
 from ._perceptual import perceptual, scale_pair
 from ._resonator import drive
@@ -54,9 +54,13 @@ def _score(
     chunk_size: int | None = None,
 ) -> tuple[Tensor, _Diagnostics | None]:
     """Run the same stages for a single pair, a batch and diagnostic replay."""
+    if reference.device != estimate.device:
+        raise ValueError("reference and estimate must be on the same device")
     batch, channels, samples = reference.shape
     # A caller's mixed-precision context must not silently alter the profile.
-    with torch.autocast(device_type=reference.device.type, enabled=False):
+    with _cuda_device_guard(reference.device), torch.autocast(
+        device_type=reference.device.type, enabled=False
+    ):
         combined = torch.cat((reference.flatten(0, 1), estimate.flatten(0, 1)))
         if backend == "auto":
             backend = _forward_backend(combined, chunk_size)
@@ -117,9 +121,10 @@ def _distance(
     a, b = prepare_pair(
         reference, estimate, batched=batched, sample_rate=sample_rate, reduction=reduction
     )
-    distances, _ = _score(a, b)
-    result = reduce_channels(distances, reduction)
-    return result if batched else result[0]
+    with _cuda_device_guard(a.device):
+        distances, _ = _score(a, b)
+        result = reduce_channels(distances, reduction)
+        return result if batched else result[0]
 
 
 _COMPILE_DISABLE_REASON = (
