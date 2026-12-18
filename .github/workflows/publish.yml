@@ -118,13 +118,15 @@ jobs:
           SDIST: ${{ needs.preflight.outputs.sdist }}
           WHEEL: ${{ needs.preflight.outputs.wheel }}
         run: |
-          for attempt in {1..6}; do
+          # Allow Fastly negative-cache 404s from the pre-upload probe to expire (>180s window).
+          delays=(5 5 5 5 10 10 10 15 15 15 15 15 15 15 15 15 15 0)
+          for delay in "${delays[@]}"; do
             code=$(curl -sS -o index.json -w '%{http_code}' https://pypi.org/pypi/torchzimtohrli/0.9.1/json)
             if [[ "$code" == 200 ]]; then
               jq -r '.urls[].filename' index.json
               if jq -e '.urls | length >= 2' index.json; then break; fi
             elif [[ "$code" != 404 ]]; then exit 1; fi
-            sleep 5
+            if (( delay > 0 )); then sleep "$delay"; fi
           done
           test "$code" = 200
           jq -e '.urls | length == 2' index.json
