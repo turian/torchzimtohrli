@@ -1,42 +1,63 @@
 # torchzimtohrli
 
-**torchzimtohrli implements the Zimtohrli perceptual dissimilarity score in native PyTorch.**
+**torchzimtohrli implements the Zimtohrli full-reference psychoacoustic dissimilarity score in native PyTorch.**
 It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training).
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
 ## Background
 
 [Zimtohrli](https://github.com/google/zimtohrli)
-([Alakuijala et al., 2025](https://arxiv.org/abs/2509.26133v1))
-estimates perceptual dissimilarity between two audio recordings.
-Alakuijala et al. describe it as a psychoacoustic audio similarity metric in the
-evaluation sense, while Google’s C++ and Python APIs (`Zimtohrli::Distance` and
-`Pyohrli.distance`) name `1 - NSIM` as a distance to mean lower-is-closer
-dissimilarity.
+([Alakuijala et al., 2025](https://arxiv.org/abs/2509.26133v1);
+[*JASA Express Letters* 6(10), 105205, Oct 2026](https://doi.org/10.1121/10.0046909))
+computes a full-reference psychoacoustic dissimilarity score between two audio
+recordings. Alakuijala et al. describe it as a psychoacoustic audio similarity
+metric in the evaluation sense, while Google’s C++ and Python APIs
+(`Zimtohrli::Distance` and `Pyohrli.distance`) name `1 - NSIM` as a distance to
+mean lower-is-closer perceptual dissimilarity.
 
-- Lower Zimtohrli dissimilarity scores indicate greater perceptual similarity.
+- Lower Zimtohrli perceptual dissimilarity scores indicate greater perceptual
+  similarity.
 - Zimtohrli aligns auditory representations of the two recordings in time.
-  The [C++ scorer](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670) returns one minus their similarity.
-- On the SQAM-POP-MUSIC benchmark, Alakuijala et al. reported a
-  [Pearson correlation of 0.95](https://arxiv.org/pdf/2509.26133v1#page=4)
-  between Zimtohrli similarity and listener ratings.
+  The [C++ scorer](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670)
+  returns one minus their similarity. Pinned Google C++ `bca3c9cd` (which
+  torchzimtohrli reproduces) uses two parallel 32-tap FIR filters driving a
+  linear second-order resonator, with nonlinearity entering downstream, rather
+  than the cubic/saturation recurrence written in *JASA Express Letters*
+  Eqs. 3–4 (tracked in
+  [verifyzimtohrli#367](https://github.com/turian/verifyzimtohrli/issues/367)).
+- Across listening benchmarks in
+  [Table 1 of the preprint](https://arxiv.org/pdf/2509.26133v1#page=4),
+  Alakuijala et al. reported Spearman rank correlations between Zimtohrli
+  similarity and listener ratings ranging from 0.70 on the 240-pair NISQA P501
+  speech set (where ViSQOL speech scored 0.79) up to 0.94 on the 30-pair
+  SQAM-POP-MUSIC set (raw Pearson correlation 0.95).
 
 **However,** [Google’s official C++ reference implementation](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.h#L498-L535)
 offers neither GPU-accelerated batch scoring nor backpropagation in PyTorch.
 We found no published formal verification of Google’s specification or reference code.
 
-[verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the published model and Google’s implementation.
+[verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the published model and Google’s implementation, separating genuine algorithmic pathologies from expected psychoacoustic behavior:
 
-- Removing a single-sample pulse at 25% of full scale [gave a dissimilarity score of exactly zero](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502).
-  Alignment skipped the only frame that changed.
-- Three waveforms [violated the triangle inequality](https://github.com/turian/verifyzimtohrli/pull/213).
-- Swapping two waveforms [changed Google’s dissimilarity score from 0.01363 to 0.00958](https://github.com/turian/torchzimtohrli/issues/180).
+- **DTW algorithmic pathology:** Removing a single-sample pulse at 25% of full
+  scale [gave a dissimilarity score of exactly zero](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502)
+  because Google’s forward greedy walk stopped at the boundary and skipped the
+  only frame that changed.
+- **Expected psychoacoustic non-metricity (practitioner guardrails, not claims that a perceptual model should be a metric):**
+  Auditory masking is inherently asymmetric, and stacking just-noticeable
+  differences (JNDs) violates the triangle inequality. We document concrete
+  witnesses so downstream callers do not assume mathematical metric axioms:
+  swapping two waveforms
+  [changed Google’s dissimilarity score from 0.01363 to 0.00958](https://github.com/turian/torchzimtohrli/issues/180),
+  and three waveforms
+  [violated the triangle inequality](https://github.com/turian/verifyzimtohrli/pull/213).
 
 ## Our contribution
 
 On an NVIDIA L4, torchzimtohrli scored 32 generated eight-second stereo pairs
 at [1.65× the throughput](#how-fast-is-scoring) of four CPU workers running
-Google’s implementation. The CPU workers were faster at 14 and 16 pairs.
+Google’s implementation. At smaller batches Google’s CPU scorer was faster:
+a single Google CPU worker was 3.8× faster at batch size 1 (0.254 s vs.
+0.967 s), and four CPU workers were faster at 14 and 16 pairs.
 
 A [96-sample gradient check](https://github.com/turian/torchzimtohrli/blob/main/docs/backward.md)
 passed on CPU and GPU with alignment fixed. Two longer checks remain
@@ -62,8 +83,9 @@ identify the tested wheel, reference builds and devices.
   [Two 1,137-sample gradient checks](https://github.com/turian/torchzimtohrli/issues/8#issuecomment-7730292674)
   remain unresolved on CPU and an L4.
 - **Google’s CPU scorer can be faster.** For [one generated eight-second stereo pair](https://github.com/turian/torchzimtohrli/issues/11#issuecomment-7734305783),
-  one Google CPU worker took 0.254 s and our L4 took 0.967 s. Four CPU
-  workers also beat the L4 at 14 and 16 pairs. The L4 was faster at 32.
+  a single Google CPU worker was 3.8× faster at batch size 1 (0.254 s vs.
+  0.967 s on our L4). Four CPU workers also beat the L4 at 14 and 16 pairs.
+  The L4 was faster at 32.
 
 ## Score a batch
 
@@ -95,12 +117,18 @@ We follow the [TorchMetrics Audio interface](https://lightning.ai/docs/torchmetr
 for the optional `Zimtohrli` class (`pip install "torchzimtohrli[metrics]"`).
 We pass predictions first and keep time on the last axis.
 
+> [!WARNING]
+> **Argument order differs between the two interfaces, and swapping arguments silently changes scores.**
+> `zimtohrli(preds, target)` and `Zimtohrli()(preds, target)` take the **estimate first** (TorchMetrics convention).
+> `distance(reference, estimate)`, `distance_batch(reference, estimate)`, and `examples/score_wav.py` take the **reference first** (Google `Pyohrli` convention).
+> Because Zimtohrli perceptual dissimilarity is asymmetric, swapping the two waveforms succeeds without error while returning a different score.
+
 ```python
 import torch
 from torchzimtohrli import Zimtohrli
 from torchzimtohrli.functional import zimtohrli
 
-t = torch.arange(192, dtype=torch.float32)
+t = torch.arange(192, dtype=torch.float32)  # 192 samples (1 frame) for a minimal smoke test; use > 564 samples (564 samples/frame) for multi-frame DTW
 target = (0.5 * torch.sin(2 * torch.pi * 440 * t / 48_000)).repeat(2, 1)
 preds = torch.stack((target[0], 0.6 * target[1].roll(23))).requires_grad_()
 
@@ -162,6 +190,18 @@ We can try the [tensor example](https://github.com/turian/torchzimtohrli/blob/ma
 in a CUDA-enabled installation. The locked Linux environment uses CPU Torch.
 We move the metric to the input device with `metric.to(preds.device)`.
 
+### Level calibration and sample rate
+
+We require strictly 48 kHz waveforms and perform no internal resampling. We
+also apply no internal SPL gain scaling: matching Google’s `Pyohrli` library,
+`full_scale_sine_db = 78.3` is unused inside `LoudnessDb` (unlike Google’s
+standalone C++ `compare.cc` CLI, which defaults to 80 dB playback-level
+normalization). Because `LoudnessDb` adds a fixed band-specific noise floor to
+each frame energy before taking the logarithm, scores remain sensitive to
+overall input level even after pair energy rescaling. We avoid trailing
+zero-padding to match batch lengths: silent frames enter the alignment and
+dilute the NSIM average toward zero dissimilarity.
+
 ### Standard batch length
 
 We use **eight seconds at 48 kHz** for our checkpoint benchmark. That is
@@ -171,17 +211,19 @@ the functional API. The reference-first `distance_batch` always takes a
 channel axis, including `[14, 1, 384000]` for mono.
 
 We group shorter pairs by their actual sample count or score them separately.
-We never append silence to reach eight seconds. Padding changes which frames
-enter the alignment. For excerpts of longer recordings we choose the same
-start sample on both sides. We report excerpt scores separately from whole
+We never append silence to reach eight seconds. Trailing zero-padding changes
+which frames enter the alignment and dilutes the NSIM average toward zero
+dissimilarity. For excerpts of longer recordings we choose the same start
+sample on both sides. We report excerpt scores separately from whole
 recordings. The current gradient limit is much shorter.
 
 ## How fast is scoring?
 
 For **32 eight-second stereo pairs**, the installed PyTorch wheel took
 **1.312 s** on an NVIDIA L4. Four Google CPU workers took **2.163 s**
-on the same host. Google had the lower latency for one pair and the
-lower batch time at 14 and 16 pairs.
+on the same host. A single Google CPU worker was 3.8× faster at batch size 1
+(0.254 s vs. 0.967 s), and four Google CPU workers had the lower batch time at
+14 and 16 pairs.
 
 | Stereo pairs | Google CPU workers | Google CPU | PyTorch L4 | L4 audio seconds per second |
 | ---: | ---: | ---: | ---: | ---: |
@@ -197,10 +239,12 @@ validation, alignment and score retrieval. First CUDA calls took 1.66–1.81 s.
 The largest channel gap from Google was 5.96 × 10⁻⁸. These generated
 timing inputs give us no listening evidence.
 
-At our 14-pair checkpoint, batching on the L4 took 1.156 s versus
-13.965 s for sequential CUDA calls on the same inputs in one trial.
-We exceeded our 2× batching target. We missed the separate target of
-beating four Google workers at this width. We also report
+At our 14-pair checkpoint, batched PyTorch CUDA scoring on the L4 took 1.156 s
+versus 13.965 s for sequential batch-1 PyTorch CUDA calls on the same inputs in
+one trial (an internal PyTorch CUDA batching comparison, not a speedup over
+Google’s CPU scorer). We exceeded our 2× batching target. We missed the
+separate target of beating four Google CPU workers at this width. We also
+report
 [an earlier run and the timing procedure](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#automatic-cuda-forward-scoring).
 
 We use the same call on CPU and CUDA. On supported CUDA installations
@@ -235,7 +279,9 @@ We have not measured listener preference or training benefit.
 ## Citation and license
 
 We cite the [software](https://github.com/turian/torchzimtohrli/blob/main/CITATION.cff) separately from the
-[Zimtohrli paper](https://arxiv.org/abs/2509.26133v1) and [Google reference](https://github.com/google/zimtohrli).
+[Zimtohrli preprint](https://arxiv.org/abs/2509.26133v1),
+[*JASA Express Letters* article](https://doi.org/10.1121/10.0046909) and
+[Google reference](https://github.com/google/zimtohrli).
 For an exact revision, run `uv run --script tools/citation.py --bibtex`
 from the clean checkout used in the study.
 

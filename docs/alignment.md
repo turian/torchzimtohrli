@@ -5,7 +5,9 @@ and [prefix recurrence and walk](https://github.com/google/zimtohrli/blob/bca3c9
 Each lane is one pair of channels. For scaled frames $a_i$ and $b_j$,
 we subtract in binary32, widen to binary64, square and sum over bins.
 We raise that sum to $p$, the binary32 rounding of 0.32264042946823823.
-We call this local cost $d_{ij}$.
+We call this local cost
+$d_{ij} = \left(\sum_k (a_{i,k}-b_{j,k})^2\right)^p = \|a_i - b_j\|_2^{2p} \approx \|a_i - b_j\|_2^{0.64528}$,
+a powered Euclidean norm (distinct from an $L_p$ norm).
 
 We set $C_{00}=0$ and the remaining top and left borders to the largest
 finite binary64 value. For positive $i,j$ we compute
