@@ -458,9 +458,11 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
         reason = _version_incompatibility(driver_ver, nvrtc_ver, use_cubin=use_cubin, arch=arch)
         if reason is not None:
             raise _KernelLoadError(reason)
-        architectures = _checked(nvrtc.nvrtcGetSupportedArchs())
-        if 10 * major + minor not in architectures:
-            raise _KernelLoadError(_unsupported_arch_reason(arch, driver_ver, nvrtc_ver))
+        get_archs = getattr(nvrtc, "nvrtcGetSupportedArchs", None)
+        if callable(get_archs):
+            architectures = _checked(get_archs())
+            if 10 * major + minor not in architectures:
+                raise _KernelLoadError(_unsupported_arch_reason(arch, driver_ver, nvrtc_ver))
         if walk:
             from ._alignment import _WALK_SOURCE
 
