@@ -45,6 +45,7 @@ def run_rank(rank: int, world_size: int, *, store_path: str | None = None) -> fl
         )
     torch.set_num_threads(1)
     if store_path is not None:
+        device = torch.device("cpu")
         store = dist.FileStore(store_path, world_size)
         dist.init_process_group(
             backend="gloo",
@@ -55,14 +56,14 @@ def run_rank(rank: int, world_size: int, *, store_path: str | None = None) -> fl
         )
     else:
         backend = "nccl" if torch.cuda.is_available() else "gloo"
+        if backend == "nccl":
+            device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", rank)))
+            torch.cuda.set_device(device)
+        else:
+            device = torch.device("cpu")
         dist.init_process_group(backend=backend)
 
     try:
-        device = (
-            torch.device("cuda", int(os.environ.get("LOCAL_RANK", rank)))
-            if dist.get_backend() == "nccl"
-            else torch.device("cpu")
-        )
         preds, target = make_dataset()
         # Deliberately uneven split across ranks (rank 0 gets 2 pairs, rank 1 gets 3).
         if world_size == 2:
