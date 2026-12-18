@@ -71,7 +71,7 @@ def inventory(root):
                 if ref.startswith("astral-sh/setup-uv@"):
                     packages.add(("PyPI", "uv", step["with"]["version"]))
             packages.update(("PyPI", name.lower(), v) for name, v in re.findall(r"--with ([\w-]+)==([\w.]+)", text))
-        elif path.name in ("citation.py", "cuda_audit.py", "dependencies.py", "modal_cuda.py"):
+        elif path.name in ("citation.py", "cuda_audit.py", "dependencies.py", "modal_cuda.py", "modal_fuzz.py"):
             header = path.read_text().split("# /// script\n", 1)[1].split("# ///", 1)[0]
             inline = tomllib.loads("\n".join(line.removeprefix("# ") for line in header.splitlines()))
             for spec in inline["dependencies"]:
