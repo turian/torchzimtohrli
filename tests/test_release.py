@@ -57,6 +57,23 @@ def test_manifest_rejects_missing_or_stale_lock_digest(manifest):
             check(fields)
 
 
+def test_manifest_rejects_wrong_version_archive_names(manifest):
+    assert release.WHEEL == "torchzimtohrli-0.9.3-py3-none-any.whl"
+    assert release.FILES == {
+        "torchzimtohrli-0.9.3.tar.gz",
+        "torchzimtohrli-0.9.3-py3-none-any.whl",
+    }
+    ref, python = manifest["commit"], manifest["build"]["python"]
+    sdist, wheel = manifest["artifacts"]
+    for wrong in ("0.9.2", "0.9.4"):
+        bad_sdist = sdist | {"filename": f"torchzimtohrli-{wrong}.tar.gz"}
+        bad_wheel = wheel | {"filename": f"torchzimtohrli-{wrong}-py3-none-any.whl"}
+        for bad_artifacts in ([bad_sdist, bad_wheel], [bad_sdist, wheel], [sdist, bad_wheel]):
+            log = installation_log(manifest | {"artifacts": bad_artifacts}, [])
+            with pytest.raises(ValueError, match="wheel and sdist required"):
+                release.check_manifest(log, ref, python, expected_lock_sha256=LOCK)
+
+
 def test_installed_gradient_binds_the_short_cpu_probe_to_the_wheel(manifest):
     ref, python = manifest["commit"], manifest["build"]["python"]
     sdist, wheel = manifest["artifacts"]
@@ -105,7 +122,7 @@ def test_installed_replay_matches_both_archives_and_restores_the_wheel(manifest)
     artifacts = manifest["artifacts"]
     module = artifacts[0]["module_sha256"]["_alignment.py"]
     obs = {
-        "schema": "installed-tie-v1", "version": "0.9.2", "device": "cpu", "python": python,
+        "schema": "installed-tie-v1", "version": "0.9.3", "device": "cpu", "python": python,
         "torch": "2.14.1+cpu", "module": "torchzimtohrli/_alignment.py", "module_sha256": module,
     }
     source, wheel = [
@@ -130,6 +147,11 @@ def test_installed_replay_matches_both_archives_and_restores_the_wheel(manifest)
         check(source, wheel, changed, restored, wheel)
     with pytest.raises(ValueError, match="identity differs"):
         check(source, wheel | {"commit": "e" * 40}, changed, restored)
+    for wrong_version in ("0.9.2", "0.9.4"):
+        with pytest.raises(ValueError, match="identity differs"):
+            check(
+                source, wheel | {"observation": obs | {"version": wrong_version}}, changed, restored
+            )
     with pytest.raises(ValueError, match="digest mismatch"):
         check(source | {"archive_sha256": wheel["archive_sha256"]}, wheel, changed, restored)
     with pytest.raises(ValueError, match="digest mismatch"):

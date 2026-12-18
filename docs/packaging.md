@@ -1,6 +1,6 @@
 # Which package did we test?
 
-We build a private development snapshot with version `0.9.2`. A version string
+We build a private development snapshot with version `0.9.3`. A version string
 can refer to many builds. We identify each archive by its SHA-256 and keep
 the source commit and lock digest alongside it. The
 [installed-distribution checks](https://github.com/turian/torchzimtohrli/issues/10)

@@ -88,7 +88,7 @@ def test_worker_preserves_pairs_channels_and_clips_out_of_range_sides(tmp_path):
     rows = _read(scores)
     assert [row["pair_key"] for row in rows] == ["right", "mono", "both", "left", "estimate"]
     assert {row["metric_name"] for row in rows} == {
-        "torchzimtohrli_0_9_2_bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94"
+        "torchzimtohrli_0_9_3_bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94"
     }
     for row in rows:
         assert set(row) == {"pair_key", "metric_name", "outputs"}
@@ -383,3 +383,16 @@ def test_out_of_scope_duration_is_a_failed_row(tmp_path):
         {"status": "failed", "value": None, "reason": "candidate_scoring_error"}
     ]
     assert scored["outputs"]["channel_distances"][0]["status"] == "scored"
+
+
+def test_score_pairs_rejects_wrong_installed_version(tmp_path, monkeypatch):
+    assert worker.CANDIDATE == "0.9.3"
+    x = np.zeros(33, dtype=np.float32)
+    pairs = _manifest(tmp_path, _stage(tmp_path, "only", x, x))
+    scores = tmp_path / "scores.jsonl"
+    scores.write_text("original")
+    for wrong in ("0.9.2", "0.9.4"):
+        monkeypatch.setattr(worker, "version", lambda _name, v=wrong: v)
+        with pytest.raises(ValueError, match=r"requires torchzimtohrli 0\.9\.3"):
+            worker.score_pairs(pairs, scores)
+        assert scores.read_text() == "original"

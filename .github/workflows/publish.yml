@@ -1,4 +1,4 @@
-name: Publish torchzimtohrli 0.9.2
+name: Publish torchzimtohrli 0.9.3
 on:
   workflow_dispatch:
     inputs:
@@ -31,7 +31,7 @@ jobs:
           ARTIFACT_ID: ${{ inputs.artifact_id }}
         run: |
           test "$GITHUB_REPOSITORY" = turian/torchzimtohrli
-          test "$GITHUB_REF" = refs/tags/v0.9.2
+          test "$GITHUB_REF" = refs/tags/v0.9.3
           repo="repos/$GITHUB_REPOSITORY"
           test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           test "$(gh api "$repo/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
@@ -89,19 +89,19 @@ jobs:
           UV_HTTP_RETRIES: "0"
         run: |
           test "$GITHUB_RUN_ATTEMPT" = 1
-          test "$GITHUB_REF" = refs/tags/v0.9.2
+          test "$GITHUB_REF" = refs/tags/v0.9.3
           repo="repos/$GITHUB_REPOSITORY"
           gh api "$repo/actions/runs/$GITHUB_RUN_ID/approvals" | jq -e '
             any(.[]; .state == "approved" and .user.login == "turian" and
                 any(.environments[]; .name == "pypi"))'
           gh api "$repo/actions/artifacts/$ARTIFACT_ID/zip" > pair.zip
-          base=torchzimtohrli-0.9.2
+          base=torchzimtohrli-0.9.3
           unzip -p pair.zip "$base.tar.gz" > "$base.tar.gz"
           unzip -p pair.zip "$base-py3-none-any.whl" > "$base-py3-none-any.whl"
           printf '%s  %s\n' "$SDIST" "$base.tar.gz" "$WHEEL" "$base-py3-none-any.whl" | sha256sum --check --strict
           test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           test "$(gh api "$repo/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
-          code=$(curl -sS -o /dev/null -w '%{http_code}' https://pypi.org/pypi/torchzimtohrli/0.9.2/json)
+          code=$(curl -sS -o /dev/null -w '%{http_code}' https://pypi.org/pypi/torchzimtohrli/0.9.3/json)
           test "$code" = 404
           uv --no-config publish --trusted-publishing always --publish-url https://upload.pypi.org/legacy/ \
             "$base.tar.gz" "$base-py3-none-any.whl"
@@ -121,7 +121,7 @@ jobs:
           # Allow Fastly negative-cache 404s from the pre-upload probe to expire (>180s window).
           delays=(5 5 5 5 10 10 10 15 15 15 15 15 15 15 15 15 15 0)
           for delay in "${delays[@]}"; do
-            code=$(curl -sS -o index.json -w '%{http_code}' https://pypi.org/pypi/torchzimtohrli/0.9.2/json)
+            code=$(curl -sS -o index.json -w '%{http_code}' https://pypi.org/pypi/torchzimtohrli/0.9.3/json)
             if [[ "$code" == 200 ]]; then
               jq -r '.urls[].filename' index.json
               if jq -e '.urls | length >= 2' index.json; then break; fi
@@ -138,5 +138,5 @@ jobs:
             curl -fsS "$url" -o "$1"
             printf '%s  %s\n' "$2" "$1" | sha256sum --check --strict
           }
-          download torchzimtohrli-0.9.2.tar.gz "$SDIST"
-          download torchzimtohrli-0.9.2-py3-none-any.whl "$WHEEL"
+          download torchzimtohrli-0.9.3.tar.gz "$SDIST"
+          download torchzimtohrli-0.9.3-py3-none-any.whl "$WHEEL"

@@ -25,7 +25,7 @@ COMMIT = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=dist.ROOT, te
 
 def candidate(
     *, private=None, commit=COMMIT, corrupt=None, extra=False, changed_module=False, wrong_lock=False,
-    unconditional_metrics=None, missing_extra=None,
+    unconditional_metrics=None, missing_extra=None, archive_version=None,
 ):
     modules = {f"{m}.py": (dist.ROOT / "src" / dist.NAME / f"{m}.py").read_bytes() for m in dist.MODULES}
     if changed_module:
@@ -40,8 +40,13 @@ def candidate(
                 else "torchmetrics>=1.9 ; extra == 'metrics'"
             )
             extras_line = "" if name == missing_extra else "Provides-Extra: metrics\n"
+            version = (
+                archive_version[1]
+                if archive_version is not None and name == archive_version[0]
+                else dist.VERSION
+            )
             fields = (
-                f"Name: {dist.NAME}\nVersion: {dist.VERSION}\n"
+                f"Name: {dist.NAME}\nVersion: {version}\n"
                 f"{extras_line}"
                 f"Requires-Dist: torch>=2.4.0\n"
                 f"Requires-Dist: {metrics_req}\n"
@@ -103,6 +108,7 @@ class Promotion(unittest.TestCase):
                 check_stage(root, pin, COMMIT)
 
     def test_only_the_reviewed_pair(self):
+        self.assertEqual(dist.VERSION, "0.9.3")
         bundle, pin, hashes = candidate()
         self.assertEqual(verify_pair(bundle, pin, COMMIT), hashes)
         with self.assertRaisesRegex(ValueError, "manifest SHA-256"):
@@ -116,6 +122,11 @@ class Promotion(unittest.TestCase):
             *[({"private": name}, "private distribution") for name in dist.ARCHIVES],
             *[({"unconditional_metrics": name}, "invalid release requirements") for name in dist.ARCHIVES],
             *[({"missing_extra": name}, "invalid release requirements") for name in dist.ARCHIVES],
+            *[
+                ({"archive_version": (name, wrong)}, "invalid release metadata")
+                for name in dist.ARCHIVES
+                for wrong in ("0.9.2", "0.9.4")
+            ],
         ]:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
                 changed, changed_pin, _ = candidate(**change)

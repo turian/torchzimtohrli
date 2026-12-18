@@ -30,7 +30,7 @@ def _observe(directory, run, python, archive, digest, module_digest):
     assert observed["schema"] == "installed-tie-v1"
     assert observed["module"] == "torchzimtohrli/_alignment.py"
     assert observed["module_sha256"] == module_digest
-    assert observed["version"] == "0.9.2" and observed["device"] == "cpu"
+    assert observed["version"] == "0.9.3" and observed["device"] == "cpu"
     assert observed["python"] == platform.python_version()
     assert observed["torch"]
     receipt = {

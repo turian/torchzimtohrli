@@ -1,4 +1,4 @@
-"""Read the four hosted package receipts for a 0.9.2 main commit."""
+"""Read the four hosted package receipts for a 0.9.3 main commit."""
 
 import argparse
 import hashlib
@@ -31,8 +31,8 @@ CPU_CONTROLS = {
     "Record the two public 31-sample CPU controls",
     "Record the two public 31-sample CPU controls and cosine sensitivity",
 }
-WHEEL = "torchzimtohrli-0.9.2-py3-none-any.whl"
-FILES = {"torchzimtohrli-0.9.2.tar.gz", WHEEL}
+WHEEL = "torchzimtohrli-0.9.3-py3-none-any.whl"
+FILES = {"torchzimtohrli-0.9.3.tar.gz", WHEEL}
 
 
 def github(path):
@@ -59,7 +59,7 @@ def check_installed_ties(lines, manifest):
         if (row["commit"], obs["schema"], obs["python"], obs["torch"], obs["module"],
             obs["version"], obs["device"]) != (
             manifest["commit"], "installed-tie-v1", build["python"], build["packages"]["torch"],
-            "torchzimtohrli/_alignment.py", "0.9.2", "cpu",
+            "torchzimtohrli/_alignment.py", "0.9.3", "cpu",
         ):
             raise ValueError(f"installed replay identity differs: {key}")
         # Only the deliberately changed wheel should have two different digests.
