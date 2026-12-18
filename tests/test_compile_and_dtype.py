@@ -73,12 +73,15 @@ assert "torch._dynamo" not in sys.modules, "eager functional calls loaded torch.
 assert list(warnings.filters) == filters_before, "eager functional calls mutated warnings.filters"
 
 if importlib.util.find_spec("torchmetrics") is not None:
+    import torchmetrics  # noqa: F401
+
+    filters_after_tm = list(warnings.filters)
     metric = torchzimtohrli.Zimtohrli()
     _ = metric(est, ref)
     metric.update(est, ref)
     _ = metric.compute()
     assert "torch._dynamo" not in sys.modules, "eager Zimtohrli calls loaded torch._dynamo"
-    assert list(warnings.filters) == filters_before, "eager Zimtohrli calls mutated warnings.filters"
+    assert list(warnings.filters) == filters_after_tm, "eager Zimtohrli calls mutated warnings.filters"
 
 if sys.version_info < (3, 15):
     import torch._dynamo  # noqa: F401
