@@ -196,7 +196,10 @@ def _compiler_disable(fn):
         if sys.modules.get("torch._dynamo") is not None:
             target = disabled
             if target is None:
-                target = torch.compiler.disable(fn, reason=_COMPILE_DISABLE_REASON)
+                try:
+                    target = torch.compiler.disable(fn, reason=_COMPILE_DISABLE_REASON)
+                except TypeError:
+                    target = torch.compiler.disable(fn)
                 disabled = target
             return target(*args, **kwargs)
         return fn(*args, **kwargs)

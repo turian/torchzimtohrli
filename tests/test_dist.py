@@ -41,7 +41,7 @@ class DistributionChecks(unittest.TestCase):
     def test_release_archives_reject_private_classifiers(self):
         public = (
             b"Provides-Extra: metrics\n"
-            b"Requires-Dist: torch>=2.14.1\n"
+            b"Requires-Dist: torch>=2.4.0\n"
             b'Requires-Dist: torchmetrics>=1.9; extra == "metrics"\n\n'
         )
         for wheel, name in ((False, "PKG-INFO"), (True, f"{INFO}/METADATA")):
@@ -54,12 +54,12 @@ class DistributionChecks(unittest.TestCase):
     def test_public_floors_reject_caps_and_unconditional_torchmetrics_in_each_format(self):
         original = (
             b"Provides-Extra: metrics\n"
-            b"Requires-Dist: torch>=2.14.1\n"
+            b"Requires-Dist: torch>=2.4.0\n"
             b"Requires-Dist: torchmetrics>=1.9 ; extra == 'metrics'\n\n"
         )
         for wheel, name in ((False, "PKG-INFO"), (True, f"{INFO}/METADATA")):
             _package_fields({name: original}, wheel=wheel)
-            for minimum, cap in ((b"torch>=2.14.1", b",<2.15"), (b"torchmetrics>=1.9", b",<1.10")):
+            for minimum, cap in ((b"torch>=2.4.0", b",<3.0"), (b"torchmetrics>=1.9", b",<1.10")):
                 with self.subTest(archive=name, dependency=minimum):
                     capped = original.replace(minimum, minimum + cap)
                     with self.assertRaisesRegex(ValueError, "invalid public requirements"):

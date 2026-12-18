@@ -432,7 +432,7 @@ def _make_fake_venv(
     if meta_extra is None:
         meta_extra = (
             "Provides-Extra: metrics\n"
-            "Requires-Dist: torch>=2.14.1\n"
+            "Requires-Dist: torch>=2.4.0\n"
             "Requires-Dist: torchmetrics>=1.9 ; extra == 'metrics'\n"
         )
     meta_bytes = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{meta_extra}".encode()
@@ -524,8 +524,8 @@ def test_verify_wheel_provenance_checks_and_dynamic_version(tmp_path):
 
     # Reject wheels whose METADATA omits Provides-Extra: metrics or requires torchmetrics unconditionally.
     for case, bad_meta in (
-        ("unconditional", "Provides-Extra: metrics\nRequires-Dist: torch>=2.14.1\nRequires-Dist: torchmetrics>=1.9\n"),
-        ("missing-extra", "Requires-Dist: torch>=2.14.1\nRequires-Dist: torchmetrics>=1.9 ; extra == 'metrics'\n"),
+        ("unconditional", "Provides-Extra: metrics\nRequires-Dist: torch>=2.4.0\nRequires-Dist: torchmetrics>=1.9\n"),
+        ("missing-extra", "Requires-Dist: torch>=2.4.0\nRequires-Dist: torchmetrics>=1.9 ; extra == 'metrics'\n"),
     ):
         bad_env, bad_pin, _, _ = _make_fake_venv(tmp_path / case, "0.9.1", {}, meta_extra=bad_meta)
         res = subprocess.run(

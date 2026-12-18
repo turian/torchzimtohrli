@@ -12,7 +12,7 @@ from pathlib import Path
 from tools import check_dist as dist
 
 
-_TORCH_REQ = re.compile(r"torch\s*>=\s*2\.14\.1")
+_TORCH_REQ = re.compile(r"torch\s*>=\s*2\.4\.0")
 _METRICS_REQ = re.compile(
     r"""torchmetrics\s*>=\s*1\.9\s*;\s*(?:extra\s*==\s*['"]metrics['"]|\(\s*extra\s*==\s*['"]metrics['"]\s*\))"""
 )
