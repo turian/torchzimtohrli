@@ -40,8 +40,11 @@ class _TrailingSum(torch.autograd.Function):
 
     @staticmethod
     def forward(values: Tensor, width: int, dim: int) -> Tensor:
-        # Keep the left-to-right float32 addition order of WindowMean. A scan
-        # that widens or reassociates additions changes the prefix differences.
+        # Keep the left-to-right float32 prefix-sum subtraction of Google C++
+        # WindowMean (cpp/zimt/zimtohrli.h:395-481). Widening or switching to a
+        # direct active-window sum changes prefix rounding; on the reported
+        # 17-second valid-audio witness, direct active-window summation
+        # differed from pinned Google C++ by 4.77e-7 (torchzimtohrli#289).
         with _cuda_device_guard(values.device):
             prefix = torch.stack(tuple(accumulate(values.unbind(dim))), dim=dim)
             if width >= values.size(dim):
