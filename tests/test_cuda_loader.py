@@ -1421,3 +1421,117 @@ def test_real_cuda_concurrent_auto_load_failure_warns_once_and_falls_back_on_all
     finally:
         fused._available_cache_clear()
         fused._kernels_cache_clear()
+
+
+def test_cached_walk_failure_in_fused_chunks_respects_auto_strict_explicit_and_ineligible_shapes(
+    monkeypatch,
+):
+    """A cached walk failure between frontend and align() falls back in auto, raises in strict/explicit, and preserves eager selection for ineligible shapes."""
+    from torchzimtohrli import _alignment, _api
+
+    target = torch.device("cuda", 0)
+    cached_reason = (
+        "cuda_fused failed to compile or load kernels for sm_90 "
+        "(CUDA driver 13.0, NVRTC 13.2): cached walk load failure"
+    )
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+        @property
+        def device(self) -> torch.device:
+            return target
+
+    monkeypatch.setattr(torch.version, "cuda", "13.2")
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    try:
+        fused._available_cache_clear()
+        fused._kernels_cache_clear()
+        monkeypatch.delenv(fused._STRICT_ENV, raising=False)
+
+        # Eligible walk shape [lanes=1, frames=4, bins=128]: once a walk failure is published
+        # on target, _fused_chunks raises _KernelLoadError rather than silently returning ().
+        fused._record_load_failure(target, cached_reason)
+        elig_a = torch.zeros((1, 4, 128), dtype=torch.float32).as_subclass(_FakeCudaTensor)
+        elig_b = torch.zeros((1, 4, 128), dtype=torch.float32).as_subclass(_FakeCudaTensor)
+        with pytest.raises(fused._KernelLoadError, match="cached walk load failure"):
+            _alignment._fused_chunks(elig_a, elig_b, fused=True)
+        with pytest.raises(fused._KernelLoadError, match="cached walk load failure"):
+            _alignment.align(elig_a, elig_b, fused=True)
+
+        # Ineligible walk shapes (frames == 1, bins != 128, or grad-requiring) still select
+        # ordinary eager alignment without raising _KernelLoadError.
+        one_frame = torch.zeros((1, 1, 128), dtype=torch.float32).as_subclass(_FakeCudaTensor)
+        assert _alignment._fused_chunks(one_frame, one_frame, fused=True) == ()
+        bad_bins = torch.zeros((1, 4, 64), dtype=torch.float32).as_subclass(_FakeCudaTensor)
+        assert _alignment._fused_chunks(bad_bins, bad_bins, fused=True) == ()
+        grad_a = torch.zeros((1, 4, 128), dtype=torch.float32, requires_grad=True).as_subclass(
+            _FakeCudaTensor
+        )
+        assert _alignment._fused_chunks(grad_a, elig_b, fused=True) == ()
+
+        # End-to-end _score() race: frontend succeeds (and during frontend, another thread
+        # publishes a walk load failure), then real _alignment.align() / _fused_chunks() runs.
+        fused._available_cache_clear()
+        fused._kernels_cache_clear()
+        plain_ref = torch.linspace(-0.5, 0.5, 4096, dtype=torch.float32).view(1, 1, -1)
+        plain_est = (plain_ref * 0.65).contiguous()
+        expected, _ = _api._score(plain_ref, plain_est, backend="torch")
+        real_drive = _api.drive
+        real_frame_energy = _api.frame_energy
+        real_align = _alignment.align
+        real_rolling = _alignment._rolling
+
+        def frontend_then_publish_walk_failure(pcm):
+            sig = real_drive(pcm)
+            energy = real_frame_energy(sig)
+            # Simulate concurrent Thread A failing walk load before Thread B reaches align().
+            fused._record_load_failure(target, cached_reason)
+            return sig, energy
+
+        def align_via_real_fused_chunks(a, b, *, fused=False):
+            if fused:
+                return real_align(
+                    a.as_subclass(_FakeCudaTensor),
+                    b.as_subclass(_FakeCudaTensor),
+                    fused=True,
+                )
+            return real_align(a, b, fused=False)
+
+        monkeypatch.setattr(_api, "_forward_backend", lambda pcm, chunk_size: "cuda_fused")
+        monkeypatch.setattr(fused, "frontend", frontend_then_publish_walk_failure)
+        monkeypatch.setattr(_api, "align", align_via_real_fused_chunks)
+        monkeypatch.setattr(
+            _alignment,
+            "_rolling",
+            lambda a, b, grids=None: real_rolling(
+                a.as_subclass(torch.Tensor), b.as_subclass(torch.Tensor), grids
+            ),
+        )
+
+        # Automatic mode falls back cleanly to eager alignment with strictly 1 UserWarning.
+        with warnings.catch_warnings(record=True) as caught_walk:
+            warnings.simplefilter("always")
+            first, _ = _api._score(plain_ref, plain_est, backend="auto")
+            second, _ = _api._score(plain_ref, plain_est, backend="auto")
+        assert torch.equal(first, expected) and torch.equal(second, expected)
+        walk_msgs = [str(w.message) for w in caught_walk if issubclass(w.category, UserWarning)]
+        assert len(walk_msgs) == 1
+        assert "sm_90" in walk_msgs[0] and "cached walk load failure" in walk_msgs[0]
+
+        # Explicit backend="cuda_fused" must raise RuntimeError instead of silently using _rolling.
+        with pytest.raises(RuntimeError, match="cached walk load failure"):
+            _api._score(plain_ref, plain_est, backend="cuda_fused")
+
+        # Strict mode (TORCHZIMTOHRLI_STRICT_CUDA_FUSED=1) must also raise RuntimeError on auto.
+        with monkeypatch.context() as patch:
+            patch.setenv(fused._STRICT_ENV, "1")
+            with pytest.raises(RuntimeError, match="cached walk load failure"):
+                _api._score(plain_ref, plain_est, backend="auto")
+    finally:
+        fused._available_cache_clear()
+        fused._kernels_cache_clear()

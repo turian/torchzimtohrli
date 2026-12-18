@@ -54,14 +54,21 @@ We compile the three front-end kernels together and the
 targeting device SASS (CUBIN, `--gpu-architecture=sm_XY` via `nvrtcGetCUBIN`)
 so a host driver older than the bundled NVRTC within the same CUDA major
 release needs no PTX JIT step. We compare `cuDriverGetVersion` against
-`nvrtcVersion` before any module load: when the host driver is incompatible
-(an older CUDA major release for SASS/CUBIN, or an older major.minor release
-on PTX fallback), `backend="auto"` selects `"torch"` and explicit
-`backend="cuda_fused"` raises a `RuntimeError` naming both versions and the
-fix; when the host driver version cannot be determined, `backend="auto"` also
-selects `"torch"` and explicit `backend="cuda_fused"` raises a `RuntimeError`
-stating that the host CUDA driver version could not be determined. We launch
-on the current stream and propagate compilation and execution errors. CUDA
+`nvrtcVersion` and inspect `nvrtcGetSupportedArchs` before any module load:
+when the host driver is incompatible (an older CUDA major release for
+SASS/CUBIN, an older major.minor release on PTX fallback, or an unreadable
+driver version), when the GPU architecture (`sm_XY`) is unsupported by NVRTC,
+or when a non-OOM NVRTC compilation or module load failure occurs (either for
+the front-end kernels or for the separate alignment walk kernel),
+`backend="auto"` caches the failure per normalized device, emits a single
+`UserWarning` naming the driver version, NVRTC version and architecture, and
+falls back cleanly to the eager `"torch"` CUDA path; explicit
+`backend="cuda_fused"` and direct private calls always raise a `RuntimeError`.
+Set `TORCHZIMTOHRLI_STRICT_CUDA_FUSED=1` to make `backend="auto"` fail closed
+with a `RuntimeError` instead of falling back (for example in CI or
+verification). Transient NVRTC/CUDA out-of-memory errors and runtime execution
+errors always propagate without warning or cache poisoning. We launch on the
+current stream. CUDA
 graph capture (`torch.cuda.graph` and `torch.cuda.make_graphed_callables`) is
 unsupported on every backend because scoring synchronizes with the host during
 validation; every public scoring entry point (`zimtohrli`, `distance`,
