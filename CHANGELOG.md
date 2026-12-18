@@ -53,6 +53,15 @@
   ([#324](https://github.com/turian/torchzimtohrli/pull/324)).
 - We clarified perceptual dissimilarity terminology in `README.md`
   ([#323](https://github.com/turian/torchzimtohrli/pull/323)).
+- We updated the optional unpackaged `integrations/audio_factors/score_pairs.py`
+  adapter (excluded from the wheel and sdist) to clip finite float32 samples
+  outside `[−1, 1]` on CPU before scoring and emit the four raw excursion
+  outputs (`reference_peak_absolute`, `reference_samples_outside_unit_range`,
+  `estimate_peak_absolute` and `estimate_samples_outside_unit_range`), matching
+  [turian-2027/audio-factors#7795](https://github.com/turian-2027/audio-factors/pull/7795)
+  and [turian/verifyzimtohrli#364](https://github.com/turian/verifyzimtohrli/pull/364);
+  the public `torchzimtohrli` library API is unchanged and remains strictly
+  fail-closed on `|x| > 1` ([#327](https://github.com/turian/torchzimtohrli/issues/327)).
 
 ## [0.9.1] - 2026-12-17
 
