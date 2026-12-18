@@ -1,6 +1,7 @@
 """Reference-first waveform scoring, with independent batch and channel lanes."""
 
 from dataclasses import dataclass
+import warnings
 
 import torch
 from torch import Tensor
@@ -121,6 +122,19 @@ def _distance(
     return result if batched else result[0]
 
 
+_COMPILE_DISABLE_REASON = (
+    "torchzimtohrli executes eagerly to preserve its exact numerical profile "
+    "and CUDA kernel dispatch"
+)
+
+
+def _compiler_disable(fn):
+    """Apply torch.compiler.disable without leaking import-time warnings.filters changes."""
+    with warnings.catch_warnings():
+        return torch.compiler.disable(fn, reason=_COMPILE_DISABLE_REASON)
+
+
+@_compiler_disable
 def distance(
     reference: Tensor,
     estimate: Tensor,
@@ -132,12 +146,15 @@ def distance(
 
     Return a scalar channel mean or RMS, or a [C] tensor for reduction="none".
     Lower raw distance indicates greater similarity according to the metric.
+    Under ``torch.compile``, scoring executes eagerly across a clean graph
+    break (``fullgraph=True`` raises an unsupported graph-break error).
     """
     return _distance(
         reference, estimate, sample_rate=sample_rate, reduction=reduction, batched=False
     )
 
 
+@_compiler_disable
 def distance_batch(
     reference: Tensor,
     estimate: Tensor,
@@ -148,7 +165,9 @@ def distance_batch(
     """Score matched [B,C,T] float32 waveforms at 48 kHz in [-1,1].
 
     Return [B] channel means or RMS values, or [B,C] for reduction="none".
-    We score each mono or stereo example independently.
+    We score each mono or stereo example independently. Under ``torch.compile``,
+    scoring executes eagerly across a clean graph break (``fullgraph=True``
+    raises an unsupported graph-break error).
     """
     return _distance(
         reference, estimate, sample_rate=sample_rate, reduction=reduction, batched=True
