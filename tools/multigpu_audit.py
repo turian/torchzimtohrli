@@ -520,29 +520,72 @@ def _subcell_p0_1() -> dict[str, Any]:
     assert not wrong_dev_torch, f"CUPTI torch D2 launched on wrong device: {wrong_dev_torch[:5]}"
     assert len(cupti_torch) > 0
 
-    # Ambient current_device + current_stream restoration on ERROR paths
+    # Ambient current_device + current_stream restoration helper (used on both real paths and planted control)
     s0_custom = torch.cuda.Stream(device=dev0)
     s1_custom = torch.cuda.Stream(device=dev1)
     bad_oob = p_short_cpu.to(dev1).clone()
     bad_oob[0, 0] = 2.5
+
+    def _assert_ambient_restored(
+        fn,
+        *,
+        expected_dev: int,
+        expect_error: tuple[type[BaseException], ...] | None = None,
+    ) -> None:
+        if expect_error is not None:
+            try:
+                fn()
+            except expect_error:
+                pass
+            else:
+                raise AssertionError("Expected error on invalid input")
+        else:
+            fn()
+        actual_dev = torch.cuda.current_device()
+        if actual_dev != expected_dev:
+            raise AssertionError(
+                f"ambient current_device leaked: expected {expected_dev}, got {actual_dev}"
+            )
+        if torch.cuda.current_stream(dev0) != s0_custom:
+            raise AssertionError("ambient current_stream(cuda:0) was not restored")
+        if torch.cuda.current_stream(dev1) != s1_custom:
+            raise AssertionError("ambient current_stream(cuda:1) was not restored")
+
     with torch.cuda.stream(s0_custom), torch.cuda.stream(s1_custom), torch.cuda.device(0):
         assert torch.cuda.current_device() == 0
+        # Success paths
+        _assert_ambient_restored(
+            lambda: zimtohrli(p1_long, t1_long, backend="cuda_fused"), expected_dev=0
+        )
+        _assert_ambient_restored(
+            lambda: zimtohrli(p_short_cpu.to(dev1), t_short_cpu.to(dev1), backend="torch"),
+            expected_dev=0,
+        )
+        # Error paths
         for bad_call in (
             lambda: zimtohrli(bad_oob, t_short_cpu.to(dev1), backend="torch"),
             lambda: zimtohrli(p_short_cpu.to(dev0), t_short_cpu.to(dev1), backend="cuda_fused"),
             lambda: distance(bad_oob[0], t_short_cpu.to(dev1)[0]),
         ):
-            try:
-                bad_call()
-                raise AssertionError("Expected error on invalid input")
-            except (ValueError, RuntimeError):
-                pass
-            assert torch.cuda.current_device() == 0
-            assert torch.cuda.current_stream(dev0) == s0_custom
-            assert torch.cuda.current_stream(dev1) == s1_custom
+            _assert_ambient_restored(bad_call, expected_dev=0, expect_error=(ValueError, RuntimeError))
 
-    # Planted negative controls (3 controls)
-    # 1) 1-ULP perturbation must fail _assert_bit_equal
+        # Planted negative control 2: leaking wrapper passed through the actual ambient checker
+        def _leaking_wrapper() -> None:
+            torch.cuda.set_device(1)
+
+        control_dev_leak_caught = False
+        try:
+            _assert_ambient_restored(_leaking_wrapper, expected_dev=0)
+        except AssertionError as exc:
+            if "ambient current_device leaked" in str(exc):
+                control_dev_leak_caught = True
+            else:
+                raise
+        finally:
+            torch.cuda.set_device(0)
+        assert control_dev_leak_caught, "Ambient restoration checker did NOT catch leaking wrapper!"
+
+    # Planted negative control 1: 1-ULP perturbation must fail _assert_bit_equal
     perturbed = d1["tensors"]["zimt_fused"].clone().view(torch.int32)
     perturbed[0] ^= 1
     try:
@@ -551,19 +594,22 @@ def _subcell_p0_1() -> dict[str, Any]:
     except AssertionError:
         control_1ulp_caught = True
 
-    # 2) Planted leaked current_device must fail ambient restoration check
-    torch.cuda.set_device(0)
-    torch.cuda.set_device(1)
-    control_dev_leak_caught = torch.cuda.current_device() != 0
-    torch.cuda.set_device(0)
-    assert control_dev_leak_caught
+    # Planted negative control 3: other-device allocation must fail zero-allocation helper
+    def _assert_zero_other_alloc(fn, other_idx: int) -> None:
+        b = torch.cuda.memory_stats(other_idx).get("allocation.all.allocated", 0)
+        fn()
+        a = torch.cuda.memory_stats(other_idx).get("allocation.all.allocated", 0)
+        if a != b:
+            raise AssertionError(f"other device cuda:{other_idx} allocated {a - b} times")
 
-    # 3) Planted other-device allocation must fail memory_stats delta == 0 check
-    b0 = torch.cuda.memory_stats(0).get("allocation.all.allocated", 0)
-    _leaked = torch.empty(16, device=dev0)
-    a0 = torch.cuda.memory_stats(0).get("allocation.all.allocated", 0)
-    del _leaked
-    control_mem_leak_caught = (a0 - b0) > 0
+    control_mem_leak_caught = False
+    try:
+        _assert_zero_other_alloc(lambda: torch.empty(16, device=dev0), 0)
+    except AssertionError as exc:
+        if "allocated" in str(exc):
+            control_mem_leak_caught = True
+        else:
+            raise
     assert control_mem_leak_caught
 
     return {
@@ -587,6 +633,101 @@ def _subcell_p0_1() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Subcell P0.2: Two-Level Operator Census + Device-Shift Replay Oracle
 # ---------------------------------------------------------------------------
+
+
+def _clone_tree_arg(x: Any) -> Any:
+    import torch
+
+    if isinstance(x, torch.Tensor):
+        return x.detach().clone()
+    return x
+
+
+def _replay_aten_signature(
+    func: Any,
+    c_args: Any,
+    c_kwargs: Any,
+    *,
+    op_name: str,
+    dev0: Any,
+    dev1: Any,
+) -> dict[str, Any] | None:
+    """Replay one recorded CUDA ATen signature on cuda:1 with current_device == 0.
+
+    Returns ``None`` on 0-ULP clean parity with zero allocations on ``cuda:0``,
+    or a structured failure dict naming the failing stage.
+    """
+    import torch
+    from torch.utils._pytree import tree_flatten, tree_map
+
+    args_aligned = tree_map(_clone_tree_arg, c_args)
+    kwargs_aligned = tree_map(_clone_tree_arg, c_kwargs)
+    args_shifted = tree_map(_clone_tree_arg, c_args)
+    kwargs_shifted = tree_map(_clone_tree_arg, c_kwargs)
+
+    try:
+        with torch.cuda.device(dev1):
+            out_aligned = func(*args_aligned, **kwargs_aligned)
+            torch.cuda.synchronize(dev1)
+    except Exception as exc:
+        return {"op": op_name, "stage": "aligned", "error": repr(exc)}
+
+    torch.cuda.set_device(0)
+    torch.cuda.synchronize(dev0)
+    torch.cuda.synchronize(dev1)
+    alloc0_before = torch.cuda.memory_stats(0).get("allocation.all.allocated", 0)
+    try:
+        out_shifted = func(*args_shifted, **kwargs_shifted)
+        torch.cuda.synchronize(dev1)
+    except Exception as exc:
+        return {"op": op_name, "stage": "shifted", "error": repr(exc)}
+    alloc0_after = torch.cuda.memory_stats(0).get("allocation.all.allocated", 0)
+    cur_after = torch.cuda.current_device()
+
+    flat_aligned, _ = tree_flatten(out_aligned)
+    flat_shifted, _ = tree_flatten(out_shifted)
+    if len(flat_aligned) != len(flat_shifted):
+        return {"op": op_name, "stage": "arity", "error": "output count mismatch"}
+    is_uninit = any(tok in op_name for tok in ("empty", "new_empty"))
+    for idx_o, (oa, os_) in enumerate(zip(flat_aligned, flat_shifted, strict=True)):
+        if isinstance(oa, torch.Tensor):
+            if not isinstance(os_, torch.Tensor):
+                return {"op": op_name, "stage": "type", "idx": idx_o}
+            if os_.device != oa.device:
+                return {
+                    "op": op_name,
+                    "stage": "device",
+                    "expected": str(oa.device),
+                    "actual": str(os_.device),
+                }
+            if os_.shape != oa.shape or os_.dtype != oa.dtype:
+                return {"op": op_name, "stage": "meta", "idx": idx_o}
+            if not is_uninit and not _bit_equal(os_, oa):
+                return {"op": op_name, "stage": "ulp", "idx": idx_o}
+        elif isinstance(oa, (int, float, bool)):
+            if oa != os_ and not (isinstance(oa, float) and oa != oa and os_ != os_):
+                return {"op": op_name, "stage": "scalar", "idx": idx_o}
+    if alloc0_after != alloc0_before:
+        return {
+            "op": op_name,
+            "stage": "alloc_on_dev0",
+            "delta": int(alloc0_after - alloc0_before),
+        }
+    if cur_after != 0:
+        return {"op": op_name, "stage": "cur_dev_changed", "cur": cur_after}
+    return None
+
+
+def _is_ldexp_control_caught(res: dict[str, Any]) -> bool:
+    """Return True only when the ldexp control exited cleanly after catching shifted failure."""
+    rc = res.get("returncode", res.get("rc"))
+    payload = res.get("payload")
+    if rc != 0 or not isinstance(payload, dict):
+        return False
+    return (
+        payload.get("status") in {"CAUGHT_EXCEPTION", "CAUGHT_MISMATCH"}
+        and payload.get("stage") in {"shifted", "ulp", "device", "alloc_on_dev0"}
+    )
 
 
 def _subcell_p0_2_census_and_replay() -> dict[str, Any]:
@@ -730,89 +871,27 @@ def _subcell_p0_2_census_and_replay() -> dict[str, Any]:
     replayed = 0
     for sig, (func, c_args, c_kwargs) in sorted(aten_samples.items(), key=lambda kv: str(kv[0])):
         op_name = sig[0]
-        # Skip non-deterministic/internal profiler ops if any; all zimtohrli ops are deterministic
-        args_aligned = tree_map(_clone_arg, c_args)
-        kwargs_aligned = tree_map(_clone_arg, c_kwargs)
-        args_shifted = tree_map(_clone_arg, c_args)
-        kwargs_shifted = tree_map(_clone_arg, c_kwargs)
+        failure = _replay_aten_signature(
+            func, c_args, c_kwargs, op_name=op_name, dev0=dev0, dev1=dev1
+        )
+        if failure is not None:
+            failures.append(failure)
+        else:
+            replayed += 1
 
-        try:
-            with torch.cuda.device(dev1):
-                out_aligned = func(*args_aligned, **kwargs_aligned)
-                torch.cuda.synchronize(dev1)
-        except Exception as exc:
-            failures.append({"op": op_name, "stage": "aligned", "error": repr(exc)})
-            continue
-
-        torch.cuda.set_device(0)
-        torch.cuda.synchronize(dev0)
-        torch.cuda.synchronize(dev1)
-        alloc0_before = torch.cuda.memory_stats(0).get("allocation.all.allocated", 0)
-        try:
-            out_shifted = func(*args_shifted, **kwargs_shifted)
-            torch.cuda.synchronize(dev1)
-        except Exception as exc:
-            failures.append({"op": op_name, "stage": "shifted", "error": repr(exc)})
-            continue
-        alloc0_after = torch.cuda.memory_stats(0).get("allocation.all.allocated", 0)
-        cur_after = torch.cuda.current_device()
-
-        replayed += 1
-        flat_aligned, _ = tree_flatten(out_aligned)
-        flat_shifted, _ = tree_flatten(out_shifted)
-        if len(flat_aligned) != len(flat_shifted):
-            failures.append({"op": op_name, "stage": "arity", "error": "output count mismatch"})
-            continue
-        # Check empty-allocation ops for device/shape/dtype/alloc0 only (uninitialized memory).
-        is_uninit = any(tok in op_name for tok in ("empty", "new_empty"))
-        for idx_o, (oa, os_) in enumerate(zip(flat_aligned, flat_shifted, strict=True)):
-            if isinstance(oa, torch.Tensor):
-                if not isinstance(os_, torch.Tensor):
-                    failures.append({"op": op_name, "stage": "type", "idx": idx_o})
-                    break
-                if os_.device != oa.device:
-                    failures.append({
-                        "op": op_name,
-                        "stage": "device",
-                        "expected": str(oa.device),
-                        "actual": str(os_.device),
-                    })
-                    break
-                if os_.shape != oa.shape or os_.dtype != oa.dtype:
-                    failures.append({"op": op_name, "stage": "meta", "idx": idx_o})
-                    break
-                if not is_uninit and not _bit_equal(os_, oa):
-                    failures.append({"op": op_name, "stage": "ulp", "idx": idx_o})
-                    break
-            elif isinstance(oa, (int, float, bool)):
-                if oa != os_ and not (isinstance(oa, float) and oa != oa and os_ != os_):
-                    failures.append({"op": op_name, "stage": "scalar", "idx": idx_o})
-                    break
-        if alloc0_after != alloc0_before:
-            failures.append({
-                "op": op_name,
-                "stage": "alloc_on_dev0",
-                "delta": int(alloc0_after - alloc0_before),
-            })
-        if cur_after != 0:
-            failures.append({"op": op_name, "stage": "cur_dev_changed", "cur": cur_after})
-
-    # Clean control: aten.add.Tensor on cuda:1 with current_device == 0
+    # Clean control: aten.add.Tensor replayed through the exact same oracle helper
     a1 = torch.linspace(0.1, 1.0, 64, device=dev1)
     b1 = torch.linspace(1.0, 2.0, 64, device=dev1)
-    with torch.cuda.device(dev1):
-        add_aligned = torch.ops.aten.add.Tensor(a1, b1)
-        torch.cuda.synchronize(dev1)
-    torch.cuda.set_device(0)
-    alloc0_b = torch.cuda.memory_stats(0).get("allocation.all.allocated", 0)
-    add_shifted = torch.ops.aten.add.Tensor(a1, b1)
-    torch.cuda.synchronize(dev1)
-    alloc0_a = torch.cuda.memory_stats(0).get("allocation.all.allocated", 0)
-    clean_control_ok = (
-        add_shifted.device == dev1
-        and _bit_equal(add_shifted, add_aligned)
-        and alloc0_a == alloc0_b
+    clean_failure = _replay_aten_signature(
+        torch.ops.aten.add.Tensor,
+        (a1, b1),
+        {},
+        op_name="aten.add.Tensor",
+        dev0=dev0,
+        dev1=dev1,
     )
+    clean_control_ok = clean_failure is None
+    assert clean_control_ok, f"aten.add.Tensor clean control failed: {clean_failure}"
     assert clean_control_ok, "aten.add.Tensor clean control failed!"
 
     if failures:
@@ -844,34 +923,77 @@ def _subcell_p0_2_census_and_replay() -> dict[str, Any]:
 
 
 def _subcell_p0_2_ldexp_control() -> dict[str, Any]:
-    """Isolated IMA-capable subprocess: live torch.ldexp #435 positive control."""
+    """Isolated IMA-capable subprocess: record aten.ldexp and replay through _replay_aten_signature."""
     import torch
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch.utils._pytree import tree_map
 
     _verify_two_distinct_gpus()
-    dev1 = torch.device("cuda", 1)
+    dev0, dev1 = torch.device("cuda", 0), torch.device("cuda", 1)
+
+    recorded: list[tuple[Any, Any, Any, str]] = []
+
+    class _RecordLdexp(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            op_name = str(func)
+            if "ldexp" in op_name and not recorded:
+                recorded.append((
+                    func,
+                    tree_map(_clone_tree_arg, args),
+                    tree_map(_clone_tree_arg, kwargs),
+                    op_name,
+                ))
+            return func(*args, **kwargs)
+
     with torch.cuda.device(dev1):
         x = torch.linspace(0.5, 1.5, 4096, device=dev1, dtype=torch.float32)
         e = torch.full((4096,), 3, device=dev1, dtype=torch.int32)
-        aligned = torch.ldexp(x, e)
+        with _RecordLdexp():
+            _ = torch.ldexp(x, e)
         torch.cuda.synchronize(dev1)
 
-    torch.cuda.set_device(0)
-    try:
-        shifted = torch.ldexp(x, e)
-        torch.cuda.synchronize(dev1)
-        matched = _bit_equal(shifted, aligned)
+    assert recorded, "TorchDispatchMode failed to record aten.ldexp!"
+    func, c_args, c_kwargs, op_name = recorded[0]
+
+    # Meta-control: if TORCHZIMTOHRLI_TEST_PATCH_LDEXP=1, wrap op in with torch.cuda.device(dev1)
+    # so the replay succeeds cleanly and MUST produce UNEXPECTED_MATCH (rc=1).
+    if os.environ.get("TORCHZIMTOHRLI_TEST_PATCH_LDEXP") == "1":
+        raw_func = func
+
+        def _patched_func(*a, **kw):
+            with torch.cuda.device(dev1):
+                return raw_func(*a, **kw)
+
+        replay_func = _patched_func
+    else:
+        replay_func = func
+
+    failure = _replay_aten_signature(
+        replay_func, c_args, c_kwargs, op_name=op_name, dev0=dev0, dev1=dev1
+    )
+    if failure is None:
         return {
-            "status": "CAUGHT_MISMATCH" if not matched else "UNEXPECTED_MATCH",
-            "caught": not matched,
+            "status": "UNEXPECTED_MATCH",
+            "op": op_name,
+            "stage": None,
+            "caught": False,
             "error": None,
-            "matched": matched,
         }
-    except Exception as exc:
-        return {
-            "status": "CAUGHT_EXCEPTION",
-            "caught": True,
-            "error": repr(exc),
-        }
+    stage = failure.get("stage")
+    if stage == "shifted":
+        status = "CAUGHT_EXCEPTION"
+    elif stage in {"ulp", "device", "alloc_on_dev0"}:
+        status = "CAUGHT_MISMATCH"
+    else:
+        status = "UNEXPECTED_FAILURE"
+    return {
+        "status": status,
+        "op": op_name,
+        "stage": stage,
+        "caught": status in {"CAUGHT_EXCEPTION", "CAUGHT_MISMATCH"},
+        "error": failure.get("error"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1607,19 +1729,37 @@ def run_worker(cells: list[str], *, run_pytest: str | None = None, check_dist: b
     if "p0_2" in cells:
         res_c = _run_subcell("p0_2_census", timeout=150, extra_env={"CUDA_LAUNCH_BLOCKING": "1"})
         res_l = _run_subcell("p0_2_ldexp_ctrl", timeout=60, extra_env={"CUDA_LAUNCH_BLOCKING": "1"})
+        res_l_patched = _run_subcell(
+            "p0_2_ldexp_ctrl",
+            timeout=60,
+            extra_env={"CUDA_LAUNCH_BLOCKING": "1", "TORCHZIMTOHRLI_TEST_PATCH_LDEXP": "1"},
+        )
         c_ok = res_c["returncode"] == 0 and (res_c["payload"] or {}).get("status") == "PASS"
-        # ldexp control catches #435 either via caught=True payload OR non-zero subprocess crash (IMA)
-        l_caught = (res_l["returncode"] != 0) or bool((res_l["payload"] or {}).get("caught"))
-        ok = c_ok and l_caught
-        report["cells"]["p0_2"] = {"census_replay": res_c, "ldexp_control": res_l, "ldexp_caught": l_caught}
+        l_caught = _is_ldexp_control_caught(res_l)
+        # Verify the control gate FAILS (returns False) when torch.ldexp is patched to behave correctly!
+        l_patched_rejected = (
+            not _is_ldexp_control_caught(res_l_patched)
+            and res_l_patched["returncode"] == 1
+            and (res_l_patched["payload"] or {}).get("status") == "UNEXPECTED_MATCH"
+        )
+        ok = c_ok and l_caught and l_patched_rejected
+        report["cells"]["p0_2"] = {
+            "census_replay": res_c,
+            "ldexp_control": res_l,
+            "ldexp_caught": l_caught,
+            "ldexp_patched_meta_control": res_l_patched,
+            "ldexp_patched_rejected": l_patched_rejected,
+        }
         print(
             f"[P0.2] ok={ok} census_ok={c_ok} ldexp_caught={l_caught} "
-            f"elapsed={res_c['elapsed_s'] + res_l['elapsed_s']:.2f}s",
+            f"ldexp_patched_rejected={l_patched_rejected} "
+            f"elapsed={res_c['elapsed_s'] + res_l['elapsed_s'] + res_l_patched['elapsed_s']:.2f}s",
             flush=True,
         )
         if not ok:
             print("CENSUS:", res_c["stdout_tail"], res_c["stderr_tail"], flush=True)
             print("LDEXP:", res_l["stdout_tail"], res_l["stderr_tail"], flush=True)
+            print("LDEXP_PATCHED:", res_l_patched["stdout_tail"], res_l_patched["stderr_tail"], flush=True)
             overall_ok = False
 
     if "p0_3" in cells:

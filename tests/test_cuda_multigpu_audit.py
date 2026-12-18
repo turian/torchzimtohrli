@@ -443,10 +443,21 @@ def test_p0_2_operator_census_and_device_shift_replay_oracle():
     assert res["payload"]["canary_backward_profiler"] is True
     assert res["payload"]["clean_control_ok"] is True
 
-    # Live torch.ldexp #435 positive control in isolated IMA-capable subprocess
+    # Live torch.ldexp #435 positive control replayed through the exact same replay oracle helper
     ctrl = _run_audit_subcell("p0_2_ldexp_ctrl", timeout=60, extra_env={"CUDA_LAUNCH_BLOCKING": "1"})
-    caught = (ctrl["rc"] != 0) or bool((ctrl["payload"] or {}).get("caught"))
-    assert caught, f"Live torch.ldexp positive control was NOT caught: {ctrl}"
+    assert ctrl["rc"] == 0, f"Live torch.ldexp control exited {ctrl['rc']}: {ctrl}"
+    assert ctrl["payload"] is not None, f"Missing payload from torch.ldexp control: {ctrl}"
+    assert ctrl["payload"]["status"] in {"CAUGHT_EXCEPTION", "CAUGHT_MISMATCH"}, ctrl
+    assert ctrl["payload"]["stage"] in {"shifted", "ulp", "device", "alloc_on_dev0"}, ctrl
+
+    # Meta-control: patching torch.ldexp to execute on cuda:1 must NOT pass the control gate
+    ctrl_patched = _run_audit_subcell(
+        "p0_2_ldexp_ctrl",
+        timeout=60,
+        extra_env={"CUDA_LAUNCH_BLOCKING": "1", "TORCHZIMTOHRLI_TEST_PATCH_LDEXP": "1"},
+    )
+    assert ctrl_patched["rc"] == 1, f"Patched torch.ldexp control unexpectedly exited 0: {ctrl_patched}"
+    assert (ctrl_patched["payload"] or {}).get("status") == "UNEXPECTED_MATCH", ctrl_patched
 
 
 def test_p0_3_capture_query_correctness():
