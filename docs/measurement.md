@@ -1,13 +1,15 @@
 # Interpreting a benchmark record
 
+A `MEASURED` record means we completed this workload and repeated its channel
+distances. [CUDA agreement](https://github.com/turian/torchzimtohrli/issues/22)
+and [production speed](https://github.com/turian/torchzimtohrli/issues/11)
+require separate evidence. The sections below say which code, settings and
+CUDA environment produced a record and what its timers covered.
+
 We run the [benchmark harness](benchmark.md) once per profile, device and
 transfer scope. The same command emits both the observations and the settings
 we need to interpret them. We match the recipe, ordered input hashes, shape,
-thread budget and transfer scope before comparing timings. A `MEASURED`
-record means we completed this workload and repeated its channel distances.
-[CUDA agreement](https://github.com/turian/torchzimtohrli/issues/22) and
-[production speed](https://github.com/turian/torchzimtohrli/issues/11) require
-separate evidence.
+thread budget and transfer scope before comparing timings.
 
 ## Which code and settings ran?
 

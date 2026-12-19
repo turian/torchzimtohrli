@@ -1,5 +1,9 @@
 # Can an installed wheel take the wrong path and still score zero?
 
+Yes. On the tie below, changing one comparison in the installed selector moves
+the path while the distance stays zero, so our regression checks the path
+itself.
+
 We use the [three-frame tie](https://github.com/turian/verifyzimtohrli/blob/1705c1bfe47f80da0ed3ca3aa2e1d6c7a96262d6/tests/mutations.rs#L155-L164)
 to check one decision in the [installed selector](https://github.com/turian/torchzimtohrli/blob/5fd588f44533256b16a28928c00f890d60b30374/src/torchzimtohrli/_alignment.py#L79-L94).
 We supply two identical arrays of three frames and 128 float32 features.

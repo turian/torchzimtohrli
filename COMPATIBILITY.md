@@ -1,8 +1,9 @@
 # Compatibility and Semantic Versioning Policy
 
-This document defines the public API stability and numerical compatibility
-contract for torchzimtohrli beginning with the `1.0.0` series, together with a
-migration guide from `0.9.x`.
+Beginning with the `1.0.0` series, torchzimtohrli keeps its public names and
+signatures stable within a major version and keeps scores within the pinned
+reference tolerances. This page states that contract and gives a migration
+guide from `0.9.x`.
 
 ## Public API surface
 
@@ -20,18 +21,20 @@ never overwrites a caller's `__version__`):
 | `Zimtohrli(fs=48_000, *, channel_dim=None, channel_reduction="mean", backend="auto", **kwargs)` | `torchmetrics.Metric` | Stateful metric subclass (`higher_is_better=False`, `is_differentiable=True`, `full_state_update=False`) using `(preds, target)` order in `forward` and `update`. Lazily imported; requires the optional `torchzimtohrli[metrics]` extra. |
 | `__version__` | `str` | Installed package version string. |
 
-Internal submodules under `torchzimtohrli.*` (including `torchzimtohrli._api`,
+We maintain internal submodules under `torchzimtohrli.*` (including `torchzimtohrli._api`,
 `torchzimtohrli._alignment`, `torchzimtohrli._cuda_fused`,
 `torchzimtohrli._filterbank`, `torchzimtohrli._inputs`, `torchzimtohrli._nsim`,
-`torchzimtohrli._perceptual`, and `torchzimtohrli._resonator`) are maintained
-for internal tests and [verifyzimtohrli](https://github.com/turian/verifyzimtohrli)
-observers. They are not part of the SemVer `1.0` stability guarantee and may
+`torchzimtohrli._perceptual`, and `torchzimtohrli._resonator`) for internal
+tests and [verifyzimtohrli](https://github.com/turian/verifyzimtohrli)
+observers. They fall outside the SemVer `1.0` stability guarantee and may
 change or be reorganized without a major version bump.
 
 ## Semantic Versioning (`1.x`): API + reference-tolerance SemVer
 
-We follow **API + reference-tolerance Semantic Versioning** across `1.x`, **not**
-cross-release bitwise floating-point invariance:
+Across `1.x` we follow **API + reference-tolerance Semantic Versioning**. The
+version number tracks the public API and agreement with the pinned reference
+within its tolerances. Trailing floating-point bits and tie-sensitive alignment
+moves may still change between releases, as the baseline section below explains.
 
 - **Major (`2.0.0`):** Breaking changes to `torchzimtohrli.__all__`, public
   signatures, argument ordering, return container fields, input validation
@@ -76,10 +79,10 @@ Release notes and records pinned-reference findings in
 Prior to `1.0`, the top-level `torchzimtohrli` namespace mixed prediction-first
 entry points (`zimtohrli(preds, target)`, `Zimtohrli()(preds, target)`) with
 reference-first entry points (`distance(reference, estimate)`,
-`distance_batch(reference, estimate)`). Because Zimtohrli alignment tie-breaking
-and perceptual scaling are asymmetric, exposing both positional orders at the
-top level allowed silent argument swaps (for example, swapping a 5,640-sample
-pair changes Google's dissimilarity score from `0.01363` to `0.00958`).
+`distance_batch(reference, estimate)`). Zimtohrli alignment tie-breaking
+and perceptual scaling are asymmetric, so exposing both positional orders at the
+top level allowed silent argument swaps. For example, swapping a 5,640-sample
+pair changes Google's dissimilarity score from `0.01363` to `0.00958`.
 
 In the unified API, all positional tensor calls use **`(preds, target)`**
 (degraded/estimate first, clean reference second), and DSP-oriented

@@ -1,10 +1,10 @@
 # Which package did we test?
 
-We build release and source-checkout archives for version `0.9.3` (aligned with
+We identify each tested archive by its SHA-256 and keep the source commit and
+lock digest alongside it, because a version string alone can refer to many
+builds. We build release and source-checkout archives for version `0.9.3` (aligned with
 [CITATION.cff](../CITATION.cff), released `2026-12-18`, and the
-[v0.9.3 release](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.3)).
-A version string alone can refer to many builds, so we identify each archive by
-its SHA-256 and keep the source commit and lock digest alongside it. The
+[v0.9.3 release](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.3)). The
 [installed-distribution checks](https://github.com/turian/torchzimtohrli/issues/10)
 cover the Python package. The
 [independent numerical checks](https://github.com/turian/verifyzimtohrli/issues/9)
@@ -48,15 +48,15 @@ metadata. Separately from the locked Linux x86-64 suite, the
 verifies installation, warm import speed and core CPU smoke tests on Linux
 x86-64 at the minimum floor (Python 3.11 and Torch 2.4.0), macOS arm64
 (including the MPS rejection guard), Windows x86-64 and Linux arm64. These
-smoke runs establish cross-platform installation and API sanity rather than
-full numerical qualification against Google’s C++ reference on every platform
-or CUDA driver.
+smoke runs establish cross-platform installation and API sanity. They do not
+qualify numerical agreement with Google’s C++ reference on every platform or
+CUDA driver.
 
 ### Which Python and Torch versions can we install?
 
-We require Python `>=3.11,<3.16` (`BaseException.add_note` in role-annotated
-validation errors requires Python 3.11+, and PyTorch wheels currently span
-through Python 3.15). Published `0.9.0` on PyPI still installs
+We require Python `>=3.11,<3.16`. Role-annotated validation errors use
+`BaseException.add_note`, which requires Python 3.11+, and PyTorch wheels
+currently span through Python 3.15. Published `0.9.0` on PyPI still installs
 `torchmetrics>=1.9` unconditionally, and `0.9.1`–`0.9.2` pinned
 `torch>=2.14.1`. We now publish `torch>=2.4.0` as the sole required
 dependency and `torchmetrics>=1.9` under the optional `metrics` extra
@@ -64,10 +64,14 @@ dependency and `torchmetrics>=1.9` under the optional `metrics` extra
 that provides the device-typed `torch.is_autocast_enabled(device_type)`,
 CPU `float16` autocast and `torch.OutOfMemoryError` APIs used by our guards
 while passing the full CPU test suite on Python 3.11. Two upstream PyTorch
-differences apply below 2.14: `torch.compiler.disable` does not accept
-`reason=` before PyTorch 2.8 (we fall back to `torch.compiler.disable(fn)`),
-and `torch.clamp(0, 1)` returns subgradient 1 at the boundary `1.0` on PyTorch
-2.4–2.13 versus subgradient 0 on PyTorch 2.14+. The bounds on our
+differences apply below 2.14.
+
+- `torch.compiler.disable` does not accept `reason=` before PyTorch 2.8, so we
+  fall back to `torch.compiler.disable(fn)`.
+- `torch.clamp(0, 1)` returns subgradient 1 at the boundary `1.0` on PyTorch
+  2.4–2.13 and subgradient 0 on PyTorch 2.14+.
+
+The bounds on our
 [locked environment](../pyproject.toml) apply to development and replay.
 As in [TorchMetrics](https://github.com/Lightning-AI/torchmetrics/blob/1802f1d2798181cb3deca1fb9c406e0c1dcd4b52/setup.py#L46-L75),
 we let applications resolve newer dependencies. We would add an upper
@@ -114,11 +118,11 @@ We audit both archives against an explicit list of modules, notices, licenses
 and metadata. We check that an added recording would fail. We install each
 archive in its own temporary environment outside the checkout. We remove
 the sdist build backend before exercising the installed code. The
-[installation probe](../tools/check_dist.py) checks the import location,
-injects the checkout to confirm rejection, verifies that `import torchzimtohrli`
-and the [PCM16 WAV](../examples/score_wav.py) example run with Torch alone while
-accessing `Zimtohrli` raises `ModuleNotFoundError` naming
-`torchzimtohrli[metrics]`, and then installs the locked `metrics` extra to run
+[installation probe](../tools/check_dist.py) checks the import location and
+injects the checkout to confirm rejection. With Torch alone, it verifies that
+`import torchzimtohrli` and the [PCM16 WAV](../examples/score_wav.py) example
+run and that accessing `Zimtohrli` raises `ModuleNotFoundError` naming
+`torchzimtohrli[metrics]`. It then installs the locked `metrics` extra and runs
 the [tensor](../examples/tensors.py) example before adding test dependencies.
 We then add the locked test group and require executed public API, TorchMetrics
 and WAV decoding tests in each environment.

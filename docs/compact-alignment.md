@@ -1,5 +1,10 @@
 # How much prefix storage does the forward walk need?
 
+A rolling walk needs two prefix diagonals where the full grid needs every
+prefix cell. On an L4 with 64 lanes and 681 frames per axis, this cut the
+extra peak memory from 229.78 MiB to 4.00 MiB and raised the median time
+from 702.6 ms to 755.9 ms ([measurements below](#memory-and-time-on-an-l4)).
+
 We compare two development implementations of the
 [Google walk](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L545-L622).
 Both receive the same binary64 local costs. We fill one complete prefix

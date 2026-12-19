@@ -1,7 +1,8 @@
 # What does the gradient measure?
 
-We differentiate the raw channel perceptual dissimilarity (`1 - NSIM`, named
-`Distance` in Google’s API) with respect to the estimate samples. Autograd
+The gradient measures how the raw channel perceptual dissimilarity
+(`1 - NSIM`, named `Distance` in Google’s API) changes with the estimate
+samples while every discrete decision stays fixed. Autograd
 produces branch-conditioned local derivatives—holding the selected DTW
 alignment path, the winning peak `argmax` coordinates, and the NSIM clamp
 branches fixed—and follows the selected ordered frame pairs, including repeats.
@@ -97,7 +98,7 @@ backward on the same device, record the gradient residual under `repeat`,
 and withhold a pass if the gradient or execution settings change. We compare
 that unchanged replay with one projected step of size 1/512 along the negative
 gradient normalized by its largest absolute sample. The decrease must exceed 8ε with the same
-decisions. We only interpret this as a numerical change in this distance.
+decisions. We interpret this only as a numerical change in this distance.
 
 The `directional_verdict` covers the sweep alone. The `verdict` covers the
 full probe. The command exits 0 when the development checks also have a

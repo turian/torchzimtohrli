@@ -1,7 +1,9 @@
 # Eight-second batch regression
 
-We check the [14-pair workload](https://github.com/turian/torchzimtohrli/issues/7)
-through three public calls. We keep this forward regression separate from
+This forward regression scores the eight-second
+[14-pair workload](https://github.com/turian/torchzimtohrli/issues/7)
+through three public calls and checks that each output stays with its own
+input pair and channel. We keep it separate from
 [throughput measurement](benchmark.md) and independent CPU and CUDA qualification.
 
 ## Run on an approved worker

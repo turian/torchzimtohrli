@@ -1,6 +1,9 @@
 # Preflight for the ODAQ listening study
 
-We keep the [independent regression controls](replay-controls.md) outside the real listening trials.
+This preflight checks the whole private ODAQ stage before the first forward
+call, so a bad file, device or batch plan stops the run before it writes any
+result. We keep the [independent regression controls](replay-controls.md)
+outside the real listening trials.
 
 We use [the verifier’s stage](https://github.com/turian/verifyzimtohrli/blob/4e921bd4a6b37671b20fc52cac9ddf9712dae309/docs/odaq.md)
 and the [offline command](benchmark.md#replay-googles-odaq-listening-test-pairs).

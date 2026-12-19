@@ -87,9 +87,9 @@ grids and repeated frames in both orientations of a rectangular grid.
 One binary32 step can change the selected axis. With $a=(0,0,4)$ and
 $b=(0,3,1)$, the two axial costs tie at $(1,1)$ and we choose $(2,1)$.
 Replacing the last estimate by $1-2^{-24}$ makes $(1,2)$ cheaper by
-about $3.85\times10^{-8}$. We deliberately round the interior prefix
-costs to binary32 before walking. That restores the tie and our transition
-check rejects the changed successor at $(1,1)$.
+about $3.85\times10^{-8}$. As a planted mistake, we deliberately round the
+interior prefix costs to binary32 before walking. That restores the tie, and
+our transition check rejects the changed successor at $(1,1)$.
 
 With `tests/test_cuda_walk.py` we compare every CUDA prefix on supplied
 costs, then check the path on supplied frames. We shift one reversal

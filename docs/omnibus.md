@@ -1,8 +1,10 @@
 # Development guide
 
-The [product roadmap](https://github.com/turian/torchzimtohrli/issues/1)
-tracks scope and dependencies. Follow the links below for acceptance criteria
-and current results.
+This guide routes each development question to the work item that answers it
+and each scorer stage to its reference page. The
+[product roadmap](https://github.com/turian/torchzimtohrli/issues/1)
+tracks scope and dependencies. Each linked work item holds its acceptance
+criteria and current results.
 
 ## Where to start
 
@@ -18,13 +20,13 @@ and current results.
 
 ## The first implementation decision
 
-The order in which we develop stages differs from their signal flow.
+We develop the stages in a different order from the signal flow.
 [Google’s analyzer](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L481-L500) combines the resonator output
-and a linear filter output before driving the 128 rotators. We can first
-replay the rotators on recorded inputs, then verify the composed waveform
+and a linear filter output before driving the 128 rotators. We can therefore
+replay the rotators on recorded inputs first, then verify the composed waveform
 path against the same trace.
 
-We’ll keep the Torch runtime independent of the verification suite. An
+We keep the Torch runtime independent of the verification suite. An
 [optional JAX investigation](https://github.com/turian/torchzimtohrli/issues/14)
 can reuse the numerical fixtures after the release.
 
@@ -33,9 +35,10 @@ can reuse the numerical fixtures after the release.
 We run `make help` for the available checks and use the
 [installation guide](packaging.md) for the locked environment and the
 two independent distribution installs. We follow the [release procedure](release.md)
-to retain the candidate, qualify it and verify the published bytes. We follow TorchMetrics Audio
-for the main [functional and stateful interfaces](../README.md).
-We retain [reference-first helpers](api.md) for explicit channel folds.
+to retain the candidate, qualify it and verify the published bytes. The main
+[functional and stateful interfaces](../README.md) follow TorchMetrics Audio.
+The [API reference](api.md) describes the keyword-only reference-first helper
+and the channel folds.
 
 We can trace a waveform through [FIR and resonance](resonator.md),
 [rotators](filterbank.md), [perceptual mapping](perceptual.md),

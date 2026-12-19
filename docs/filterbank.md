@@ -83,34 +83,36 @@ differences, long-run drift, throughput or peak memory. We still need a
 
 ## Subnormal decay on Intel CPUs
 
-After a transient followed by digital silence, the ear-drum
-[resonator](resonator.md) decays into binary32 subnormals (at zero-based
-sample 5,086 for a 48 kHz leading unit impulse) and enters a 44-sample
-subnormal limit cycle beginning at zero-based sample 6,319 (`acc0` extrema
-`−16 · 2^-149` to `+16 · 2^-149`, `acc1` extrema `−108 · 2^-149` to
-`+112 · 2^-149`), leaving 88.733% (`42,592 / 48,000`) of `drive` samples
-subnormal across a one-second clip and feeding subnormal tails into all 128
-rotator accumulators in `frame_energy`
+On an Intel Xeon 6975P-C, scoring an impulse followed by silence took
+4.07 times as long as scoring white noise with flush-to-zero disabled.
+The ear-drum [resonator](resonator.md) decays into binary32 subnormals, at
+zero-based sample 5,086 for a 48 kHz leading unit impulse. It enters a
+44-sample subnormal limit cycle beginning at zero-based sample 6,319 (`acc0`
+extrema `−16 · 2^-149` to `+16 · 2^-149`, `acc1` extrema `−108 · 2^-149` to
+`+112 · 2^-149`). Across a one-second clip this leaves 88.733%
+(`42,592 / 48,000`) of `drive` samples subnormal and feeds subnormal tails into
+all 128 rotator accumulators in `frame_energy`
 ([torchzimtohrli#208](https://github.com/turian/torchzimtohrli/issues/208)).
-In our measured configurations (eight mono 48,000-sample lanes under
-`torch.no_grad()`, one intra-op thread on CPU), hardware subnormal microcode
-assists slowed Intel Xeon CPU `frame_energy` and scoring by 2.1x–4.1x
-relative to white noise when flush-to-zero was disabled, whereas no slowdown
-was observed on the measured AMD EPYC (1.00x–1.01x), Apple arm64
-(0.86x–0.96x) or NVIDIA L4 CUDA (0.997x fused on eight lanes, 1.008x eager
-on one lane) configurations.
 
-We do not call `torch.set_flush_denormal(True)` inside the package because
-PyTorch exposes no getter to restore the caller's thread-local MXCSR flag
-and mutating ambient process state is forbidden by
-[our ambient-state tests](../tests/test_ambient_state.py). We also do not
-add per-sample masking inside `_process`, which would break subnormal
-parity controls and slow down normal audio on every backend. Callers scoring
-silent-tail audio on Intel CPUs may opt in per thread with
-`torch.set_flush_denormal(True)` (restoring `False` afterward if needed):
-because the perceptual [noise floor](../src/torchzimtohrli/_perceptual.py)
-has a minimum value of `744,465.62` (binary32 ULP `0.0625`), subnormal
-rotator energies below `2^-126` sit more than `10^36` times below one ULP
-of the floor, and enabling flush-denormal returned the Intel Xeon
-impulse-to-noise ratio to `1.00x–1.01x` while leaving the measured
-unit-impulse, white-noise and ambient-state batch scores bitwise unchanged.
+We measured eight mono 48,000-sample lanes under `torch.no_grad()`, with one
+intra-op thread on CPU. On that Xeon, the same comparison gave a ratio of
+3.33 for `frame_energy` alone. With flush-to-zero enabled, both ratios fell
+to 1.00. We observed no slowdown on the measured
+AMD EPYC (1.00x–1.01x), Apple arm64 (0.86x–0.96x) or NVIDIA L4 CUDA (0.997x
+fused on eight lanes, 1.008x eager on one lane) configurations.
+
+Callers scoring silent-tail audio on Intel CPUs may opt in per thread with
+`torch.set_flush_denormal(True)`, restoring `False` afterward if needed. The
+perceptual [noise floor](../src/torchzimtohrli/_perceptual.py) has a minimum
+value of `744,465.62` (binary32 ULP `0.0625`), so subnormal rotator energies
+below `2^-126` sit more than `10^36` times below one ULP of the floor. Enabling
+flush-denormal returned the Intel Xeon impulse-to-noise ratio to `1.00x–1.01x`
+and left the measured unit-impulse, white-noise and ambient-state batch scores
+bitwise unchanged.
+
+We do not call `torch.set_flush_denormal(True)` inside the package. PyTorch
+exposes no getter to restore the caller's thread-local MXCSR flag, and
+[our ambient-state tests](../tests/test_ambient_state.py) forbid mutating
+ambient process state. We also do not add per-sample masking inside
+`_process`, which would break subnormal parity controls and slow down normal
+audio on every backend.
