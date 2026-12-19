@@ -6,7 +6,7 @@ We provide **discovery tooling** (not verification evidence) consisting of a per
 
 - **Discovery tooling only:** Release tolerances, independent expectations, and verification verdicts belong in `verifyzimtohrli` (see [`verifyzimtohrli/docs/budgets.md`](https://github.com/turian/verifyzimtohrli/blob/main/docs/budgets.md)). A zero exit code from this harness is not verification evidence.
 - **Triage threshold (`1e-6`):** The default `--abs-tol 1e-6` is a triage threshold chosen for fuzz discovery to separate larger discrepancies from small `f32` rounding differences; it is not an approved release tolerance.
-- **Non-bit-exact reporting:** Every run reports `non_bit_exact_count` as a primary top-level result metric alongside `total_channel_evals` and records the first non-bit-exact witnesses (`case_label`, `input_sha256`, `torch_f32_hex`, `cpp_f32_hex`, `distance_ulp_diff`, `nsim_ulp_diff`, `torch_path_sha256`, and `cpp_path_sha256`) in the JSON report so sub-threshold ULP drift remains visible.
+- **Non-bit-exact reporting and path coverage:** Every run reports `non_bit_exact_count` alongside explicit path-coverage counts (`paths_checked`, `paths_matched`, `within_tol_path_mismatches`, and `paths_skipped`) as primary top-level metrics. Deterministic adversarial cases, all non-bit-exact cases, and a bounded deterministic schedule of bit-exact Hypothesis cases verify DTW alignment paths and fail on any path mismatch even when distances agree. Full per-case witness records are written only to a private (`0o600`) `--output-json` file when configured; stdout prints a redacted summary by default.
 
 ## Security findings and bug reporting
 
@@ -21,7 +21,7 @@ Because this harness drives Google's C++ code with adversarial inputs, any refer
 - **Compiler and flags:** GCC 14.2.0 (`gcc:14.2.0-bookworm`) with `-std=c++17 -O3 -march=x86-64 -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC`.
 - **SHA-256 verified inputs:** `google/zimtohrli@bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94`, `google/highway@7fff3c667fb62475cdfb2b6c441452c8223c1a67`, and `cpython-3.13.9+20251014` standalone runtime matching [`verifyzimtohrli/adapters/reference/pins.json`](https://github.com/turian/verifyzimtohrli/blob/main/adapters/reference/pins.json).
 - **Startup SSE2 verification:** [`worker.cc`](worker.cc) enforces `static_assert(HWY_TARGETS == HWY_SSE2)` and `static_assert(HWY_STATIC_TARGET == HWY_SSE2)` at compile time and emits the active target and mask (`0x4000`) in its `READY` handshake; [`protocol.py`](protocol.py) fails closed on any non-`SSE2` target, unexpected mask, or commit mismatch.
-- **Resource and IPC isolation:** [`worker.cc`](worker.cc) and [`protocol.py`](protocol.py) enforce `RLIMIT_AS` (4 GiB default), redirect `stderr` to a bounded temporary file (preventing pipe-buffer deadlocks), verify exact echoed request IDs, and restart the worker automatically on `ERR`, timeout, EOF, or stderr-cap rotation.
+- **Resource and IPC isolation:** [`worker.cc`](worker.cc) and [`protocol.py`](protocol.py) enforce `RLIMIT_AS` (4 GiB default), monitor stderr size limits during execution, bound stdout line length, reject truncated EOF lines without a trailing newline, verify exact echoed request IDs, clean up child processes and temporary files on `BaseException`, and cleanly reap and restart terminated workers while recording unexpected restarts.
 - **Hypothesis cache:** Every `@settings` sets `database=None` so failing examples are not persisted to a Hypothesis example database. Hypothesis may still create a `.hypothesis/constants/` cache (with its own `.gitignore`, holding no examples) in the working directory.
 
 ## Files
@@ -35,8 +35,10 @@ Because this harness drives Google's C++ code with adversarial inputs, any refer
 
 Whenever `|torch - cpp|` exceeds the triage threshold (`--abs-tol`), we compare exact DTW alignment path hashes (`SHA-256` over little-endian `(uint32, uint32)` pairs). Disagreements on an identical DTW path are always classified as `same_path_divergence`. When paths differ, we evaluate four `±1 ULP` float32 input perturbations (`ref ± 1 ULP`, `est ± 1 ULP`, clamped to `[-1, 1]`):
 
-- If any `±1 ULP` probe reaches an agreeing DTW path yet still exceeds the triage threshold, we classify the case as `same_path_divergence`.
-- Otherwise, if `±1 ULP` flips the C++ reference path or switches either side onto the other's path, we classify the case as a discrete `dtw_tie_flip`.
+- If any `±1 ULP` probe reaches an agreeing DTW path yet still exceeds the triage threshold or produces a non-finite distance, we classify the case as `same_path_divergence`.
+- If any `±1 ULP` probe produces a non-finite distance on disagreeing paths, we reject it unconditionally as `path_divergence`.
+- Otherwise, if at least one `±1 ULP` probe reaches positive same-path agreement within the triage threshold and either side's perturbed path matches the other's baseline path, we classify the case as a discrete `dtw_tie_flip`.
+- Otherwise, if either side's path flips under `±1 ULP` without reaching positive same-path agreement onto the other side's baseline path, we classify the case as `unresolved_path_sensitive` (never excused as a tie flip).
 - Otherwise, both paths are locally stable under `±1 ULP` perturbation and we classify the case as a `path_divergence`.
 
 ## Usage

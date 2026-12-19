@@ -57,6 +57,9 @@ DEFAULT_MAX_NON_BIT_EXACT_WITNESSES = 10
 DEFAULT_STARTUP_TIMEOUT_S = 15.0
 DEFAULT_EVAL_TIMEOUT_S = 60.0
 DEFAULT_MAX_STDERR_BYTES = 1024 * 1024
+DEFAULT_MAX_STDOUT_LINE_BYTES = 64 * 1024
+DEFAULT_STDERR_POLL_INTERVAL_S = 0.02
+DEFAULT_STDERR_GRACE_S = 0.1
 
 _HEX8_RE = re.compile(r"^[0-9a-f]{8}$")
 _HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
@@ -72,15 +75,27 @@ class WorkerTimeoutError(ProtocolError):
     """Raised when a worker request exceeds its deadline."""
 
 
+class WorkerStderrLimitError(ProtocolError):
+    """Raised when a worker exceeds its stderr byte limit during execution."""
+
+
 class WorkerEvalError(RuntimeError):
     """Raised when the worker reports a structured ERR reply."""
 
-    def __init__(self, req_id: str, error_id: str, message: str, stderr_tail: str = "") -> None:
+    def __init__(
+        self,
+        req_id: str,
+        error_id: str,
+        message: str,
+        stderr_tail: str = "",
+        stderr_bytes: int = 0,
+    ) -> None:
         self.req_id = req_id
         self.error_id = error_id
         self.worker_message = message
         self.stderr_tail = stderr_tail
-        super().__init__(f"[{req_id}] {error_id}: {message}")
+        self.stderr_bytes = int(stderr_bytes)
+        super().__init__(f"[{req_id}] {error_id} (stderr_bytes={self.stderr_bytes})")
 
 
 class StateLeakageError(AssertionError):
@@ -148,6 +163,8 @@ class DivergenceClassification:
     torch_1ulp_matched_cpp_path: bool
     agreeing_probe_max_diff: float | None
     probes: list[dict] = field(default_factory=list)
+    torch_path_flipped_on_1ulp: bool = False
+    any_nonfinite_probe: bool = False
 
 
 def float32_to_hex(value: float) -> str:
@@ -309,11 +326,18 @@ def classify_divergence(
       - "within_tolerance": both distances finite and |torch - cpp| <= abs_tol.
       - "same_path_divergence": distances disagree on an identical DTW path (or on an
         agreeing path reached after ±1 ULP perturbation), or non-finite on same path.
-      - "dtw_tie_flip": DTW paths differ, both distances are finite, no agreeing ±1 ULP
-        probe exceeds abs_tol, and ±1 ULP perturbation flips the C++ path or switches
-        one implementation onto the other's path.
+      - "dtw_tie_flip": DTW paths differ, all baseline and probe distances are finite,
+        at least one ±1 ULP probe achieves positive same-path agreement with
+        |torch - cpp| <= abs_tol, no agreeing probe exceeds abs_tol, and a perturbed
+        path on one side equals the other side's baseline path
+        (cpp_matched_torch or torch_matched_cpp).
+      - "unresolved_path_sensitive": DTW paths differ, all probe distances are finite,
+        and at least one side's path flips under ±1 ULP without reaching positive
+        same-path agreement onto the other side's baseline path (never excused as a
+        tie flip).
       - "path_divergence": DTW paths differ and remain locally stable under ±1 ULP
-        perturbations (genuine frontend/alignment/logic bug), or non-finite on distinct path.
+        perturbations, or any baseline or ±1 ULP probe distance is non-finite on
+        disagreeing paths.
     """
     same_path = (
         baseline_cpp.path_sha256 == baseline_torch.path_sha256
@@ -332,6 +356,8 @@ def classify_divergence(
             torch_1ulp_matched_cpp_path=False,
             agreeing_probe_max_diff=None,
             probes=[],
+            torch_path_flipped_on_1ulp=False,
+            any_nonfinite_probe=False,
         )
 
     if not both_finite:
@@ -344,6 +370,8 @@ def classify_divergence(
             torch_1ulp_matched_cpp_path=False,
             agreeing_probe_max_diff=None,
             probes=[],
+            torch_path_flipped_on_1ulp=False,
+            any_nonfinite_probe=False,
         )
 
     if same_path:
@@ -356,11 +384,15 @@ def classify_divergence(
             torch_1ulp_matched_cpp_path=False,
             agreeing_probe_max_diff=None,
             probes=[],
+            torch_path_flipped_on_1ulp=False,
+            any_nonfinite_probe=False,
         )
 
     cpp_flipped = False
+    torch_flipped = False
     cpp_matched_torch = False
     torch_matched_cpp = False
+    any_nonfinite_probe = False
     agreeing_diffs: list[float] = []
     probe_rows: list[dict] = []
 
@@ -372,10 +404,14 @@ def classify_divergence(
             and p_cpp.path_len == p_torch.path_len
         )
         p_both_finite = math.isfinite(p_cpp.distance) and math.isfinite(p_torch.distance)
+        if not p_both_finite:
+            any_nonfinite_probe = True
         p_abs_diff = abs(p_torch.distance - p_cpp.distance) if p_both_finite else math.inf
 
         if p_cpp.path_sha256 != baseline_cpp.path_sha256 or p_cpp.path_len != baseline_cpp.path_len:
             cpp_flipped = True
+        if p_torch.path_sha256 != baseline_torch.path_sha256 or p_torch.path_len != baseline_torch.path_len:
+            torch_flipped = True
         if p_cpp.path_sha256 == baseline_torch.path_sha256 and p_cpp.path_len == baseline_torch.path_len:
             cpp_matched_torch = True
         if p_torch.path_sha256 == baseline_cpp.path_sha256 and p_torch.path_len == baseline_cpp.path_len:
@@ -390,6 +426,7 @@ def classify_divergence(
                 "torch_dist": p_torch.distance,
                 "abs_diff": p_abs_diff,
                 "same_path": p_same_path,
+                "both_finite": p_both_finite,
                 "cpp_path_len": p_cpp.path_len,
                 "cpp_path_sha256": p_cpp.path_sha256[:16],
                 "torch_path_len": p_torch.path_len,
@@ -400,8 +437,12 @@ def classify_divergence(
     agreeing_max = max(agreeing_diffs) if agreeing_diffs else None
     if agreeing_max is not None and (not math.isfinite(agreeing_max) or agreeing_max > abs_tol):
         verdict = "same_path_divergence"
-    elif cpp_matched_torch or torch_matched_cpp or cpp_flipped:
+    elif any_nonfinite_probe:
+        verdict = "path_divergence"
+    elif agreeing_max is not None and (cpp_matched_torch or torch_matched_cpp):
         verdict = "dtw_tie_flip"
+    elif cpp_flipped or torch_flipped or agreeing_max is not None:
+        verdict = "unresolved_path_sensitive"
     else:
         verdict = "path_divergence"
 
@@ -414,6 +455,8 @@ def classify_divergence(
         torch_1ulp_matched_cpp_path=torch_matched_cpp,
         agreeing_probe_max_diff=agreeing_max,
         probes=probe_rows,
+        torch_path_flipped_on_1ulp=torch_flipped,
+        any_nonfinite_probe=any_nonfinite_probe,
     )
 
 
@@ -521,34 +564,134 @@ def parse_response_line(line: str, expected_req_id: str) -> Response:
     raise ProtocolError(f"Unknown reply kind {kind!r} in {line!r}")
 
 
+def write_private_text(path: Path, text: str) -> None:
+    """Write text to path with owner-only (0o600) permissions where supported."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(text)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def read_bounded_tail(path: Path | None, max_chars: int = 2000) -> str:
-    if path is None or not path.exists():
+    """Read at most the trailing max_chars bytes from path using seek near EOF."""
+    if path is None or max_chars <= 0:
         return ""
-    data = path.read_bytes()
-    if len(data) > max_chars:
-        data = data[-max_chars:]
-    return data.decode("utf-8", errors="replace")
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size <= 0:
+                return ""
+            read_len = min(size, max_chars)
+            fh.seek(size - read_len, os.SEEK_SET)
+            data = fh.read(read_len)
+    except FileNotFoundError:
+        return ""
+    return data.decode("utf-8", errors="replace")[-max_chars:]
 
 
-def _readline_with_timeout(stream, timeout_s: float) -> str:
+def _stat_size(path: Path | None) -> int:
+    if path is None:
+        return 0
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+def _readline_with_timeout(
+    stream,
+    timeout_s: float,
+    *,
+    max_line_bytes: int = DEFAULT_MAX_STDOUT_LINE_BYTES,
+    stderr_path: Path | None = None,
+    max_stderr_bytes: int | None = None,
+    hard_stderr_bytes: int | None = None,
+    poll_interval_s: float = DEFAULT_STDERR_POLL_INTERVAL_S,
+    stderr_grace_s: float = DEFAULT_STDERR_GRACE_S,
+) -> str:
+    if max_line_bytes < 1:
+        raise ValueError(f"max_line_bytes must be >= 1, got {max_line_bytes!r}")
     fd = stream.fileno()
     deadline = time.monotonic() + timeout_s
-    chunks: list[bytes] = []
+    buf = bytearray()
+    effective_hard = (
+        hard_stderr_bytes
+        if hard_stderr_bytes is not None
+        else (max_stderr_bytes * 2 if max_stderr_bytes is not None else None)
+    )
+    stderr_soft_exceeded_at: float | None = None
+
     while True:
-        remaining = deadline - time.monotonic()
+        now = time.monotonic()
+        if stderr_path is not None and max_stderr_bytes is not None:
+            stderr_size = _stat_size(stderr_path)
+            if effective_hard is not None and stderr_size >= effective_hard:
+                raise WorkerStderrLimitError(
+                    f"Worker stderr exceeded hard limit during execution "
+                    f"({stderr_size} >= {effective_hard} bytes)"
+                )
+            if stderr_size >= max_stderr_bytes:
+                if stderr_soft_exceeded_at is None:
+                    stderr_soft_exceeded_at = now
+
+        remaining = deadline - now
         if remaining <= 0:
             raise WorkerTimeoutError(f"Timed out after {timeout_s:.2f}s waiting for worker line")
-        ready, _, _ = select.select([fd], [], [], remaining)
+
+        wait_s = remaining
+        if stderr_path is not None and max_stderr_bytes is not None and poll_interval_s > 0:
+            wait_s = min(remaining, poll_interval_s)
+
+        ready, _, _ = select.select([fd], [], [], wait_s)
         if not ready:
-            raise WorkerTimeoutError(f"Timed out after {timeout_s:.2f}s waiting for worker line")
+            after = time.monotonic()
+            if stderr_path is not None and max_stderr_bytes is not None:
+                stderr_size = _stat_size(stderr_path)
+                if effective_hard is not None and stderr_size >= effective_hard:
+                    raise WorkerStderrLimitError(
+                        f"Worker stderr exceeded hard limit during execution "
+                        f"({stderr_size} >= {effective_hard} bytes)"
+                    )
+                if stderr_size >= max_stderr_bytes:
+                    if stderr_soft_exceeded_at is None:
+                        stderr_soft_exceeded_at = after
+                    elif (after - stderr_soft_exceeded_at) >= stderr_grace_s:
+                        raise WorkerStderrLimitError(
+                            f"Worker stderr exceeded cap during execution "
+                            f"({stderr_size} >= {max_stderr_bytes} bytes)"
+                        )
+            if after >= deadline:
+                raise WorkerTimeoutError(f"Timed out after {timeout_s:.2f}s waiting for worker line")
+            continue
+
         ch = os.read(fd, 1)
         if not ch:
-            if chunks:
-                return b"".join(chunks).decode("utf-8", errors="replace")
+            if buf:
+                raise ProtocolError(
+                    f"Truncated line at unexpected EOF from worker stdout "
+                    f"({len(buf)} bytes without trailing newline)"
+                )
             raise ProtocolError("Unexpected EOF from worker stdout")
-        chunks.append(ch)
         if ch == b"\n":
-            return b"".join(chunks).decode("utf-8", errors="replace")
+            buf.append(ch[0])
+            return buf.decode("utf-8", errors="replace")
+        if len(buf) >= max_line_bytes:
+            raise ProtocolError(f"Worker stdout line exceeded {max_line_bytes} bytes")
+        buf.append(ch[0])
 
 
 def _make_rlimit_preexec(rlimit_as_bytes: int | None):
@@ -596,6 +739,7 @@ class PersistentPyohrliWorker:
         startup_timeout_s: float = DEFAULT_STARTUP_TIMEOUT_S,
         eval_timeout_s: float = DEFAULT_EVAL_TIMEOUT_S,
         max_stderr_bytes: int = DEFAULT_MAX_STDERR_BYTES,
+        max_stdout_line_bytes: int = DEFAULT_MAX_STDOUT_LINE_BYTES,
         rlimit_as_bytes: int | None = None,
     ) -> None:
         self.command = list(command)
@@ -606,6 +750,7 @@ class PersistentPyohrliWorker:
         self.startup_timeout_s = startup_timeout_s
         self.eval_timeout_s = eval_timeout_s
         self.max_stderr_bytes = max_stderr_bytes
+        self.max_stdout_line_bytes = max_stdout_line_bytes
         self.rlimit_as_bytes = rlimit_as_bytes
 
         self._proc: subprocess.Popen | None = None
@@ -616,6 +761,8 @@ class PersistentPyohrliWorker:
         self.eval_count = 0
         self.restart_count = 0
         self.restart_reasons: list[str] = []
+        self.unexpected_restart_count = 0
+        self.unexpected_restart_reasons: list[str] = []
         self.stderr_bytes_peak = 0
 
     def __enter__(self) -> "PersistentPyohrliWorker":
@@ -627,6 +774,10 @@ class PersistentPyohrliWorker:
 
     def start(self) -> None:
         if self._proc is not None:
+            if self._proc.poll() is None:
+                return
+            rc = self._proc.poll()
+            self.restart(f"unexpected-exit:rc={rc}", unexpected=True)
             return
         tmp = tempfile.NamedTemporaryFile(
             prefix="pyohrli-worker-stderr-", suffix=".log", delete=False
@@ -644,72 +795,90 @@ class PersistentPyohrliWorker:
                 bufsize=0,
                 preexec_fn=preexec,
             )
-            line = _readline_with_timeout(self._proc.stdout, self.startup_timeout_s)
+            line = _readline_with_timeout(
+                self._proc.stdout,
+                self.startup_timeout_s,
+                max_line_bytes=self.max_stdout_line_bytes,
+                stderr_path=self._stderr_path,
+                max_stderr_bytes=self.max_stderr_bytes,
+                hard_stderr_bytes=self.max_stderr_bytes,
+            )
             self.ready_info = parse_ready_line(
                 line,
                 expected_target=self.expected_target,
                 expected_mask=self.expected_mask,
                 expected_commit=self.expected_commit,
             )
-        except Exception as exc:
+        except BaseException as exc:
             rc = self._proc.poll() if self._proc is not None else None
-            tail = read_bounded_tail(self._stderr_path)
+            stderr_bytes = self._record_stderr_metrics()
             self._cleanup_process(force=True)
             if isinstance(exc, ProtocolError):
-                raise ProtocolError(f"{exc} (rc={rc}, stderr={tail!r})") from exc
+                raise type(exc)(f"{exc} (rc={rc}, stderr_bytes={stderr_bytes})") from exc
             raise
 
     def _cleanup_process(self, *, force: bool) -> None:
         proc = self._proc
         self._proc = None
-        if proc is not None:
-            try:
-                if not force and proc.poll() is None and proc.stdin is not None:
-                    self._seq += 1
-                    req = format_request_line("QUIT", f"q{self._seq}")
-                    proc.stdin.write(req.encode("utf-8"))
-                    proc.stdin.flush()
-                    try:
-                        _readline_with_timeout(proc.stdout, 2.0)
-                    except Exception:
-                        pass
-            except Exception:
-                pass
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                if proc.stdout is not None:
-                    proc.stdout.close()
-            except Exception:
-                pass
-            if proc.poll() is None:
-                proc.terminate()
+        try:
+            if proc is not None:
                 try:
-                    proc.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-        self._record_stderr_metrics()
-        if self._stderr_file is not None:
-            try:
-                self._stderr_file.close()
-            except Exception:
-                pass
-            self._stderr_file = None
-        if self._stderr_path is not None:
-            try:
-                self._stderr_path.unlink(missing_ok=True)
-            except Exception:
-                pass
-            self._stderr_path = None
+                    if not force and proc.poll() is None and proc.stdin is not None:
+                        self._seq += 1
+                        req = format_request_line("QUIT", f"q{self._seq}")
+                        proc.stdin.write(req.encode("utf-8"))
+                        proc.stdin.flush()
+                        try:
+                            _readline_with_timeout(
+                                proc.stdout,
+                                2.0,
+                                max_line_bytes=self.max_stdout_line_bytes,
+                            )
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                finally:
+                    for pipe in (proc.stdin, proc.stdout):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except Exception:
+                                pass
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=2.0)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=2.0)
+                            except Exception:
+                                pass
+                        except BaseException:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=2.0)
+                            except Exception:
+                                pass
+                            raise
+        finally:
+            self._record_stderr_metrics()
+            if self._stderr_file is not None:
+                try:
+                    self._stderr_file.close()
+                except Exception:
+                    pass
+                self._stderr_file = None
+            if self._stderr_path is not None:
+                try:
+                    self._stderr_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                self._stderr_path = None
 
     def _record_stderr_metrics(self) -> int:
-        if self._stderr_path is None or not self._stderr_path.exists():
-            return 0
-        size = self._stderr_path.stat().st_size
+        size = _stat_size(self._stderr_path)
         if size > self.stderr_bytes_peak:
             self.stderr_bytes_peak = size
         return size
@@ -717,9 +886,12 @@ class PersistentPyohrliWorker:
     def close(self) -> None:
         self._cleanup_process(force=False)
 
-    def restart(self, reason: str) -> None:
+    def restart(self, reason: str, *, unexpected: bool = True) -> None:
         self.restart_count += 1
         self.restart_reasons.append(reason)
+        if unexpected:
+            self.unexpected_restart_count += 1
+            self.unexpected_restart_reasons.append(reason)
         self._cleanup_process(force=True)
         self.start()
 
@@ -728,32 +900,45 @@ class PersistentPyohrliWorker:
         return f"r{self._seq}"
 
     def _send_and_receive(self, cmd: str, *fields: str) -> Response:
-        if self._proc is None or self._proc.poll() is not None:
+        if self._proc is None:
             self.start()
+        elif self._proc.poll() is not None:
+            rc = self._proc.poll()
+            self.restart(f"unexpected-exit:rc={rc}", unexpected=True)
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
         req_id = self._next_req_id()
         wire = format_request_line(cmd, req_id, *fields)
         try:
             self._proc.stdin.write(wire.encode("utf-8"))
             self._proc.stdin.flush()
-            line = _readline_with_timeout(self._proc.stdout, self.eval_timeout_s)
+            line = _readline_with_timeout(
+                self._proc.stdout,
+                self.eval_timeout_s,
+                max_line_bytes=self.max_stdout_line_bytes,
+                stderr_path=self._stderr_path,
+                max_stderr_bytes=self.max_stderr_bytes,
+            )
             response = parse_response_line(line, req_id)
         except (OSError, WorkerTimeoutError, ProtocolError) as exc:
-            self.restart(type(exc).__name__)
+            self.restart(type(exc).__name__, unexpected=True)
+            raise
+        except BaseException:
+            self._cleanup_process(force=True)
             raise
 
         stderr_size = self._record_stderr_metrics()
         if response.kind == "ERR":
             tail = read_bounded_tail(self._stderr_path)
-            self.restart(f"eval-error:{response.error_id}")
+            self.restart(f"eval-error:{response.error_id}", unexpected=True)
             raise WorkerEvalError(
                 req_id=req_id,
                 error_id=response.error_id or "worker:error",
                 message=response.error_message or "",
                 stderr_tail=tail,
+                stderr_bytes=stderr_size,
             )
         if stderr_size >= self.max_stderr_bytes:
-            self.restart(f"stderr-cap:{stderr_size}")
+            self.restart(f"stderr-cap:{stderr_size}", unexpected=False)
         return response
 
     def ping(self) -> None:
@@ -829,7 +1014,7 @@ def check_order_permutation_invariance(
                 "abs_diff": abs(res.distance - fresh.distance),
             }
             raise StateLeakageError(
-                f"Persistent worker differed from fresh process on {label}: {witness}",
+                "Persistent worker differed from fresh process (phase=forward_vs_fresh)",
                 witness=witness,
             )
 
@@ -851,7 +1036,7 @@ def check_order_permutation_invariance(
                 "abs_diff": abs(res.distance - fwd.distance),
             }
             raise StateLeakageError(
-                f"Order-permutation state leakage detected on {label}: {witness}",
+                "Order-permutation state leakage detected (phase=reverse_vs_forward)",
                 witness=witness,
             )
 

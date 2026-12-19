@@ -15,8 +15,11 @@ Dry-runs staging without allocating Modal resources unless --run is passed.
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import re
 import shlex
@@ -58,6 +61,27 @@ PYTHON_STANDALONE_URL = _protocol.PYTHON_STANDALONE_URL
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS_DIR = "tools/pyohrli_fuzz"
 WORKER_BIN = "/opt/pyohrli_fuzz/pyohrli_worker"
+DEFAULT_PATH_CHECK_STRIDE = 10
+LOCAL_REPO_OVERLAY_PATHS = (
+    "tools/pyohrli_fuzz",
+    "tests/test_pyohrli_fuzz_protocol.py",
+    "tests/test_pyohrli_fuzz.py",
+    "scripts/dependencies.py",
+)
+PRIVATE_SANDBOX_REPORT_PATH = "/tmp/pyohrli_fuzz_private_report.json"
+
+
+@dataclass(frozen=True)
+class StagingProvenance:
+    scorer_commit: str
+    local_repo: bool
+    local_harness: bool
+    verify_repo: bool
+    includes_git_metadata: bool
+    overlaid_files: tuple[str, ...]
+    repo_sha256: str
+    harness_sha256: str
+    staged_source_sha256: str
 
 PIP_INDEX_URL = "https://download.pytorch.org/whl/cu130"
 # All pins respect the 14-day cooldown policy (every release uploaded on or before 2026-11-30).
@@ -152,6 +176,90 @@ def build_worker_link_command(worker_cc_path: str) -> str:
     )
 
 
+def _has_valid_git_metadata(repo_root: Path = ROOT) -> bool:
+    try:
+        inside = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=repo_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        git_dir = subprocess.run(
+            ["git", "rev-parse", "--git-dir"],
+            cwd=repo_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return False
+    return inside == "true" and bool(git_dir)
+
+
+def _dirty_working_tree_paths(repo_root: Path = ROOT) -> list[str]:
+    out = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-z", "-uall"],
+        cwd=repo_root,
+        check=True,
+        capture_output=True,
+    ).stdout
+    if not out:
+        return []
+    entries = out.split(b"\0")
+    paths: list[str] = []
+    idx = 0
+    while idx < len(entries):
+        entry = entries[idx]
+        idx += 1
+        if not entry:
+            continue
+        if len(entry) < 4:
+            continue
+        status = entry[:2].decode("utf-8", errors="replace")
+        rel = entry[3:].decode("utf-8", errors="replace")
+        paths.append(rel)
+        if "R" in status or "C" in status:
+            if idx < len(entries) and entries[idx]:
+                paths.append(entries[idx].decode("utf-8", errors="replace"))
+            idx += 1
+    return sorted(set(paths))
+
+
+def _is_allowed_local_overlay(rel_path: str) -> bool:
+    normalized = rel_path.rstrip("/")
+    for allowed in LOCAL_REPO_OVERLAY_PATHS:
+        if normalized == allowed or normalized.startswith(f"{allowed}/"):
+            return True
+    return False
+
+
+def compute_tree_sha256(
+    root: Path,
+    *,
+    exclude_names: tuple[str, ...] = (".git", "__pycache__"),
+) -> str:
+    """Compute a deterministic SHA-256 over sorted relative file paths and contents."""
+    hasher = hashlib.sha256()
+    files: list[tuple[str, Path]] = []
+    for path in root.rglob("*"):
+        rel_parts = path.relative_to(root).parts
+        if any(part in exclude_names for part in rel_parts):
+            continue
+        if path.is_file() and not path.name.endswith(".pyc"):
+            files.append((path.relative_to(root).as_posix(), path))
+    files.sort(key=lambda item: item[0])
+    for rel, path in files:
+        data = path.read_bytes()
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(str(len(data)).encode("ascii"))
+        hasher.update(b"\0")
+        hasher.update(data)
+        hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
 def resolve_commit(revision: str, repo_root: Path = ROOT) -> str:
     sha = subprocess.run(
         ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"],
@@ -165,39 +273,131 @@ def resolve_commit(revision: str, repo_root: Path = ROOT) -> str:
     return sha
 
 
+def validate_cli_args(args: argparse.Namespace, *, repo_root: Path = ROOT) -> str:
+    """Validate CLI flags and git provenance upfront before staging or launching Modal."""
+    if args.short_examples < 0 or args.long_examples < 0:
+        raise ValueError("short_examples and long_examples must be >= 0")
+    if args.abs_tol < 0:
+        raise ValueError("abs_tol must be >= 0")
+    if args.eager_max_samples < 0 or args.eager_stride < 0:
+        raise ValueError("eager_max_samples and eager_stride must be >= 0")
+    if getattr(args, "path_check_stride", DEFAULT_PATH_CHECK_STRIDE) < 0:
+        raise ValueError("path_check_stride must be >= 0")
+    if args.cpu <= 0 or args.memory <= 0 or args.timeout <= 0:
+        raise ValueError("cpu, memory, and timeout must be > 0")
+
+    if not _has_valid_git_metadata(repo_root):
+        raise ValueError(f"Repository root lacks valid git metadata: {repo_root}")
+
+    scorer_commit = resolve_commit(args.scorer_commit, repo_root=repo_root)
+
+    if args.verify_repo and not args.local_repo:
+        raise ValueError(
+            "--verify-repo requires valid git metadata in the staged repository and cannot be "
+            "combined with git-archive staging (pass --local-repo at HEAD, or omit --verify-repo)"
+        )
+
+    if args.local_repo:
+        head_commit = resolve_commit("HEAD", repo_root=repo_root)
+        if scorer_commit != head_commit:
+            raise ValueError(
+                f"--local-repo is bound to HEAD ({head_commit}) and cannot be combined with "
+                f"--scorer-commit={args.scorer_commit!r} ({scorer_commit}); omit --local-repo "
+                f"to stage an arbitrary commit cleanly"
+            )
+        dirty_paths = _dirty_working_tree_paths(repo_root)
+        disallowed = [p for p in dirty_paths if not _is_allowed_local_overlay(p)]
+        if disallowed:
+            raise ValueError(
+                "--local-repo cannot silently ignore dirty working tree paths outside allowed "
+                f"overlay paths: {disallowed}"
+            )
+
+    return scorer_commit
+
+
+def sanitize_modal_output_line(line: str, *, max_line_chars: int = 4096) -> str:
+    """Bound streamed Modal stdout lines so unbounded output cannot flood host logs."""
+    if len(line) <= max_line_chars:
+        return line
+    suffix = "\n" if line.endswith("\n") else ""
+    truncated_len = max(0, max_line_chars - 32)
+    return f"{line[:truncated_len]}...[truncated {len(line)} chars]{suffix}"
+
+
 def stage_inputs(
     directory: Path,
     *,
     scorer_commit: str,
     local_harness: bool,
     local_repo: bool = False,
+    verify_repo: bool = False,
     repo_root: Path = ROOT,
-) -> None:
+) -> StagingProvenance:
+    if not _has_valid_git_metadata(repo_root):
+        raise ValueError(f"Repository root lacks valid git metadata: {repo_root}")
+    if not re.fullmatch(r"[0-9a-f]{40}", scorer_commit):
+        scorer_commit = resolve_commit(scorer_commit, repo_root=repo_root)
+    if verify_repo and not local_repo:
+        raise ValueError(
+            "--verify-repo requires valid git metadata in the staged repository "
+            "(cannot stage via git archive without --local-repo)"
+        )
+
+    overlaid: list[str] = []
+    if local_repo:
+        head_commit = resolve_commit("HEAD", repo_root=repo_root)
+        if scorer_commit != head_commit:
+            raise ValueError(
+                f"--local-repo requires scorer_commit == HEAD ({head_commit}), got {scorer_commit}"
+            )
+        dirty_paths = _dirty_working_tree_paths(repo_root)
+        disallowed = [p for p in dirty_paths if not _is_allowed_local_overlay(p)]
+        if disallowed:
+            raise ValueError(
+                "--local-repo cannot silently ignore dirty working tree paths outside allowed "
+                f"overlay paths: {disallowed}"
+            )
+    else:
+        dirty_paths = []
+
     repo_dir = directory / "repo"
     harness_dir = directory / "harness"
     repo_dir.mkdir(parents=True, exist_ok=True)
     harness_dir.mkdir(parents=True, exist_ok=True)
 
-    if local_repo:
-        # Copy tracked + modified working tree files excluding .git/dist/__pycache__
-        # for pre-commit verification on Modal.
+    includes_git_metadata = False
+    if local_repo and verify_repo:
+        # Clean detached checkout bound explicitly to scorer_commit (not arbitrary checked-out branch).
         subprocess.run(
-            ["git", "clone", "--no-hardlinks", str(repo_root), str(repo_dir)],
+            ["git", "clone", "--no-hardlinks", "--no-checkout", str(repo_root), str(repo_dir)],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        # Overlay working tree tracked and untracked files in our owned paths.
-        for rel in ("tools/pyohrli_fuzz", "tests/test_pyohrli_fuzz_protocol.py", "scripts/dependencies.py"):
-            src = repo_root / rel
-            dst = repo_dir / rel
-            if src.is_dir():
-                if dst.exists():
-                    shutil.rmtree(dst)
-                shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-            elif src.is_file():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "checkout", "--detach", "--quiet", scorer_commit],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        staged_head = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        if staged_head != scorer_commit:
+            raise RuntimeError(
+                f"Staged checkout HEAD {staged_head} != requested scorer_commit {scorer_commit}"
+            )
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "remote", "remove", "origin"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        includes_git_metadata = True
     else:
         archive = subprocess.run(
             ["git", "archive", "--format=tar", scorer_commit],
@@ -206,6 +406,18 @@ def stage_inputs(
             capture_output=True,
         ).stdout
         subprocess.run(["tar", "xf", "-", "-C", str(repo_dir)], input=archive, check=True)
+
+    if local_repo and dirty_paths:
+        for rel in dirty_paths:
+            src = repo_root / rel
+            dst = repo_dir / rel
+            if src.is_file():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+                overlaid.append(rel)
+            elif not src.exists() and dst.exists():
+                dst.unlink()
+                overlaid.append(f"deleted:{rel}")
 
     if local_harness:
         shutil.copytree(
@@ -222,9 +434,38 @@ def stage_inputs(
         ).stdout
         subprocess.run(["tar", "xf", "-", "-C", str(harness_dir)], input=harness_archive, check=True)
 
+    repo_sha256 = compute_tree_sha256(repo_dir)
+    harness_sha256 = compute_tree_sha256(harness_dir)
+    staged_source_sha256 = hashlib.sha256(
+        f"scorer_commit={scorer_commit}\nrepo_sha256={repo_sha256}\nharness_sha256={harness_sha256}\n".encode(
+            "utf-8"
+        )
+    ).hexdigest()
 
-def build_driver_args(args: argparse.Namespace, scorer_commit: str) -> list[str]:
-    return [
+    provenance = StagingProvenance(
+        scorer_commit=scorer_commit,
+        local_repo=bool(local_repo),
+        local_harness=bool(local_harness),
+        verify_repo=bool(verify_repo),
+        includes_git_metadata=includes_git_metadata,
+        overlaid_files=tuple(sorted(overlaid)),
+        repo_sha256=repo_sha256,
+        harness_sha256=harness_sha256,
+        staged_source_sha256=staged_source_sha256,
+    )
+    (directory / "staging_provenance.json").write_text(
+        json.dumps(asdict(provenance), indent=2) + "\n", encoding="utf-8"
+    )
+    return provenance
+
+
+def build_driver_args(
+    args: argparse.Namespace,
+    scorer_commit: str,
+    *,
+    staged_source_sha256: str | None = None,
+) -> list[str]:
+    driver_args = [
         "--worker-bin",
         WORKER_BIN,
         "--scorer-commit",
@@ -243,16 +484,29 @@ def build_driver_args(args: argparse.Namespace, scorer_commit: str) -> list[str]
         str(args.eager_max_samples),
         "--eager-stride",
         str(args.eager_stride),
+        "--path-check-stride",
+        str(getattr(args, "path_check_stride", DEFAULT_PATH_CHECK_STRIDE)),
+        "--output-json",
+        PRIVATE_SANDBOX_REPORT_PATH,
     ]
+    if staged_source_sha256 is not None:
+        driver_args.extend(["--staged-source-sha256", staged_source_sha256])
+    return driver_args
 
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def run_modal(args: argparse.Namespace, directory: Path, scorer_commit: str) -> int:
+def run_modal(
+    args: argparse.Namespace,
+    directory: Path,
+    scorer_commit: str,
+    provenance: StagingProvenance | None = None,
+) -> int:
     import modal
 
+    staged_sha = provenance.staged_source_sha256 if provenance is not None else "unknown"
     image = (
         modal.Image.from_registry(BASE_IMAGE, add_python=None)
         .env(
@@ -285,6 +539,7 @@ def run_modal(args: argparse.Namespace, directory: Path, scorer_commit: str) -> 
                 f"PYOHRLI_FUZZ_MODAL app={app.app_id} sandbox={sandbox.object_id} "
                 f"modal={modal.__version__} base={BASE_IMAGE} gpu={args.gpu} "
                 f"cpu={args.cpu} memory={args.memory} scorer={scorer_commit} "
+                f"staged_source_sha256={staged_sha} "
                 f"mode={args.mode} short={args.short_examples} long={args.long_examples} "
                 f"seed={args.seed} started={start_iso}",
                 flush=True,
@@ -294,13 +549,14 @@ def run_modal(args: argparse.Namespace, directory: Path, scorer_commit: str) -> 
                 script = (
                     "set -eu; exec 2>&1; "
                     "cp -a /inputs/repo /tmp/repo; cd /tmp/repo; "
+                    "git rev-parse --is-inside-work-tree >/dev/null; "
                     "if [ -n \"$(git status --porcelain)\" ]; then "
                     "git config user.name verifier; git config user.email verifier@local; "
                     "git add -A; TZ=UTC git commit -q -m 'ephemeral modal verification snapshot'; "
                     "fi; "
                     "uv --version; "
                     "make check-deps; "
-                    "/opt/python/bin/python3.13 -m pytest -q tests/test_pyohrli_fuzz_protocol.py; "
+                    "/opt/python/bin/python3.13 -m pytest -q tests/test_pyohrli_fuzz_protocol.py tests/test_pyohrli_fuzz.py; "
                     "export UV_PYTHON=/opt/python/bin/python3.13; "
                     "uv sync --locked --extra metrics; "
                     "rm -rf dist; "
@@ -312,7 +568,14 @@ def run_modal(args: argparse.Namespace, directory: Path, scorer_commit: str) -> 
                 )
             else:
                 driver_args = " ".join(
-                    shlex.quote(a) for a in build_driver_args(args, scorer_commit)
+                    shlex.quote(a)
+                    for a in build_driver_args(
+                        args,
+                        scorer_commit,
+                        staged_source_sha256=provenance.staged_source_sha256
+                        if provenance is not None
+                        else None,
+                    )
                 )
                 script = (
                     "set -eu; exec 2>&1; "
@@ -324,7 +587,7 @@ def run_modal(args: argparse.Namespace, directory: Path, scorer_commit: str) -> 
                 )
             proc = sandbox.exec("sh", "-c", script, workdir="/tmp")
             for line in proc.stdout:
-                print(line, end="", flush=True)
+                print(sanitize_modal_output_line(line), end="", flush=True)
             rc = proc.wait()
             elapsed = round(time.time() - started, 2)
             print(
@@ -348,12 +611,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--local-repo",
         action="store_true",
-        help="Stage working tree clone with local edits (for pre-commit --verify-repo)",
+        help="Stage HEAD with explicitly recorded local harness/test overlays (requires --scorer-commit == HEAD)",
     )
     parser.add_argument(
         "--verify-repo",
         action="store_true",
-        help="Run make check-deps, protocol pytest, uv build, and tools/check_dist.py on Modal",
+        help="Run make check-deps, protocol pytest, uv build, and tools/check_dist.py on Modal (requires --local-repo)",
     )
     parser.add_argument(
         "--mode",
@@ -366,6 +629,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--abs-tol", type=float, default=DEFAULT_ABS_TOL)
     parser.add_argument("--eager-max-samples", type=int, default=4097)
     parser.add_argument("--eager-stride", type=int, default=40)
+    parser.add_argument("--path-check-stride", type=int, default=DEFAULT_PATH_CHECK_STRIDE)
     parser.add_argument("--cpu", type=int, default=DEFAULT_CPU)
     parser.add_argument("--gpu", default=DEFAULT_GPU)
     parser.add_argument("--memory", type=int, default=DEFAULT_MEMORY_MIB)
@@ -376,18 +640,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    scorer_commit = resolve_commit(args.scorer_commit)
+    try:
+        scorer_commit = validate_cli_args(args)
+    except ValueError as exc:
+        print(f"Invalid modal_fuzz.py configuration: {exc}", file=sys.stderr, flush=True)
+        return 2
     with tempfile.TemporaryDirectory(prefix="pyohrli-fuzz-stage-") as tmp:
         stage_dir = Path(tmp)
-        stage_inputs(
+        provenance = stage_inputs(
             stage_dir,
             scorer_commit=scorer_commit,
             local_harness=args.local_harness,
             local_repo=args.local_repo,
+            verify_repo=args.verify_repo,
         )
         print(
             f"Staged torchzimtohrli@{scorer_commit} "
-            f"(local_harness={args.local_harness}, local_repo={args.local_repo}, "
+            f"(staged_source_sha256={provenance.staged_source_sha256}, "
+            f"repo_sha256={provenance.repo_sha256[:16]}, "
+            f"harness_sha256={provenance.harness_sha256[:16]}, "
+            f"includes_git_metadata={provenance.includes_git_metadata}, "
+            f"overlaid_files={len(provenance.overlaid_files)}, "
+            f"local_harness={args.local_harness}, local_repo={args.local_repo}, "
             f"verify_repo={args.verify_repo}, base={BASE_IMAGE}, gpu={args.gpu}, "
             f"cpu={args.cpu}, memory={args.memory}MiB, mode={args.mode}, "
             f"short={args.short_examples}, long={args.long_examples})",
@@ -396,7 +670,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.run:
             print("Dry run only; pass --run to allocate Modal compute.", flush=True)
             return 0
-        return run_modal(args, stage_dir, scorer_commit)
+        return run_modal(args, stage_dir, scorer_commit, provenance=provenance)
 
 
 if __name__ == "__main__":
