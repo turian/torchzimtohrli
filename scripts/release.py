@@ -34,12 +34,28 @@ INSTALL = {
     "Check both clean installations without networking",
     TIE_INSTALL,
 }
-CPU_CONTROLS = {
-    "Record the two public 31-sample CPU controls",
-    "Record the two public 31-sample CPU controls and cosine sensitivity",
+COSINE_CONTROL = "Record the two public 31-sample CPU controls and cosine sensitivity"
+CPU_CONTROLS = {"Record the two public 31-sample CPU controls", COSINE_CONTROL}
+# The last main commit before we adopted workflow-derived qualification.
+LAST_PRE_BASELINE = "4f0452dce3e137f6fda849fe3c4ae0f1ce0a764b"
+ALL_JOBS_MINIMUM = frozenset({
+    "Stage pinned Python and dependencies",
+    "Test the source tree without TorchMetrics",
+    "Test the source tree",
+    BUILD,
+    TIE_INSTALL,
+    COSINE_CONTROL,
+})
+PRIMARY_MINIMUM = ALL_JOBS_MINIMUM | {
+    "Record the short and full directional checks",
+    "Check the software citation and update policy",
+    "Record CPU recurrence drift on the pinned diagnostic inputs",
+    TORCH_215,
+    "Stage the independent alignment checker",
+    "Compare the installed wheel, wrong move and restoration with Rust",
 }
 VERSION = dist.VERSION
-WHEEL = dist.ARCHIVES[1]
+SDIST, WHEEL = dist.ARCHIVES
 FILES = set(dist.ARCHIVES)
 
 _ZERO_FEATURES_SHA256 = hashlib.sha256(
@@ -190,6 +206,8 @@ def check_installed_ties(lines, manifest):
         seen[key] = obs
     if seen.keys() != expected:
         raise ValueError(f"missing installed replay: {sorted(expected - seen.keys())}")
+    if seen["original", SDIST] != seen["original", WHEEL]:
+        raise ValueError("original sdist and wheel observations differ")
     if ("changed", WHEEL) in seen:
         original_obs = seen["original", WHEEL]
         changed_obs = seen["changed", WHEEL]
@@ -342,6 +360,8 @@ def _parse_ci_steps(workflow_text):
         if not match:
             raise ValueError(f"unsupported ci.yml step line: {text!r}")
         key, raw_val = match.groups()
+        if key in target:
+            raise ValueError(f"duplicate ci.yml step key: {key}")
         stripped_val = raw_val.strip()
         if _YAML_BLOCK_SCALAR.fullmatch(stripped_val):
             target[key] = "<block>"
@@ -406,6 +426,8 @@ def _parse_ci_steps(workflow_text):
             continue
         if name == "<block>" or name in seen:
             raise ValueError(f"invalid or duplicate step name in ci.yml: {name!r}")
+        if step.get("continue-on-error", "false").lower() != "false":
+            raise ValueError(f"continue-on-error is forbidden for qualification step: {name!r}")
         seen.add(name)
         cond = step.get("if")
         if cond == "<block>":
@@ -431,9 +453,18 @@ def _step_applies_to_python(condition, python):
     raise ValueError(f"unsupported ci.yml step condition: {condition!r}")
 
 
-def workflow_required_steps(workflow_text):
+def _predates_baseline(ref):
+    # Missing or shallow history cannot grant a historical exemption.
+    return subprocess.run(
+        ["git", "--no-lazy-fetch", "merge-base", "--is-ancestor", ref, LAST_PRE_BASELINE],
+        cwd=ROOT, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def workflow_required_steps(workflow_text, *, ref=None):
     """Derive the exact required qualification steps per Python job from ci.yml."""
     named_steps = _parse_ci_steps(workflow_text)
+    historical = ref is not None and _predates_baseline(ref)
     required = {}
     for job_name, python in PYTHONS.items():
         steps = tuple(
@@ -443,12 +474,17 @@ def workflow_required_steps(workflow_text):
             raise ValueError(f"{job_name}: ci.yml missing required build step {BUILD!r}")
         if sum(step in INSTALL for step in steps) != 1:
             raise ValueError(f"{job_name}: ci.yml must define exactly one installation step")
+        if not historical:
+            minimum = PRIMARY_MINIMUM if job_name == "CPU compatibility" else ALL_JOBS_MINIMUM
+            missing = minimum.difference(steps)
+            if missing:
+                raise ValueError(f"{job_name}: missing qualification steps: {sorted(missing)}")
         required[job_name] = steps
     return required
 
 
-def installation_log(job, *, required_steps=None, torch_215=False):
-    """Require one successful step per check from ci.yml or the default policy."""
+def installation_log(job, *, required_steps):
+    """Require one successful step per applicable check from the reviewed ci.yml."""
     name = job["name"]
     if job["conclusion"] != "success":
         raise ValueError(f"{name}: completed installation job required")
@@ -462,38 +498,14 @@ def installation_log(job, *, required_steps=None, torch_215=False):
             raise ValueError(f"{name}: {step['name']} did not pass")
         return step
 
-    if required_steps is not None:
-        if not required_steps or len(set(required_steps)) != len(required_steps):
-            raise ValueError(f"{name}: invalid required_steps list")
-        install_names = [label for label in required_steps if label in INSTALL]
-        if len(install_names) != 1:
-            raise ValueError(f"{name}: expected exactly one installation step in required_steps")
-        for label in required_steps:
-            passed({label})
-        install = passed(INSTALL)
-        if install["name"] != install_names[0]:
-            raise ValueError(f"{name}: unexpected installation step {install['name']!r}")
-        return f"{name}/{install['number']}_{install['name']}.txt"
-
-    required = [
-        "Stage pinned Python and dependencies",
-        "Test the source tree without TorchMetrics",
-        "Test the source tree",
-        BUILD,
-    ]
-    if name == "CPU compatibility":
-        required += [
-            "Record the short and full directional checks",
-            "Check the software citation and update policy",
-            "Record CPU recurrence drift on the pinned diagnostic inputs",
-            "Stage the independent alignment checker",
-            "Compare the installed wheel, wrong move and restoration with Rust",
-        ]
-        if torch_215:
-            required.append(TORCH_215)
-    for label in required:
+    if not required_steps or len(set(required_steps)) != len(required_steps):
+        raise ValueError(f"{name}: invalid required_steps list")
+    if len(INSTALL.intersection(required_steps)) != 1:
+        raise ValueError(f"{name}: expected exactly one installation step in required_steps")
+    for label in required_steps:
         passed({label})
-    passed(CPU_CONTROLS)
+    if CPU_CONTROLS.intersection(required_steps):
+        passed(CPU_CONTROLS)
     install = passed(INSTALL)
     return f"{name}/{install['number']}_{install['name']}.txt"
 
@@ -531,7 +543,7 @@ def check_run(run, ref):
         raise ValueError("incomplete or unexpected Python job matrix")
     receipts = {}
     lock_sha256 = hashlib.sha256(source_blob(ref, "uv.lock")).hexdigest()
-    required_by_job = workflow_required_steps(source_blob(ref, ".github/workflows/ci.yml").decode())
+    required_by_job = workflow_required_steps(source_blob(ref, ".github/workflows/ci.yml").decode(), ref=ref)
     gradient_replay = requires_installed_gradient(ref)
     torch_215 = TORCH_215 in required_by_job["CPU compatibility"]
     with zipfile.ZipFile(io.BytesIO(github(attempt + "/logs"))) as logs:

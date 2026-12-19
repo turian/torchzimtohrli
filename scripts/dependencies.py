@@ -23,7 +23,7 @@ _PEP723_START_RE = re.compile(r"(?m)^" + r"# /// script$")
 _PEP723_BLOCK_RE = re.compile(r"(?ms)^" + r"# /// script\n(.*?)^# ///$")
 _LAUNCHER_PACKAGE_NAMES = frozenset({"PACKAGES", "PIP_PACKAGES"})
 _PACKAGE_VAR_RE = re.compile(r"^[A-Z0-9_]*PACKAGES$")
-_INLINE_PIP_INSTALL_RE = re.compile(r"\bpip\s+install\b")
+_INLINE_PIP_INSTALL_RE = re.compile(r"\bpip(?:3)?\s+install\b")
 _INLINE_PIP_STOP_RE = re.compile(r"(?:&&|\|\||[;\n])")
 _PIP_VALUE_FLAGS = frozenset({
     "-i", "--index-url", "--extra-index-url", "--python",
@@ -182,7 +182,7 @@ def _docstring_nodes(tree):
     return nodes
 
 
-def _check_inline_pip_string(value, filename):
+def _check_inline_pip_string(value, filename, *, joined=False):
     for match in _INLINE_PIP_INSTALL_RE.finditer(value):
         tail = value[match.end():]
         stop = _INLINE_PIP_STOP_RE.search(tail)
@@ -202,7 +202,7 @@ def _check_inline_pip_string(value, filename):
                 )
             elif token in _PIP_VALUE_FLAGS:
                 idx += 1
-            elif token.startswith("-") or token == ".":
+            elif token.startswith("-") or token == "." or (joined and token == "{declared}"):
                 pass
             else:
                 require(
@@ -211,6 +211,44 @@ def _check_inline_pip_string(value, filename):
                     "declare it in PACKAGES or PIP_PACKAGES",
                 )
             idx += 1
+
+
+def _package_join(node, declared):
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "join" and not node.keywords and len(node.args) == 1
+            and isinstance(node.args[0], ast.Name) and node.args[0].id in declared):
+        return False
+    receiver = node.func.value
+    return ((isinstance(receiver, ast.Constant) and receiver.value == " ")
+            or (isinstance(receiver, ast.Name) and receiver.id == "shlex"))
+
+
+def _check_launcher_command(node, filename, declared):
+    # Keep interpolations in position. Looking at the literal fragments alone
+    # would see an empty install in f"pip install {package}".
+    if isinstance(node, ast.JoinedStr):
+        command = []
+        for part in node.values:
+            if isinstance(part, ast.Constant):
+                command.append(part.value)
+            elif (part.conversion == -1 and part.format_spec is None
+                  and _package_join(part.value, declared)):
+                command.append("{declared}")
+            else:
+                command.append("{dynamic}")
+        _check_inline_pip_string("".join(command), filename, joined=True)
+    elif isinstance(node, (ast.List, ast.Tuple)):
+        # Direct argv installs bypass checks on complete shell strings. Use
+        # an audited pip_install(*PACKAGES) call or static shell form instead.
+        words = [item.value if isinstance(item, ast.Constant) and isinstance(item.value, str)
+                 else None for item in node.elts]
+        for i, word in enumerate(words):
+            if word and word.rsplit("/", 1)[-1] in {"pip", "pip3"}:
+                require("install" not in words[i+1:], f"Un-audited pip-install argv in {filename}")
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        if (isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)
+                and _INLINE_PIP_INSTALL_RE.search(node.left.value)):
+            require(_package_join(node.right, declared), f"Un-audited pip-install expression in {filename}")
 
 
 def extract_script_packages(text, filename, *, check_inline_pip=False):
@@ -234,6 +272,7 @@ def extract_script_packages(text, filename, *, check_inline_pip=False):
 
     tree = ast.parse(text, filename=filename)
     declared_vars = set()
+    declarations = set()
     for stmt in tree.body:
         targets = []
         value = None
@@ -257,6 +296,8 @@ def extract_script_packages(text, filename, *, check_inline_pip=False):
                     )
                     packages.add(parse_pinned_spec(elt.value, filename))
                 declared_vars.add(var_name)
+                declarations.update(t for t in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target])
+                                    if isinstance(t, ast.Name) and t.id == var_name)
             elif _PACKAGE_VAR_RE.fullmatch(var_name):
                 require(
                     False,
@@ -266,6 +307,15 @@ def extract_script_packages(text, filename, *, check_inline_pip=False):
 
     imports_modal = False
     for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _LAUNCHER_PACKAGE_NAMES:
+            require(node in declarations or isinstance(node.ctx, ast.Load), f"Rebound {node.id} in {filename}")
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.value, ast.Name):
+            require(node.value.id not in declared_vars, f"Indirect access to {node.value.id} in {filename}")
+        if isinstance(node, ast.arg):
+            require(node.arg not in declared_vars, f"Shadowed {node.arg} in {filename}")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            require(node.func.attr not in ("pip_install_from_requirements", "uv_pip_install_from_requirements"),
+                    f"Un-audited {node.func.attr}() call in {filename}")
         if isinstance(node, ast.Import):
             if any(alias.name == "modal" or alias.name.startswith("modal.") for alias in node.names):
                 imports_modal = True
@@ -300,6 +350,7 @@ def extract_script_packages(text, filename, *, check_inline_pip=False):
     if check_inline_pip or imports_modal:
         docstrings = _docstring_nodes(tree)
         for node in ast.walk(tree):
+            _check_launcher_command(node, filename, declared_vars)
             if (
                 isinstance(node, ast.Constant)
                 and isinstance(node.value, str)

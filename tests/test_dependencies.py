@@ -719,7 +719,60 @@ def test_extract_script_packages_planted_negative_controls():
         ("PyPI", "pyyaml", "6.0.4"),
     }
 
+    for command in (
+        """cmd = f"pip install {' '.join(PACKAGES)}; echo {state}" """,
+        'cmd = f"pip3 install --extra-index-url {shlex.quote(url)} {shlex.join(PACKAGES)}"',
+    ):
+        assert dependencies.extract_script_packages(
+            valid_launcher + command, "tools/launcher.py"
+        ) == dependencies.extract_script_packages(valid_launcher, "tools/launcher.py")
+
     planted_cases = [
+        (
+            "inline pip3",
+            valid_launcher + 'cmd = "python -m pip3 install extra==1"',
+            "Un-audited inline pip-install package",
+        ),
+        (
+            "argv list",
+            valid_launcher + 'cmd = [sys.executable, "-m", "pip", "install", "extra==1"]',
+            "Un-audited pip-install argv",
+        ),
+        (
+            "argv tuple",
+            valid_launcher + 'cmd = ("/bin/pip3", "--isolated", "install", extra)',
+            "Un-audited pip-install argv",
+        ),
+        (
+            "requirements file",
+            valid_launcher + 'img.pip_install_from_requirements("requirements.txt")',
+            "Un-audited pip_install_from_requirements",
+        ),
+        (
+            "shadowed package definition",
+            valid_launcher + 'def worker():\n    PACKAGES = ("extra==1",)\n',
+            "Rebound PACKAGES",
+        ),
+        (
+            "local package definition without global",
+            'def worker():\n    PIP_PACKAGES = ("extra==1",)\n',
+            "Rebound PIP_PACKAGES",
+        ),
+        (
+            "formatted untracked package",
+            valid_launcher + 'cmd = f"pip install {extra}"',
+            "Un-audited inline pip-install package",
+        ),
+        (
+            "formatted package after index",
+            valid_launcher + 'cmd = f"pip3 install -i {url} {extra}"',
+            "Un-audited inline pip-install package",
+        ),
+        (
+            "concatenated untracked package",
+            valid_launcher + 'cmd = "pip install " + extra',
+            "Un-audited pip-install expression",
+        ),
         (
             "direct pip_install literal",
             valid_launcher.replace(".pip_install(*PACKAGES)", '.pip_install("sneaky==1.0")'),
