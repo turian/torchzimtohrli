@@ -6,6 +6,7 @@ import io
 import json
 import math
 import re
+import struct
 import subprocess
 import sys
 import zipfile
@@ -41,9 +42,115 @@ VERSION = dist.VERSION
 WHEEL = dist.ARCHIVES[1]
 FILES = set(dist.ARCHIVES)
 
+_ZERO_FEATURES_SHA256 = hashlib.sha256(
+    bytes(2 * 128 * 4) + struct.pack("<f", 0.0) + bytes(127 * 4)
+).hexdigest()
+_UNIQUE_FEATURES_SHA256 = hashlib.sha256(
+    bytes(2 * 128 * 4) + struct.pack("<f", 1.0) + bytes(127 * 4)
+).hexdigest()
+_FIRST_31_REF_SHA256 = hashlib.sha256(struct.pack("<f", 0.75) + bytes(30 * 4)).hexdigest()
+_FIRST_31_EST_SHA256 = hashlib.sha256(bytes(31 * 4)).hexdigest()
+_TIE_OBS_KEYS = frozenset({
+    "schema", "version", "python", "torch", "device", "module", "module_sha256", "rows", "waveform",
+})
+_TIE_ROW_KEYS = frozenset({
+    "case", "shape", "reference_sha256", "estimate_sha256", "path", "diagnostic_path",
+    "length", "terminal", "successors", "similarity", "distance",
+})
+_TIE_WAVEFORM_KEYS = frozenset({
+    "case", "sample_rate", "reference_sha256", "estimate_sha256",
+    "public_distance", "diagnostic_distance",
+})
+_TIE_EXPECTED_PATH = [[0, 0], [1, 1], [2, 2]]
+_TIE_MUTANT_PATH = [[0, 0], [1, 1], [2, 1]]
+
 
 def github(path):
     return subprocess.check_output(["gh", "api", f"repos/{REPO}/actions/{path}"])
+
+
+def _is_finite_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _is_coord_pair(value):
+    return isinstance(value, list) and len(value) == 2 and all(type(i) is int for i in value)
+
+
+def _validate_tie_observation(obs, *, changed, key):
+    if not isinstance(obs, dict) or set(obs) != _TIE_OBS_KEYS:
+        raise ValueError(f"installed replay observation schema invalid: {key}")
+    rows = obs["rows"]
+    if not isinstance(rows, list) or len(rows) != 2 or not all(isinstance(r, dict) for r in rows):
+        raise ValueError(f"installed replay requires two alignment rows: {key}")
+    zero, unique = rows
+    for row, name, expected_sha, expected_costs in (
+        (zero, "zero-features-3x128", _ZERO_FEATURES_SHA256, [0, 0, 0]),
+        (unique, "unique-features-3x128", _UNIQUE_FEATURES_SHA256, [0, 1, 1]),
+    ):
+        if set(row) != _TIE_ROW_KEYS:
+            raise ValueError(f"installed replay row schema invalid ({name}): {key}")
+        shape = row["shape"]
+        if (
+            row["case"] != name
+            or not (isinstance(shape, list) and shape == [3, 128] and all(type(v) is int for v in shape))
+            or row["reference_sha256"] != expected_sha
+            or row["estimate_sha256"] != expected_sha
+        ):
+            raise ValueError(f"installed replay row identity differs ({name}): {key}")
+        successors = row["successors"]
+        if (
+            not isinstance(successors, list)
+            or len(successors) != 3
+            or not all(_is_finite_number(v) for v in successors)
+            or successors != expected_costs
+        ):
+            raise ValueError(f"installed replay successor costs invalid ({name}): {key}")
+        path = row["path"]
+        diagnostic_path = row["diagnostic_path"]
+        terminal = row["terminal"]
+        length = row["length"]
+        if (
+            not isinstance(path, list)
+            or not isinstance(diagnostic_path, list)
+            or len(path) != 3
+            or path != diagnostic_path
+            or not all(_is_coord_pair(pair) for pair in path)
+            or type(length) is not int
+            or length != len(path)
+            or path[:2] != [[0, 0], [1, 1]]
+            or not _is_coord_pair(terminal)
+            or terminal != path[-1]
+        ):
+            raise ValueError(f"installed replay alignment path invalid ({name}): {key}")
+        similarity = row["similarity"]
+        distance = row["distance"]
+        if not (_is_finite_number(similarity) and _is_finite_number(distance)
+                and distance == 1 - similarity == 0):
+            raise ValueError(f"installed replay distance/similarity invalid ({name}): {key}")
+
+    if unique["path"] != _TIE_EXPECTED_PATH or unique["terminal"] != [2, 2]:
+        raise ValueError(f"installed replay unique-features path invalid: {key}")
+    expected_zero_path = _TIE_MUTANT_PATH if changed else _TIE_EXPECTED_PATH
+    if zero["path"] != expected_zero_path or zero["terminal"] != expected_zero_path[-1]:
+        if changed:
+            raise ValueError(f"installed replay planted mutation did not change alignment output: {key}")
+        raise ValueError(f"installed replay zero-features path invalid: {key}")
+
+    wave = obs["waveform"]
+    if not isinstance(wave, dict) or set(wave) != _TIE_WAVEFORM_KEYS:
+        raise ValueError(f"installed replay waveform schema invalid: {key}")
+    pub = wave["public_distance"]
+    diag = wave["diagnostic_distance"]
+    if (
+        wave["case"] != "first-31"
+        or type(wave["sample_rate"]) is not int
+        or wave["sample_rate"] != 48_000
+        or wave["reference_sha256"] != _FIRST_31_REF_SHA256
+        or wave["estimate_sha256"] != _FIRST_31_EST_SHA256
+        or not (_is_finite_number(pub) and _is_finite_number(diag) and 0 < pub == diag <= 1)
+    ):
+        raise ValueError(f"installed replay waveform observation invalid: {key}")
 
 
 def check_installed_ties(lines, manifest):
@@ -63,8 +170,10 @@ def check_installed_ties(lines, manifest):
             raise ValueError(f"unexpected or duplicate installed replay: {key}")
         item = artifacts[row["archive_name"]]
         obs = row["observation"]
-        if (row["commit"], obs["schema"], obs["python"], obs["torch"], obs["module"],
-            obs["version"], obs["device"]) != (
+        if not isinstance(obs, dict):
+            raise ValueError(f"installed replay observation must be a mapping: {key}")
+        if (row["commit"], obs.get("schema"), obs.get("python"), obs.get("torch"), obs.get("module"),
+            obs.get("version"), obs.get("device")) != (
             manifest["commit"], "installed-tie-v1", build["python"], build["packages"]["torch"],
             "torchzimtohrli/_alignment.py", VERSION, "cpu",
         ):
@@ -73,13 +182,27 @@ def check_installed_ties(lines, manifest):
         changed = row["run"] == "changed"
         for actual, original in (
             (row["archive_sha256"], item["sha256"]),
-            (obs["module_sha256"], item["module_sha256"]["_alignment.py"]),
+            (obs.get("module_sha256"), item["module_sha256"]["_alignment.py"]),
         ):
-            if not re.fullmatch("[0-9a-f]{64}", actual) or (actual != original) != changed:
+            if not isinstance(actual, str) or not re.fullmatch("[0-9a-f]{64}", actual) or (actual != original) != changed:
                 raise ValueError(f"installed replay digest mismatch: {key}")
+        _validate_tie_observation(obs, changed=changed, key=key)
         seen[key] = obs
     if seen.keys() != expected:
         raise ValueError(f"missing installed replay: {sorted(expected - seen.keys())}")
+    if ("changed", WHEEL) in seen:
+        original_obs = seen["original", WHEEL]
+        changed_obs = seen["changed", WHEEL]
+        if (
+            changed_obs["rows"][0]["path"] == original_obs["rows"][0]["path"]
+            or changed_obs["rows"][0]["terminal"] == original_obs["rows"][0]["terminal"]
+        ):
+            raise ValueError("planted alignment mutation did not change alignment output")
+        if (
+            changed_obs["rows"][1] != original_obs["rows"][1]
+            or changed_obs["waveform"] != original_obs["waveform"]
+        ):
+            raise ValueError("planted alignment mutation altered non-tie observations")
     if ("restored", WHEEL) in seen and seen["restored", WHEEL] != seen["original", WHEEL]:
         raise ValueError("restored wheel observation differs")
     return seen
@@ -187,8 +310,145 @@ def check_compatibility(log, ref, receipt):
     return row
 
 
-def installation_log(job, *, torch_215=False):
-    """Require one successful step per check, including historical step names."""
+_YAML_BLOCK_SCALAR = re.compile(r"^[|>][+-]?\d*(?:\s+#.*)?$")
+_YAML_KEY_VALUE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
+_PY_EQ_COND = re.compile(r"^matrix\.python\s*==\s*(['\"])([^'\"]+)\1$")
+_PY_NE_COND = re.compile(r"^matrix\.python\s*!=\s*(['\"])([^'\"]+)\1$")
+_PY_STARTSWITH_COND = re.compile(r"^startsWith\(\s*matrix\.python\s*,\s*(['\"])([^'\"]+)\1\s*\)$")
+
+
+def _unquote_yaml_value(raw):
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        inner = value[1:-1]
+        return inner.replace("''", "'") if value[0] == "'" else inner
+    return re.sub(r"\s+#.*$", "", value).strip()
+
+
+def _parse_ci_steps(workflow_text):
+    """Extract ordered (name, if_condition) entries for jobs.cpu.steps from ci.yml."""
+    lines = workflow_text.splitlines()
+    state = "root"
+    job_indent = None
+    steps_indent = None
+    step_indent = None
+    block_indent = None
+    steps = []
+    current = None
+
+    def assign(target, text, key_indent):
+        nonlocal block_indent
+        match = _YAML_KEY_VALUE.match(text)
+        if not match:
+            raise ValueError(f"unsupported ci.yml step line: {text!r}")
+        key, raw_val = match.groups()
+        stripped_val = raw_val.strip()
+        if _YAML_BLOCK_SCALAR.fullmatch(stripped_val):
+            target[key] = "<block>"
+            block_indent = key_indent
+        else:
+            target[key] = _unquote_yaml_value(raw_val)
+
+    for line in lines:
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line[indent:]
+        if block_indent is not None:
+            if indent > block_indent:
+                continue
+            block_indent = None
+        if stripped.startswith("#"):
+            continue
+        if state == "root":
+            if indent == 0 and re.fullmatch(r"jobs:\s*(?:#.*)?", stripped):
+                state = "jobs"
+        elif state == "jobs":
+            if indent == 0:
+                break
+            if job_indent is None:
+                job_indent = indent
+            if indent == job_indent and re.fullmatch(r"cpu:\s*(?:#.*)?", stripped):
+                state = "cpu"
+        elif state == "cpu":
+            if indent <= job_indent:
+                break
+            if re.fullmatch(r"steps:\s*(?:#.*)?", stripped):
+                steps_indent = indent
+                state = "steps"
+        elif state == "steps":
+            if indent <= steps_indent:
+                break
+            if step_indent is None:
+                if not stripped.startswith("- "):
+                    raise ValueError("malformed jobs.cpu.steps in ci.yml")
+                step_indent = indent
+            if indent == step_indent and stripped.startswith("- "):
+                current = {}
+                steps.append(current)
+                assign(current, stripped[2:], step_indent + 2)
+            elif current is not None and indent == step_indent + 2:
+                assign(current, stripped, indent)
+            elif current is not None and indent > step_indent + 2:
+                continue
+            else:
+                raise ValueError("unexpected indentation in ci.yml steps")
+
+    if state != "steps" or not steps:
+        raise ValueError("missing jobs.cpu.steps in ci.yml")
+    named = []
+    seen = set()
+    for step in steps:
+        name = step.get("name")
+        if "run" in step and not name:
+            raise ValueError("ci.yml contains an unnamed run step")
+        if not name:
+            continue
+        if name == "<block>" or name in seen:
+            raise ValueError(f"invalid or duplicate step name in ci.yml: {name!r}")
+        seen.add(name)
+        cond = step.get("if")
+        if cond == "<block>":
+            raise ValueError(f"unsupported multiline condition for ci.yml step: {name!r}")
+        named.append((name, cond))
+    if not named:
+        raise ValueError("no named qualification steps found in ci.yml")
+    return named
+
+
+def _step_applies_to_python(condition, python):
+    if condition is None:
+        return True
+    expr = condition.strip()
+    if expr.startswith("${{") and expr.endswith("}}"):
+        expr = expr[3:-2].strip()
+    if match := _PY_EQ_COND.fullmatch(expr):
+        return python == match.group(2)
+    if match := _PY_NE_COND.fullmatch(expr):
+        return python != match.group(2)
+    if match := _PY_STARTSWITH_COND.fullmatch(expr):
+        return python.startswith(match.group(2))
+    raise ValueError(f"unsupported ci.yml step condition: {condition!r}")
+
+
+def workflow_required_steps(workflow_text):
+    """Derive the exact required qualification steps per Python job from ci.yml."""
+    named_steps = _parse_ci_steps(workflow_text)
+    required = {}
+    for job_name, python in PYTHONS.items():
+        steps = tuple(
+            step_name for step_name, cond in named_steps if _step_applies_to_python(cond, python)
+        )
+        if BUILD not in steps:
+            raise ValueError(f"{job_name}: ci.yml missing required build step {BUILD!r}")
+        if sum(step in INSTALL for step in steps) != 1:
+            raise ValueError(f"{job_name}: ci.yml must define exactly one installation step")
+        required[job_name] = steps
+    return required
+
+
+def installation_log(job, *, required_steps=None, torch_215=False):
+    """Require one successful step per check from ci.yml or the default policy."""
     name = job["name"]
     if job["conclusion"] != "success":
         raise ValueError(f"{name}: completed installation job required")
@@ -202,11 +462,33 @@ def installation_log(job, *, torch_215=False):
             raise ValueError(f"{name}: {step['name']} did not pass")
         return step
 
-    required = ["Stage pinned Python and dependencies", "Test the source tree", BUILD]
+    if required_steps is not None:
+        if not required_steps or len(set(required_steps)) != len(required_steps):
+            raise ValueError(f"{name}: invalid required_steps list")
+        install_names = [label for label in required_steps if label in INSTALL]
+        if len(install_names) != 1:
+            raise ValueError(f"{name}: expected exactly one installation step in required_steps")
+        for label in required_steps:
+            passed({label})
+        install = passed(INSTALL)
+        if install["name"] != install_names[0]:
+            raise ValueError(f"{name}: unexpected installation step {install['name']!r}")
+        return f"{name}/{install['number']}_{install['name']}.txt"
+
+    required = [
+        "Stage pinned Python and dependencies",
+        "Test the source tree without TorchMetrics",
+        "Test the source tree",
+        BUILD,
+    ]
     if name == "CPU compatibility":
-        required += ["Record the short and full directional checks",
-                     "Check the software citation and update policy",
-                     "Record CPU recurrence drift on the pinned diagnostic inputs"]
+        required += [
+            "Record the short and full directional checks",
+            "Check the software citation and update policy",
+            "Record CPU recurrence drift on the pinned diagnostic inputs",
+            "Stage the independent alignment checker",
+            "Compare the installed wheel, wrong move and restoration with Rust",
+        ]
         if torch_215:
             required.append(TORCH_215)
     for label in required:
@@ -249,14 +531,13 @@ def check_run(run, ref):
         raise ValueError("incomplete or unexpected Python job matrix")
     receipts = {}
     lock_sha256 = hashlib.sha256(source_blob(ref, "uv.lock")).hexdigest()
+    required_by_job = workflow_required_steps(source_blob(ref, ".github/workflows/ci.yml").decode())
     gradient_replay = requires_installed_gradient(ref)
-    # Older workflows predate the 2.15 step. In the newer matrix GitHub lists
-    # it on every interpreter, with a skip expected outside the primary job.
-    torch_215 = any(step["name"] == TORCH_215 for job in jobs["jobs"] for step in job["steps"])
+    torch_215 = TORCH_215 in required_by_job["CPU compatibility"]
     with zipfile.ZipFile(io.BytesIO(github(attempt + "/logs"))) as logs:
         for job in jobs["jobs"]:
             name = job["name"]
-            entry = installation_log(job, torch_215=torch_215)
+            entry = installation_log(job, required_steps=required_by_job[name])
             receipts[name] = check_manifest(
                 step_log(logs, entry), ref, PYTHONS[name], tie_replay=entry.endswith(f"_{TIE_INSTALL}.txt"),
                 expected_lock_sha256=lock_sha256, gradient_replay=gradient_replay,

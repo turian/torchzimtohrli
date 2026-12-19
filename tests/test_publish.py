@@ -11,7 +11,12 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from scripts.publish import verify_pair
+from scripts.publish import (
+    STAGING_WORKFLOW,
+    expected_staging_artifact_name,
+    verify_pair,
+    verify_staging_provenance,
+)
 from scripts.stage import check_stage
 from tools import check_dist as dist
 
@@ -149,3 +154,95 @@ class Promotion(unittest.TestCase):
         self.assertIn('elif [[ "$code" != 404 ]]; then exit 1; fi', served)
         self.assertIn('test "$code" = 200', served)
         self.assertIn("jq -e '.urls | length == 2' index.json", served)
+
+    def test_staging_provenance_binds_workflow_path_run_attempt_and_artifact_name(self):
+        repo = "turian/torchzimtohrli"
+        artifact_id = 4242
+        run_id = 98765
+        run_attempt = 2
+        artifact_name = expected_staging_artifact_name(run_attempt)
+        self.assertEqual(artifact_name, f"{dist.NAME}-{dist.VERSION}-{run_attempt}")
+
+        artifact = {
+            "id": artifact_id,
+            "name": artifact_name,
+            "expired": False,
+            "workflow_run": {
+                "id": run_id,
+                "repository_id": 101,
+                "head_repository_id": 101,
+                "head_branch": "main",
+                "head_sha": COMMIT,
+            },
+        }
+        run = {
+            "id": run_id,
+            "path": STAGING_WORKFLOW,
+            "run_attempt": run_attempt,
+            "repository": {"id": 101, "full_name": repo},
+            "head_repository": {"id": 101, "full_name": repo},
+            "head_sha": COMMIT,
+            "head_branch": "main",
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "success",
+        }
+        attempt_run = dict(run)
+
+        verified = verify_staging_provenance(
+            artifact, run, attempt_run, repository=repo, commit=COMMIT, artifact_id=str(artifact_id)
+        )
+        self.assertEqual(
+            verified,
+            {
+                "artifact_id": artifact_id,
+                "artifact_name": artifact_name,
+                "run_id": run_id,
+                "run_attempt": run_attempt,
+                "workflow_path": STAGING_WORKFLOW,
+            },
+        )
+
+        # Planted negative controls: wrong workflow path, mismatched run_attempt, wrong artifact name,
+        # and other staging provenance tampering.
+        negative_cases = [
+            ("wrong run workflow path", artifact, run | {"path": ".github/workflows/ci.yml"}, attempt_run, "workflow path"),
+            ("wrong attempt workflow path", artifact, run, attempt_run | {"path": ".github/workflows/ci.yml"}, "workflow path"),
+            ("mismatched attempt_run run_attempt", artifact, run, attempt_run | {"run_attempt": 1}, "run_attempt mismatch"),
+            ("stale attempt-1 artifact name for attempt-2 run", artifact | {"name": expected_staging_artifact_name(1)}, run, attempt_run, "artifact name"),
+            ("wrong version artifact name", artifact | {"name": f"{dist.NAME}-0.9.2-{run_attempt}"}, run, attempt_run, "artifact name"),
+            ("unrelated artifact name", artifact | {"name": "qualified-assets"}, run, attempt_run, "artifact name"),
+            ("missing attempt suffix in artifact name", artifact | {"name": f"{dist.NAME}-{dist.VERSION}"}, run, attempt_run, "artifact name"),
+            ("boolean run_attempt", artifact, run | {"run_attempt": True}, attempt_run, "invalid run_attempt"),
+            ("zero run_attempt", artifact, run | {"run_attempt": 0}, attempt_run, "invalid run_attempt"),
+            ("failed attempt conclusion", artifact, run, attempt_run | {"conclusion": "failure"}, "did not succeed"),
+            ("push event instead of workflow_dispatch", artifact, run | {"event": "push"}, attempt_run | {"event": "push"}, "did not succeed"),
+            ("expired artifact", artifact | {"expired": True}, run, attempt_run, "expired"),
+            ("mismatched artifact ID", artifact | {"id": artifact_id + 1}, run, attempt_run, "artifact ID"),
+            ("wrong repository", artifact, run | {"repository": {"id": 101, "full_name": "other/repo"}}, attempt_run, "repository"),
+            ("wrong head_repository", artifact, run | {"head_repository": {"id": 101, "full_name": "other/repo"}}, attempt_run, "repository"),
+            ("wrong repository_id on artifact", artifact | {"workflow_run": artifact["workflow_run"] | {"repository_id": 202}}, run, attempt_run, "repository ID"),
+            ("mismatched run ID", artifact, run | {"id": run_id + 1}, attempt_run | {"id": run_id + 1}, "ID differs"),
+        ]
+        for label, bad_art, bad_run, bad_attempt, reason in negative_cases:
+            with self.subTest(case=label), self.assertRaisesRegex(ValueError, reason):
+                verify_staging_provenance(
+                    bad_art, bad_run, bad_attempt, repository=repo, commit=COMMIT, artifact_id=str(artifact_id)
+                )
+
+    def test_publish_workflow_preflight_binds_stage_workflow_attempt_and_artifact_name(self):
+        publish_wf = (dist.ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
+        stage_wf = (dist.ROOT / ".github/workflows/stage.yml").read_text(encoding="utf-8")
+        self.assertIn(f"name: {dist.NAME}-{dist.VERSION}-${{{{ github.run_attempt }}}}", stage_wf)
+
+        preflight, sep, _ = publish_wf.partition("\n  publish:\n")
+        self.assertTrue(sep, "missing publish job in publish.yml")
+        self.assertIn('.path == ".github/workflows/stage.yml"', preflight)
+        self.assertIn('.event == "workflow_dispatch"', preflight)
+        self.assertIn("/actions/runs/$run/attempts/$attempt", preflight)
+        self.assertIn(f'--arg expected "{dist.NAME}-{dist.VERSION}-$attempt"', preflight)
+        self.assertIn('.name == $expected', preflight)
+        self.assertIn('"$RUNNER_TEMP/artifact.json"', preflight)
+        self.assertIn('"$RUNNER_TEMP/run.json"', preflight)
+        self.assertIn('"$RUNNER_TEMP/attempt.json"', preflight)
+        self.assertIn("python -m scripts.publish", preflight)

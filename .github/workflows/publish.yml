@@ -36,14 +36,44 @@ jobs:
           test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
           test "$(gh api "$repo/commits/$GITHUB_REF" --jq .sha)" = "$GITHUB_SHA"
           [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
-          run=$(gh api "$repo/actions/artifacts/$ARTIFACT_ID" | jq -er '
-            select(.expired == false and .workflow_run.head_sha == env.GITHUB_SHA)
-            | .workflow_run.id')
-          gh api "$repo/actions/runs/$run" | jq -e '
+          gh api "$repo/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/artifact.json"
+          run=$(jq -er --arg id "$ARTIFACT_ID" '
+            select(
+              (.id | tostring) == $id and
+              .expired == false and
+              .workflow_run.head_sha == env.GITHUB_SHA and
+              .workflow_run.head_branch == "main" and
+              (.workflow_run.id | type == "number" and . >= 1 and floor == .)
+            ) | .workflow_run.id' "$RUNNER_TEMP/artifact.json")
+          [[ "$run" =~ ^[1-9][0-9]*$ ]]
+          gh api "$repo/actions/runs/$run" > "$RUNNER_TEMP/run.json"
+          attempt=$(jq -er --argjson run "$run" '
+            select(
+              .id == $run and
+              .path == ".github/workflows/stage.yml" and
+              .repository.full_name == env.GITHUB_REPOSITORY and
+              .head_repository.full_name == env.GITHUB_REPOSITORY and
+              .head_sha == env.GITHUB_SHA and
+              .head_branch == "main" and
+              .event == "workflow_dispatch" and
+              .status == "completed" and
+              .conclusion == "success" and
+              (.run_attempt | type == "number" and . >= 1 and floor == .)
+            ) | .run_attempt' "$RUNNER_TEMP/run.json")
+          [[ "$attempt" =~ ^[1-9][0-9]*$ ]]
+          jq -e --arg expected "torchzimtohrli-0.9.3-$attempt" '.name == $expected' "$RUNNER_TEMP/artifact.json"
+          gh api "$repo/actions/runs/$run/attempts/$attempt" > "$RUNNER_TEMP/attempt.json"
+          jq -e --argjson run "$run" --argjson attempt "$attempt" '
+            .id == $run and
+            .run_attempt == $attempt and
+            .path == ".github/workflows/stage.yml" and
+            .repository.full_name == env.GITHUB_REPOSITORY and
             .head_repository.full_name == env.GITHUB_REPOSITORY and
-            .head_sha == env.GITHUB_SHA and .head_branch == "main" and
-            (.event == "push" or .event == "workflow_dispatch") and
-            .status == "completed" and .conclusion == "success"'
+            .head_sha == env.GITHUB_SHA and
+            .head_branch == "main" and
+            .event == "workflow_dispatch" and
+            .status == "completed" and
+            .conclusion == "success"' "$RUNNER_TEMP/attempt.json"
           gh api "$repo/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/pair.zip"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
