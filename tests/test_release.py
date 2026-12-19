@@ -124,21 +124,60 @@ def test_installed_gradient_binds_the_short_cpu_probe_to_the_wheel(manifest):
         check(row)
 
 
+def _tie_row(case, digest, axial, path=None):
+    actual_path = [[0, 0], [1, 1], [2, 2]] if path is None else path
+    return {
+        "case": case,
+        "shape": [3, 128],
+        "reference_sha256": digest,
+        "estimate_sha256": digest,
+        "path": actual_path,
+        "diagnostic_path": actual_path,
+        "length": len(actual_path),
+        "terminal": actual_path[-1],
+        "successors": [0.0, axial, axial],
+        "similarity": 1.0,
+        "distance": 0.0,
+    }
+
+
+def _tie_observation(python, module_sha256, *, changed=False, public_distance=0.004815340042114258):
+    zero_path = [[0, 0], [1, 1], [2, 1]] if changed else [[0, 0], [1, 1], [2, 2]]
+    zero = _tie_row("zero-features-3x128", release._ZERO_FEATURES_SHA256, 0.0, path=zero_path)
+    unique = _tie_row("unique-features-3x128", release._UNIQUE_FEATURES_SHA256, 1.0)
+    wave = {
+        "case": "first-31",
+        "sample_rate": 48_000,
+        "reference_sha256": release._FIRST_31_REF_SHA256,
+        "estimate_sha256": release._FIRST_31_EST_SHA256,
+        "public_distance": public_distance,
+        "diagnostic_distance": public_distance,
+    }
+    return {
+        "schema": "installed-tie-v1",
+        "version": release.VERSION,
+        "device": "cpu",
+        "python": python,
+        "torch": "2.14.1+cpu",
+        "module": "torchzimtohrli/_alignment.py",
+        "module_sha256": module_sha256,
+        "rows": [zero, unique],
+        "waveform": wave,
+    }
+
+
 def test_installed_replay_matches_both_archives_and_restores_the_wheel(manifest):
     ref, python = manifest["commit"], manifest["build"]["python"]
     artifacts = manifest["artifacts"]
     module = artifacts[0]["module_sha256"]["_alignment.py"]
-    obs = {
-        "schema": "installed-tie-v1", "version": "0.9.3", "device": "cpu", "python": python,
-        "torch": "2.14.1+cpu", "module": "torchzimtohrli/_alignment.py", "module_sha256": module,
-    }
+    obs = _tie_observation(python, module)
+    changed_obs = _tie_observation(python, "d" * 64, changed=True)
     source, wheel = [
         {"run": "original", "commit": ref, "archive_name": item["filename"],
          "archive_sha256": item["sha256"], "observation": obs}
         for item in artifacts
     ]
-    changed = wheel | {"run": "changed", "archive_sha256": "c" * 64,
-                       "observation": obs | {"module_sha256": "d" * 64}}
+    changed = wheel | {"run": "changed", "archive_sha256": "c" * 64, "observation": changed_obs}
     restored = wheel | {"run": "restored"}
 
     def check(*rows):
@@ -163,13 +202,60 @@ def test_installed_replay_matches_both_archives_and_restores_the_wheel(manifest)
         check(source | {"archive_sha256": wheel["archive_sha256"]}, wheel, changed, restored)
     with pytest.raises(ValueError, match="digest mismatch"):
         check(source, wheel, changed | {"observation": obs}, restored)
+    # Planted negative control: restored observation differs from original while still schema-valid.
+    restored_diff = _tie_observation(python, module, public_distance=0.005)
     with pytest.raises(ValueError, match="restored wheel observation"):
-        check(source, wheel, changed, restored | {"observation": obs | {"rows": []}})
+        check(source, wheel, changed, restored | {"observation": restored_diff})
     assert check(source, wheel, changed, restored) == original
 
+    # Planted negative control: empty obs fixture (no rows, no waveform).
+    empty_obs = {k: v for k, v in obs.items() if k not in ("rows", "waveform")}
+    empty_changed = {k: v for k, v in changed_obs.items() if k not in ("rows", "waveform")}
+    with pytest.raises(ValueError, match="schema invalid"):
+        check(
+            source | {"observation": empty_obs},
+            wheel | {"observation": empty_obs},
+            changed | {"observation": empty_changed},
+            restored | {"observation": empty_obs},
+        )
+
+    # Planted negative controls: empty rows, missing/wrong successor costs, bad waveform, bad path.
+    zero_row, unique_row = obs["rows"]
+    bad_observations = [
+        (obs | {"rows": []}, "two alignment rows"),
+        (obs | {"rows": [zero_row]}, "two alignment rows"),
+        (obs | {"rows": [unique_row, zero_row]}, "row identity differs"),
+        (obs | {"rows": [{k: v for k, v in zero_row.items() if k != "successors"}, unique_row]}, "row schema invalid"),
+        (obs | {"rows": [zero_row, unique_row | {"successors": [0.0, 0.0, 0.0]}]}, "successor costs invalid"),
+        (obs | {"rows": [zero_row | {"successors": [False, False, False]}, unique_row]}, "successor costs invalid"),
+        (obs | {"rows": [zero_row | {"diagnostic_path": [[0, 0], [1, 1], [2, 1]]}, unique_row]}, "alignment path invalid"),
+        (obs | {"rows": [zero_row | {"path": [[0, 0], [True, 1], [2, 2]], "diagnostic_path": [[0, 0], [True, 1], [2, 2]]}, unique_row]}, "alignment path invalid"),
+        (obs | {"rows": [zero_row | {"distance": False}, unique_row]}, "distance/similarity invalid"),
+        (obs | {"waveform": {}}, "waveform schema invalid"),
+        (obs | {"waveform": obs["waveform"] | {"public_distance": 0.5}}, "waveform observation invalid"),
+        (obs | {"waveform": obs["waveform"] | {"public_distance": 0.0, "diagnostic_distance": 0.0}}, "waveform observation invalid"),
+        (obs | {"waveform": obs["waveform"] | {"reference_sha256": "0" * 64}}, "waveform observation invalid"),
+    ]
+    for bad_obs, match in bad_observations:
+        with pytest.raises(ValueError, match=match):
+            check(source, wheel | {"observation": bad_obs}, changed, restored)
+
+    # Planted negative control: mutated wheel digests change, but alignment output stays unchanged.
+    undetected_mutation = obs | {"module_sha256": "d" * 64}
+    with pytest.raises(ValueError, match="did not change alignment output"):
+        check(source, wheel, changed | {"observation": undetected_mutation}, restored)
+
+    # Planted negative control: mutated wheel alters waveform instead of only the alignment tie.
+    drifted_wave_changed = _tie_observation(python, "d" * 64, changed=True, public_distance=0.01)
+    with pytest.raises(ValueError, match="altered non-tie observations"):
+        check(source, wheel, changed | {"observation": drifted_wave_changed}, restored)
+
     python = "3.12.16"
-    manifest["build"]["python"] = obs["python"] = python
-    assert check(source, wheel)["installed_tie_checked"]
+    manifest["build"]["python"] = python
+    obs_312 = _tie_observation(python, module)
+    source_312 = source | {"observation": obs_312}
+    wheel_312 = wheel | {"observation": obs_312}
+    assert check(source_312, wheel_312)["installed_tie_checked"]
 
 
 def test_combined_job_log_keeps_the_two_installs_separate():
@@ -187,6 +273,243 @@ def test_combined_job_log_keeps_the_two_installs_separate():
             release.step_log(logs, install.replace("CPU compatibility", "CPU on Python 3.12.16"))
         logs.writestr(install, b"")
         assert release.step_log(logs, install) == b""
+
+
+def test_workflow_required_steps_and_planted_step_controls():
+    workflow_text = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+    required_by_job = release.workflow_required_steps(workflow_text)
+
+    primary_steps = required_by_job["CPU compatibility"]
+    for must_have in (
+        "Stage pinned Python and dependencies",
+        "Record the short and full directional checks",
+        "Check the software citation and update policy",
+        "Test the source tree without TorchMetrics",
+        "Test the source tree",
+        "Record CPU recurrence drift on the pinned diagnostic inputs",
+        release.BUILD,
+        release.TIE_INSTALL,
+        "Record the two public 31-sample CPU controls and cosine sensitivity",
+        release.TORCH_215,
+        "Stage the independent alignment checker",
+        "Compare the installed wheel, wrong move and restoration with Rust",
+    ):
+        assert must_have in primary_steps
+
+    secondary_steps = required_by_job["CPU on Python 3.12.16"]
+    assert "Test the source tree without TorchMetrics" in secondary_steps
+    assert release.TORCH_215 not in secondary_steps
+    assert "Stage the independent alignment checker" not in secondary_steps
+    assert "Compare the installed wheel, wrong move and restoration with Rust" not in secondary_steps
+
+    all_steps = [
+        {"name": step_name, "number": i, "conclusion": "success"}
+        for i, step_name in enumerate(primary_steps, 1)
+    ]
+    job = {"name": "CPU compatibility", "conclusion": "success", "steps": all_steps}
+    entry = release.installation_log(job, required_steps=primary_steps)
+    assert entry.endswith(f"_{release.TIE_INSTALL}.txt")
+
+    # Planted negative controls: missing, skipped, and renamed qualification steps.
+    for target in (
+        "Test the source tree without TorchMetrics",
+        "Stage the independent alignment checker",
+        "Compare the installed wheel, wrong move and restoration with Rust",
+        release.TORCH_215,
+    ):
+        missing = [s for s in all_steps if s["name"] != target]
+        with pytest.raises(ValueError, match="expected exactly one step"):
+            release.installation_log(job | {"steps": missing}, required_steps=primary_steps)
+        skipped = [
+            (s | {"conclusion": "skipped"}) if s["name"] == target else s
+            for s in all_steps
+        ]
+        with pytest.raises(ValueError, match="did not pass"):
+            release.installation_log(job | {"steps": skipped}, required_steps=primary_steps)
+        renamed = [
+            (s | {"name": f"{target} (renamed)"}) if s["name"] == target else s
+            for s in all_steps
+        ]
+        with pytest.raises(ValueError, match="expected exactly one step"):
+            release.installation_log(job | {"steps": renamed}, required_steps=primary_steps)
+
+    # Planted negative control: renaming controls step to an older historical label fails against ci.yml.
+    historical_controls = [
+        (s | {"name": "Record the two public 31-sample CPU controls"})
+        if s["name"] == "Record the two public 31-sample CPU controls and cosine sensitivity"
+        else s
+        for s in all_steps
+    ]
+    with pytest.raises(ValueError, match="expected exactly one step"):
+        release.installation_log(job | {"steps": historical_controls}, required_steps=primary_steps)
+
+    # Non-primary job still requires unconditional steps like Torch-only source tests,
+    # while allowing 3.13-only steps to be skipped.
+    py312_steps = [
+        s | {"conclusion": "success" if s["name"] in secondary_steps else "skipped"}
+        for s in all_steps
+    ]
+    py312_job = {"name": "CPU on Python 3.12.16", "conclusion": "success", "steps": py312_steps}
+    assert release.installation_log(py312_job, required_steps=secondary_steps).endswith(
+        f"_{release.TIE_INSTALL}.txt"
+    )
+    py312_missing_no_tm = [s for s in py312_steps if s["name"] != "Test the source tree without TorchMetrics"]
+    with pytest.raises(ValueError, match="expected exactly one step"):
+        release.installation_log(py312_job | {"steps": py312_missing_no_tm}, required_steps=secondary_steps)
+
+    # Unsupported if: expressions in ci.yml fail closed.
+    bad_cond_workflow = workflow_text.replace(
+        "if: matrix.python == '3.13.18'", "if: always()", 1
+    )
+    with pytest.raises(ValueError, match="unsupported ci.yml step condition"):
+        release.workflow_required_steps(bad_cond_workflow)
+
+
+def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch):
+    workflow_text = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
+    required_by_job = release.workflow_required_steps(workflow_text)
+    ref = "a" * 40
+    lock_bytes = b"reviewed-lock-contents"
+    lock_sha = hashlib.sha256(lock_bytes).hexdigest()
+    module_sha = "b" * 64
+    sdist, = release.FILES - {release.WHEEL}
+    sdist_sha = hashlib.sha256(sdist.encode()).hexdigest()
+    wheel_sha = hashlib.sha256(release.WHEEL.encode()).hexdigest()
+
+    def build_fixture(*, omit_torch_215_in_jobs=False, ci_text=workflow_text, mutate_steps=None):
+        jobs_list = []
+        logs_buf = io.BytesIO()
+        with zipfile.ZipFile(logs_buf, "w") as logs:
+            for job_name, python in release.PYTHONS.items():
+                req = required_by_job[job_name]
+                steps = []
+                for idx, step_name in enumerate(required_by_job["CPU compatibility"], 1):
+                    if omit_torch_215_in_jobs and step_name == release.TORCH_215:
+                        continue
+                    conclusion = "success" if step_name in req else "skipped"
+                    steps.append({"name": step_name, "number": idx, "conclusion": conclusion})
+                if mutate_steps is not None:
+                    steps = mutate_steps(job_name, steps)
+                jobs_list.append({"name": job_name, "conclusion": "success", "steps": steps})
+
+                manifest_obj = {
+                    "schema": "torchzimtohrli-distributions-v1",
+                    "commit": ref,
+                    "uv_lock_sha256": lock_sha,
+                    "build": {"python": python, "packages": {"torch": "2.14.1+cpu"}},
+                    "artifacts": [
+                        {
+                            "filename": sdist,
+                            "sha256": sdist_sha,
+                            "module_sha256": {"_alignment.py": module_sha},
+                            "installed_tests": {"test_api": 2, "test_metric": 3, "test_wav": 1},
+                        },
+                        {
+                            "filename": release.WHEEL,
+                            "sha256": wheel_sha,
+                            "module_sha256": {"_alignment.py": module_sha},
+                            "installed_tests": {"test_api": 2, "test_metric": 3, "test_wav": 1},
+                        },
+                    ],
+                }
+                obs = _tie_observation(python, module_sha)
+                tie_rows = [
+                    {"run": "original", "commit": ref, "archive_name": sdist,
+                     "archive_sha256": sdist_sha, "observation": obs},
+                    {"run": "original", "commit": ref, "archive_name": release.WHEEL,
+                     "archive_sha256": wheel_sha, "observation": obs},
+                ]
+                extra_lines = []
+                if job_name == "CPU compatibility":
+                    tie_rows.extend([
+                        {"run": "changed", "commit": ref, "archive_name": release.WHEEL,
+                         "archive_sha256": "c" * 64, "observation": _tie_observation(python, "d" * 64, changed=True)},
+                        {"run": "restored", "commit": ref, "archive_name": release.WHEEL,
+                         "archive_sha256": wheel_sha, "observation": obs},
+                    ])
+                    grad_row = {
+                        "protocol": "directional-f32-v3", "case": "signs-96", "device": "cpu",
+                        "commit": ref, "wheel_sha256": wheel_sha, "python": python, "torch": "2.14.1+cpu",
+                        "direction_sha256": "af9e0bca34fb027d42931072f757d030c5adb4db8548e2c66cd2b946b95aa3ff",
+                        "verdict": "PASS", "directional_verdict": "AGREEMENT",
+                        "finest": {"h": 2**-11, "projection": 0.00386, "slope": 0.00390625, "budget": 0.0005078125},
+                        "decrease": 0.000069,
+                    }
+                    extra_lines.append("INSTALLED_GRADIENT " + json.dumps(grad_row))
+                log_lines = [*extra_lines, *("INSTALLED_TIE " + json.dumps(r) for r in tie_rows)]
+                install_bytes = installation_log(manifest_obj, log_lines)
+                install_step = next(s for s in steps if s["name"] == release.TIE_INSTALL)
+                logs.writestr(f"{job_name}/{install_step['number']}_{release.TIE_INSTALL}.txt", install_bytes)
+                if job_name == "CPU compatibility" and not omit_torch_215_in_jobs:
+                    compat_step = next(s for s in steps if s["name"] == release.TORCH_215)
+                    manifest_sha = hashlib.sha256(
+                        (json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n").encode()
+                    ).hexdigest()
+                    compat_row = {
+                        "commit": ref, "python": python, "torch": "2.15.0+cpu",
+                        "manifest_sha256": manifest_sha, "wheel_sha256": wheel_sha,
+                        "installed_tests": {"test_api": 2, "test_metric": 3, "test_wav": 1},
+                    }
+                    logs.writestr(
+                        f"{job_name}/{compat_step['number']}_{release.TORCH_215}.txt",
+                        f"2026-12-15T00:00:00Z INSTALLED_WHEEL {json.dumps(compat_row)}\n".encode(),
+                    )
+        jobs_payload = json.dumps({"total_count": len(jobs_list), "jobs": jobs_list}).encode()
+        blobs = {
+            "uv.lock": lock_bytes,
+            ".github/workflows/ci.yml": ci_text.encode(),
+            "tools/check_dist.py": b"INSTALLED_GRADIENT",
+        }
+        return jobs_payload, logs_buf.getvalue(), blobs
+
+    run = {
+        "head_sha": ref, "head_branch": "main", "event": "push",
+        "path": ".github/workflows/ci.yml", "id": 99, "run_attempt": 1,
+        "repository": {"full_name": release.REPO}, "head_repository": {"full_name": release.REPO},
+        "html_url": "https://example.test/runs/99", "status": "completed", "conclusion": "success",
+    }
+
+    def execute(**kwargs):
+        jobs_payload, logs_payload, blobs = build_fixture(**kwargs)
+        monkeypatch.setattr(
+            release,
+            "github",
+            lambda path: jobs_payload if path.endswith("/jobs") else logs_payload,
+        )
+        monkeypatch.setattr(release, "source_blob", lambda _ref, path: blobs[path])
+        return release.check_run(run, ref)
+
+    assert execute() == 0
+
+    # Planted negative control: submitted run omits Torch 2.15 from all jobs while ci.yml requires it.
+    with pytest.raises(ValueError, match="expected exactly one step"):
+        execute(omit_torch_215_in_jobs=True)
+
+    # Planted negative control: skipped Rust alignment comparison step.
+    with pytest.raises(ValueError, match="did not pass"):
+        execute(
+            mutate_steps=lambda name, steps: [
+                (s | {"conclusion": "skipped"})
+                if name == "CPU compatibility" and s["name"] == "Compare the installed wheel, wrong move and restoration with Rust"
+                else s
+                for s in steps
+            ]
+        )
+
+    # Planted negative control: missing Torch-only source test on a secondary Python version.
+    with pytest.raises(ValueError, match="expected exactly one step"):
+        execute(
+            mutate_steps=lambda name, steps: [
+                s for s in steps
+                if not (name == "CPU on Python 3.14.10" and s["name"] == "Test the source tree without TorchMetrics")
+            ]
+        )
+
+    # Historical ci.yml genuinely omitting the Torch 2.15 step passes without Torch 2.15 job steps.
+    head, _, tail = workflow_text.partition(f"      - name: {release.TORCH_215}\n")
+    _, _, after_215 = tail.partition("      - name: Stage the independent alignment checker\n")
+    historical_ci = head + "      - name: Stage the independent alignment checker\n" + after_215
+    assert execute(omit_torch_215_in_jobs=True, ci_text=historical_ci) == 0
 
 
 def test_torch_215_runs_only_on_the_primary_interpreter():

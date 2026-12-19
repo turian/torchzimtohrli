@@ -663,3 +663,214 @@ def test_repo_workflows_declare_setup_uv_checksums():
                 for entry in block
             ), f"missing or invalid setup-uv checksum in {path.name}: {block}"
     assert setup_uv_steps >= 5, f"expected at least 5 setup-uv steps across workflows, found {setup_uv_steps}"
+
+
+def test_extract_script_packages_audits_all_repo_remote_launchers():
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=REPO_ROOT).decode().split("\0")
+    found = set()
+    for rel in filter(None, tracked):
+        if rel.endswith(".py") and not rel.startswith("tests/"):
+            found.update(
+                dependencies.extract_script_packages(
+                    (REPO_ROOT / rel).read_text(encoding="utf-8"),
+                    rel,
+                    check_inline_pip=rel.startswith(("scripts/", "tools/")),
+                )
+            )
+
+    # Every explicit package installed by GPU and fuzzing launchers must appear in the inventory.
+    expected_launcher_packages = {
+        ("PyPI", "modal", "1.7.0"),
+        ("PyPI", "hypothesis", "6.170.27"),
+        ("PyPI", "cuda-bindings", "13.3.1"),
+        ("PyPI", "setuptools", "84.2.1"),
+        ("PyPI", "torch", "2.14.1"),
+        ("PyPI", "torchmetrics", "1.9.0"),
+        ("PyPI", "pytest", "9.2.0"),
+        ("PyPI", "packaging", "26.4"),
+        ("PyPI", "numpy", "2.5.5"),
+        ("PyPI", "scipy", "1.18.1"),
+        ("PyPI", "uv-build", "0.13.8"),
+        ("PyPI", "pyyaml", "6.0.4"),
+        ("PyPI", "uv", "0.13.10"),
+    }
+    assert expected_launcher_packages.issubset(found)
+
+
+def test_extract_script_packages_planted_negative_controls():
+    valid_launcher = (
+        "# /// script\n"
+        '# requires-python = ">=3.11"\n'
+        '# dependencies = ["modal==1.7.0"]\n'
+        "# ///\n"
+        'PACKAGES = ("hypothesis==6.170.27", "torch==2.14.1+cu130", "PyYAML==6.0.4")\n'
+        "def run():\n"
+        "    import modal\n"
+        "    img = modal.Image.debian_slim().pip_install(*PACKAGES)\n"
+        '    cmd = "python -m pip install -q --no-deps --no-build-isolation --no-index -e ."\n'
+        "    return img, cmd\n"
+    )
+    assert dependencies.extract_script_packages(
+        valid_launcher, "tools/launcher.py", check_inline_pip=True
+    ) == {
+        ("PyPI", "modal", "1.7.0"),
+        ("PyPI", "hypothesis", "6.170.27"),
+        ("PyPI", "torch", "2.14.1"),
+        ("PyPI", "pyyaml", "6.0.4"),
+    }
+
+    planted_cases = [
+        (
+            "direct pip_install literal",
+            valid_launcher.replace(".pip_install(*PACKAGES)", '.pip_install("sneaky==1.0")'),
+            r"Un-audited pip_install",
+        ),
+        (
+            "extra package in pip_install",
+            valid_launcher.replace(".pip_install(*PACKAGES)", '.pip_install(*PACKAGES, "sneaky==1.0")'),
+            r"Un-audited pip_install",
+        ),
+        (
+            "uv_pip_install literal",
+            valid_launcher.replace(".pip_install(*PACKAGES)", '.uv_pip_install("sneaky==1.0")'),
+            r"Un-audited uv_pip_install",
+        ),
+        (
+            "un-audited alternate *_PACKAGES constant",
+            valid_launcher + 'EXTRA_PACKAGES = ("sneaky==1.0",)\n',
+            r"Un-audited launcher package list EXTRA_PACKAGES",
+        ),
+        (
+            "un-audited inline shell pip install package",
+            valid_launcher.replace(
+                'cmd = "python -m pip install -q --no-deps --no-build-isolation --no-index -e ."',
+                'cmd = "python -m pip install -q sneaky==1.0"',
+            ),
+            r"Un-audited inline pip-install package 'sneaky==1.0'",
+        ),
+        (
+            "un-audited editable remote pip install",
+            valid_launcher.replace("-e .", "-e git+https://example.invalid/repo.git"),
+            r"Un-audited editable pip-install",
+        ),
+        (
+            "unpinned package in PACKAGES",
+            valid_launcher.replace('"hypothesis==6.170.27"', '"hypothesis>=6.0"'),
+            r"exact pinned package",
+        ),
+        (
+            "bare unpinned package in PACKAGES",
+            valid_launcher.replace('"hypothesis==6.170.27"', '"hypothesis"'),
+            r"exact pinned package",
+        ),
+        (
+            "dynamic PACKAGES expression",
+            valid_launcher.replace(
+                'PACKAGES = ("hypothesis==6.170.27", "torch==2.14.1+cu130", "PyYAML==6.0.4")',
+                "PACKAGES = tuple(get_packages())",
+            ),
+            r"static tuple or list literal",
+        ),
+        (
+            "empty PACKAGES literal",
+            valid_launcher.replace(
+                'PACKAGES = ("hypothesis==6.170.27", "torch==2.14.1+cu130", "PyYAML==6.0.4")',
+                "PACKAGES = ()",
+            ),
+            r"non-empty static tuple or list literal",
+        ),
+        (
+            "modal launcher without PACKAGES or PIP_PACKAGES",
+            "# /// script\n# dependencies = [\"modal==1.7.0\"]\n# ///\nimport modal\n",
+            r"must declare a static PACKAGES or PIP_PACKAGES list",
+        ),
+        (
+            "modal launcher without PEP 723 modal pin",
+            'PACKAGES = ("hypothesis==6.170.27",)\nimport modal\n',
+            r"must pin modal in its PEP 723 script header",
+        ),
+    ]
+    for label, source, pattern in planted_cases:
+        with pytest.raises(SystemExit, match=pattern):
+            dependencies.extract_script_packages(source, f"tools/{label}.py", check_inline_pip=True)
+
+
+def test_inventory_audits_remote_launcher_packages_and_rejects_unaudited_or_drifted_uv(
+    tmp_path, monkeypatch
+):
+    if importlib.util.find_spec("yaml") is None:
+        monkeypatch.setitem(sys.modules, "yaml", types.SimpleNamespace(safe_load=json.loads))
+
+    real_check_output = subprocess.check_output
+
+    def fake_check_output(cmd, *args, **kwargs):
+        if cmd == ["uv", "--version"]:
+            return "uv 0.13.10\n"
+        return real_check_output(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(dependencies.subprocess, "check_output", fake_check_output)
+
+    def make_repo(launcher_source: str) -> Path:
+        repo = tmp_path / f"launcher_repo_{len(list(tmp_path.iterdir()))}"
+        (repo / ".github" / "workflows").mkdir(parents=True)
+        (repo / "tools").mkdir(parents=True)
+        dependabot = {
+            "version": 2,
+            "updates": [
+                {
+                    "package-ecosystem": "github-actions",
+                    "directory": "/",
+                    "schedule": {"interval": "weekly"},
+                    "cooldown": {"default-days": 14},
+                }
+            ],
+        }
+        (repo / ".github" / "dependabot.yml").write_text(json.dumps(dependabot), encoding="utf-8")
+        ci = {
+            "jobs": {
+                "ci": {
+                    "runs-on": "ubuntu-24.04",
+                    "steps": [
+                        {
+                            "uses": SETUP_UV_REF,
+                            "with": {"version": "0.13.10", "checksum": VALID_CHECKSUM_A},
+                        }
+                    ],
+                }
+            }
+        }
+        (repo / ".github" / "workflows" / "ci.yml").write_text(json.dumps(ci), encoding="utf-8")
+        (repo / "tools" / "remote_launcher.py").write_text(launcher_source, encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        return repo
+
+    good_launcher = (
+        "# /// script\n"
+        '# dependencies = ["modal==1.7.0"]\n'
+        "# ///\n"
+        'PIP_PACKAGES = ("hypothesis==6.170.27", "cuda-bindings==13.3.1", "setuptools==84.2.1", "uv==0.13.10")\n'
+        "def launch():\n"
+        "    import modal\n"
+        "    return modal.Image.debian_slim().pip_install(*PIP_PACKAGES)\n"
+    )
+    packages, _ = dependencies.inventory(make_repo(good_launcher))
+    assert {
+        ("PyPI", "modal", "1.7.0"),
+        ("PyPI", "hypothesis", "6.170.27"),
+        ("PyPI", "cuda-bindings", "13.3.1"),
+        ("PyPI", "setuptools", "84.2.1"),
+        ("PyPI", "uv", "0.13.10"),
+    }.issubset(packages)
+
+    # Planted negative control: un-audited package installed directly via pip_install.
+    unaudited_launcher = good_launcher.replace(
+        ".pip_install(*PIP_PACKAGES)", '.pip_install(*PIP_PACKAGES, "sneaky==1.0")'
+    )
+    with pytest.raises(SystemExit, match="Un-audited pip_install"):
+        dependencies.inventory(make_repo(unaudited_launcher))
+
+    # Planted negative control: drifted uv pin in a remote launcher fails version alignment.
+    drifted_uv_launcher = good_launcher.replace('"uv==0.13.10"', '"uv==0.13.9"')
+    with pytest.raises(SystemExit, match="Align the installed uv and setup-uv versions"):
+        dependencies.inventory(make_repo(drifted_uv_launcher))
