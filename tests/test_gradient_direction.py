@@ -369,43 +369,37 @@ def test_unread_tail_alignment_mediated_flip_without_scaling_change():
     s300 = torch.sin(2.0 * math.pi * 300.0 * t)
     s600 = torch.sin(2.0 * math.pi * 600.0 * t)
     s900 = torch.sin(2.0 * math.pi * 900.0 * t)
-    s1800 = torch.sin(2.0 * math.pi * 1_800.0 * t)
+    s1200 = torch.sin(2.0 * math.pi * 1_200.0 * t)
+    s1500 = torch.sin(2.0 * math.pi * 1_500.0 * t)
+    s2400 = torch.sin(2.0 * math.pi * 2_400.0 * t)
     s5745 = torch.sin(2.0 * math.pi * 5_745.49 * t)
 
-    # Lock the global scaling peak on both sides with an identical 0.85-amp
-    # 5,745.49 Hz burst (band 92) at reference frame 3 / estimate frame 1.
-    # Estimate leads reference by 2 frames; frame 5 partially matches frame 7
-    # (1,800 Hz) while frames 6-7 are silent so the baseline route stops at [7, 5].
+    # Lock the global scaling peak identically on both sides with a 0.85-amp
+    # 5,745.49 Hz burst (band 92) in frame 0. Frames 1-5 match diagonally
+    # (with frame 1 attenuated in the estimate so NSIM stays strictly below 1.0
+    # and its 8-step window carries nonzero gradients into frames 6-7).
+    # Reference frames 6-7 share the 1,500 Hz component of frame 5 plus a
+    # 2,400 Hz component, so a silent estimate tail [3414:] drives the greedy
+    # walk down to [7, 5], whereas restoring reference[3414:] flips the route
+    # to [7, 7] without changing scale_fingerprint.
     reference = torch.zeros(N, dtype=torch.float32)
-    reference[0 : 3 * 564] = 0.25 * s300[0 : 3 * 564]
-    reference[3 * 564 : 4 * 564] = 0.85 * s5745[3 * 564 : 4 * 564]
-    reference[4 * 564 : 6 * 564] = 0.25 * s600[4 * 564 : 6 * 564]
-    reference[6 * 564 : 7 * 564] = 0.25 * s900[6 * 564 : 7 * 564]
-    reference[7 * 564 :] = 0.35 * s1800[7 * 564 :]
-
-    estimate = torch.zeros(N, dtype=torch.float32)
-    estimate[0:564] = 0.25 * s300[0:564]
-    estimate[564 : 2 * 564] = 0.85 * s5745[3 * 564 : 4 * 564]
-    estimate[2 * 564 : 4 * 564] = 0.25 * s600[2 * 564 : 4 * 564]
-    estimate[4 * 564 : 5 * 564] = 0.25 * s900[4 * 564 : 5 * 564]
-    estimate[5 * 564 : 6 * 564] = (
-        0.25 * s900[5 * 564 : 6 * 564] + 0.08 * s1800[5 * 564 : 6 * 564]
-    )
+    reference[0:564] = 0.85 * s5745[0:564]
+    reference[564 : 2 * 564] = 0.25 * s300[564 : 2 * 564]
+    reference[2 * 564 : 3 * 564] = 0.25 * s600[2 * 564 : 3 * 564]
+    reference[3 * 564 : 4 * 564] = 0.25 * s900[3 * 564 : 4 * 564]
+    reference[4 * 564 : 5 * 564] = 0.25 * s1200[4 * 564 : 5 * 564]
+    reference[5 * 564 : 6 * 564] = 0.35 * s1500[5 * 564 : 6 * 564]
+    reference[6 * 564 :] = 0.35 * s1500[6 * 564 :] + 0.10 * s2400[6 * 564 :]
 
     first_unread = 6 * 564 + 30
     assert first_unread == 3414
 
-    # Insert a smoothly ramped 1,800 Hz tone strictly in [first_unread:] so
-    # estimate frame 6 closely matches reference frame 7 without disturbing the
-    # 5,745.49 Hz global scaling peak.
-    tail_len = N - first_unread
-    fade = 64
-    ramp = torch.ones(tail_len, dtype=torch.float32)
-    ramp[:fade] = 0.5 * (
-        1.0 - torch.cos(math.pi * torch.arange(fade, dtype=torch.float32) / fade)
-    )
+    estimate = torch.zeros(N, dtype=torch.float32)
+    estimate[:first_unread] = reference[:first_unread]
+    estimate[564 : 2 * 564] = 0.5 * reference[564 : 2 * 564]
+
     aligned_tail = estimate.clone()
-    aligned_tail[first_unread:] = 0.35 * ramp * s1800[first_unread:]
+    aligned_tail[first_unread:] = reference[first_unread:]
     assert torch.equal(aligned_tail[:first_unread], estimate[:first_unread])
 
     refs = reference.expand(2, -1)
