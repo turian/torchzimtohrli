@@ -282,19 +282,30 @@ def test_nsim_float64_count_avoids_float16_rounding():
     assert out.item() == 1.0
 
 
+def _assert_positive_rms_close(
+    actual: torch.Tensor, expected: torch.Tensor, *, rtol: float = 1e-6
+) -> None:
+    """Assert finite, strictly positive RMS values within a pure relative tolerance."""
+    if not torch.isfinite(actual).all() or not (actual > 0.0).all():
+        raise AssertionError(f"expected finite strictly positive RMS, got {actual!r}")
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=0.0)
+
+
 def test_reduce_channels_rms_underflow_overflow_and_normal_bit_exactness():
     inv_sqrt2 = 1.0 / math.sqrt(2.0)
 
     under = torch.tensor([[1e-23, 0.0]], dtype=torch.float32, requires_grad=True)
     rms_under = reduce_channels(under, "rms")
-    assert rms_under.item() == pytest.approx(1e-23 * inv_sqrt2, rel=1e-6)
+    assert rms_under.item() > 0.0
+    assert rms_under.item() == pytest.approx(1e-23 * inv_sqrt2, rel=1e-6, abs=0.0)
     rms_under.sum().backward()
     assert under.grad is not None
     torch.testing.assert_close(under.grad, torch.tensor([[inv_sqrt2, 0.0]]))
 
     over = torch.tensor([[1e20, 0.0]], dtype=torch.float32, requires_grad=True)
     rms_over = reduce_channels(over, "rms")
-    assert rms_over.item() == pytest.approx(1e20 * inv_sqrt2, rel=1e-6)
+    assert rms_over.item() > 0.0
+    assert rms_over.item() == pytest.approx(1e20 * inv_sqrt2, rel=1e-6, abs=0.0)
     rms_over.sum().backward()
     assert over.grad is not None
     torch.testing.assert_close(over.grad, torch.tensor([[inv_sqrt2, 0.0]]))
@@ -304,11 +315,12 @@ def test_reduce_channels_rms_underflow_overflow_and_normal_bit_exactness():
     near_max[0, 0] = 3e38
     near_max.requires_grad_(True)
     rms_near_max = reduce_channels(near_max, "rms")
-    assert rms_near_max.item() == pytest.approx(3e37, rel=1e-6)
+    assert rms_near_max.item() > 0.0
+    assert rms_near_max.item() == pytest.approx(3e37, rel=1e-6, abs=0.0)
     rms_near_max.sum().backward()
     assert near_max.grad is not None
     assert torch.isfinite(near_max.grad).all()
-    assert near_max.grad[0, 0].item() == pytest.approx(0.1, rel=1e-5)
+    assert near_max.grad[0, 0].item() == pytest.approx(0.1, rel=1e-5, abs=0.0)
 
     # Normal [0, 1] rows remain bit-identical to unscaled square-mean-sqrt.
     normal = torch.tensor([[0.3, 0.4], [0.0012841821, 0.0017243028]], dtype=torch.float32)
@@ -324,8 +336,10 @@ def test_reduce_channels_rms_underflow_overflow_and_normal_bit_exactness():
     rms_mixed = reduce_channels(mixed, "rms")
     assert torch.equal(rms_mixed[0].detach(), expected_normal[0])
     assert rms_mixed[1].item() == 0.0
-    assert rms_mixed[2].item() == pytest.approx(1e-23 * inv_sqrt2, rel=1e-6)
-    assert rms_mixed[3].item() == pytest.approx(1e20 * inv_sqrt2, rel=1e-6)
+    assert rms_mixed[2].item() > 0.0
+    assert rms_mixed[2].item() == pytest.approx(1e-23 * inv_sqrt2, rel=1e-6, abs=0.0)
+    assert rms_mixed[3].item() > 0.0
+    assert rms_mixed[3].item() == pytest.approx(1e20 * inv_sqrt2, rel=1e-6, abs=0.0)
     rms_mixed.sum().backward()
     assert mixed.grad is not None
     assert torch.isfinite(mixed.grad).all()
@@ -344,11 +358,35 @@ def test_reduce_channels_rms_underflow_overflow_and_normal_bit_exactness():
             torch.tensor([[1.0, 0.0], [1.0, 0.0]], dtype=torch.float32),
         )
         primal, jvp = forward_ad.unpack_dual(reduce_channels(dual, "rms"))
-    torch.testing.assert_close(
-        primal, torch.tensor([1e-23 * inv_sqrt2, 1e20 * inv_sqrt2])
-    )
+    expected_primal = torch.tensor([1e-23 * inv_sqrt2, 1e20 * inv_sqrt2], dtype=torch.float32)
+    _assert_positive_rms_close(primal, expected_primal, rtol=1e-6)
     assert jvp is not None
     torch.testing.assert_close(jvp, torch.tensor([inv_sqrt2, inv_sqrt2]))
+
+    # Planted zero-return negative controls: naive float32 squaring underflows 1e-23 to 0.0,
+    # and both pure-relative checks must reject 0.0 loudly.
+    naive_under = under.detach().square().mean(dim=1).sqrt()
+    assert naive_under.item() == 0.0
+    assert naive_under.item() != pytest.approx(1e-23 * inv_sqrt2, rel=1e-6, abs=0.0)
+    with pytest.raises(AssertionError):
+        torch.testing.assert_close(
+            torch.tensor([0.0, 1e20 * inv_sqrt2], dtype=torch.float32),
+            expected_primal,
+            rtol=1e-6,
+            atol=0.0,
+        )
+    with pytest.raises(AssertionError, match="strictly positive"):
+        _assert_positive_rms_close(
+            torch.tensor([0.0, 1e20 * inv_sqrt2], dtype=torch.float32),
+            expected_primal,
+            rtol=1e-6,
+        )
+    with pytest.raises(AssertionError, match="strictly positive"):
+        _assert_positive_rms_close(
+            naive_under,
+            torch.tensor([1e-23 * inv_sqrt2], dtype=torch.float32),
+            rtol=1e-6,
+        )
 
 
 class _ScalarReadCounter(TorchDispatchMode):
@@ -440,6 +478,11 @@ def test_cuda_nsim_and_rms_have_no_scalar_reads():
     assert torch.isfinite(bad_hi[0]) and torch.isnan(bad_hi[1])
     assert bad_empty[0].item() == 0.0 and torch.isnan(bad_empty[1])
     assert torch.isfinite(rms).all()
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    assert rms[2].item() > 0.0
+    assert rms[2].item() == pytest.approx(1e-23 * inv_sqrt2, rel=1e-6, abs=0.0)
+    assert rms[3].item() > 0.0
+    assert rms[3].item() == pytest.approx(1e20 * inv_sqrt2, rel=1e-6, abs=0.0)
 
 
 def test_scale_fingerprint_small_and_empty_spectrograms():

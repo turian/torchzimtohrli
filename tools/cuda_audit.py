@@ -441,6 +441,398 @@ def _waveform_sha(tensor) -> str:
     return hashlib.sha256(tensor.detach().cpu().contiguous().numpy().tobytes()).hexdigest()[:16]
 
 
+def serialize_audit_json(payload: Any) -> str:
+    """Serialize audit records as strict JSON, rejecting NaN and +/-inf."""
+    return json.dumps(payload, allow_nan=False)
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _json_safe_float(value: float) -> float | str:
+    val = float(value)
+    return val if math.isfinite(val) else repr(val)
+
+
+def _sanitize_bitwise_diff(diff: dict[str, Any] | None) -> dict[str, Any] | None:
+    if diff is None:
+        return None
+    sanitized: dict[str, Any] = {}
+    for key, val in diff.items():
+        if isinstance(val, float) and not math.isfinite(val):
+            sanitized[key] = repr(val)
+        else:
+            sanitized[key] = val
+    return sanitized
+
+
+def update_finite_max(current: float | None, candidate: float | None) -> float | None:
+    """Update a running maximum while explicitly rejecting NaN and +/-inf."""
+    if current is not None and not _is_finite_number(current):
+        raise ValueError(f"running maximum must be finite, got {current!r}")
+    if candidate is None:
+        return current
+    if not _is_finite_number(candidate):
+        raise ValueError(f"cannot aggregate nonfinite residual {candidate!r}")
+    cand = float(candidate)
+    return cand if current is None or cand > current else current
+
+
+def finite_max_abs_diff_scalar(
+    lhs: float,
+    rhs: float,
+    *,
+    lhs_name: str = "lhs",
+    rhs_name: str = "rhs",
+) -> tuple[float | None, list[str]]:
+    """Return finite ``abs(lhs - rhs)`` or ``(None, nonfinite_field_names)``."""
+    nonfinite: list[str] = []
+    lhs_val = float(lhs)
+    rhs_val = float(rhs)
+    if not math.isfinite(lhs_val):
+        nonfinite.append(lhs_name)
+    if not math.isfinite(rhs_val):
+        nonfinite.append(rhs_name)
+    if nonfinite:
+        return None, nonfinite
+    diff = abs(lhs_val - rhs_val)
+    if not math.isfinite(diff):
+        return None, [f"{lhs_name}_minus_{rhs_name}"]
+    return diff, []
+
+
+def finite_max_abs_diff_tensor(
+    lhs: Any,
+    rhs: Any,
+    *,
+    lhs_name: str = "lhs",
+    rhs_name: str = "rhs",
+) -> tuple[float | None, list[str]]:
+    """Return finite max ``abs(lhs - rhs)`` across tensors or ``(None, nonfinite_field_names)``."""
+    import torch
+
+    nonfinite: list[str] = []
+    if not torch.isfinite(lhs).all():
+        nonfinite.append(lhs_name)
+    if not torch.isfinite(rhs).all():
+        nonfinite.append(rhs_name)
+    if nonfinite:
+        return None, nonfinite
+    if lhs.shape != rhs.shape:
+        raise ValueError(f"shape mismatch between {lhs_name} {tuple(lhs.shape)} and {rhs_name} {tuple(rhs.shape)}")
+    if lhs.numel() == 0:
+        return 0.0, []
+    residual = (lhs.detach().cpu() - rhs.detach().cpu()).abs()
+    if not torch.isfinite(residual).all():
+        return None, [f"{lhs_name}_minus_{rhs_name}"]
+    max_val = float(residual.max().item())
+    if not math.isfinite(max_val):
+        return None, [f"{lhs_name}_minus_{rhs_name}"]
+    return max_val, []
+
+
+def evaluate_cpu_cuda_differential_case(
+    label: str,
+    *,
+    cpu_drive: Any,
+    gpu_drive: Any,
+    cpu_energy: Any,
+    gpu_energy: Any,
+    cpu_distances: Any,
+    gpu_distances: Any,
+    cpu_paths: Any,
+    gpu_paths: Any,
+    cpu_lengths: Any,
+    gpu_lengths: Any,
+    bitwise_diff_fn: Any,
+) -> dict[str, Any]:
+    """Compare one CPU vs CUDA diagnostic pair with explicit finiteness checks."""
+    import torch
+
+    nonfinite_fields: list[str] = []
+    for name, tensor in (
+        ("cpu_drive", cpu_drive),
+        ("gpu_drive", gpu_drive),
+        ("cpu_energy", cpu_energy),
+        ("gpu_energy", gpu_energy),
+        ("cpu_distances", cpu_distances),
+        ("gpu_distances", gpu_distances),
+    ):
+        if not torch.isfinite(tensor).all():
+            nonfinite_fields.append(name)
+
+    dist_abs, dist_nf = finite_max_abs_diff_tensor(
+        cpu_distances, gpu_distances, lhs_name="cpu_distances", rhs_name="gpu_distances"
+    )
+    for name in dist_nf:
+        if name not in nonfinite_fields:
+            nonfinite_fields.append(name)
+
+    drive_diff = _sanitize_bitwise_diff(bitwise_diff_fn(cpu_drive, gpu_drive))
+    energy_diff = _sanitize_bitwise_diff(bitwise_diff_fn(cpu_energy, gpu_energy))
+    dist_diff = _sanitize_bitwise_diff(bitwise_diff_fn(cpu_distances, gpu_distances))
+
+    path_mismatches = 0
+    if not torch.equal(cpu_lengths, gpu_lengths.cpu()):
+        path_mismatches += 1
+    else:
+        for lane, plen in enumerate(cpu_lengths.tolist()):
+            if not torch.equal(cpu_paths[lane, :plen], gpu_paths[lane, :plen].cpu()):
+                path_mismatches += 1
+
+    return {
+        "case": label,
+        "finite": len(nonfinite_fields) == 0,
+        "nonfinite_fields": nonfinite_fields,
+        "drive_ulp": 0 if drive_diff is None else int(drive_diff.get("max_ulp", 1)),
+        "energy_ulp": 0 if energy_diff is None else int(energy_diff.get("max_ulp", 1)),
+        "energy_diff": energy_diff,
+        "distance_abs": dist_abs,
+        "distance_ulp": 0 if dist_diff is None else int(dist_diff.get("max_ulp", 1)),
+        "path_mismatches": path_mismatches,
+    }
+
+
+def aggregate_cpu_cuda_differential(
+    case_results: list[dict[str, Any]],
+    *,
+    max_dist_tol: float = 1e-6,
+) -> dict[str, Any]:
+    """Aggregate CPU vs CUDA differential results without swallowing nonfinite residuals."""
+    worst_drive_ulp = 0
+    worst_energy_ulp = 0
+    worst_energy_witness: dict[str, Any] | None = None
+    worst_dist_abs: float | None = None
+    worst_dist_ulp = 0
+    path_mismatches = 0
+    nonfinite_cases: list[dict[str, Any]] = []
+
+    for entry in case_results:
+        drive_ulp = int(entry.get("drive_ulp", 0))
+        if drive_ulp > worst_drive_ulp:
+            worst_drive_ulp = drive_ulp
+        energy_ulp = int(entry.get("energy_ulp", 0))
+        if energy_ulp > worst_energy_ulp:
+            worst_energy_ulp = energy_ulp
+            energy_diff = entry.get("energy_diff")
+            if isinstance(energy_diff, dict):
+                worst_energy_witness = {"case": entry.get("case"), **energy_diff}
+        dist_ulp = int(entry.get("distance_ulp", 0))
+        if dist_ulp > worst_dist_ulp:
+            worst_dist_ulp = dist_ulp
+        path_mismatches += int(entry.get("path_mismatches", 0))
+
+        nf = list(entry.get("nonfinite_fields", []))
+        raw_dist_abs = entry.get("distance_abs")
+        if not entry.get("finite", True) or nf or not _is_finite_number(raw_dist_abs):
+            if not _is_finite_number(raw_dist_abs) and "distance_abs" not in nf:
+                nf.append("distance_abs")
+            nonfinite_cases.append({"case": entry.get("case"), "fields": nf or ["unknown"]})
+            continue
+        worst_dist_abs = update_finite_max(worst_dist_abs, float(raw_dist_abs))
+
+    ok = (
+        len(case_results) > 0
+        and len(nonfinite_cases) == 0
+        and worst_drive_ulp == 0
+        and worst_energy_ulp == 0
+        and path_mismatches == 0
+        and worst_dist_abs is not None
+        and math.isfinite(worst_dist_abs)
+        and worst_dist_abs <= max_dist_tol
+    )
+    return {
+        "ok": ok,
+        "cases": len(case_results),
+        "worst_drive_ulp": worst_drive_ulp,
+        "worst_energy_ulp": worst_energy_ulp,
+        "worst_energy_witness": worst_energy_witness,
+        "worst_distance_abs": worst_dist_abs,
+        "worst_distance_ulp": worst_dist_ulp,
+        "path_mismatches": path_mismatches,
+        "nonfinite_count": len(nonfinite_cases),
+        "nonfinite_cases": nonfinite_cases,
+    }
+
+
+def evaluate_backward_case(
+    label: str,
+    *,
+    d_gpu: Any,
+    ga_gpu: Any,
+    gb_gpu: Any,
+    d_cpu: Any | None = None,
+    ga_cpu: Any | None = None,
+    gb_cpu: Any | None = None,
+) -> dict[str, Any]:
+    """Check GPU/CPU forward and gradient finiteness and finite CPU-vs-GPU residual."""
+    import torch
+
+    nonfinite_fields: list[str] = []
+    for name, tensor in (("d_gpu", d_gpu), ("ga_gpu", ga_gpu), ("gb_gpu", gb_gpu)):
+        if not torch.isfinite(tensor).all():
+            nonfinite_fields.append(name)
+
+    grad_abs_diff: float | None = None
+    has_cpu = any(t is not None for t in (d_cpu, ga_cpu, gb_cpu))
+    if has_cpu:
+        if d_cpu is None or ga_cpu is None or gb_cpu is None:
+            raise ValueError("d_cpu, ga_cpu, and gb_cpu must all be supplied together")
+        if not torch.isfinite(d_cpu).all():
+            nonfinite_fields.append("d_cpu")
+        diff_a, nf_a = finite_max_abs_diff_tensor(
+            ga_gpu, ga_cpu, lhs_name="ga_gpu", rhs_name="ga_cpu"
+        )
+        diff_b, nf_b = finite_max_abs_diff_tensor(
+            gb_gpu, gb_cpu, lhs_name="gb_gpu", rhs_name="gb_cpu"
+        )
+        for name in (*nf_a, *nf_b):
+            if name not in nonfinite_fields:
+                nonfinite_fields.append(name)
+        if diff_a is not None and diff_b is not None:
+            grad_abs_diff = update_finite_max(diff_a, diff_b)
+
+    return {
+        "case": label,
+        "compared_cpu": has_cpu,
+        "finite": len(nonfinite_fields) == 0,
+        "nonfinite_fields": nonfinite_fields,
+        "grad_abs_diff": grad_abs_diff,
+    }
+
+
+def aggregate_backward_finiteness(
+    case_results: list[dict[str, Any]],
+    *,
+    reverse_refused: bool,
+    forward_refused: bool,
+    grad_abs_tol: float = 1e-4,
+) -> dict[str, Any]:
+    """Aggregate backward finiteness and CPU-vs-GPU gradient parity without NaN swallowing."""
+    nonfinite_cases: list[dict[str, Any]] = []
+    worst_grad_abs: float | None = None
+    compared_cases = 0
+
+    for entry in case_results:
+        nf = list(entry.get("nonfinite_fields", []))
+        if not entry.get("finite", True) or nf:
+            nonfinite_cases.append({"case": entry.get("case"), "fields": nf or ["unknown"]})
+            continue
+        if entry.get("compared_cpu", False):
+            compared_cases += 1
+            raw_diff = entry.get("grad_abs_diff")
+            if not _is_finite_number(raw_diff):
+                nonfinite_cases.append({"case": entry.get("case"), "fields": ["grad_abs_diff"]})
+                continue
+            worst_grad_abs = update_finite_max(worst_grad_abs, float(raw_diff))
+
+    grad_parity_ok = compared_cases == 0 or (
+        worst_grad_abs is not None
+        and math.isfinite(worst_grad_abs)
+        and worst_grad_abs < grad_abs_tol
+    )
+    ok = (
+        len(case_results) > 0
+        and reverse_refused
+        and forward_refused
+        and len(nonfinite_cases) == 0
+        and grad_parity_ok
+    )
+    return {
+        "ok": ok,
+        "cases": len(case_results),
+        "compared_cpu_cases": compared_cases,
+        "reverse_refused": reverse_refused,
+        "forward_refused": forward_refused,
+        "nonfinite_grads": len(nonfinite_cases),
+        "nonfinite_cases": nonfinite_cases,
+        "worst_cuda_vs_cpu_grad_abs": worst_grad_abs,
+    }
+
+
+def evaluate_cpp_crosscheck_case(
+    label: str,
+    *,
+    samples: int,
+    sha: str,
+    cuda_fused: float,
+    google_cpp: float,
+    cpu_f32: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate one pinned Google C++ cross-check case with explicit finiteness checks."""
+    abs_diff, nonfinite = finite_max_abs_diff_scalar(
+        cuda_fused, google_cpp, lhs_name="cuda_fused", rhs_name="google_cpp"
+    )
+    row: dict[str, Any] = {
+        "case": label,
+        "samples": samples,
+        "sha": sha,
+        "cuda_fused": _json_safe_float(cuda_fused),
+        "google_cpp": _json_safe_float(google_cpp),
+        "abs_diff": abs_diff,
+    }
+    if cpu_f32 is not None:
+        cpu_diff, cpu_nonfinite = finite_max_abs_diff_scalar(
+            cuda_fused, cpu_f32, lhs_name="cuda_fused", rhs_name="cpu_f32"
+        )
+        for name in cpu_nonfinite:
+            if name not in nonfinite:
+                nonfinite.append(name)
+        row["cpu_f32"] = _json_safe_float(cpu_f32)
+        row["fused_vs_cpu_abs"] = cpu_diff
+    row["finite"] = len(nonfinite) == 0
+    if nonfinite:
+        row["nonfinite_fields"] = nonfinite
+    return row
+
+
+def aggregate_cpp_crosscheck(
+    rows: list[dict[str, Any]],
+    *,
+    max_abs_tol: float = 1e-6,
+) -> dict[str, Any]:
+    """Aggregate Google C++ cross-check rows without letting NaN pass ``<= tol``."""
+    max_cpp_abs: float | None = None
+    nonfinite_cases: list[dict[str, Any]] = []
+
+    for row in rows:
+        nf = list(row.get("nonfinite_fields", []))
+        raw_diff = row.get("abs_diff")
+        diff_ok = _is_finite_number(raw_diff)
+        cpu_diff_ok = True
+        if "fused_vs_cpu_abs" in row:
+            cpu_diff_ok = _is_finite_number(row["fused_vs_cpu_abs"])
+        if not row.get("finite", True) or nf or not diff_ok or not cpu_diff_ok:
+            if not diff_ok and "abs_diff" not in nf:
+                nf.append("abs_diff")
+            if not cpu_diff_ok and "fused_vs_cpu_abs" not in nf:
+                nf.append("fused_vs_cpu_abs")
+            nonfinite_cases.append({"case": row.get("case"), "fields": nf or ["unknown"]})
+            continue
+        max_cpp_abs = update_finite_max(max_cpp_abs, float(raw_diff))
+
+    ok = (
+        len(rows) > 0
+        and len(nonfinite_cases) == 0
+        and max_cpp_abs is not None
+        and math.isfinite(max_cpp_abs)
+        and max_cpp_abs <= max_abs_tol
+    )
+    return {
+        "ok": ok,
+        "cases": len(rows),
+        "max_abs_diff": max_cpp_abs,
+        "nonfinite_count": len(nonfinite_cases),
+        "nonfinite_cases": nonfinite_cases,
+        "rows": rows,
+    }
+
+
 def _worker_run(args: argparse.Namespace) -> int:
     import numpy as np
     import torch
@@ -497,7 +889,7 @@ def _worker_run(args: argparse.Namespace) -> int:
             line.strip() for line in san_ver.stdout.splitlines() if line.strip()
         ),
     }
-    print("CUDA_AUDIT_ENV " + json.dumps(env_info), flush=True)
+    print("CUDA_AUDIT_ENV " + serialize_audit_json(env_info), flush=True)
 
     sections: dict[str, dict[str, Any]] = {}
     all_ok = True
@@ -508,7 +900,7 @@ def _worker_run(args: argparse.Namespace) -> int:
             all_ok = False
         payload = {"section": name, "ok": ok, **detail}
         sections[name] = payload
-        print("CUDA_AUDIT_SECTION " + json.dumps(payload), flush=True)
+        print("CUDA_AUDIT_SECTION " + serialize_audit_json(payload), flush=True)
 
     # 2. Device-independent constants parity (CPU vs CUDA, 0 ULP)
     t0 = time.perf_counter()
@@ -739,7 +1131,14 @@ def _worker_run(args: argparse.Namespace) -> int:
                 "similarity",
                 "distances",
             ):
-                diff = bitwise_diff(getattr(fused_tr, field), getattr(eager_tr, field))
+                lhs = getattr(fused_tr, field)
+                rhs = getattr(eager_tr, field)
+                if lhs.is_floating_point() and not (
+                    torch.isfinite(lhs).all() and torch.isfinite(rhs).all()
+                ):
+                    fused_failures.append({"length": length, "field": field, "reason": "nonfinite"})
+                    continue
+                diff = _sanitize_bitwise_diff(bitwise_diff(lhs, rhs))
                 if diff is not None:
                     fused_failures.append({"length": length, "field": field, "diff": diff})
             for lane, path_len in enumerate(eager_tr.lengths.tolist()):
@@ -774,55 +1173,36 @@ def _worker_run(args: argparse.Namespace) -> int:
     w_est[2000:] += 1e-4 * torch.sin(t4097[2000:] * 0.3)
     cpu_cases.append(("filterbank_window_offset119_T4097", w_ref[None, None], w_est[None, None]))
 
-    worst_drive_ulp = 0
-    worst_energy_ulp = 0
-    worst_energy_witness: dict[str, Any] | None = None
-    worst_dist_abs = 0.0
-    worst_dist_ulp = 0
-    path_mismatches = 0
+    diff_case_results: list[dict[str, Any]] = []
     with torch.no_grad():
         for label, r_cpu, e_cpu in cpu_cases:
             _, cpu_tr = _score(r_cpu, e_cpu, diagnostics=True, backend="torch")
             _, gpu_tr = _score(r_cpu.cuda(), e_cpu.cuda(), diagnostics=True, backend="cuda_fused")
             assert cpu_tr is not None and gpu_tr is not None
-            d_diff = bitwise_diff(cpu_tr.drive, gpu_tr.drive)
-            if d_diff is not None and d_diff["max_ulp"] > worst_drive_ulp:
-                worst_drive_ulp = d_diff["max_ulp"]
-            e_diff = bitwise_diff(cpu_tr.energy, gpu_tr.energy)
-            if e_diff is not None and e_diff["max_ulp"] > worst_energy_ulp:
-                worst_energy_ulp = e_diff["max_ulp"]
-                worst_energy_witness = {"case": label, **e_diff}
-            dist_diff = bitwise_diff(cpu_tr.distances, gpu_tr.distances)
-            if dist_diff is not None:
-                worst_dist_abs = max(worst_dist_abs, dist_diff["max_abs"])
-                worst_dist_ulp = max(worst_dist_ulp, dist_diff["max_ulp"])
-            if not torch.equal(cpu_tr.lengths, gpu_tr.lengths.cpu()):
-                path_mismatches += 1
-            else:
-                for lane, plen in enumerate(cpu_tr.lengths.tolist()):
-                    if not torch.equal(
-                        cpu_tr.paths[lane, :plen], gpu_tr.paths[lane, :plen].cpu()
-                    ):
-                        path_mismatches += 1
+            diff_case_results.append(
+                evaluate_cpu_cuda_differential_case(
+                    label,
+                    cpu_drive=cpu_tr.drive,
+                    gpu_drive=gpu_tr.drive,
+                    cpu_energy=cpu_tr.energy,
+                    gpu_energy=gpu_tr.energy,
+                    cpu_distances=cpu_tr.distances,
+                    gpu_distances=gpu_tr.distances,
+                    cpu_paths=cpu_tr.paths,
+                    gpu_paths=gpu_tr.paths,
+                    cpu_lengths=cpu_tr.lengths,
+                    gpu_lengths=gpu_tr.lengths,
+                    bitwise_diff_fn=bitwise_diff,
+                )
+            )
 
-    cpu_cuda_ok = (
-        worst_drive_ulp == 0
-        and path_mismatches == 0
-        and worst_dist_abs <= 1e-6
-        and worst_energy_ulp == 0
-    )
+    diff_summary = aggregate_cpu_cuda_differential(diff_case_results, max_dist_tol=1e-6)
     record(
         "cpu_vs_cuda_differential",
-        cpu_cuda_ok,
+        diff_summary["ok"],
         {
             "seconds": round(time.perf_counter() - t0, 3),
-            "cases": len(cpu_cases),
-            "worst_drive_ulp": worst_drive_ulp,
-            "worst_energy_ulp": worst_energy_ulp,
-            "worst_energy_witness": worst_energy_witness,
-            "worst_distance_abs": worst_dist_abs,
-            "worst_distance_ulp": worst_dist_ulp,
-            "path_mismatches": path_mismatches,
+            **{k: v for k, v in diff_summary.items() if k != "ok"},
         },
     )
 
@@ -870,19 +1250,26 @@ def _worker_run(args: argparse.Namespace) -> int:
         neg_d1, neg_e1 = _cuda_fused.frontend(neg_ref)
         neg_d2, neg_e2 = _cuda_fused.frontend((-raw_ref).contiguous())
         neg_frontend_ok = (
-            bitwise_diff(neg_d1, neg_d2) is None and bitwise_diff(neg_e1, neg_e2) is None
+            torch.isfinite(neg_d1).all().item()
+            and torch.isfinite(neg_d2).all().item()
+            and torch.isfinite(neg_e1).all().item()
+            and torch.isfinite(neg_e2).all().item()
+            and bitwise_diff(neg_d1, neg_d2) is None
+            and bitwise_diff(neg_e1, neg_e2) is None
         )
         views_ok = noncontig_rejected and neg_frontend_ok
 
         for vname, (vr, ve) in views.items():
             got = zimtohrli(ve, vr, backend="cuda_fused")
             exp = zimtohrli(ve.clone().contiguous(), vr.clone().contiguous(), backend="cuda_fused")
-            diff = bitwise_diff(got, exp)
-            ok = diff is None
+            finite = bool(torch.isfinite(got).all().item() and torch.isfinite(exp).all().item())
+            diff = _sanitize_bitwise_diff(bitwise_diff(got, exp))
+            ok = finite and diff is None
             if not ok:
                 views_ok = False
             view_results[vname] = {
                 "is_contiguous": vr.is_contiguous(),
+                "finite": finite,
                 "ulp": 0 if diff is None else diff["max_ulp"],
                 "ok": ok,
             }
@@ -920,13 +1307,27 @@ def _worker_run(args: argparse.Namespace) -> int:
         for idx in range(8):
             pair_lane = torch.stack((het_lanes[idx], het_lanes[idx]))
             s_drive, s_energy = _cuda_fused.frontend(pair_lane)
-            d_diff = bitwise_diff(batch_drive[idx], s_drive[0])
-            e_diff = bitwise_diff(batch_energy[idx], s_energy[0])
+            d_diff = _sanitize_bitwise_diff(bitwise_diff(batch_drive[idx], s_drive[0]))
+            e_diff = _sanitize_bitwise_diff(bitwise_diff(batch_energy[idx], s_energy[0]))
             s_dist = zimtohrli(het_lanes[idx], het_target[idx], backend="cuda_fused")
-            dist_diff = bitwise_diff(batch_dist[idx], s_dist)
-            if d_diff is not None or e_diff is not None or dist_diff is not None:
+            dist_diff = _sanitize_bitwise_diff(bitwise_diff(batch_dist[idx], s_dist))
+            lane_finite = bool(
+                torch.isfinite(batch_drive[idx]).all().item()
+                and torch.isfinite(s_drive[0]).all().item()
+                and torch.isfinite(batch_energy[idx]).all().item()
+                and torch.isfinite(s_energy[0]).all().item()
+                and torch.isfinite(batch_dist[idx]).all().item()
+                and torch.isfinite(s_dist).all().item()
+            )
+            if not lane_finite or d_diff is not None or e_diff is not None or dist_diff is not None:
                 lane_failures.append(
-                    {"lane": idx, "drive": d_diff, "energy": e_diff, "dist": dist_diff}
+                    {
+                        "lane": idx,
+                        "finite": lane_finite,
+                        "drive": d_diff,
+                        "energy": e_diff,
+                        "dist": dist_diff,
+                    }
                 )
     record(
         "heterogeneous_8lane_isolation",
@@ -968,8 +1369,7 @@ def _worker_run(args: argparse.Namespace) -> int:
         ("nyquist_4096", ((-1.0) ** torch.arange(4096, dtype=torch.float32)) * 0.5, torch.zeros(4096)),
         ("sine_4096", torch.sin(torch.arange(4096, dtype=torch.float32) * 0.13) * 0.7, torch.sin(torch.arange(4096, dtype=torch.float32) * 0.14) * 0.6),
     ]
-    nonfinite_grads = 0
-    worst_grad_abs = 0.0
+    bwd_case_results: list[dict[str, Any]] = []
     for label, a_cpu, b_cpu in bwd_specs:
         if b_cpu is None:
             b_cpu = a_cpu.clone()
@@ -977,30 +1377,36 @@ def _worker_run(args: argparse.Namespace) -> int:
         b_g = b_cpu.cuda().detach().requires_grad_(True)
         d_g = zimtohrli(a_g, b_g, backend="auto")
         ga, gb = torch.autograd.grad(d_g, (a_g, b_g))
-        if not (torch.isfinite(d_g).all() and torch.isfinite(ga).all() and torch.isfinite(gb).all()):
-            nonfinite_grads += 1
+        d_c = gca = gcb = None
         if a_cpu.numel() <= 565:
             a_c = a_cpu.detach().clone().requires_grad_(True)
             b_c = b_cpu.detach().clone().requires_grad_(True)
             d_c = zimtohrli(a_c, b_c, backend="torch")
             gca, gcb = torch.autograd.grad(d_c, (a_c, b_c))
-            worst_grad_abs = max(
-                worst_grad_abs,
-                float((ga.cpu() - gca).abs().max().item()),
-                float((gb.cpu() - gcb).abs().max().item()),
+        bwd_case_results.append(
+            evaluate_backward_case(
+                label,
+                d_gpu=d_g,
+                ga_gpu=ga,
+                gb_gpu=gb,
+                d_cpu=d_c,
+                ga_cpu=gca,
+                gb_cpu=gcb,
             )
+        )
 
-    bwd_ok = reverse_refused and forward_refused and nonfinite_grads == 0 and worst_grad_abs < 1e-4
+    bwd_summary = aggregate_backward_finiteness(
+        bwd_case_results,
+        reverse_refused=reverse_refused,
+        forward_refused=forward_refused,
+        grad_abs_tol=1e-4,
+    )
     record(
         "backward_finiteness",
-        bwd_ok,
+        bwd_summary["ok"],
         {
             "seconds": round(time.perf_counter() - t0, 3),
-            "cases": len(bwd_specs),
-            "reverse_refused": reverse_refused,
-            "forward_refused": forward_refused,
-            "nonfinite_grads": nonfinite_grads,
-            "worst_cuda_vs_cpu_grad_abs": worst_grad_abs,
+            **{k: v for k, v in bwd_summary.items() if k != "ok"},
         },
     )
 
@@ -1023,7 +1429,6 @@ def _worker_run(args: argparse.Namespace) -> int:
             ("subnormal_48k", torch.full((48000,), 1e-40), torch.full((48000,), -1e-40)),
         ]
         cpp_rows: list[dict[str, Any]] = []
-        max_cpp_abs = 0.0
         with torch.no_grad():
             for label, ref_cpu, est_cpu in cpp_cases:
                 fused_val = float(
@@ -1035,32 +1440,31 @@ def _worker_run(args: argparse.Namespace) -> int:
                         np.ascontiguousarray(est_cpu.numpy(), dtype=np.float32),
                     )
                 )
-                abs_diff = abs(fused_val - cpp_val)
-                max_cpp_abs = max(max_cpp_abs, abs_diff)
-                row: dict[str, Any] = {
-                    "case": label,
-                    "samples": ref_cpu.numel(),
-                    "sha": _waveform_sha(ref_cpu),
-                    "cuda_fused": fused_val,
-                    "google_cpp": cpp_val,
-                    "abs_diff": abs_diff,
-                }
-                if ref_cpu.numel() <= 4097:
-                    cpu_val = float(zimtohrli(est_cpu, ref_cpu, backend="torch").item())
-                    row["cpu_f32"] = cpu_val
-                    row["fused_vs_cpu_abs"] = abs(fused_val - cpu_val)
-                cpp_rows.append(row)
+                cpu_val = (
+                    float(zimtohrli(est_cpu, ref_cpu, backend="torch").item())
+                    if ref_cpu.numel() <= 4097
+                    else None
+                )
+                cpp_rows.append(
+                    evaluate_cpp_crosscheck_case(
+                        label,
+                        samples=ref_cpu.numel(),
+                        sha=_waveform_sha(ref_cpu),
+                        cuda_fused=fused_val,
+                        google_cpp=cpp_val,
+                        cpu_f32=cpu_val,
+                    )
+                )
 
+        cpp_summary = aggregate_cpp_crosscheck(cpp_rows, max_abs_tol=1e-6)
         record(
             "google_cpp_crosscheck",
-            max_cpp_abs <= 1e-6,
+            cpp_summary["ok"],
             {
                 "seconds": round(time.perf_counter() - t0, 3),
                 "google_commit": GOOGLE_ZIMTOHRLI_COMMIT,
                 "highway_commit": HIGHWAY_COMMIT,
-                "cases": len(cpp_rows),
-                "max_abs_diff": max_cpp_abs,
-                "rows": cpp_rows,
+                **{k: v for k, v in cpp_summary.items() if k != "ok"},
             },
         )
 
@@ -1070,7 +1474,7 @@ def _worker_run(args: argparse.Namespace) -> int:
         "total_seconds": total_seconds,
         "sections": {k: v["ok"] for k, v in sections.items()},
     }
-    print("CUDA_AUDIT_SUMMARY " + json.dumps(summary), flush=True)
+    print("CUDA_AUDIT_SUMMARY " + serialize_audit_json(summary), flush=True)
     return 0 if all_ok else 1
 
 
