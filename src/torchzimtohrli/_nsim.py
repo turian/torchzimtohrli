@@ -105,6 +105,96 @@ def _sqrt(values: Tensor) -> Tensor:
     return root.masked_fill(nonpositive, 0)
 
 
+def _validate_nsim_metadata(
+    reference: Tensor,
+    estimate: Tensor,
+    paths: Tensor,
+    lengths: Tensor,
+    *,
+    step_window: int,
+    channel_window: int,
+) -> tuple[int, int, int, int, int]:
+    """Validate nsim tensor metadata without performing any device-to-host scalar reads."""
+    if not all(isinstance(t, Tensor) for t in (reference, estimate, paths, lengths)):
+        raise TypeError("nsim requires torch.Tensor operands")
+    if len({reference.device, estimate.device, paths.device, lengths.device}) != 1:
+        raise ValueError("nsim requires all inputs on the same device")
+    if (
+        isinstance(step_window, bool)
+        or isinstance(channel_window, bool)
+        or not isinstance(step_window, int)
+        or not isinstance(channel_window, int)
+        or step_window < 0
+        or channel_window < 0
+    ):
+        raise ValueError("step_window and channel_window must be non-negative")
+    if reference.ndim != 3 or estimate.ndim != 3:
+        raise ValueError("reference and estimate must be 3D [lanes, frames, bins] tensors")
+    if paths.ndim != 3 or paths.size(-1) != 2:
+        raise ValueError("paths must have shape [lanes, steps, 2]")
+    if lengths.ndim != 1:
+        raise ValueError("lengths must be a 1D [lanes] tensor")
+    lanes = paths.size(0)
+    if reference.size(0) != lanes or estimate.size(0) != lanes or lengths.size(0) != lanes:
+        raise ValueError("reference, estimate, paths, and lengths must have matching lane counts")
+    bins = reference.size(2)
+    if estimate.size(2) != bins:
+        raise ValueError("reference and estimate must have matching feature bins")
+    if not reference.is_floating_point() or not estimate.is_floating_point():
+        raise TypeError("reference and estimate must have floating-point dtypes")
+    if reference.dtype != estimate.dtype:
+        raise TypeError("reference and estimate must have matching dtypes")
+    if paths.dtype != torch.long:
+        raise TypeError("paths must have dtype torch.int64")
+    if lengths.dtype != torch.long:
+        raise TypeError("lengths must have dtype torch.int64")
+    return lanes, reference.size(1), estimate.size(1), paths.size(1), bins
+
+
+def validate_nsim_operands(
+    reference: Tensor,
+    estimate: Tensor,
+    paths: Tensor,
+    lengths: Tensor,
+    *,
+    step_window: int = 8,
+    channel_window: int = 5,
+    check_bounds: bool = True,
+) -> None:
+    """Validate nsim operands eagerly, optionally checking length and coordinate bounds.
+
+    When ``check_bounds=False``, only tensor metadata (devices, ranks, shapes,
+    dtypes, and window sizes) is checked, performing zero scalar reads.
+    When ``check_bounds=True``, active path steps ``0 <= step < lengths[lane]``
+    are also checked to satisfy ``0 <= lengths <= steps`` and
+    ``0 <= path_a < T_a``, ``0 <= path_b < T_b`` before ``gather``.
+    """
+    _, frames_a, frames_b, steps, _ = _validate_nsim_metadata(
+        reference,
+        estimate,
+        paths,
+        lengths,
+        step_window=step_window,
+        channel_window=channel_window,
+    )
+    if not check_bounds:
+        return
+    with _cuda_device_guard(reference.device):
+        invalid_lengths = (lengths < 0) | (lengths > steps)
+        if torch._C._functorch.is_batchedtensor(invalid_lengths) or torch.compiler.is_compiling():
+            raise RuntimeError(
+                "validate_nsim_operands(check_bounds=True) is not supported under vmap or torch.compile"
+            )
+        if invalid_lengths.any():
+            raise ValueError("lengths must be between 0 and the path length")
+        if steps > 0:
+            valid_mask = torch.arange(steps, device=paths.device) < lengths[:, None]
+            bad_a = (paths[..., 0] < 0) | (paths[..., 0] >= frames_a)
+            bad_b = (paths[..., 1] < 0) | (paths[..., 1] >= frames_b)
+            if (valid_mask & (bad_a | bad_b)).any():
+                raise ValueError("active path coordinates must lie in [0, T_a) x [0, T_b)")
+
+
 def nsim(
     reference: Tensor,
     estimate: Tensor,
@@ -114,18 +204,28 @@ def nsim(
     step_window: int = 8,
     channel_window: int = 5,
     trace: dict[str, Tensor] | None = None,
+    validate_operands: bool = False,
 ) -> Tensor:
     """Return one similarity per lane using ordered path coordinates [L,P,2].
 
     Each lane supplies valid indices for its first lengths[lane] steps.
     Repeated indices contribute once for every occurrence in the path.
+
+    Metadata checks (devices, ranks, matching lanes/bins, paths.shape[-1] == 2,
+    and dtypes) always run without device-to-host scalar reads. On CPU eager
+    calls or when ``validate_operands=True``, length and active coordinate
+    bounds ``[0, T_a) x [0, T_b)`` are also validated eagerly before ``gather``.
+    On production CUDA (``validate_operands=False``), no scalar reads occur;
+    out-of-bounds lanes are masked before ``gather`` and yield ``NaN``.
     """
-    lanes, steps, _ = paths.shape
-    bins = reference.size(-1)
-    if len({reference.device, estimate.device, paths.device, lengths.device}) != 1:
-        raise ValueError("nsim requires all inputs on the same device")
-    if step_window < 0 or channel_window < 0:
-        raise ValueError("step_window and channel_window must be non-negative")
+    lanes, frames_a, frames_b, steps, bins = _validate_nsim_metadata(
+        reference,
+        estimate,
+        paths,
+        lengths,
+        step_window=step_window,
+        channel_window=channel_window,
+    )
     with _cuda_device_guard(reference.device):
         return _nsim_impl(
             reference,
@@ -133,11 +233,14 @@ def nsim(
             paths,
             lengths,
             lanes=lanes,
+            frames_a=frames_a,
+            frames_b=frames_b,
             steps=steps,
             bins=bins,
             step_window=step_window,
             channel_window=channel_window,
             trace=trace,
+            validate_operands=validate_operands,
         )
 
 
@@ -148,35 +251,66 @@ def _nsim_impl(
     lengths: Tensor,
     *,
     lanes: int,
+    frames_a: int,
+    frames_b: int,
     steps: int,
     bins: int,
     step_window: int,
     channel_window: int,
     trace: dict[str, Tensor] | None,
+    validate_operands: bool,
 ) -> Tensor:
     invalid_lengths = (lengths < 0) | (lengths > steps)
-    host_checked = (
-        lengths.device.type == "cpu"
-        and not torch._C._functorch.is_batchedtensor(invalid_lengths)
-        and not torch.compiler.is_compiling()
+    is_transformed = (
+        torch._C._functorch.is_batchedtensor(invalid_lengths)
+        or torch.compiler.is_compiling()
+    )
+    if validate_operands and is_transformed:
+        raise RuntimeError(
+            "nsim(..., validate_operands=True) is not supported under vmap or torch.compile"
+        )
+    host_checked = validate_operands or (
+        lengths.device.type == "cpu" and not is_transformed
     )
     if host_checked and invalid_lengths.any():
         raise ValueError("lengths must be between 0 and the path length")
-    if not steps or not bins or not step_window or not channel_window:
+    if steps > 0:
+        valid_mask = torch.arange(steps, device=paths.device) < lengths[:, None]
+        bad_a = (paths[..., 0] < 0) | (paths[..., 0] >= frames_a)
+        bad_b = (paths[..., 1] < 0) | (paths[..., 1] >= frames_b)
+        invalid_coords = (valid_mask & (bad_a | bad_b)).any(dim=1)
+    else:
+        valid_mask = None
+        bad_a = bad_b = None
+        invalid_coords = torch.zeros_like(invalid_lengths)
+    if host_checked and invalid_coords.any():
+        raise ValueError("active path coordinates must lie in [0, T_a) x [0, T_b)")
+    invalid_lanes = invalid_lengths | invalid_coords
+
+    if (
+        not steps
+        or not bins
+        or not step_window
+        or not channel_window
+        or not frames_a
+        or not frames_b
+    ):
         empty = (
             reference[:, :0, :0].sum(dim=(1, 2))
             + estimate[:, :0, :0].sum(dim=(1, 2))
         )
         if not host_checked:
             return torch.where(
-                invalid_lengths, empty.new_full((), float("nan")), empty
+                invalid_lanes, empty.new_full((), float("nan")), empty
             )
         return empty
 
-    valid = (torch.arange(steps, device=paths.device) < lengths[:, None])[..., None]
-    indices = paths.masked_fill(~valid, 0)
-    a = reference.gather(1, indices[..., :1].expand(-1, -1, bins)).masked_fill(~valid, 0)
-    b = estimate.gather(1, indices[..., 1:].expand(-1, -1, bins)).masked_fill(~valid, 0)
+    assert valid_mask is not None and bad_a is not None and bad_b is not None
+    valid = valid_mask[..., None]
+    safe_a = paths[..., :1].masked_fill(~valid | bad_a[..., None], 0)
+    safe_b = paths[..., 1:].masked_fill(~valid | bad_b[..., None], 0)
+    a = reference.gather(1, safe_a.expand(-1, -1, bins)).masked_fill(~valid, 0)
+    b = estimate.gather(1, safe_b.expand(-1, -1, bins)).masked_fill(~valid, 0)
 
     # Only the leading boundary is incomplete. The denominator is the
     # complete window size after capping to the lane's unpadded dimensions.
@@ -223,7 +357,7 @@ def _nsim_impl(
     similarity = pre_clamp.clamp(0, 1)
     if not host_checked:
         return torch.where(
-            invalid_lengths, similarity.new_full((), float("nan")), similarity
+            invalid_lanes, similarity.new_full((), float("nan")), similarity
         )
     return similarity
 

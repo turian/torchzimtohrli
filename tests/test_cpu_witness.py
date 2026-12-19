@@ -114,10 +114,16 @@ def _observe(reference, estimate, *, coefficient_calls=None):
     scale = scale_fingerprint(trace.reference, trace.estimate)
     windows = {}
     similarity = nsim(
-        trace.scaled_reference, trace.scaled_estimate, trace.paths, trace.lengths, trace=windows,
+        trace.scaled_reference,
+        trace.scaled_estimate,
+        trace.paths,
+        trace.lengths,
+        trace=windows,
+        validate_operands=True,
     )
     assert score_word(similarity.item()) == score_word(trace.similarity.item())
     return {
+        "observation_origin": "diagnostic_replay",
         "drive": _digest(trace.drive),
         "energy": _digest(trace.energy),
         "perceptual": _digest(trace.reference, trace.estimate),
@@ -156,6 +162,7 @@ def test_cpu_witness(monkeypatch):
         ref_hash, est_hash, google = CPU_CONTROLS[name]
         assert tuple(map(_digest, pair)) == (ref_hash, est_hash)
         original = _observe(*pair)
+        assert original["observation_origin"] == "diagnostic_replay"
 
         # A small positive energy on the silent lane rounds away when the
         # much larger noise floor is added. Score-only comparison misses it.
@@ -176,10 +183,12 @@ def test_cpu_witness(monkeypatch):
     if os.environ.get("TORCHZIMTOHRLI_CPU_WITNESS") == "1":
         terms = _terms(cpu)
         report = {
+            "observation_origin": "diagnostic_replay",
             "revision": _revision(), "scorer_sha256": scorer_digest(Path(_api.__file__).parent),
             "inventory_sha256": INVENTORY_SHA256, "settings": settings, "benchmark_pairs": 0,
             "coefficients": _digest(*coefficients), "coefficient_components": components,
             "coefficient_inputs": {
+                "observation_origin": "independent_reconstruction",
                 "bandwidth": _component(terms["bandwidth"], _BANDS),
                 "angle": _component(terms["angle"], _BANDS),
                 "exponent": _component(terms["exponent"], _SAMPLES),

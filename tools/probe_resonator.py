@@ -33,6 +33,61 @@ CASES = [
 ]
 SAMPLES = 565
 
+OBSERVATION_ORIGINS = (
+    "executed_public_call",
+    "diagnostic_replay",
+    "independent_reconstruction",
+    "predicted_dispatch",
+)
+DENSE_FIR_SCHEMA = "dense-fir/1"
+DENSE_FIR_INPUTS_SCHEMA = "dense-fir-inputs/1"
+DENSE_FIR_OPERANDS = ("reso_fir", "linear_fir", "x_after", "y_after", "drive")
+DENSE_FIR_FIELDS = ("sample", *DENSE_FIR_OPERANDS)
+DENSE_FIR_PINS = {
+    "schema": DENSE_FIR_SCHEMA,
+    "profile": PINS["profile"],
+    "revision": PINS["revision"],
+    "rate": PINS["rate"],
+    "compiler": PINS["compiler"],
+    "cxxflags": PINS["cxxflags"],
+    "google_dispatch": "Highway static SSE2",
+}
+_DEFAULT_CHUNK = 2048
+_LOOKAHEAD = 31
+_MUL0 = 0.97018703367139569
+_MUL1 = -0.02209312182872265
+_RESONATOR_TAPS = (
+    -0.0076247065632976318,  0.0039104155534537069,
+    0.0006684663662401936,   0.0071559704794996589,
+    -0.0027931528839390098,  0.0001368658992949717,
+    -0.0065802540559526824,  -0.006574266432654235,
+    0.0034740030608061525,   0.0030263702264320012,
+    -0.0029378401470635364,  0.0034368516858611412,
+    0.0020915727560313845,   -0.001541122014895714,
+    0.0033152434154573407,   0.0015489639154823477,
+    -0.012691890416423556,   -0.00027840484849307723,
+    -0.0010427818083574192,  -0.0087889956707155811,
+    -0.0066266333272295289,  -0.00080043637110705163,
+    -0.0072998536521213225,  0.0036816757141278035,
+    -0.00031555808271841742, 0.00099264355318687508,
+    -0.0012897138783731826,  0.0013771982014390573,
+    0.0070121198631592861,   -0.0016488166452599629,
+    -0.00727301918260589,    0.010964231292090421,
+)
+_LINEAR_TAPS = (
+    -0.19947158175459692,   0.020092596724127186,    -0.065549345816240306,
+    0.059315467827374985,   0.24679907672434401,     -0.14582584331716622,
+    -0.083626881941168935,  0.31874018187263292,     0.22397287387339976,
+    0.036279108994617872,   -0.13919343535956649,    0.04950990842192754,
+    -0.027271514202057801,  -0.00099846257278084238, -0.10798654028268029,
+    -0.10489917207275569,   -0.095906755569884164,   -0.21168952706515187,
+    0.83249555081867532,    0.58484205043268755,     -0.21828800943250842,
+    0.080106893472851701,   0.93016317182367492,     -0.49663918345960828,
+    -1.6197347842868257,    -0.18383066061195377,    0.6236802270978099,
+    1.1976849288800944,     -0.70212522492743401,    0.90598962344860279,
+    -0.0018858573753579057, -0.41452533138089309,
+)
+
 
 def decode_case(case, recipe):
     name, index, gain = recipe
@@ -309,12 +364,553 @@ def report_failure(difference, destination):
     return 1
 
 
+def _f32(value):
+    return struct.unpack("<f", struct.pack("<f", float(value)))[0]
+
+
+def _f32_hex(value):
+    return struct.pack(">f", float(value)).hex()
+
+
+def _f32_ulp_distance(a, b):
+    fa, fb = _f32(a), _f32(b)
+    if not (math.isfinite(fa) and math.isfinite(fb)):
+        return None
+    ba = 0 if fa == 0.0 else struct.unpack(">I", struct.pack(">f", fa))[0]
+    bb = 0 if fb == 0.0 else struct.unpack(">I", struct.pack(">f", fb))[0]
+
+    def ordered(bits):
+        return -(bits & 0x7FFFFFFF) if (bits & 0x80000000) else bits
+
+    return abs(ordered(ba) - ordered(bb))
+
+
+def _dense_broadband_samples(length, seed):
+    digest = hashlib.shake_256(seed.encode("utf-8")).digest(2 * length)
+    raw = struct.unpack(f"<{length}h", digest)
+    out = []
+    for idx, word in enumerate(raw):
+        # Guarantee every sample is nonzero and strictly in [-0.95, 0.95].
+        if word == 0:
+            word = 1 if (idx % 2 == 0) else -1
+        out.append(_f32((word / 32768.0) * 0.95))
+    return out
+
+
+def _near_cancelling_block(taps, delta=1e-4):
+    """Build 32 samples in [-1, 1] whose even/odd tap sums nearly cancel in _dot32."""
+    f32_taps = [_f32(t) for t in taps]
+    even_abs = math.fsum(abs(f32_taps[k]) for k in range(0, 32, 2))
+    odd_abs = math.fsum(abs(f32_taps[k]) for k in range(1, 32, 2))
+    if even_abs >= odd_abs:
+        even_scale = (odd_abs - delta) / even_abs
+        odd_scale = 1.0
+    else:
+        even_scale = 1.0
+        odd_scale = (even_abs - delta) / odd_abs
+    block = []
+    for k, tap in enumerate(f32_taps):
+        sign = 1.0 if tap >= 0.0 else -1.0
+        if k % 2 == 0:
+            block.append(_f32(even_scale * sign))
+        else:
+            block.append(_f32(-odd_scale * sign))
+    return block
+
+
+def _max_active_terms_per_window(samples):
+    padded = list(samples) + [0.0] * _LOOKAHEAD
+    best = 0
+    for t in range(len(samples)):
+        active = sum(1 for k in range(32) if padded[t + k] != 0.0)
+        if active > best:
+            best = active
+    return best
+
+
+def _dense_chunk_schedules(length):
+    default_widths = []
+    remaining = length
+    while remaining > 0:
+        width = min(_DEFAULT_CHUNK, remaining)
+        default_widths.append(width)
+        remaining -= width
+
+    # Irregular widths crossing lookahead (31), FIR width (32), frame hop (564),
+    # and default chunk boundary (2048).
+    anchors = (1, 15, 16, 31, 1, 32, 33, 435, 1, 563, 1, 919, 1, 31, 1)
+    split_widths = []
+    pos = 0
+    for width in anchors:
+        if pos >= length:
+            break
+        step = min(width, length - pos)
+        split_widths.append(step)
+        pos += step
+    if pos < length:
+        split_widths.append(length - pos)
+
+    return (
+        ("whole", [length]),
+        ("default_chunk", default_widths),
+        ("split", split_widths),
+    )
+
+
+def dense_fir_cases():
+    """Return deterministic dense, cancelling, near-cancelling, and chunk-crossing FIR cases."""
+    two_term = [0.0] * 64
+    for idx, val in (
+        (0, 0.75), (8, -0.75), (16, 0.5), (24, -0.5),
+        (36, 0.625), (40, -0.625), (50, 0.875), (63, -0.875),
+    ):
+        two_term[idx] = _f32(val)
+
+    dense = _dense_broadband_samples(96, "dense-fir-v1/dense_broadband")
+
+    alternating = []
+    for t in range(48):
+        sign = 1.0 if _LINEAR_TAPS[t % 32] >= 0.0 else -1.0
+        alternating.append(_f32(0.875 * sign * (1.0 if t % 2 == 0 else -1.0)))
+    for t in range(48):
+        alternating.append(_f32(0.9375 * (1.0 if t % 2 == 0 else -1.0)))
+
+    near_linear = _near_cancelling_block(_LINEAR_TAPS, delta=1e-4)
+    near_reso = _near_cancelling_block(_RESONATOR_TAPS, delta=1e-5)
+    near_tail = [_f32(-0.75 * v) for v in near_linear]
+    near_cancelling = near_linear + near_reso + near_tail
+
+    # Length 2048 + 64 = 2112 guarantees dense windows cross _DEFAULT_CHUNK = 2048.
+    chunk_crossing = _dense_broadband_samples(_DEFAULT_CHUNK + 64, "dense-fir-v1/chunk_crossing")
+
+    specs = (
+        ("two_term_cross_group", two_term),
+        ("dense_broadband", dense),
+        ("alternating_sign_cancelling", alternating),
+        ("near_cancelling_final_reduction", near_cancelling),
+        ("chunk_crossing", chunk_crossing),
+    )
+    cases = []
+    for name, values in specs:
+        packed = struct.pack(f"<{len(values)}f", *values)
+        cases.append({
+            "id": name,
+            "samples": values,
+            "length": len(values),
+            "input_sha256": hashlib.sha256(packed).hexdigest(),
+            "max_active_terms": _max_active_terms_per_window(values),
+            "schedules": _dense_chunk_schedules(len(values)),
+        })
+    return cases
+
+
+def reference_dot32_tree_f32(window, taps):
+    """Independent scalar binary32 replay of _resonator._dot32's 8-lane reduction tree."""
+    products = [_f32(_f32(w) * _f32(t)) for w, t in zip(window, taps, strict=True)]
+    lanes = [
+        _f32(_f32(_f32(products[j] + products[j + 8]) + products[j + 16]) + products[j + 24])
+        for j in range(8)
+    ]
+    q = [_f32(lanes[j] + lanes[j + 4]) for j in range(4)]
+    r = [_f32(q[j] + q[j + 2]) for j in range(2)]
+    return _f32(r[0] + r[1])
+
+
+def reference_dot32_sse2_f32(window, taps):
+    """Independent scalar binary32 model of 4-wide static SSE2 (-ffp-contract=off) accumulation."""
+    acc = [0.0, 0.0, 0.0, 0.0]
+    for group in range(0, 32, 4):
+        for lane in range(4):
+            prod = _f32(_f32(window[group + lane]) * _f32(taps[group + lane]))
+            acc[lane] = _f32(acc[lane] + prod)
+    return _f32(_f32(acc[0] + acc[2]) + _f32(acc[1] + acc[3]))
+
+
+def reference_dot32_f64(window, taps):
+    """High-precision binary64 reference dot product over f32-quantized operands and taps."""
+    return math.fsum(float(_f32(w)) * float(_f32(t)) for w, t in zip(window, taps, strict=True))
+
+
+def reference_fir_trace(samples, *, model="dot32_tree"):
+    """Compute independent scalar (reso_fir, linear_fir, x_after, y_after, drive) rows."""
+    dot_fn = {
+        "dot32_tree": reference_dot32_tree_f32,
+        "sse2_4wide": reference_dot32_sse2_f32,
+        "f64": reference_dot32_f64,
+    }.get(model)
+    if dot_fn is None:
+        raise ValueError(f"unknown FIR reference model: {model!r}")
+    padded = [_f32(v) for v in samples] + [0.0] * _LOOKAHEAD
+    a, b = _f32(_MUL0), _f32(_MUL1)
+    x = y = 0.0
+    rows = []
+    for t in range(len(samples)):
+        window = padded[t : t + 32]
+        u = dot_fn(window, _RESONATOR_TAPS)
+        v = dot_fn(window, _LINEAR_TAPS)
+        if model == "f64":
+            x = _MUL0 * x + _MUL1 * y + u
+            y = y + x
+            d = x + v
+        else:
+            x = _f32(_f32(_f32(a * x) + _f32(b * y)) + u)
+            y = _f32(y + x)
+            d = _f32(x + v)
+        rows.append((u, v, x, y, d))
+    return rows
+
+
+def _run_torch_dense_schedules(case):
+    """Run Torch _resonator._run on every schedule for one dense case."""
+    import torch
+    from torchzimtohrli._resonator import _run
+
+    signal = torch.tensor([case["samples"]], dtype=torch.float32, device="cpu")
+    outputs = {}
+    for schedule, widths in case["schedules"]:
+        blocks = []
+        drive = _run(signal.split(widths, dim=1), signal, blocks)
+        reso_fir = torch.cat([block.resonator_fir for block in blocks], dim=1)
+        linear_fir = torch.cat([block.linear_fir for block in blocks], dim=1)
+        acc0 = torch.cat([block.acc0 for block in blocks], dim=1)
+        acc1 = torch.cat([block.acc1 for block in blocks], dim=1)
+        stacked = torch.stack((reso_fir, linear_fir, acc0, acc1, drive), dim=-1)[0]
+        if not torch.isfinite(stacked).all():
+            raise FloatingPointError(f"nonfinite Torch resonator output in {case['id']} ({schedule})")
+        outputs[schedule] = stacked
+    return outputs
+
+
+def compare_dense_fir_local(cases=None):
+    """Verify chunk invariance and _dot32 tree parity on dense/cancelling FIR traces.
+
+    Honest provenance: without a staged pinned native C++ dense-fir/1 trace,
+    native_cpp_comparison is explicitly marked UNMEASURED.
+    """
+    import torch
+
+    case_list = dense_fir_cases() if cases is None else list(cases)
+    case_reports = []
+    first_mismatch = None
+    all_ok = True
+
+    for case in case_list:
+        outputs = _run_torch_dense_schedules(case)
+        whole = outputs["whole"]
+        chunk_exact = True
+        for schedule, tensor in outputs.items():
+            if schedule == "whole":
+                continue
+            diff = (tensor.view(torch.int32) != whole.view(torch.int32)).nonzero()
+            if diff.numel():
+                chunk_exact = False
+                all_ok = False
+                sample_idx, field_idx = diff[0].tolist()
+                if first_mismatch is None:
+                    first_mismatch = {
+                        "kind": "chunk_invariance",
+                        "schedule": schedule,
+                        "case": case["id"],
+                        "sample": sample_idx,
+                        "field": DENSE_FIR_OPERANDS[field_idx],
+                        "expected": _f32_hex(whole[sample_idx, field_idx].item()),
+                        "observed": _f32_hex(tensor[sample_idx, field_idx].item()),
+                    }
+
+        tree_rows = reference_fir_trace(case["samples"], model="dot32_tree")
+        sse2_rows = reference_fir_trace(case["samples"], model="sse2_4wide")
+        f64_rows = reference_fir_trace(case["samples"], model="f64")
+        tree_tensor = torch.tensor(tree_rows, dtype=torch.float32)
+
+        bad_tree = (whole != tree_tensor).nonzero()
+        dot32_tree_exact = bad_tree.numel() == 0
+        if not dot32_tree_exact:
+            all_ok = False
+            sample_idx, field_idx = bad_tree[0].tolist()
+            if first_mismatch is None:
+                first_mismatch = {
+                    "kind": "dot32_tree_mismatch",
+                    "schedule": "whole",
+                    "case": case["id"],
+                    "sample": sample_idx,
+                    "field": DENSE_FIR_OPERANDS[field_idx],
+                    "expected": _f32_hex(tree_tensor[sample_idx, field_idx].item()),
+                    "observed": _f32_hex(whole[sample_idx, field_idx].item()),
+                }
+
+        whole_list = whole.tolist()
+        sse2_max_abs = 0.0
+        sse2_max_ulp = 0
+        f64_max_abs = 0.0
+        max_cancellation_ratio = 1.0
+        padded = list(case["samples"]) + [0.0] * _LOOKAHEAD
+        for t in range(case["length"]):
+            window = padded[t : t + 32]
+            for field_idx, taps in ((0, _RESONATOR_TAPS), (1, _LINEAR_TAPS)):
+                got = whole_list[t][field_idx]
+                s2 = sse2_rows[t][field_idx]
+                ref64 = f64_rows[t][field_idx]
+                sse2_max_abs = max(sse2_max_abs, abs(got - s2))
+                ulp = _f32_ulp_distance(got, s2)
+                if ulp is not None:
+                    sse2_max_ulp = max(sse2_max_ulp, ulp)
+                f64_max_abs = max(f64_max_abs, abs(got - ref64))
+                abs_sum = math.fsum(abs(float(_f32(w)) * float(_f32(tp))) for w, tp in zip(window, taps))
+                if abs_sum > 0.0 and abs(ref64) > 0.0:
+                    max_cancellation_ratio = max(max_cancellation_ratio, abs_sum / abs(ref64))
+
+        case_reports.append({
+            "id": case["id"],
+            "length": case["length"],
+            "input_sha256": case["input_sha256"],
+            "max_active_terms": case["max_active_terms"],
+            "chunk_invariance_exact": chunk_exact,
+            "dot32_tree_exact": dot32_tree_exact,
+            "sse2_model_max_abs": sse2_max_abs,
+            "sse2_model_max_ulp": sse2_max_ulp,
+            "f64_max_abs": f64_max_abs,
+            "max_cancellation_ratio": max_cancellation_ratio,
+        })
+
+    return {
+        "schema": DENSE_FIR_SCHEMA,
+        "observation_origin": "diagnostic_replay",
+        "reference_model_origin": "independent_reconstruction",
+        "native_cpp_comparison": "UNMEASURED",
+        "ok": all_ok,
+        "first_mismatch": first_mismatch,
+        "cases": case_reports,
+    }
+
+
+def load_dense_fir_trace(path):
+    """Load and validate a pinned native C++ dense-fir/1 JSON trace."""
+    raw = Path(path).read_bytes()
+    trace = json.loads(raw)
+    if trace.get("fields") != list(DENSE_FIR_FIELDS):
+        raise ValueError("dense-fir/1 fields mismatch")
+    for key, expected in DENSE_FIR_PINS.items():
+        if trace.get(key) != expected:
+            raise ValueError(f"dense-fir/1 provenance pin mismatch for {key}")
+    expected_cases = dense_fir_cases()
+    raw_cases = trace.get("cases")
+    if not isinstance(raw_cases, list) or len(raw_cases) != len(expected_cases):
+        raise ValueError("dense-fir/1 case inventory mismatch")
+    decoded = []
+    for entry, spec in zip(raw_cases, expected_cases, strict=True):
+        if (
+            entry.get("id") != spec["id"]
+            or entry.get("length") != spec["length"]
+            or entry.get("input_sha256") != spec["input_sha256"]
+        ):
+            raise ValueError(f"dense-fir/1 input mismatch for {spec['id']}")
+        rows = entry.get("rows")
+        if not isinstance(rows, list) or len(rows) != spec["length"]:
+            raise ValueError(f"dense-fir/1 row count mismatch for {spec['id']}")
+        expected_rows = []
+        for t, row in enumerate(rows):
+            if not isinstance(row, list) or len(row) != len(DENSE_FIR_FIELDS):
+                raise ValueError("dense-fir/1 row size")
+            if type(row[0]) is not int or row[0] != t:
+                raise ValueError("dense-fir/1 row order")
+            if not all(isinstance(w, str) and re.fullmatch("[0-9a-f]{8}", w) for w in row[1:]):
+                raise ValueError("dense-fir/1 word encoding")
+            values = struct.unpack(">5f", bytes.fromhex("".join(row[1:])))
+            if not all(map(math.isfinite, values)):
+                raise ValueError("dense-fir/1 nonfinite native operand")
+            expected_rows.append(values)
+        decoded.append((spec, expected_rows))
+    return {
+        "trace_sha256": hashlib.sha256(raw).hexdigest(),
+        "decoded": decoded,
+    }
+
+
+def compare_dense_fir_trace(loaded, *, max_ulp_tol=0, max_abs_tol=None):
+    """Compare Torch dense FIR outputs directly against a pinned native C++ dense-fir/1 trace."""
+    import torch
+
+    if type(max_ulp_tol) is not int or max_ulp_tol < 0:
+        raise ValueError("max_ulp_tol must be a non-negative integer")
+    if max_abs_tol is not None and (not math.isfinite(max_abs_tol) or max_abs_tol < 0.0):
+        raise ValueError("max_abs_tol must be finite and non-negative")
+
+    case_reports = []
+    first_mismatch = None
+    all_ok = True
+
+    for spec, native_rows in loaded["decoded"]:
+        outputs = _run_torch_dense_schedules(spec)
+        whole = outputs["whole"]
+        native_tensor = torch.tensor(native_rows, dtype=torch.float32)
+
+        chunk_exact = True
+        for schedule, tensor in outputs.items():
+            if schedule == "whole":
+                continue
+            diff = (tensor.view(torch.int32) != whole.view(torch.int32)).nonzero()
+            if diff.numel():
+                chunk_exact = False
+                all_ok = False
+                sample_idx, field_idx = diff[0].tolist()
+                if first_mismatch is None:
+                    first_mismatch = {
+                        "kind": "chunk_invariance",
+                        "schedule": schedule,
+                        "case": spec["id"],
+                        "sample": sample_idx,
+                        "field": DENSE_FIR_OPERANDS[field_idx],
+                        "expected": _f32_hex(whole[sample_idx, field_idx].item()),
+                        "observed": _f32_hex(tensor[sample_idx, field_idx].item()),
+                    }
+
+        different_words = 0
+        max_ulp = 0
+        max_abs = 0.0
+        case_ok = chunk_exact
+        whole_list = whole.tolist()
+        for t in range(spec["length"]):
+            for field_idx in range(len(DENSE_FIR_OPERANDS)):
+                got = whole_list[t][field_idx]
+                exp = native_rows[t][field_idx]
+                ulp = _f32_ulp_distance(got, exp)
+                abs_diff = abs(got - exp)
+                if ulp is None or ulp > 0:
+                    different_words += 1
+                if ulp is not None and ulp > max_ulp:
+                    max_ulp = ulp
+                if abs_diff > max_abs:
+                    max_abs = abs_diff
+                exceeds_ulp = ulp is None or ulp > max_ulp_tol
+                exceeds_abs = max_abs_tol is not None and abs_diff > max_abs_tol
+                if exceeds_ulp or exceeds_abs:
+                    case_ok = False
+                    all_ok = False
+                    if first_mismatch is None:
+                        first_mismatch = {
+                            "kind": "native_mismatch",
+                            "schedule": "whole",
+                            "case": spec["id"],
+                            "sample": t,
+                            "field": DENSE_FIR_OPERANDS[field_idx],
+                            "native": _f32_hex(exp),
+                            "torch": _f32_hex(got),
+                            "ulp_diff": ulp,
+                            "abs_diff": abs_diff,
+                        }
+
+        # Confirm native_tensor shape matches candidate shape.
+        if native_tensor.shape != whole.shape:
+            case_ok = False
+            all_ok = False
+        case_reports.append({
+            "id": spec["id"],
+            "length": spec["length"],
+            "input_sha256": spec["input_sha256"],
+            "max_active_terms": spec["max_active_terms"],
+            "chunk_invariance_exact": chunk_exact,
+            "different_words": different_words,
+            "max_ulp_diff": max_ulp,
+            "max_abs_diff": max_abs,
+            "ok": case_ok,
+        })
+
+    return {
+        "schema": DENSE_FIR_SCHEMA,
+        "observation_origin": "diagnostic_replay",
+        "native_cpp_comparison": "MEASURED",
+        "trace_sha256": loaded["trace_sha256"],
+        "max_ulp_tol": max_ulp_tol,
+        "max_abs_tol": max_abs_tol,
+        "ok": all_ok,
+        "first_mismatch": first_mismatch,
+        "cases": case_reports,
+    }
+
+
+def export_dense_fir_inputs(destination):
+    """Publish deterministic dense-fir-inputs/1 waveforms for a native C++ probe runner."""
+    payload = {
+        "schema": DENSE_FIR_INPUTS_SCHEMA,
+        "observation_origin": "independent_reconstruction",
+        "rate": PINS["rate"],
+        "cases": [
+            {
+                "id": case["id"],
+                "length": case["length"],
+                "input_sha256": case["input_sha256"],
+                "max_active_terms": case["max_active_terms"],
+                "sample_words": [_f32_hex(v) for v in case["samples"]],
+            }
+            for case in dense_fir_cases()
+        ],
+    }
+    return _publish(payload, Path(destination))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", type=Path)
+    parser.add_argument("stage", nargs="?", type=Path)
     parser.add_argument("--difference", type=Path, help="new private file for the first mismatch")
     parser.add_argument("--energy-words", type=Path, help="new private file for the Rust recount")
+    parser.add_argument(
+        "--dense-fir-check",
+        action="store_true",
+        help="run local dense/cancelling/chunk-crossing 32-tap FIR replay checks",
+    )
+    parser.add_argument(
+        "--dense-fir-trace",
+        type=Path,
+        help="compare dense 32-tap FIR outputs against a pinned native C++ dense-fir/1 JSON trace",
+    )
+    parser.add_argument(
+        "--max-ulp-tol",
+        type=int,
+        default=0,
+        help="maximum allowed binary32 ULP difference for --dense-fir-trace (default: 0)",
+    )
+    parser.add_argument(
+        "--dump-dense-fir-inputs",
+        type=Path,
+        help="publish deterministic dense-fir-inputs/1 waveforms to a new private file",
+    )
     args = parser.parse_args(argv)
+
+    if args.dump_dense_fir_inputs is not None:
+        try:
+            digest = export_dense_fir_inputs(args.dump_dense_fir_inputs)
+        except (OSError, TypeError, ValueError):
+            print("BLOCKED: could not publish dense FIR inputs")
+            return 2
+        print("DENSE_FIR_INPUTS_SHA256", digest)
+        return 0
+
+    if args.dense_fir_trace is not None:
+        try:
+            loaded = load_dense_fir_trace(args.dense_fir_trace)
+            report = compare_dense_fir_trace(loaded, max_ulp_tol=args.max_ulp_tol)
+        except (ValueError, TypeError, KeyError, IndexError, struct.error):
+            print("BLOCKED: invalid native dense-fir/1 trace")
+            return 2
+        except (OSError, RuntimeError, ImportError):
+            print("BLOCKED: native dense-fir/1 trace or Torch environment unavailable")
+            return 2
+        print("DENSE_FIR_NATIVE", json.dumps(report, allow_nan=False, separators=(",", ":")))
+        return 0 if report["ok"] else 1
+
+    if args.dense_fir_check:
+        try:
+            report = compare_dense_fir_local()
+        except (OSError, RuntimeError, ImportError, FloatingPointError):
+            print("BLOCKED: dense FIR local check failed to execute")
+            return 2
+        print("DENSE_FIR_LOCAL", json.dumps(report, allow_nan=False, separators=(",", ":")))
+        return 0 if report["ok"] else 1
+
+    if args.stage is None:
+        print("BLOCKED: expected a stage directory or --dense-fir-* mode")
+        return 2
+
     word_cases = [] if args.energy_words else None
     try:
         if (
