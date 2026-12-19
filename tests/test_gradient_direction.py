@@ -371,25 +371,24 @@ def test_unread_tail_alignment_mediated_flip_without_scaling_change():
     s900 = torch.sin(2.0 * math.pi * 900.0 * t)
     s1200 = torch.sin(2.0 * math.pi * 1_200.0 * t)
     s1500 = torch.sin(2.0 * math.pi * 1_500.0 * t)
-    s2400 = torch.sin(2.0 * math.pi * 2_400.0 * t)
+    s4000 = torch.sin(2.0 * math.pi * 4_000.0 * t)
     s5745 = torch.sin(2.0 * math.pi * 5_745.49 * t)
 
     # Lock the global scaling peak identically on both sides with a 0.85-amp
     # 5,745.49 Hz burst (band 92) in frame 0. Frames 1-5 match diagonally
     # (with frame 1 attenuated in the estimate so NSIM stays strictly below 1.0
     # and its 8-step window carries nonzero gradients into frames 6-7).
-    # Reference frames 6-7 share the 1,500 Hz component of frame 5 plus a
-    # 2,400 Hz component, so a silent estimate tail [3414:] drives the greedy
-    # walk down to [7, 5], whereas restoring reference[3414:] flips the route
-    # to [7, 7] without changing scale_fingerprint.
+    # Reference frames 5-7 are all 1,500 Hz. Putting a mismatched 4,000 Hz tone
+    # in estimate[3414:] forces the baseline greedy walk down from (5, 5) to
+    # (6, 5) -> [7, 5], whereas replacing strictly [3414:] with reference[3414:]
+    # flips the route diagonally to [7, 7] without changing scale_fingerprint.
     reference = torch.zeros(N, dtype=torch.float32)
     reference[0:564] = 0.85 * s5745[0:564]
     reference[564 : 2 * 564] = 0.25 * s300[564 : 2 * 564]
     reference[2 * 564 : 3 * 564] = 0.25 * s600[2 * 564 : 3 * 564]
     reference[3 * 564 : 4 * 564] = 0.25 * s900[3 * 564 : 4 * 564]
     reference[4 * 564 : 5 * 564] = 0.25 * s1200[4 * 564 : 5 * 564]
-    reference[5 * 564 : 6 * 564] = 0.35 * s1500[5 * 564 : 6 * 564]
-    reference[6 * 564 :] = 0.35 * s1500[6 * 564 :] + 0.10 * s2400[6 * 564 :]
+    reference[5 * 564 :] = 0.35 * s1500[5 * 564 :]
 
     first_unread = 6 * 564 + 30
     assert first_unread == 3414
@@ -397,6 +396,7 @@ def test_unread_tail_alignment_mediated_flip_without_scaling_change():
     estimate = torch.zeros(N, dtype=torch.float32)
     estimate[:first_unread] = reference[:first_unread]
     estimate[564 : 2 * 564] = 0.5 * reference[564 : 2 * 564]
+    estimate[first_unread:] = 0.30 * s4000[first_unread:]
 
     aligned_tail = estimate.clone()
     aligned_tail[first_unread:] = reference[first_unread:]
