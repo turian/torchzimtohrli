@@ -370,34 +370,36 @@ def test_unread_tail_alignment_mediated_flip_without_scaling_change():
     s300 = torch.sin(2.0 * math.pi * 300.0 * t)
     s600 = torch.sin(2.0 * math.pi * 600.0 * t)
     s900 = torch.sin(2.0 * math.pi * 900.0 * t)
+    s1200 = torch.sin(2.0 * math.pi * 1_200.0 * t)
+    s1500 = torch.sin(2.0 * math.pi * 1_500.0 * t)
     s2400 = torch.sin(2.0 * math.pi * 2_400.0 * t)
     s5745 = torch.sin(2.0 * math.pi * 5_745.49 * t)
     s8000 = torch.sin(2.0 * math.pi * 8_000.0 * t)
 
     # Lock the global scaling peak identically on both sides with a 0.85-amp
-    # 5,745.49 Hz burst (band 92) at reference frame 3 / estimate frame 1.
-    # Estimate leads reference by 2 frames; both reference[6] and estimate[4:6]
-    # carry 900 Hz so the walk reaches (6, 4) -> (6, 5). With a mismatched
-    # 8,000 + 200 Hz tail in [3414:], the walk steps down to [7, 5] (leaving
-    # [3414:] with exact zero gradient); replacing strictly [3414:] with an
-    # energy-matched 2,400 Hz tone matches reference[7] (which shares the same
-    # 900 Hz overlap) and flips the route from (6, 5) to [7, 6] with bitwise
-    # unchanged scale_fingerprint.
+    # 5,745.49 Hz burst (band 92) at reference frame 2 / estimate frame 1.
+    # Estimate leads reference by 1 frame across frames 1..5 so the greedy walk
+    # follows the zero-delta shifted diagonal (2, 1) -> (3, 2) -> (4, 3) ->
+    # (5, 4) -> (6, 5). At (6, 5), a mismatched 8,000 + 200 Hz tail in [3414:]
+    # drives the walk down to [7, 5] (exact zero gradient on [3414:]), whereas
+    # replacing strictly [3414:] with an energy-matched 2,400 Hz tone matches
+    # reference[7] (which shares the same 1,500 Hz overlap) and flips the route
+    # to [7, 6] with bitwise unchanged scale_fingerprint.
     reference = torch.zeros(N, dtype=torch.float32)
-    reference[0 : 3 * 564] = 0.25 * s300[0 : 3 * 564]
-    reference[3 * 564 : 4 * 564] = 0.85 * s5745[3 * 564 : 4 * 564]
-    reference[4 * 564 : 6 * 564] = 0.25 * s600[4 * 564 : 6 * 564]
-    reference[6 * 564 : 7 * 564] = 0.25 * s900[6 * 564 : 7 * 564]
+    reference[0 : 2 * 564] = 0.25 * s300[0 : 2 * 564]
+    reference[2 * 564 : 3 * 564] = 0.85 * s5745[2 * 564 : 3 * 564]
+    reference[3 * 564 : 4 * 564] = 0.25 * s600[3 * 564 : 4 * 564]
+    reference[4 * 564 : 5 * 564] = 0.25 * s900[4 * 564 : 5 * 564]
+    reference[5 * 564 : 6 * 564] = 0.25 * s1200[5 * 564 : 6 * 564]
+    reference[6 * 564 : 7 * 564] = 0.25 * s1500[6 * 564 : 7 * 564]
     reference[7 * 564 :] = 0.35 * s2400[7 * 564 :]
 
     first_unread = 6 * 564 + 30
     assert first_unread == 3414
 
     estimate = torch.zeros(N, dtype=torch.float32)
-    estimate[0:564] = 0.25 * s300[0:564]
-    estimate[564 : 2 * 564] = 0.85 * s5745[3 * 564 : 4 * 564]
-    estimate[2 * 564 : 4 * 564] = 0.25 * s600[2 * 564 : 4 * 564]
-    estimate[4 * 564 : 6 * 564] = 0.25 * s900[4 * 564 : 6 * 564]
+    estimate[0:564] = reference[0:564]
+    estimate[564 : 6 * 564] = reference[2 * 564 : 7 * 564]
     estimate[first_unread:] = (
         0.45 * s8000[first_unread:] + 0.30 * s200[first_unread:]
     )
@@ -426,6 +428,7 @@ def test_unread_tail_alignment_mediated_flip_without_scaling_change():
     g_base, g_aligned = grads[0], grads[1]
 
     assert d0 > 0
+    assert base_path[-2] == [6, 5]
     assert base_path[-1] == [7, 5]
     assert torch.count_nonzero(g_base[:first_unread]) == first_unread
     assert torch.count_nonzero(g_base[first_unread:]) == 0
