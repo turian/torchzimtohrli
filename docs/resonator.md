@@ -172,3 +172,31 @@ The [independent recount](https://github.com/turian/verifyzimtohrli/issues/116)
 can compare these words directly with the native observations. These
 five sparse CPU inputs leave dense FIR reductions, CUDA and release
 agreement unmeasured.
+
+### Checking dense FIR words
+
+We use `--dense-fir-trace "$STAGE/dense-fir.json"` for a trusted
+`dense-fir/1` recording. We require a `native-smoke-v1` receipt named
+`smoke.json` beside it. The receipt records `build.google_dispatch` and
+`dense_fir_sha256` over the exact trace bytes. We pin the revision,
+source, header, recorder and instrumented source in the
+[reader](../tools/probe_resonator.py). For each of five input hashes
+we also check the [independently recorded native digest](https://github.com/turian/verifyzimtohrli/blob/31e6cb08d7bdc5e2177495c3928521d87fea0743/verification/waveform-boundaries.json)
+of row-major little-endian binary32 values in the order
+`reso_fir, linear_fir, x_after, y_after, drive`. These checks bind
+the data to the recorded experiment. They cannot prove a new run occurred.
+
+We require two ordered `controls` for `two_term_cross_group`. Omitting
+the linear branch at sample 0 changes `drive` to `x_after`. Resetting
+both accumulators before sample 1 changes `x_after` to `reso_fir`. Each
+record names the case, fault (`omit_linear` or `reset_resonator`), sample,
+field and the original and altered hexadecimal words. Missing or
+inconsistent evidence blocks comparison (exit 2).
+
+In [the independent replay](https://github.com/turian/verifyzimtohrli/blob/31e6cb08d7bdc5e2177495c3928521d87fea0743/verification/waveform_boundaries.rs),
+static SSE2 combines lanes 0 and 3, then 1 and 2. The eager Torch
+reduction uses eight lanes. With the default zero-ULP threshold the
+first disagreement is in `linear_fir` at sample 9 of the first case
+(`3f9c16f8` native, `3f9c16f9` Torch, exit 1). A local
+`--dense-fir-check` reconstructs both trees and leaves native execution
+unmeasured.

@@ -66,12 +66,6 @@ hash_alignment_path = _protocol.hash_alignment_path
 write_private_text = _protocol.write_private_text
 
 DEFAULT_PATH_CHECK_STRIDE = 10
-OBSERVATION_ORIGINS = (
-    "executed_public_call",
-    "diagnostic_replay",
-    "independent_reconstruction",
-    "predicted_dispatch",
-)
 DETERMINISTIC_BOUNDARY_LENGTHS = (
     1,
     2,
@@ -1863,7 +1857,7 @@ def build_public_summary(
     """Build a confidentiality-safe stdout summary omitting all per-case witness payloads."""
     summary: dict[str, Any] = {
         "harness_role": report.get("harness_role"),
-        "observation_origin": report.get("observation_origin", "executed_public_call"),
+        "observation_origin": report.get("observation_origin"),
         "witnesses_redacted": True,
         "private_report_written": bool(private_report_written),
         "private_report_sha256": private_report_sha256,

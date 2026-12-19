@@ -26,6 +26,11 @@ TORCHZIMTOHRLI_CPU_WITNESS=1 uv run --locked --offline --no-sync python -m pytes
   tests/test_coefficient_sensitivity.py::test_one_ulp_cosine_sensitivity
 ```
 
+We label these intermediate operands `observation_origin: diagnostic_replay`.
+We reconstruct them on the same inputs. They cannot establish which
+backend ran during a separate public call. We record that dispatch in
+[the stream benchmark](streaming.md).
+
 We compare the `CPU_WITNESS` JSON records by revision, scorer digest,
 CPU dispatch and thread settings. For each case we follow the fields
 from drive through energy, perceptual mapping, scaling, alignment and

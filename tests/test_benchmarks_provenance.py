@@ -11,7 +11,7 @@ import torch
 
 from benchmarks import measure, stages, stream
 from test_cpu_witness import _observe as cpu_witness_observe
-from tools import probe_gradients, probe_resonator
+from tools import probe_gradients
 from torchzimtohrli import _api, functional
 
 _FUZZ_PATH = Path(__file__).resolve().parents[1] / "tools" / "pyohrli_fuzz" / "fuzz_driver.py"
@@ -180,13 +180,6 @@ def test_stream_explicit_torch_backend_observes_execution_and_rejects_bypass(mon
 
 
 def test_observation_origin_emitted_and_enforced_across_diagnostic_tools(capsys):
-    # Canonical enum parity across diagnostic modules.
-    assert set(stream.OBSERVATION_ORIGINS) == ALLOWED_OBSERVATION_ORIGINS
-    assert set(stages.OBSERVATION_ORIGINS) == ALLOWED_OBSERVATION_ORIGINS
-    assert set(probe_gradients.OBSERVATION_ORIGINS) == ALLOWED_OBSERVATION_ORIGINS
-    assert set(probe_resonator.OBSERVATION_ORIGINS) == ALLOWED_OBSERVATION_ORIGINS
-    assert set(fuzz_driver.OBSERVATION_ORIGINS) == ALLOWED_OBSERVATION_ORIGINS
-
     # 1. benchmarks/stream.py
     stream_report = stream.measure(batch=2, samples=64, training=False, device="cpu")
     _assert_valid_origin(stream_report, "executed_public_call")
@@ -195,6 +188,7 @@ def test_observation_origin_emitted_and_enforced_across_diagnostic_tools(capsys)
     assert stages.main(["--warmup", "0", "--repeats", "1"]) == 0
     stages_report = json.loads(capsys.readouterr().out)
     _assert_valid_origin(stages_report, "diagnostic_replay")
+    assert stages_report["public_control_origin"] == "executed_public_call"
     for stage_row in stages_report["stages"].values():
         _assert_valid_origin(stage_row, "diagnostic_replay")
 
@@ -229,6 +223,8 @@ def test_observation_origin_emitted_and_enforced_across_diagnostic_tools(capsys)
         {"harness_role": "discovery_tooling", "observation_origin": "executed_public_call"}
     )
     _assert_valid_origin(public_summary, "executed_public_call")
+    missing = fuzz_driver.build_public_summary({"harness_role": "discovery_tooling"})
+    assert missing["observation_origin"] is None
 
     fmad_witness = fuzz_driver._evaluate_fmad_control_step(
         clean_val=0.1,

@@ -65,8 +65,12 @@ TORCHZIMTOHRLI_FULL_CUDA=1 uv run --locked --offline --no-sync \
 For timing, the [stream runner](../benchmarks/stream.py) defaults to
 automatic selection. Add `--backend torch` for the earlier eager path or
 `--backend cuda_fused` to require acceleration. We record both the
-requested and selected implementation. The following historical results
-use eager PyTorch.
+requested `backend` and the `resolved_backend` we observed during the
+public calls. We label this record `observation_origin: executed_public_call`.
+We check the selector for automatic dispatch and the invoked frontend
+for explicit dispatch. Missing, extra or changing dispatches fail the
+measurement. We leave missing origins in older records unknown.
+The following historical results use eager PyTorch.
 
 ## Eight-second forward throughput
 
@@ -166,12 +170,12 @@ the single step `(0, 0) -> (1, 1)` with no axial warping choice. Nontrivial
 multi-frame DTW warping requires `F >= 3` (`T >= 1,129`, for example the
 `1,137`-sample rows below).
 
-| Layout | Batch `B` | Max samples/ch `T` (`B·C·T <= 16,384`) | Duration at 48 kHz | Emitted frames `F = ceil(T / 564)` | Temporal DTW alignment behavior |
+| Layout | Batch `B` | Samples per channel `T` (maximum unless marked) | Duration at 48 kHz | Emitted frames `F = ceil(T / 564)` | Temporal DTW alignment behavior |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Stereo (`C=2`) | 32 | 256 | 5.33 ms | 1 | Autograd executes; 0 DTW decisions (single frame) |
 | Stereo (`C=2`) | 16 | 512 | 10.67 ms | 1 | Autograd executes; 0 DTW decisions (single frame; same `T=512` as `examples/train.py`) |
 | Stereo (`C=2`) | 8 | 1,024 | 21.33 ms | 2 | 2 frames; border costs force `(0, 0) -> (1, 1)` (no axial warping) |
-| Stereo (`C=2`) | 7 | 1,137 | 23.69 ms | 3 | Multi-frame DTW active (`F >= 3`; matches the 1,137-sample benchmark rows below) |
+| Stereo (`C=2`) | 7 | 1,137 (benchmark) | 23.69 ms | 3 | Multi-frame DTW active. The maximum is 1,170 samples per channel. |
 | Stereo (`C=2`) | 4 | 2,048 | 42.67 ms | 4 | Multi-frame DTW active |
 | Stereo (`C=2`) | 2 | 4,096 | 85.33 ms | 8 | Multi-frame DTW active (matches `tests/test_gradient_direction.py`) |
 | Stereo (`C=2`) | 1 | 8,192 | 170.67 ms | 15 | Maximum stereo autograd window (multi-frame DTW active) |

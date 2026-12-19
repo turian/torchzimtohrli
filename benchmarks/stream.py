@@ -18,13 +18,6 @@ else:
 
     sys.path.pop(0)
 
-OBSERVATION_ORIGINS = (
-    "executed_public_call",
-    "diagnostic_replay",
-    "independent_reconstruction",
-    "predicted_dispatch",
-)
-
 
 class Unavailable(RuntimeError):
     """The requested device cannot run this measurement."""
