@@ -1,6 +1,8 @@
 # Which code did the installed checks exercise?
 
-We run the [distribution audit](../tools/check_dist.py) in the
+The installed checks exercise the exact archive bytes we hashed, imported from
+a fresh environment outside the checkout. We run the
+[distribution audit](../tools/check_dist.py) in the
 [offline packaging job](packaging.md) for the wheel and the source archive.
 We compute each archive’s SHA-256 and its module hashes from the same bytes.
 We check the archive digest again before installation and write those

@@ -1,12 +1,16 @@
 # Can we update several drive samples at once?
 
+A 16-sample blocked update matches the sample loop in real arithmetic but
+changes binary32 rounding, as the [measured CPU drift](#measured-cpu-drift)
+shows. We therefore keep the sample loop in the development package while
+[reference replay](https://github.com/turian/verifyzimtohrli/issues/5)
+and [accuracy and performance evidence](https://github.com/turian/torchzimtohrli/issues/16)
+remain open.
+
 We compare the [sample loop](../src/torchzimtohrli/_filterbank.py) and a
 [16-sample prototype](../benchmarks/recurrence.py) with the same six
 coefficient tensors. We also time the [earlier loop layout](https://github.com/turian/torchzimtohrli/blob/28d4adfa007c2724af8b46ee39d71267cd45f1c0/src/torchzimtohrli/_filterbank.py#L83-L115).
-We limit each method to one warmup and three measured calls. We keep the sample loop
-in the development package while [reference replay](https://github.com/turian/verifyzimtohrli/issues/5)
-and [accuracy and performance evidence](https://github.com/turian/torchzimtohrli/issues/16)
-remain open.
+We limit each method to one warmup and three measured calls.
 
 We negate the sine vector and add the drive's singleton dimension
 once per chunk. For 384,000 samples split at 564, each operation runs

@@ -1,12 +1,13 @@
 # Replaying a timing measurement
 
-We time one implementation per process on a deterministic synthetic workload.
-We use these timings only to diagnose execution costs. We reserve release
-comparisons for the [frozen real recordings](https://github.com/turian/verifyzimtohrli/issues/6).
-Each run writes one JSON record. We can examine the cost of a particular
-forward call before the [native baselines](https://github.com/turian/torchzimtohrli/issues/15)
+The harness times one implementation per process on a deterministic synthetic
+workload and writes one JSON record per run. It lets us examine the cost of a
+particular forward call before the
+[native baselines](https://github.com/turian/torchzimtohrli/issues/15)
 and [production trial](https://github.com/turian/torchzimtohrli/issues/11) are complete.
-We have no qualified production speedup or recommended batch size.
+We use these timings only to diagnose execution costs. We have no qualified
+production speedup or recommended batch size, and we reserve release
+comparisons for the [frozen real recordings](https://github.com/turian/verifyzimtohrli/issues/6).
 
 ## Measured forward times
 

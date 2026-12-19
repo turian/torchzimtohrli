@@ -1,6 +1,7 @@
 # torchzimtohrli
 
 **torchzimtohrli implements the Zimtohrli full-reference psychoacoustic dissimilarity score in native PyTorch.**
+For inputs shaped `[..., time]`, `zimtohrli(preds, target)` returns one lower-is-closer `float32` score per waveform pair, shaped `[...]` on the input device.
 It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training).
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
@@ -19,14 +20,14 @@ mean lower-is-closer perceptual dissimilarity.
   similarity.
 - Zimtohrli aligns auditory representations of the two recordings in time.
   The [C++ scorer](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670)
-  returns one minus their similarity. Pinned Google C++ `bca3c9cd` (which
-  torchzimtohrli reproduces) applies two parallel 32-tap FIR filters: one feeds
-  a linear second-order resonator, and the other filter’s output bypasses the
-  resonator and is added to the resonator output before driving the rotator
-  bank (with nonlinearity entering downstream), rather than the
-  cubic/saturation recurrence written in *JASA Express Letters* Eqs. 3–4
-  (tracked in
-  [verifyzimtohrli#367](https://github.com/turian/verifyzimtohrli/issues/367)).
+  returns one minus their similarity.
+- The pinned Google C++ revision `bca3c9cd`, which torchzimtohrli reproduces,
+  departs from the cubic/saturation recurrence written in *JASA Express
+  Letters* Eqs. 3–4. It applies two parallel 32-tap FIR filters. One feeds a
+  linear second-order resonator. The other filter’s output bypasses the
+  resonator and is added to the resonator output, and the sum drives the
+  rotator bank. Nonlinearity enters downstream. We track the difference in
+  [verifyzimtohrli#367](https://github.com/turian/verifyzimtohrli/issues/367).
 - Across listening benchmarks in
   [Table 1 of the preprint](https://arxiv.org/pdf/2509.26133v1#page=4),
   Alakuijala et al. reported Spearman rank correlations between Zimtohrli
@@ -44,22 +45,23 @@ We found no published formal verification of Google’s specification or referen
   scale [gave a dissimilarity score of exactly zero](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502)
   because Google’s forward greedy walk stopped at the boundary and skipped the
   only frame that changed.
-- **Non-metric behavior (practitioner guardrails, not claims that a perceptual model should be a metric):**
+- **Non-metric behavior (practitioner guardrails):**
   Human auditory masking and perceptual thresholds do not generally require
-  symmetry or the triangle inequality. Separately, our repository witnesses
-  demonstrate concrete numerical failures of those metric axioms in Google’s
-  scorer (for example, reference-first axial tie-breaking priority in
-  alignment): swapping two waveforms
+  symmetry or the triangle inequality, so we make no claim that a perceptual
+  model should be a metric. Our repository witnesses show concrete numerical
+  failures of both axioms in Google’s scorer, for example from reference-first
+  axial tie-breaking priority in alignment. Swapping two waveforms
   [changed Google’s dissimilarity score from 0.01363 to 0.00958](https://github.com/turian/torchzimtohrli/issues/180),
   and three waveforms
   [violated the triangle inequality](https://github.com/turian/verifyzimtohrli/pull/213).
+  We record these failures as guardrails for callers who assume metric axioms.
 
 ## Our contribution
 
 On an NVIDIA L4, torchzimtohrli scored 32 generated eight-second stereo pairs
 at [1.65× the throughput](#how-fast-is-scoring) of four CPU workers running
-Google’s implementation. At smaller batches Google’s CPU scorer was faster:
-a single Google CPU worker was 3.8× faster at batch size 1 (0.254 s vs.
+Google’s implementation. At smaller batches Google’s CPU scorer was faster.
+A single Google CPU worker was 3.8× faster at batch size 1 (0.254 s vs.
 0.967 s), and four CPU workers were faster at 14 and 16 pairs.
 
 A [96-sample gradient check](https://github.com/turian/torchzimtohrli/blob/main/docs/backward.md)
@@ -83,13 +85,13 @@ identify the tested wheel, reference builds and devices.
   Our regression checks Google’s scores and paths in both argument orders.
 - **Backpropagation is experimental, short-window, and can produce misleading gradients.**
   With gradients enabled, we accept
-  [at most 16,384 primal samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits)
-  (8,192 samples per channel for one stereo pair; stereo batches of 16 or 32
-  emit only a single frame with zero DTW decisions—see the
+  [at most 16,384 primal samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits),
+  or 8,192 samples per channel for one stereo pair. Stereo batches of 16 or 32
+  emit only a single frame with zero DTW decisions (see the
   [emitted-frames table](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows)).
   Three active gradient pathologies—upward jumps on route flips, dead gradients
   on unvisited tails, and zero gradients at the similarity-clamp boundary—make
-  torchzimtohrli unsuitable as a standalone training loss; see
+  torchzimtohrli unsuitable as a standalone training loss. See
   [training gradient hazards](#training-gradient-hazards-do-not-optimize-standalone).
   [Two 1,137-sample gradient checks](https://github.com/turian/torchzimtohrli/issues/8#issuecomment-7730292674)
   remain unresolved on CPU and an L4.
@@ -100,13 +102,13 @@ identify the tested wheel, reference builds and devices.
 
 ## Score a batch
 
-We require Python `>=3.11,<3.16` and `torch>=2.4.0` for the functional API
-(`zimtohrli`, `zimtohrli_details`, `ZimtohrliDetails`, and `zimtohrli_to_mos`).
-The stateful `Zimtohrli` class uses TorchMetrics and is an optional extra: use
-`pip install "torchzimtohrli[metrics]"` to import it. Starting in `0.9.1`,
-`torchmetrics` is an optional `metrics` extra, `Zimtohrli` is imported lazily,
-and accessing it without the `metrics` extra raises `ModuleNotFoundError`
-naming `torchzimtohrli[metrics]`. See
+The functional API (`zimtohrli`, `zimtohrli_details`, `ZimtohrliDetails`, and
+`zimtohrli_to_mos`) requires Python `>=3.11,<3.16` and `torch>=2.4.0`.
+The stateful `Zimtohrli` class also needs TorchMetrics, which has been the
+optional `metrics` extra since `0.9.1`. Install it with
+`pip install "torchzimtohrli[metrics]"`. We import `Zimtohrli` lazily, so
+accessing it without the extra raises `ModuleNotFoundError` naming
+`torchzimtohrli[metrics]`. See
 [the compatibility policy and `0.9.x → 1.0` migration guide](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md).
 
 We tested this locked CPU example with uv 0.13.10 on Linux x86-64 (Python
@@ -126,14 +128,14 @@ See [Python and Torch compatibility](https://github.com/turian/torchzimtohrli/bl
 [PyTorch advisory](https://github.com/pytorch/pytorch/security/advisories/GHSA-v32g-mr63-3j83)
 when choosing a runtime.
 
-We unify all public positional tensor scoring on the
+Every public positional scoring call takes the degraded estimate first and the
+clean reference second, following the
 [TorchMetrics Audio](https://lightning.ai/docs/torchmetrics/stable/audio/perceptual_evaluation_speech_quality)
-**`(preds, target)`** convention (degraded/estimate first, clean reference
-second, with time on the last axis and `higher_is_better=False`). For DSP
-workflows that prefer explicit reference and degraded labels, we provide the
-strictly keyword-only diagnostic helper `zimtohrli_details(reference=..., degraded=...)`,
-which rejects positional arguments (`TypeError`) so asymmetric inputs cannot be
-silently swapped. See
+**`(preds, target)`** convention. Time is on the last axis, and
+`higher_is_better=False`. For DSP workflows that prefer explicit reference and
+degraded labels, we provide the strictly keyword-only diagnostic helper
+`zimtohrli_details(reference=..., degraded=...)`. It rejects positional
+arguments with `TypeError`, so asymmetric inputs cannot be silently swapped. See
 [COMPATIBILITY.md](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md)
 for the SemVer `1.x` contract and `0.9.x → 1.0` migration table.
 
@@ -176,11 +178,11 @@ Runnable offline recipes live under `examples/`:
 [examples/distributed_eval.py](https://github.com/turian/torchzimtohrli/blob/main/examples/distributed_eval.py)
 (uneven-shard distributed `Zimtohrli` evaluation).
 
-If we pass a batch with an invalid shape, dtype, device or sample value, we
-can correct it and continue. The rejected batch leaves the running mean,
-example count and successful update count unchanged. When we only need
-the running mean, we use `metric.update` to avoid the additional input
-validation before TorchMetrics computes a batch result.
+A batch with an invalid shape, dtype, device or sample value raises and leaves
+the running mean, example count and successful update count unchanged, so we
+can correct it and continue. When we need only the running mean, we call
+`metric.update`, which skips the additional input validation that precedes the
+TorchMetrics batch result.
 
 For stereo batches shaped `[B, 2, T]`, `zimtohrli(preds, target)` returns
 `[B, 2]` (each channel has its own alignment), whereas
@@ -195,10 +197,10 @@ for details.
 We require identical shapes, dense float32 samples in [−1, 1], one CPU or CUDA device,
 48 kHz and nonempty axes. We reject nonfinite samples. We perform no
 resampling, amplitude correction, padding to match lengths or downmixing.
-We treat silence and short clips through the same filters. A single sample
-cannot affect the final accumulator in time to be distinguished from silence.
+Silence and short clips pass through the same filters as longer audio. A single
+sample cannot reach the final accumulator in time to be distinguished from silence.
 
-We count channels across the batch. These are development limits per call.
+The development limits below apply per call and count channels across the batch.
 
 | Samples per channel at 48 kHz | Channel pairs | Stereo pairs |
 | --- | ---: | ---: |
@@ -210,8 +212,8 @@ across all pairs and channels. One stereo pair allows 8,192 per channel.
 For evaluation we detach both inputs before calling the metric.
 See [validation and memory limits](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
 
-The WAV example also takes the reference first. We run
-`uv run --locked python examples/score_wav.py reference.wav prediction.wav`.
+Unlike the positional tensor calls, the WAV example takes the reference first.
+We run `uv run --locked python examples/score_wav.py reference.wav prediction.wav`.
 The [decoder](https://github.com/turian/torchzimtohrli/blob/main/examples/score_wav.py) divides signed counts by 32,768.
 We can try the [tensor example](https://github.com/turian/torchzimtohrli/blob/main/examples/tensors.py) with `--device cuda`
 in a CUDA-enabled installation. The locked Linux environment uses CPU Torch.
@@ -220,14 +222,14 @@ We move the metric to the input device with `metric.to(preds.device)`.
 ### Level calibration and sample rate
 
 We require strictly 48 kHz waveforms and perform no internal resampling. We
-also apply no internal SPL gain scaling: matching Google’s `Pyohrli` library,
-`full_scale_sine_db = 78.3` is unused inside `LoudnessDb` (unlike Google’s
-standalone C++ `compare.cc` CLI, which defaults to 80 dB playback-level
-normalization). Because `LoudnessDb` adds a fixed band-specific noise floor to
-each frame energy before taking the logarithm, scores remain sensitive to
-overall input level even after pair energy rescaling. We avoid trailing
-zero-padding to match batch lengths because it can change frame energies and
-alignment, and long shared silent tails can dilute dissimilarity.
+also apply no internal SPL gain scaling. As in Google’s `Pyohrli` library,
+`full_scale_sine_db = 78.3` is unused inside `LoudnessDb`. Google’s standalone
+C++ `compare.cc` CLI instead defaults to 80 dB playback-level normalization.
+`LoudnessDb` adds a fixed band-specific noise floor to each frame energy before
+taking the logarithm, so scores remain sensitive to overall input level even
+after pair energy rescaling. We avoid trailing zero-padding to match batch
+lengths because it can change frame energies and alignment, and long shared
+silent tails can dilute dissimilarity.
 
 ### Standard batch length
 
@@ -237,9 +239,8 @@ pairs, shaped `[14, 384000]` for mono or `[14, 2, 384000]` for stereo with
 `zimtohrli(preds, target, channel_dim=-2)`.
 
 We group shorter pairs by their actual sample count or score them separately.
-We never append silence to reach eight seconds: trailing zero-padding can
-change frame energies and alignment, and long shared silent tails can dilute
-dissimilarity. For excerpts of longer recordings we choose the same start
+We never append silence to reach eight seconds, for the padding reasons above.
+For excerpts of longer recordings we choose the same start
 sample on both sides. We report excerpt scores separately from whole
 recordings. The current gradient limit is much shorter.
 
@@ -266,9 +267,9 @@ The largest channel gap from Google was 5.96 × 10⁻⁸. These generated
 timing inputs give us no listening evidence.
 
 At our 14-pair checkpoint, batched PyTorch CUDA scoring on the L4 took 1.156 s
-versus 13.965 s for sequential batch-1 PyTorch CUDA calls on the same inputs in
-one trial (an internal PyTorch CUDA batching comparison, not a speedup over
-Google’s CPU scorer). We exceeded our 2× batching target. We missed the
+in one trial. Sequential batch-1 PyTorch CUDA calls on the same inputs took
+13.965 s. This compares PyTorch CUDA batching with itself and says nothing
+about Google’s CPU scorer. We exceeded our 2× batching target. We missed the
 separate target of beating four Google CPU workers at this width. We also
 report
 [an earlier run and the timing procedure](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#automatic-cuda-forward-scoring).
@@ -283,14 +284,15 @@ separate from the fused CUDA runs above.
 
 ### Speed and memory frontier
 
-We also measured the historical `torchzimtohrli==0.9.2` release baseline
-(`48 kHz` mono; not re-timed on `0.9.3`, whose exact-wheel qualification is
-recorded in [verifyzimtohrli#9](https://github.com/turian/verifyzimtohrli/issues/9))
-alongside pinned Google C++ `Pyohrli` (`bca3c9cd`, single-core Highway dynamic
-SIMD and portable SSE2) in ephemeral Modal containers (`NVIDIA L4 sm_89`, `8`
-vCPU / `16 GiB` RAM, `torch 2.16.0+cu132`; wall-clock latency, throughput
-`RTF = B × D / wall_s`, and reported GPU memory `MEASURED` in
-[verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948)):
+We also timed the historical `torchzimtohrli==0.9.2` release on `48 kHz` mono
+input alongside pinned Google C++ `Pyohrli` (`bca3c9cd`, single-core Highway
+dynamic SIMD and portable SSE2). We have not re-timed `0.9.3`, whose
+exact-wheel qualification is recorded in
+[verifyzimtohrli#9](https://github.com/turian/verifyzimtohrli/issues/9).
+The runs used ephemeral Modal containers (`NVIDIA L4 sm_89`, `8` vCPU /
+`16 GiB` RAM, `torch 2.16.0+cu132`). Each cell gives wall-clock latency,
+throughput `RTF = B × D / wall_s` and reported GPU memory, all `MEASURED` in
+[verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948).
 
 | Implementation / device | `B=1, 1 s` | `B=1, 5 s` | `B=1, 10 s` | `B=64, 1 s` | `B=64, 5 s` | `B=64, 10 s` |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -302,13 +304,13 @@ vCPU / `16 GiB` RAM, `torch 2.16.0+cu132`; wall-clock latency, throughput
 
 - **Batched GPU beats native single-core C++ by `~7.8–9.5×`:** `cuda_fused`
   peaks at `874.5x` RTF (`B = 64 × 1 s`, `165.7 MiB` GPU memory) and `855.2x`
-  RTF (`B = 64 × 5 s`, `823.9 MiB` GPU memory). The ~2.2× gap between this
-  `~855` ch-s/s mono 5 s frontier and the earlier 32 stereo 8 s pairs table
-  (`195.1` stereo audio-s/s = `~390` ch-s/s) reflects both the shorter 5 s
-  alignment grid (quadratic DTW cost scales with frame count squared,
-  426 vs. 681 frames) and the earlier run's end-to-end host transfer and
-  validation overhead on a 4-vCPU `torch 2.14.1+cu130` guest versus the
-  8-vCPU `torch 2.16.0+cu132` Modal container.
+  RTF (`B = 64 × 5 s`, `823.9 MiB` GPU memory). This `~855` ch-s/s mono 5 s
+  frontier is ~2.2× the earlier 32 stereo 8 s pairs table (`195.1` stereo
+  audio-s/s = `~390` ch-s/s). We attribute the gap to two differences. The 5 s
+  alignment grid is shorter, and quadratic DTW cost scales with frame count
+  squared (426 vs. 681 frames). The earlier run also included end-to-end host
+  transfer and validation overhead on a 4-vCPU `torch 2.14.1+cu130` guest,
+  where this run used the 8-vCPU `torch 2.16.0+cu132` Modal container.
 - **Single-item GPU and PyTorch CPU trail native C++:** unbatched `B = 1` L4
   CUDA (`17.9x–25.2x` RTF) is `2.8–6.2×` slower than native Highway C++
   (`69.6x–111.6x` RTF), and single-item PyTorch CPU (`0.28x` RTF) is `~326×`
@@ -331,17 +333,17 @@ For training we can [backpropagate through short windows](https://github.com/tur
 We cannot yet differentiate one eight-second stereo pair. Under the
 `B * C * T <= 16,384` primal-sample autograd cap, stereo batches of 32
 (`T = 256`) or 16 (`T = 512`) emit only 1 frame (zero DTW alignment decisions),
-and batch 8 (`T = 1,024`) emits 2 frames with no axial warping choice; see the
+and batch 8 (`T = 1,024`) emits 2 frames with no axial warping choice. See the
 [emitted-frames table](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows)
 and the [higher-order transform memory caveat](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
 
 #### Training gradient hazards (do not optimize standalone)
 
-> **Warning:** Differentiable `torchzimtohrli` is experimental and should be
-> paired with complementary smooth losses (such as waveform L1/L2,
-> multi-resolution STFT, and phase/spatial losses) rather than optimized
-> standalone. We have not measured training benefit or conducted listener
-> studies on models trained with torchzimtohrli.
+> **Warning:** Differentiable `torchzimtohrli` is experimental. Pair it with
+> complementary smooth losses, such as waveform L1/L2, multi-resolution STFT,
+> and phase/spatial losses, and do not optimize it standalone. We have not
+> measured training benefit or conducted listener studies on models trained
+> with torchzimtohrli.
 
 Three active gradient pathologies inherited from Google’s pinned forward
 profile are witnessed deterministically in
@@ -370,29 +372,30 @@ profile are witnessed deterministically in
 
 ## Psychoacoustic blind spots and cross-corpus summary
 
-Across `69` deterministic `48 kHz` psychoacoustic probes (`MEASURED` on the
-`0.9.2` baseline in
-[verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948);
-exact-wheel `0.9.3` qualification against ODAQ and synthetic controls is
-recorded in [verifyzimtohrli#9](https://github.com/turian/verifyzimtohrli/issues/9),
-and reference classifications live in
-[verifyzimtohrli's reference ledger](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md)),
+Across `69` deterministic `48 kHz` psychoacoustic probes,
 `torchzimtohrli==0.9.2` CPU matches pinned C++ `Pyohrli` `bca3c9cd` SSE2 to
 `0.00e+00` on `65/69` probes (max `5.96e-08`, 1 ULP `f32`), and L4 CUDA
-`cuda_fused` matches CPU to `0.00e+00` on all `69/69` probes. The scorer is
-strictly monotonic on AWGN SNR (`60 → 0 dB`), low-pass cutoff
-(`16 → 3.5 kHz`), and hard clipping (`-9 → -18 dBFS`), shows strong
+`cuda_fused` matches CPU to `0.00e+00` on all `69/69` probes. These results are
+`MEASURED` on the `0.9.2` baseline in
+[verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948).
+Exact-wheel `0.9.3` qualification against ODAQ and synthetic controls is
+recorded in [verifyzimtohrli#9](https://github.com/turian/verifyzimtohrli/issues/9),
+and reference classifications live in
+[verifyzimtohrli's reference ledger](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md).
+
+The scorer is strictly monotonic on AWGN SNR (`60 → 0 dB`), low-pass cutoff
+(`16 → 3.5 kHz`) and hard clipping (`-9 → -18 dBFS`). It shows strong
 simultaneous masking (`1.05 kHz` in-band `0.000004` vs. `4.0 kHz` out-of-band
-`0.011692`, `~2,600×`), and catches silent-reference injection
+`0.011692`, `~2,600×`) and catches silent-reference injection
 `(0, x) → 0.050722`. Practitioners should account for four measured blind spots
 and non-metric behaviors inherited from Google's scorer:
 
 - **Polarity invariance and stereo mono-downmix cancellation:**
   `polarity_invert (x, -x)` and single-channel stereo polarity reversal
-  `ref = [x, x]` vs. `est = [x, -x]` both score exactly `0.000000` (per
-  channel, mean-pooled, and RMS-pooled; regression-tested in
-  [tests/test_stereo_nsim.py](https://github.com/turian/torchzimtohrli/blob/main/tests/test_stereo_nsim.py))
-  because the linear front end is odd under negation, the filterbank squares
+  `ref = [x, x]` vs. `est = [x, -x]` both score exactly `0.000000` per
+  channel, mean-pooled and RMS-pooled, as
+  [tests/test_stereo_nsim.py](https://github.com/turian/torchzimtohrli/blob/main/tests/test_stereo_nsim.py)
+  checks. The linear front end is odd under negation, the filterbank squares
   band energies (erasing sign flips), and channels are scored independently.
   Consequently, `[x, -x]` scores zero dissimilarity against `[x, x]` even
   though its mono downmix (`est.mean(0)`) cancels completely to silence. For
@@ -405,9 +408,9 @@ and non-metric behaviors inherited from Google's scorer:
   sinks into the absolute loudness bias floor.
 - **Non-monotonic pure-delay response near the `11.75 ms` stride:** a `240`-sample
   (`5.0 ms`) delay scores `0.000862`, whereas a `480`-sample (`10.0 ms`) delay
-  drops `3.9×` to `0.000223` (our untested hypothesis is that `480` samples
+  drops `3.9×` to `0.000223`. Our untested hypothesis is that `480` samples
   aligns closer to one `564`-sample / `11.75 ms` Zimtohrli frame stride for DTW
-  than `240` samples; we have not traced the alignment paths on these probes).
+  than `240` samples. We have not traced the alignment paths on these probes.
 - **Triangle-inequality violations:** on `tri2_snr`,
   `d(x, 20 dB) + d(20 dB, 10 dB) = 0.018883 < d(x, 10 dB) = 0.023715` (`+25.6%`);
   on `tri3_gain`,
@@ -435,7 +438,7 @@ and [verifyzimtohrli#368](https://github.com/turian/verifyzimtohrli/issues/368#i
   higher on `SAOC` (`0.8044` vs. `0.7838`) and `PEASS-DB` (`0.5202` vs.
   `0.4393`) and lower on `SASSEC` (`0.8797` vs. `0.8999`, exposed calibration
   corpus for torch2fmodel), `SiSEC08` (`0.8414` vs. `0.8737`), and `SiSEC18`
-  (`0.6858` vs. `0.7957`); historical 210-trial ODAQ baseline `|ρ| = 0.8369` is
+  (`0.6858` vs. `0.7957`). The historical 210-trial ODAQ baseline `|ρ| = 0.8369` is
   recorded in
   [verifyzimtohrli#368](https://github.com/turian/verifyzimtohrli/issues/368#issuecomment-7835767822).
 - **`UNMEASURED`:** `WASPAA 2025 Metrics Bake-Off` (Zenodo returned `HTTP 403`

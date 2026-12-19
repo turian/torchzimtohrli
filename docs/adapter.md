@@ -1,10 +1,11 @@
 # Staged pair replay
 
-We exercise the [candidate worker](../integrations/audio_factors/score_pairs.py)
-separately from both historical scorers. We target the
+The [candidate worker](../integrations/audio_factors/score_pairs.py) scores
+staged WAV pairs with torchzimtohrli for the
 [private application protocol at c51dd342](https://github.com/turian-2027/audio-factors/blob/c51dd342b248ff88ad715777991c3e2c6c0861d6/metric_environments/zimtohrli/README.md).
 The pinned application registers two native builds. This third command is
-opt-in for an isolated replay. It leaves both registered columns unchanged.
+opt-in for an isolated replay and leaves both registered columns unchanged.
+We exercise it separately from both historical scorers.
 
 The worker writes one series named
 `torchzimtohrli_0_9_3_bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94`.
@@ -13,17 +14,18 @@ We have yet to establish numerical compatibility.
 
 ## Replay
 
-From the development checkout, we run the following commands after staging
-the locked development environment. We exercise the worker on SciPy WAVs,
-check the public single-pair calls and reproduce 256 scheduling combinations
-without loading long recordings. The second command accepts a separately
-staged manifest.
+From the development checkout, after staging the locked development
+environment, we run
 
 ```sh
 uv run --locked --offline python -m pytest -q tests/test_adapter.py tests/test_adapter_batches.py
 uv run --locked --offline python integrations/audio_factors/score_pairs.py \
   --pairs pairs.jsonl --scores candidate.jsonl --device cpu --batch-size 14
 ```
+
+The tests exercise the worker on SciPy WAVs, check the public single-pair
+calls and reproduce 256 scheduling combinations without loading long
+recordings. The second command accepts a separately staged manifest.
 
 NumPy and SciPy belong to this development environment. The wheel contains
 neither this worker nor a dependency on the application. We use CPU by
@@ -57,7 +59,7 @@ Each result contains `pair_key`, `metric_name` and `outputs`. Beside
 scored measurement record (`value`, `status: "scored"`, `reason: null`)
 computed on CPU from the raw decoded float32 samples before clipping. The
 peak is the largest magnitude over every channel and sample, widened from
-binary32 to binary64; the count is accumulated in signed 64-bit integer
+binary32 to binary64. The count is accumulated in signed 64-bit integer
 arithmetic and serialized as a float. The host computes `distance` as the
 arithmetic mean and `channel_rms` as the square root of the mean squared
 channel distance. For channel distances 0 and 1 these are 0.5 and

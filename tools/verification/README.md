@@ -1,6 +1,7 @@
 # Installed-wheel observations
 
-We keep these tools outside the wheel and source distribution.
+These scripts record what an installed wheel actually did during a
+verification run. We keep them outside the wheel and source distribution.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) pins this directory
 by commit separately from the wheel under test. The verifier supplies the
 inputs and checks the observations against its own expectations.

@@ -2,12 +2,12 @@
 
 We submit equal-length pairs through `zimtohrli(preds, target)`. The result
 has shape `[B, 2]` for stereo input `[B, 2, T]`. Each call starts with
-fresh auditory state. When a recording arrives in pieces we cannot score
-each piece and average the distances. The drive uses lookahead. Within
-one call we carry filter and overlap state across internal chunk boundaries
-for each channel. Independent pairs share no such state. Scaling and alignment
-depend on the complete pair. We expose no incremental scorer for one
-unfinished recording.
+fresh auditory state. Within one call we carry filter and overlap state
+across internal chunk boundaries for each channel, and independent pairs
+share no such state. When a recording arrives in pieces, we cannot score
+each piece and average the distances, because the drive uses lookahead and
+scaling and alignment depend on the complete pair. We expose no incremental
+scorer for one unfinished recording.
 
 ## Automatic CUDA forward scoring
 
@@ -154,7 +154,7 @@ to the arithmetic order needs its own [drift checks](recurrence.md).
 
 We limit each autograd call to `B * C * T <= 16,384` primal channel samples
 (`_MAX_GRAD_LANE_SAMPLES` in `src/torchzimtohrli/_inputs.py`). At 256 samples
-per channel a stereo batch of 32 fits exactly; at 1,137 samples per channel we
+per channel a stereo batch of 32 fits exactly. At 1,137 samples per channel we
 can differentiate seven stereo pairs per call (`7 * 2 * 1,137 = 15,918`). The
 final group can be smaller. We divide each group sum by the original `2 * B`,
 so every pair and channel has the same weight. An eight-second stereo pair
@@ -164,7 +164,7 @@ case.
 Because the filterbank emits `F = ceil(T / 564) = (T + 563) // 564` frames per
 channel (`564` samples / `11.75 ms` per frame at 48 kHz), **autograd execution
 does not imply multi-frame temporal DTW alignment**. When `F = 1` (`T <= 564`),
-the greedy walk returns `[(0, 0)]` with zero alignment decisions; when `F = 2`
+the greedy walk returns `[(0, 0)]` with zero alignment decisions. When `F = 2`
 (`565 <= T <= 1,128`), border costs (`DBL_MAX` at `(1, 0)` and `(0, 1)`) force
 the single step `(0, 0) -> (1, 1)` with no axial warping choice. Nontrivial
 multi-frame DTW warping requires `F >= 3` (`T >= 1,129`, for example the
