@@ -361,8 +361,10 @@ def test_check_workflow_rejects_top_level_checksum_matrix_include_override_with_
     )
     assert ("PyPI", "uv", "0.13.10") in packages
 
-    # Planted negative control: top-level uv_checksum axis with an include entry overriding an
-    # existing os row with a non-hex value must be rejected.
+    # Planted negative control: when uv_checksum is a top-level axis, an include entry with a
+    # differing uv_checksum does not match any base axis combination, so it adds a new row rather
+    # than overriding the top-level axis row (caught by both the include-entry and resolved-row
+    # checks).
     for bad_value in ("not-a-hex-checksum", "g" * 64, VALID_CHECKSUM_B.upper(), "", None, 123):
         with pytest.raises(SystemExit, match=r"matrix\.uv_checksum"):
             dependencies.check_workflow(
@@ -370,8 +372,9 @@ def test_check_workflow_rejects_top_level_checksum_matrix_include_override_with_
                 ".github/workflows/matrix.yml",
             )
 
-    # Planted negative control: an include entry setting a non-hex checksum on an existing axis
-    # row is rejected even if a subsequent include entry overwrites it with a valid checksum.
+    # Planted negative control isolating the include-entry check: when only os is a top-level axis,
+    # a later valid include entry overwrites the resolved row's uv_checksum, so only the raw
+    # include-entry check catches the shadowed non-hex value.
     shadowed_override = {
         "jobs": {
             "smoke": {
@@ -412,8 +415,9 @@ def test_check_workflow_normalizes_action_names_for_pin_alignment():
     _, actions = dependencies.check_workflow(aligned, ".github/workflows/ci.yml")
     assert actions == {("actions/checkout", sha_a)}
 
-    # Planted negative control: mixed-case references with distinct SHAs both normalize to lowercase,
-    # exposing the duplicate action key directly from check_workflow().
+    # Mismatched-SHA normalization check: check_workflow() itself does not reject distinct SHAs,
+    # but normalizing both mixed-case references to lowercase exposes the duplicate action key so
+    # inventory()'s pin-alignment check rejects the mismatch.
     mismatched = {
         "jobs": {
             "a": {"steps": [{"uses": f"actions/checkout@{sha_a}"}]},
