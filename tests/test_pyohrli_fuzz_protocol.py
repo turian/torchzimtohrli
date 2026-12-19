@@ -416,7 +416,7 @@ class TieFlipClassifierTests(unittest.TestCase):
         )
         self.assertEqual(c.classification, "same_path_divergence")
 
-        # 6. Genuine path divergence (e.g. off-by-one shift): paths stay distinct under ±1 ULP.
+        # 6. Genuine path divergence (e.g. off-by-one shift): paths stay locally stable under ±1 ULP.
         probes_stable = [
             protocol.UlpProbeOutcome(
                 "ref+1ulp",
@@ -426,7 +426,7 @@ class TieFlipClassifierTests(unittest.TestCase):
             protocol.UlpProbeOutcome(
                 "ref-1ulp",
                 protocol.EvalSnapshot(0.25, 10, p_a),
-                protocol.EvalSnapshot(0.42, 12, p_c),
+                protocol.EvalSnapshot(0.42, 12, p_b),
             ),
         ]
         c = protocol.classify_divergence(
@@ -437,6 +437,7 @@ class TieFlipClassifierTests(unittest.TestCase):
         )
         self.assertEqual(c.classification, "path_divergence")
         self.assertFalse(c.cpp_path_flipped_on_1ulp)
+        self.assertFalse(c.torch_path_flipped_on_1ulp)
 
 
 class PinsAndGuardrailsTests(unittest.TestCase):

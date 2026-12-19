@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable, Sequence
 
 HERE = Path(__file__).resolve().parent
 
@@ -63,6 +63,34 @@ check_order_permutation_invariance = _protocol.check_order_permutation_invarianc
 classify_divergence = _protocol.classify_divergence
 float32_to_hex = _protocol.float32_to_hex
 hash_alignment_path = _protocol.hash_alignment_path
+write_private_text = _protocol.write_private_text
+
+DEFAULT_PATH_CHECK_STRIDE = 10
+DETERMINISTIC_BOUNDARY_LENGTHS = (
+    1,
+    2,
+    3,
+    31,
+    32,
+    33,
+    563,
+    564,
+    565,
+    1127,
+    1128,
+    1129,
+    4095,
+    4096,
+    4097,
+)
+
+
+class _PlantedControlDetected(Exception):
+    """Raised only when a planted control produces a verified structured witness."""
+
+    def __init__(self, message: str, witness: dict[str, Any]) -> None:
+        self.witness = witness
+        super().__init__(message)
 
 
 def _array_sha256(arr) -> str:
@@ -177,6 +205,7 @@ def _classify_channel_divergence(
     backend: str,
     abs_tol: float,
     torch_eval_fn=None,
+    baseline_torch: EvalSnapshot | None = None,
 ) -> tuple[DivergenceClassification, EvalSnapshot]:
     """Run path extraction and ±1 ULP probes whenever |torch - cpp| > abs_tol."""
     baseline_cpp = EvalSnapshot(
@@ -184,10 +213,13 @@ def _classify_channel_divergence(
         path_len=cpp_res.path_len,
         path_sha256=cpp_res.path_sha256,
     )
-    if torch_eval_fn is None:
-        baseline_torch = _torch_eval_channel_with_path(ref_1d, est_1d, device=device, backend=backend)
-    else:
-        baseline_torch = torch_eval_fn(ref_1d, est_1d)
+    if baseline_torch is None:
+        if torch_eval_fn is None:
+            baseline_torch = _torch_eval_channel_with_path(
+                ref_1d, est_1d, device=device, backend=backend
+            )
+        else:
+            baseline_torch = torch_eval_fn(ref_1d, est_1d)
 
     # Fast check: if same path or non-finite, no need to run ±1 ULP probes.
     if (
@@ -480,6 +512,136 @@ def run_worker_and_boundary_gates(
 # Stage 2: Planted negative controls (Hypothesis catches & shrinks)
 # ---------------------------------------------------------------------------
 
+def _patch_nvrtc_fmad_flags(flags: Sequence[bytes]) -> tuple[list[bytes], int]:
+    """Replace b'--fmad=false' with b'--fmad=true' and return (patched_flags, replaced_count)."""
+    patched: list[bytes] = []
+    replaced = 0
+    for flag in flags:
+        if flag == b"--fmad=false":
+            patched.append(b"--fmad=true")
+            replaced += 1
+        else:
+            patched.append(flag)
+    return patched, replaced
+
+
+def _evaluate_fmad_control_step(
+    *,
+    clean_val: float,
+    mutated_val: float,
+    cpp_dist: float,
+    samples: int,
+    seed: int,
+    amp: float,
+    nvrtc_compile_calls: int,
+    nvrtc_fmad_flags_replaced: int,
+    require_flag_substitution: bool = True,
+) -> dict[str, Any] | None:
+    """Return a structured witness ONLY when FMAD contraction actually changed the score.
+
+    Never credits a pre-existing Torch-vs-C++ gap when mutated_val == clean_val.
+    """
+    if require_flag_substitution:
+        if nvrtc_compile_calls < 1 or nvrtc_fmad_flags_replaced < 1:
+            raise RuntimeError(
+                "Planted FMAD control did not observe NVRTC --fmad=false -> --fmad=true "
+                f"substitution (compile_calls={nvrtc_compile_calls}, "
+                f"replaced={nvrtc_fmad_flags_replaced})"
+            )
+
+    clean_finite = math.isfinite(clean_val)
+    mutated_finite = math.isfinite(mutated_val)
+    contraction_changed = (not clean_finite) or (not mutated_finite) or (mutated_val != clean_val)
+    if not contraction_changed:
+        return None
+
+    clean_hex = float32_to_hex(clean_val)
+    mutated_hex = float32_to_hex(mutated_val)
+    return {
+        "samples": int(samples),
+        "seed": int(seed),
+        "amp": float(amp),
+        "cpp_dist": _json_float(cpp_dist),
+        "clean_cuda_fused_dist": _json_float(clean_val),
+        "clean_cuda_fused_hex": clean_hex,
+        "fmad_true_cuda_fused_dist": _json_float(mutated_val),
+        "fmad_true_cuda_fused_hex": mutated_hex,
+        "fmad_vs_clean_abs_diff": _json_float(abs(mutated_val - clean_val))
+        if (clean_finite and mutated_finite)
+        else None,
+        "fmad_vs_cpp_abs_diff": _json_float(abs(mutated_val - cpp_dist))
+        if (mutated_finite and math.isfinite(cpp_dist))
+        else None,
+        "clean_vs_cpp_abs_diff": _json_float(abs(clean_val - cpp_dist))
+        if (clean_finite and math.isfinite(cpp_dist))
+        else None,
+        "nvrtc_compile_calls": int(nvrtc_compile_calls),
+        "nvrtc_fmad_flags_replaced": int(nvrtc_fmad_flags_replaced),
+    }
+
+
+def _validate_fmad_witness(witness: dict[str, Any]) -> None:
+    """Verify a planted FMAD control witness is non-empty, structured, and proved contraction."""
+    required_keys = (
+        "samples",
+        "seed",
+        "amp",
+        "clean_cuda_fused_hex",
+        "fmad_true_cuda_fused_hex",
+        "nvrtc_compile_calls",
+        "nvrtc_fmad_flags_replaced",
+    )
+    if not isinstance(witness, dict) or not all(k in witness for k in required_keys):
+        raise AssertionError("Planted FMAD control produced an empty or malformed witness")
+    if witness["clean_cuda_fused_hex"] == witness["fmad_true_cuda_fused_hex"]:
+        raise AssertionError("Planted FMAD control witness has identical clean and mutated hashes")
+    if int(witness["nvrtc_compile_calls"]) < 1 or int(witness["nvrtc_fmad_flags_replaced"]) < 1:
+        raise AssertionError("Planted FMAD control witness lacks verified NVRTC flag substitution")
+
+
+def _run_fmad_noop_meta_control(
+    eval_pair_fn: Callable[[int, int, float], tuple[float, float, float, int, int]],
+    cases: Sequence[tuple[int, int, float]] = ((1128, 7, 0.7), (4096, 19, 0.85)),
+) -> dict[str, Any]:
+    """Verify an unchanged (--fmad=false) kernel NEVER falsely passes the FMAD control."""
+    checked = 0
+    total_compile_calls = 0
+    for samples, seed, amp in cases:
+        clean_val, noop_val, cpp_dist, compile_calls, flags_replaced = eval_pair_fn(
+            samples, seed, amp
+        )
+        if compile_calls < 1:
+            raise AssertionError(
+                "FMAD no-op meta-control did not recompile the unchanged kernel"
+            )
+        if flags_replaced != 0:
+            raise AssertionError(
+                f"FMAD no-op meta-control unexpectedly replaced {flags_replaced} flags"
+            )
+        witness = _evaluate_fmad_control_step(
+            clean_val=clean_val,
+            mutated_val=noop_val,
+            cpp_dist=cpp_dist,
+            samples=samples,
+            seed=seed,
+            amp=amp,
+            nvrtc_compile_calls=compile_calls,
+            nvrtc_fmad_flags_replaced=flags_replaced,
+            require_flag_substitution=False,
+        )
+        if witness is not None:
+            raise AssertionError(
+                "FMAD no-op meta-control falsely triggered on an unchanged kernel"
+            )
+        checked += 1
+        total_compile_calls += compile_calls
+    return {
+        "passed": True,
+        "cases_checked": checked,
+        "compile_calls_observed": total_compile_calls,
+    }
+
+
 def run_planted_controls(
     worker: PersistentPyohrliWorker,
     tmp_dir: Path,
@@ -547,27 +709,29 @@ def run_planted_controls(
                 backend=bkn,
                 abs_tol=abs_tol,
                 torch_eval_fn=biased_eval,
+                baseline_torch=snap,
             )
+            witness = {
+                "samples": samples,
+                "seed": seed,
+                "amp": amp,
+                "cpp_dist": cpp_res.distance,
+                "biased_torch_dist": snap.distance,
+                "abs_diff": cls.abs_diff,
+                "classification": cls.classification,
+            }
             bias_witness.clear()
-            bias_witness.update(
-                {
-                    "samples": samples,
-                    "seed": seed,
-                    "amp": amp,
-                    "cpp_dist": cpp_res.distance,
-                    "biased_torch_dist": snap.distance,
-                    "abs_diff": cls.abs_diff,
-                    "classification": cls.classification,
-                }
+            bias_witness.update(witness)
+            raise _PlantedControlDetected(
+                f"Planted +1e-4 bias detected: {cls.classification}", witness
             )
-            raise AssertionError(f"Planted +1e-4 bias detected: {cls.classification}")
 
     try:
         check_planted_bias()
-    except AssertionError:
-        if bias_witness.get("classification") != "same_path_divergence":
+    except _PlantedControlDetected:
+        if not bias_witness or bias_witness.get("classification") != "same_path_divergence":
             raise AssertionError(
-                f"Expected same_path_divergence for planted bias, got {bias_witness}"
+                f"Expected same_path_divergence for planted bias, got {bias_witness.get('classification')!r}"
             )
         results["planted_bias_1e4"] = {
             "control_kind": "differential_vs_google_cpp",
@@ -626,28 +790,35 @@ def run_planted_controls(
                 backend=bkn,
                 abs_tol=abs_tol,
                 torch_eval_fn=shifted_eval,
+                baseline_torch=snap,
             )
             if cls.classification != "dtw_tie_flip":
+                witness = {
+                    "samples": samples,
+                    "seed": seed,
+                    "amp": amp,
+                    "cpp_dist": cpp_res.distance,
+                    "shifted_torch_dist": snap.distance,
+                    "abs_diff": cls.abs_diff,
+                    "classification": cls.classification,
+                }
                 shift_witness.clear()
-                shift_witness.update(
-                    {
-                        "samples": samples,
-                        "seed": seed,
-                        "amp": amp,
-                        "cpp_dist": cpp_res.distance,
-                        "shifted_torch_dist": snap.distance,
-                        "abs_diff": cls.abs_diff,
-                        "classification": cls.classification,
-                    }
+                shift_witness.update(witness)
+                raise _PlantedControlDetected(
+                    f"Planted off-by-one shift detected: {cls.classification}", witness
                 )
-                raise AssertionError(f"Planted off-by-one shift detected: {cls.classification}")
 
     try:
         check_planted_shift()
-    except AssertionError:
-        if shift_witness.get("classification") not in ("same_path_divergence", "path_divergence"):
+    except _PlantedControlDetected:
+        if not shift_witness or shift_witness.get("classification") not in (
+            "same_path_divergence",
+            "path_divergence",
+            "unresolved_path_sensitive",
+        ):
             raise AssertionError(
-                f"Expected genuine divergence for planted shift, got {shift_witness}"
+                "Expected genuine divergence for planted shift, "
+                f"got {shift_witness.get('classification')!r}"
             )
         results["planted_off_by_one_shift"] = {
             "control_kind": "differential_vs_google_cpp",
@@ -664,9 +835,39 @@ def run_planted_controls(
         fmad_witness: dict[str, Any] = {}
         orig_compile = _cuda_fused._compile
 
-        def compile_with_fmad_true(nvrtc, program, flags):
-            patched = [b"--fmad=true" if f == b"--fmad=false" else f for f in flags]
-            return orig_compile(nvrtc, program, patched)
+        def eval_noop_pair(samples: int, seed: int, amp: float) -> tuple[float, float, float, int, int]:
+            ref, est = _make_waveform_pair(
+                family="multi_sine",
+                samples=samples,
+                channels=1,
+                seed=seed,
+                amp=amp,
+                freq_hz=1001.04,
+                shift=11,
+                noise_level=0.1,
+            )
+            cpp_res = _eval_cpp_channel(worker, tmp_dir, ref[0], est[0], tag="ctrl_fmad_noop")
+            clean_val = _torch_eval_channel_public(ref[0], est[0], device="cuda", backend="cuda_fused")
+            noop_stats = {"calls": 0, "replaced": 0}
+
+            def compile_unchanged(nvrtc, program, flags):
+                if b"--fmad=false" not in flags or b"--fmad=true" in flags:
+                    raise RuntimeError(f"Expected unchanged --fmad=false NVRTC flags, got {flags!r}")
+                noop_stats["calls"] += 1
+                return orig_compile(nvrtc, program, flags)
+
+            _cuda_fused._compile = compile_unchanged
+            _cuda_fused._kernels.cache_clear()
+            try:
+                noop_val = _torch_eval_channel_public(
+                    ref[0], est[0], device="cuda", backend="cuda_fused"
+                )
+            finally:
+                _cuda_fused._compile = orig_compile
+                _cuda_fused._kernels.cache_clear()
+            return clean_val, noop_val, cpp_res.distance, noop_stats["calls"], noop_stats["replaced"]
+
+        noop_meta = _run_fmad_noop_meta_control(eval_noop_pair)
 
         @settings(
             max_examples=40,
@@ -696,6 +897,18 @@ def run_planted_controls(
             cpp_res = _eval_cpp_channel(worker, tmp_dir, ref[0], est[0], tag="ctrl_fmad")
             clean_val = _torch_eval_channel_public(ref[0], est[0], device="cuda", backend="cuda_fused")
 
+            compile_stats = {"calls": 0, "replaced": 0}
+
+            def compile_with_fmad_true(nvrtc, program, flags):
+                patched, replaced = _patch_nvrtc_fmad_flags(flags)
+                if replaced < 1 or b"--fmad=true" not in patched or b"--fmad=false" in patched:
+                    raise RuntimeError(
+                        f"Expected at least one --fmad=false NVRTC flag to replace, got {flags!r}"
+                    )
+                compile_stats["calls"] += 1
+                compile_stats["replaced"] += replaced
+                return orig_compile(nvrtc, program, patched)
+
             _cuda_fused._compile = compile_with_fmad_true
             _cuda_fused._kernels.cache_clear()
             try:
@@ -704,29 +917,30 @@ def run_planted_controls(
                 _cuda_fused._compile = orig_compile
                 _cuda_fused._kernels.cache_clear()
 
-            if float32_to_hex(fmad_val) != float32_to_hex(clean_val) or abs(fmad_val - cpp_res.distance) > abs_tol:
+            witness = _evaluate_fmad_control_step(
+                clean_val=clean_val,
+                mutated_val=fmad_val,
+                cpp_dist=cpp_res.distance,
+                samples=samples,
+                seed=seed,
+                amp=amp,
+                nvrtc_compile_calls=compile_stats["calls"],
+                nvrtc_fmad_flags_replaced=compile_stats["replaced"],
+                require_flag_substitution=True,
+            )
+            if witness is not None:
                 fmad_witness.clear()
-                fmad_witness.update(
-                    {
-                        "samples": samples,
-                        "seed": seed,
-                        "amp": amp,
-                        "cpp_dist": cpp_res.distance,
-                        "clean_cuda_fused_dist": clean_val,
-                        "fmad_true_cuda_fused_dist": fmad_val,
-                        "fmad_vs_clean_abs_diff": abs(fmad_val - clean_val),
-                        "fmad_vs_cpp_abs_diff": abs(fmad_val - cpp_res.distance),
-                        "clean_vs_cpp_abs_diff": abs(clean_val - cpp_res.distance),
-                    }
-                )
-                raise AssertionError("Planted --fmad=true drift detected")
+                fmad_witness.update(witness)
+                raise _PlantedControlDetected("Planted --fmad=true drift detected", witness)
 
         try:
             check_planted_fmad()
-        except AssertionError:
+        except _PlantedControlDetected:
+            _validate_fmad_witness(fmad_witness)
             results["planted_cuda_fmad_true"] = {
                 "control_kind": "candidate_vs_unmodified_candidate",
                 "caught_and_shrunk": True,
+                "noop_meta_control": noop_meta,
                 "witness": fmad_witness,
             }
         finally:
@@ -740,6 +954,13 @@ def run_planted_controls(
         "candidate_vs_unmodified_candidate": {
             "caught": 1 if has_cuda else 0,
             "total": 1 if has_cuda else 0,
+            "noop_meta_control_passed": bool(
+                results.get("planted_cuda_fmad_true", {})
+                .get("noop_meta_control", {})
+                .get("passed", False)
+            )
+            if has_cuda
+            else None,
         },
     }
     return results
@@ -748,6 +969,436 @@ def run_planted_controls(
 # ---------------------------------------------------------------------------
 # Pair evaluation helper across CPU torch, CUDA torch, CUDA cuda_fused vs C++
 # ---------------------------------------------------------------------------
+
+def _f32_round(value: float) -> float:
+    return struct.unpack(">f", struct.pack(">f", float(value)))[0]
+
+
+def _expected_public_backend(dev: str, samples: int, *, has_cuda_fused: bool) -> str:
+    """Return the backend selected by torchzimtohrli's public backend='auto'."""
+    if dev == "cuda" and samples >= 4096 and has_cuda_fused:
+        return "cuda_fused"
+    return "torch"
+
+
+def _check_stereo_and_backend_parity(
+    *,
+    case_label: str,
+    family: str,
+    dev: str,
+    bkn: str,
+    samples: int,
+    channels: int,
+    got_vals: Sequence[float],
+    public_none_vals: Sequence[float] | None,
+    public_mean: float | None,
+    public_rms: float | None,
+    expected_public_backend: str,
+    abs_tol: float,
+    exp_mean: float | None = None,
+    exp_rms: float | None = None,
+) -> list[dict[str, Any]]:
+    """Verify stereo reduction consistency separately from eager-vs-cuda_fused backend parity.
+
+    Never mislabels forced eager ('torch') vs auto ('cuda_fused') drift as
+    'stereo_reduction_mismatch'.
+    """
+    if public_none_vals is None:
+        return []
+    bkey = f"{dev}/{bkn}"
+    findings: list[dict[str, Any]] = []
+
+    if len(public_none_vals) != channels or len(got_vals) != channels:
+        findings.append(
+            {
+                "case": case_label,
+                "family": family,
+                "backend": bkey,
+                "classification": "stereo_reduction_mismatch",
+                "reason": "channel_count_mismatch",
+                "samples": samples,
+                "channels": channels,
+                "d_none": [_json_float(x) for x in public_none_vals],
+                "got_t": [_json_float(x) for x in got_vals],
+            }
+        )
+        return findings
+
+    # 1. Verify internal consistency of public_distance reductions (none vs mean vs rms).
+    all_pub_finite = all(math.isfinite(x) for x in public_none_vals)
+    if exp_mean is None:
+        exp_mean = _f32_round(sum(public_none_vals) / len(public_none_vals)) if all_pub_finite else math.nan
+    if exp_rms is None:
+        exp_rms = (
+            _f32_round(math.sqrt(sum(_f32_round(x * x) for x in public_none_vals) / len(public_none_vals)))
+            if all_pub_finite
+            else math.nan
+        )
+    mean_ok = (
+        public_mean is not None
+        and math.isfinite(public_mean)
+        and math.isfinite(exp_mean)
+        and float32_to_hex(public_mean) == float32_to_hex(exp_mean)
+    )
+    rms_ok = (
+        public_rms is not None
+        and math.isfinite(public_rms)
+        and math.isfinite(exp_rms)
+        and abs(public_rms - exp_rms) <= 1e-6
+    )
+    if not (all_pub_finite and mean_ok and rms_ok):
+        findings.append(
+            {
+                "case": case_label,
+                "family": family,
+                "backend": bkey,
+                "public_backend": f"{dev}/{expected_public_backend}",
+                "classification": "stereo_reduction_mismatch",
+                "reason": "reduction_formula_mismatch",
+                "samples": samples,
+                "channels": channels,
+                "d_none": [_json_float(x) for x in public_none_vals],
+                "got_t": [_json_float(x) for x in got_vals],
+                "d_mean": _json_float(public_mean),
+                "exp_mean": _json_float(exp_mean),
+                "d_rms": _json_float(public_rms),
+                "exp_rms": _json_float(exp_rms),
+            }
+        )
+
+    # 2. Compare channelwise zimtohrli (got_vals) against public_distance(reduction='none'):
+    #    - Same backend -> exact bit equality (else stereo_reduction_mismatch).
+    #    - Distinct backend (forced eager 'torch' vs auto 'cuda_fused') -> distinct
+    #      eager_vs_fused_backend_mismatch check (NEVER stereo_reduction_mismatch!).
+    if bkn == expected_public_backend:
+        exact_match = all(
+            float32_to_hex(g) == float32_to_hex(p)
+            for g, p in zip(got_vals, public_none_vals, strict=True)
+        )
+        if not exact_match:
+            findings.append(
+                {
+                    "case": case_label,
+                    "family": family,
+                    "backend": bkey,
+                    "public_backend": f"{dev}/{expected_public_backend}",
+                    "classification": "stereo_reduction_mismatch",
+                    "reason": "public_none_vs_functional_mismatch",
+                    "samples": samples,
+                    "channels": channels,
+                    "d_none": [_json_float(x) for x in public_none_vals],
+                    "got_t": [_json_float(x) for x in got_vals],
+                    "d_none_hex": [float32_to_hex(x) for x in public_none_vals],
+                    "got_t_hex": [float32_to_hex(x) for x in got_vals],
+                }
+            )
+    else:
+        diffs = [
+            abs(g - p) if (math.isfinite(g) and math.isfinite(p)) else math.inf
+            for g, p in zip(got_vals, public_none_vals, strict=True)
+        ]
+        max_diff = max(diffs) if diffs else 0.0
+        if not math.isfinite(max_diff) or max_diff > abs_tol:
+            findings.append(
+                {
+                    "case": case_label,
+                    "family": family,
+                    "backend": bkey,
+                    "public_backend": f"{dev}/{expected_public_backend}",
+                    "compared_backends": [bkey, f"{dev}/{expected_public_backend}"],
+                    "classification": "eager_vs_fused_backend_mismatch",
+                    "samples": samples,
+                    "channels": channels,
+                    "eager_vals": [_json_float(x) for x in got_vals],
+                    "fused_vals": [_json_float(x) for x in public_none_vals],
+                    "eager_hex": [float32_to_hex(x) for x in got_vals],
+                    "fused_hex": [float32_to_hex(x) for x in public_none_vals],
+                    "max_abs_diff": _json_float(max_diff),
+                }
+            )
+
+    return findings
+
+
+def _verify_stereo_mono_replay_parity(
+    *,
+    case_label: str,
+    family: str,
+    backend: str,
+    channel: int,
+    channels: int,
+    samples: int,
+    stereo_val: float,
+    mono_snap: EvalSnapshot,
+) -> dict[str, Any] | None:
+    """Verify batched stereo channel score matches standalone mono replay bit-for-bit."""
+    if channels <= 1:
+        return None
+    stereo_hex = float32_to_hex(stereo_val)
+    mono_hex = float32_to_hex(mono_snap.distance)
+    if stereo_hex == mono_hex:
+        return None
+    both_finite = math.isfinite(stereo_val) and math.isfinite(mono_snap.distance)
+    abs_diff = abs(stereo_val - mono_snap.distance) if both_finite else math.inf
+    return {
+        "case": case_label,
+        "family": family,
+        "backend": backend,
+        "channel": int(channel),
+        "channels": int(channels),
+        "samples": int(samples),
+        "classification": "stereo_mono_replay_mismatch",
+        "stereo_dist": _json_float(stereo_val),
+        "stereo_f32_hex": stereo_hex,
+        "mono_replay_dist": _json_float(mono_snap.distance),
+        "mono_replay_f32_hex": mono_hex,
+        "abs_diff": _json_float(abs_diff),
+        "mono_replay_path_len": int(mono_snap.path_len),
+        "mono_replay_path_sha256": mono_snap.path_sha256[:16],
+    }
+
+
+def _new_backend_stats() -> dict[str, Any]:
+    return {
+        "channel_evals": 0,
+        "bit_exact_f32": 0,
+        "non_bit_exact_f32": 0,
+        "within_tol": 0,
+        "paths_checked": 0,
+        "paths_matched": 0,
+        "within_tol_path_mismatches": 0,
+        "paths_skipped": 0,
+        "dtw_tie_flips": 0,
+        "same_path_divergences": 0,
+        "path_divergences": 0,
+        "unresolved_path_sensitive": 0,
+        "stereo_reduction_mismatches": 0,
+        "eager_vs_fused_backend_mismatches": 0,
+        "stereo_mono_replay_mismatches": 0,
+        "max_within_tol_abs_diff": 0.0,
+        "max_tie_flip_abs_diff": 0.0,
+        "max_above_threshold_abs_diff": 0.0,
+    }
+
+
+def _evaluate_channel_comparison(
+    *,
+    case_label: str,
+    family: str,
+    bkey: str,
+    ch: int,
+    channels: int,
+    samples: int,
+    val: float,
+    cpp_r: CppEvalResult,
+    abs_tol: float,
+    verify_path: bool,
+    verify_paths_enabled: bool,
+    mono_path_eval_fn: Callable[[], EvalSnapshot],
+    classify_fn: Callable[[EvalSnapshot], tuple[DivergenceClassification, EvalSnapshot]],
+    input_hashes_fn: Callable[[], tuple[str, str, str]],
+    bstat: dict[str, Any],
+    stats: dict[str, Any],
+) -> None:
+    """Compare one channel's Torch result vs C++ with path coverage and stereo-mono checks."""
+    bstat["channel_evals"] += 1
+    val_hex = float32_to_hex(val)
+    is_bit_exact = val_hex == cpp_r.dist_f32_hex
+    if is_bit_exact:
+        bstat["bit_exact_f32"] += 1
+    else:
+        bstat["non_bit_exact_f32"] += 1
+        stats["non_bit_exact_count"] += 1
+
+    abs_diff = (
+        abs(val - cpp_r.distance)
+        if math.isfinite(val) and math.isfinite(cpp_r.distance)
+        else math.inf
+    )
+
+    need_path = (
+        verify_path
+        or (verify_paths_enabled and not is_bit_exact)
+        or (abs_diff > abs_tol)
+        or (
+            not is_bit_exact
+            and len(stats["non_bit_exact_witnesses"]) < DEFAULT_MAX_NON_BIT_EXACT_WITNESSES
+        )
+    )
+
+    if not need_path:
+        bstat["paths_skipped"] += 1
+        stats["paths_skipped"] += 1
+        bstat["within_tol"] += 1
+        if abs_diff > bstat["max_within_tol_abs_diff"]:
+            bstat["max_within_tol_abs_diff"] = abs_diff
+        return
+
+    torch_snap = mono_path_eval_fn()
+
+    # Verify batched stereo score matches standalone mono replay BEFORE associating
+    # torch_snap with any non-bit-exact, path, or divergence witness.
+    replay_err = _verify_stereo_mono_replay_parity(
+        case_label=case_label,
+        family=family,
+        backend=bkey,
+        channel=ch,
+        channels=channels,
+        samples=samples,
+        stereo_val=val,
+        mono_snap=torch_snap,
+    )
+    if replay_err is not None:
+        bstat["stereo_mono_replay_mismatches"] += 1
+        stats["stereo_mono_replay_mismatches"] += 1
+        if len(stats["above_threshold_divergences"]) < 50:
+            stats["above_threshold_divergences"].append(replay_err)
+        return
+
+    same_path = (
+        torch_snap.path_sha256 == cpp_r.path_sha256
+        and torch_snap.path_len == cpp_r.path_len
+    )
+    bstat["paths_checked"] += 1
+    stats["paths_checked"] += 1
+    if same_path:
+        bstat["paths_matched"] += 1
+        stats["paths_matched"] += 1
+
+    cached_hashes: tuple[str, str, str] | None = None
+
+    def get_hashes() -> tuple[str, str, str]:
+        nonlocal cached_hashes
+        if cached_hashes is None:
+            cached_hashes = input_hashes_fn()
+        return cached_hashes
+
+    if (
+        not is_bit_exact
+        and len(stats["non_bit_exact_witnesses"]) < DEFAULT_MAX_NON_BIT_EXACT_WITNESSES
+    ):
+        input_sha, ref_sha, est_sha = get_hashes()
+        stats["non_bit_exact_witnesses"].append(
+            build_non_bit_exact_witness(
+                case_label=case_label,
+                family=family,
+                backend=bkey,
+                channel=ch,
+                samples=samples,
+                input_sha256=input_sha,
+                ref_sha256=ref_sha,
+                est_sha256=est_sha,
+                torch_f32_hex=val_hex,
+                cpp_f32_hex=cpp_r.dist_f32_hex,
+                torch_path_len=torch_snap.path_len,
+                torch_path_sha256=torch_snap.path_sha256,
+                cpp_path_len=cpp_r.path_len,
+                cpp_path_sha256=cpp_r.path_sha256,
+            )
+        )
+
+    if abs_diff <= abs_tol:
+        bstat["within_tol"] += 1
+        if abs_diff > bstat["max_within_tol_abs_diff"]:
+            bstat["max_within_tol_abs_diff"] = abs_diff
+        if not same_path:
+            bstat["within_tol_path_mismatches"] += 1
+            stats["within_tol_path_mismatches"] += 1
+            input_sha, ref_sha, est_sha = get_hashes()
+            if len(stats["above_threshold_divergences"]) < 50:
+                stats["above_threshold_divergences"].append(
+                    {
+                        "case": case_label,
+                        "family": family,
+                        "backend": bkey,
+                        "channel": ch,
+                        "channels": channels,
+                        "samples": samples,
+                        "input_sha256": input_sha,
+                        "ref_sha256": ref_sha[:16],
+                        "est_sha256": est_sha[:16],
+                        "cpp_dist": _json_float(cpp_r.distance),
+                        "cpp_hex": cpp_r.dist_f32_hex,
+                        "torch_dist": _json_float(torch_snap.distance),
+                        "torch_hex": float32_to_hex(torch_snap.distance),
+                        "abs_diff": _json_float(abs_diff),
+                        "is_bit_exact": is_bit_exact,
+                        "classification": "within_tol_path_mismatch",
+                        "same_path": False,
+                        "cpp_path_len": cpp_r.path_len,
+                        "cpp_path_sha256": cpp_r.path_sha256[:16],
+                        "torch_path_len": torch_snap.path_len,
+                        "torch_path_sha256": torch_snap.path_sha256[:16],
+                    }
+                )
+        return
+
+    # Exceeded discovery triage threshold: run ±1 ULP tie-flip classifier.
+    cls, torch_snap = classify_fn(torch_snap)
+    safe_probes = [
+        {
+            **p,
+            "cpp_dist": _json_float(p["cpp_dist"]),
+            "torch_dist": _json_float(p["torch_dist"]),
+            "abs_diff": _json_float(p["abs_diff"]),
+        }
+        for p in cls.probes
+    ]
+    input_sha, ref_sha, est_sha = get_hashes()
+    witness = {
+        "case": case_label,
+        "family": family,
+        "backend": bkey,
+        "channel": ch,
+        "channels": channels,
+        "samples": samples,
+        "input_sha256": input_sha,
+        "ref_sha256": ref_sha[:16],
+        "est_sha256": est_sha[:16],
+        "cpp_dist": _json_float(cpp_r.distance),
+        "cpp_hex": cpp_r.dist_f32_hex,
+        "torch_dist": _json_float(torch_snap.distance),
+        "torch_hex": float32_to_hex(torch_snap.distance),
+        "abs_diff": _json_float(cls.abs_diff),
+        "classification": cls.classification,
+        "same_path": cls.same_path,
+        "cpp_path_len": cpp_r.path_len,
+        "cpp_path_sha256": cpp_r.path_sha256[:16],
+        "torch_path_len": torch_snap.path_len,
+        "torch_path_sha256": torch_snap.path_sha256[:16],
+        "cpp_path_flipped_on_1ulp": cls.cpp_path_flipped_on_1ulp,
+        "torch_path_flipped_on_1ulp": cls.torch_path_flipped_on_1ulp,
+        "cpp_1ulp_matched_torch_path": cls.cpp_1ulp_matched_torch_path,
+        "torch_1ulp_matched_cpp_path": cls.torch_1ulp_matched_cpp_path,
+        "any_nonfinite_probe": cls.any_nonfinite_probe,
+        "agreeing_probe_max_diff": _json_float(cls.agreeing_probe_max_diff),
+        "probes": safe_probes,
+    }
+    if cls.classification == "dtw_tie_flip":
+        bstat["dtw_tie_flips"] += 1
+        if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_tie_flip_abs_diff"]:
+            bstat["max_tie_flip_abs_diff"] = cls.abs_diff
+        if len(stats["tie_flip_samples"]) < 25:
+            stats["tie_flip_samples"].append(witness)
+    elif cls.classification == "same_path_divergence":
+        bstat["same_path_divergences"] += 1
+        if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_above_threshold_abs_diff"]:
+            bstat["max_above_threshold_abs_diff"] = cls.abs_diff
+        if len(stats["above_threshold_divergences"]) < 50:
+            stats["above_threshold_divergences"].append(witness)
+    elif cls.classification == "unresolved_path_sensitive":
+        bstat["unresolved_path_sensitive"] += 1
+        if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_above_threshold_abs_diff"]:
+            bstat["max_above_threshold_abs_diff"] = cls.abs_diff
+        if len(stats["above_threshold_divergences"]) < 50:
+            stats["above_threshold_divergences"].append(witness)
+    else:
+        bstat["path_divergences"] += 1
+        if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_above_threshold_abs_diff"]:
+            bstat["max_above_threshold_abs_diff"] = cls.abs_diff
+        if len(stats["above_threshold_divergences"]) < 50:
+            stats["above_threshold_divergences"].append(witness)
+
 
 def _evaluate_pair(
     worker: PersistentPyohrliWorker,
@@ -761,13 +1412,16 @@ def _evaluate_pair(
     run_eager: bool,
     abs_tol: float,
     stats: dict[str, Any],
+    verify_path: bool = True,
+    verify_paths_enabled: bool = True,
+    has_cuda_fused: bool | None = None,
 ) -> None:
-    import numpy as np
     import torch
     from torchzimtohrli._api import distance as public_distance
     from torchzimtohrli.functional import zimtohrli
 
     channels, samples = int(ref_ct.shape[0]), int(ref_ct.shape[1])
+    cuda_fused_ready = has_cuda if has_cuda_fused is None else bool(has_cuda_fused)
     backends: list[tuple[str, str]] = []
     if has_cuda:
         backends.append(("cuda", "cuda_fused"))
@@ -784,21 +1438,7 @@ def _evaluate_pair(
 
     for dev, bkn in backends:
         bkey = f"{dev}/{bkn}"
-        bstat = stats["by_backend"].setdefault(
-            bkey,
-            {
-                "channel_evals": 0,
-                "bit_exact_f32": 0,
-                "non_bit_exact_f32": 0,
-                "within_tol": 0,
-                "dtw_tie_flips": 0,
-                "same_path_divergences": 0,
-                "path_divergences": 0,
-                "max_within_tol_abs_diff": 0.0,
-                "max_tie_flip_abs_diff": 0.0,
-                "max_above_threshold_abs_diff": 0.0,
-            },
-        )
+        bstat = stats["by_backend"].setdefault(bkey, _new_backend_stats())
         with torch.no_grad():
             ref_t = torch.from_numpy(ref_ct).to(device=dev, dtype=torch.float32)
             est_t = torch.from_numpy(est_ct).to(device=dev, dtype=torch.float32)
@@ -808,138 +1448,95 @@ def _evaluate_pair(
                 # Exercise both functional zimtohrli and public stereo distance reductions.
                 got_t = zimtohrli(est_t, ref_t, backend=bkn)
                 got_vec = [float(got_t[0].item()), float(got_t[1].item())]
-                if bkn == "torch" or (dev == "cuda" and bkn == "cuda_fused" and samples >= 4096):
-                    # Verify public stereo distance() agrees with channelwise zimtohrli.
+                expected_pub_bkn = _expected_public_backend(
+                    dev, samples, has_cuda_fused=cuda_fused_ready
+                )
+                if bkn == expected_pub_bkn or (
+                    dev == "cuda" and bkn == "torch" and expected_pub_bkn == "cuda_fused"
+                ):
                     d_none = public_distance(ref_t, est_t, reduction="none")
                     d_mean = public_distance(ref_t, est_t, reduction="mean")
                     d_rms = public_distance(ref_t, est_t, reduction="rms")
-                    exp_mean = d_none.mean()
-                    exp_rms = (d_none.square().mean()).double().sqrt().float()
-                    if not (
-                        torch.equal(d_none, got_t)
-                        and torch.equal(d_mean, exp_mean)
-                        and abs(float(d_rms.item()) - float(exp_rms.item())) <= 1e-6
-                    ):
-                        stats["above_threshold_divergences"].append(
-                            {
-                                "case": case_label,
-                                "family": family,
-                                "backend": bkey,
-                                "classification": "stereo_reduction_mismatch",
-                                "samples": samples,
-                                "channels": channels,
-                                "d_none": d_none.cpu().tolist(),
-                                "got_t": got_t.cpu().tolist(),
-                                "d_mean": float(d_mean.item()),
-                                "d_rms": float(d_rms.item()),
-                            }
-                        )
+                    exp_mean = float(d_none.mean().item())
+                    exp_rms = float((d_none.square().mean()).double().sqrt().float().item())
+                    parity_findings = _check_stereo_and_backend_parity(
+                        case_label=case_label,
+                        family=family,
+                        dev=dev,
+                        bkn=bkn,
+                        samples=samples,
+                        channels=channels,
+                        got_vals=got_vec,
+                        public_none_vals=[float(x) for x in d_none.cpu().tolist()],
+                        public_mean=float(d_mean.item()),
+                        public_rms=float(d_rms.item()),
+                        expected_public_backend=expected_pub_bkn,
+                        abs_tol=abs_tol,
+                        exp_mean=exp_mean,
+                        exp_rms=exp_rms,
+                    )
+                    for finding in parity_findings:
+                        cls_name = finding["classification"]
+                        if cls_name == "stereo_reduction_mismatch":
+                            bstat["stereo_reduction_mismatches"] += 1
+                            stats["stereo_reduction_mismatches"] += 1
+                        elif cls_name == "eager_vs_fused_backend_mismatch":
+                            bstat["eager_vs_fused_backend_mismatches"] += 1
+                            stats["eager_vs_fused_backend_mismatches"] += 1
+                        if len(stats["above_threshold_divergences"]) < 50:
+                            stats["above_threshold_divergences"].append(finding)
 
         for ch in range(channels):
-            bstat["channel_evals"] += 1
             cpp_r = cpp_results[ch]
             val = got_vec[ch]
-            val_hex = float32_to_hex(val)
-            is_bit_exact = val_hex == cpp_r.dist_f32_hex
-            if is_bit_exact:
-                bstat["bit_exact_f32"] += 1
-            else:
-                bstat["non_bit_exact_f32"] += 1
-                stats["non_bit_exact_count"] += 1
-                if len(stats["non_bit_exact_witnesses"]) < DEFAULT_MAX_NON_BIT_EXACT_WITNESSES:
-                    nbe_snap = _torch_eval_channel_with_path(
-                        ref_ct[ch], est_ct[ch], device=dev, backend=bkn
-                    )
-                    stats["non_bit_exact_witnesses"].append(
-                        build_non_bit_exact_witness(
-                            case_label=case_label,
-                            family=family,
-                            backend=bkey,
-                            channel=ch,
-                            samples=samples,
-                            input_sha256=_pair_sha256(ref_ct[ch], est_ct[ch]),
-                            ref_sha256=_array_sha256(ref_ct[ch]),
-                            est_sha256=_array_sha256(est_ct[ch]),
-                            torch_f32_hex=val_hex,
-                            cpp_f32_hex=cpp_r.dist_f32_hex,
-                            torch_path_len=nbe_snap.path_len,
-                            torch_path_sha256=nbe_snap.path_sha256,
-                            cpp_path_len=cpp_r.path_len,
-                            cpp_path_sha256=cpp_r.path_sha256,
-                        )
-                    )
-            abs_diff = abs(val - cpp_r.distance) if math.isfinite(val) and math.isfinite(cpp_r.distance) else math.inf
-            if abs_diff <= abs_tol:
-                bstat["within_tol"] += 1
-                if abs_diff > bstat["max_within_tol_abs_diff"]:
-                    bstat["max_within_tol_abs_diff"] = abs_diff
-                continue
 
-            # Exceeded discovery triage threshold: run ±1 ULP tie-flip classifier.
-            cls, torch_snap = _classify_channel_divergence(
-                worker,
-                tmp_dir,
-                ref_ct[ch],
-                est_ct[ch],
-                cpp_r,
-                device=dev,
-                backend=bkn,
+            def _mono_eval(c: int = ch, d: str = dev, b: str = bkn) -> EvalSnapshot:
+                return _torch_eval_channel_with_path(ref_ct[c], est_ct[c], device=d, backend=b)
+
+            def _classify(
+                snap: EvalSnapshot,
+                c: int = ch,
+                d: str = dev,
+                b: str = bkn,
+                cr: CppEvalResult = cpp_r,
+            ) -> tuple[DivergenceClassification, EvalSnapshot]:
+                return _classify_channel_divergence(
+                    worker,
+                    tmp_dir,
+                    ref_ct[c],
+                    est_ct[c],
+                    cr,
+                    device=d,
+                    backend=b,
+                    abs_tol=abs_tol,
+                    baseline_torch=snap,
+                )
+
+            def _hashes(c: int = ch) -> tuple[str, str, str]:
+                return (
+                    _pair_sha256(ref_ct[c], est_ct[c]),
+                    _array_sha256(ref_ct[c]),
+                    _array_sha256(est_ct[c]),
+                )
+
+            _evaluate_channel_comparison(
+                case_label=case_label,
+                family=family,
+                bkey=bkey,
+                ch=ch,
+                channels=channels,
+                samples=samples,
+                val=val,
+                cpp_r=cpp_r,
                 abs_tol=abs_tol,
+                verify_path=verify_path,
+                verify_paths_enabled=verify_paths_enabled,
+                mono_path_eval_fn=_mono_eval,
+                classify_fn=_classify,
+                input_hashes_fn=_hashes,
+                bstat=bstat,
+                stats=stats,
             )
-            safe_probes = [
-                {
-                    **p,
-                    "cpp_dist": _json_float(p["cpp_dist"]),
-                    "torch_dist": _json_float(p["torch_dist"]),
-                    "abs_diff": _json_float(p["abs_diff"]),
-                }
-                for p in cls.probes
-            ]
-            witness = {
-                "case": case_label,
-                "family": family,
-                "backend": bkey,
-                "channel": ch,
-                "channels": channels,
-                "samples": samples,
-                "input_sha256": _pair_sha256(ref_ct[ch], est_ct[ch]),
-                "ref_sha256": _array_sha256(ref_ct[ch])[:16],
-                "est_sha256": _array_sha256(est_ct[ch])[:16],
-                "cpp_dist": _json_float(cpp_r.distance),
-                "cpp_hex": cpp_r.dist_f32_hex,
-                "torch_dist": _json_float(torch_snap.distance),
-                "torch_hex": float32_to_hex(torch_snap.distance),
-                "abs_diff": _json_float(cls.abs_diff),
-                "classification": cls.classification,
-                "same_path": cls.same_path,
-                "cpp_path_len": cpp_r.path_len,
-                "cpp_path_sha256": cpp_r.path_sha256[:16],
-                "torch_path_len": torch_snap.path_len,
-                "torch_path_sha256": torch_snap.path_sha256[:16],
-                "cpp_path_flipped_on_1ulp": cls.cpp_path_flipped_on_1ulp,
-                "cpp_1ulp_matched_torch_path": cls.cpp_1ulp_matched_torch_path,
-                "torch_1ulp_matched_cpp_path": cls.torch_1ulp_matched_cpp_path,
-                "agreeing_probe_max_diff": _json_float(cls.agreeing_probe_max_diff),
-                "probes": safe_probes,
-            }
-            if cls.classification == "dtw_tie_flip":
-                bstat["dtw_tie_flips"] += 1
-                if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_tie_flip_abs_diff"]:
-                    bstat["max_tie_flip_abs_diff"] = cls.abs_diff
-                if len(stats["tie_flip_samples"]) < 25:
-                    stats["tie_flip_samples"].append(witness)
-            elif cls.classification == "same_path_divergence":
-                bstat["same_path_divergences"] += 1
-                if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_above_threshold_abs_diff"]:
-                    bstat["max_above_threshold_abs_diff"] = cls.abs_diff
-                if len(stats["above_threshold_divergences"]) < 50:
-                    stats["above_threshold_divergences"].append(witness)
-            else:
-                bstat["path_divergences"] += 1
-                if math.isfinite(cls.abs_diff) and cls.abs_diff > bstat["max_above_threshold_abs_diff"]:
-                    bstat["max_above_threshold_abs_diff"] = cls.abs_diff
-                if len(stats["above_threshold_divergences"]) < 50:
-                    stats["above_threshold_divergences"].append(witness)
 
 
 def _new_stats() -> dict[str, Any]:
@@ -947,6 +1544,13 @@ def _new_stats() -> dict[str, Any]:
         "cases": 0,
         "non_bit_exact_count": 0,
         "non_bit_exact_witnesses": [],
+        "paths_checked": 0,
+        "paths_matched": 0,
+        "within_tol_path_mismatches": 0,
+        "paths_skipped": 0,
+        "stereo_reduction_mismatches": 0,
+        "eager_vs_fused_backend_mismatches": 0,
+        "stereo_mono_replay_mismatches": 0,
         "by_family": {},
         "by_backend": {},
         "tie_flip_samples": [],
@@ -1025,6 +1629,8 @@ def run_adversarial_suite(
             run_eager=eager,
             abs_tol=abs_tol,
             stats=stats,
+            verify_path=True,
+            verify_paths_enabled=True,
         )
 
     stats["seconds"] = round(time.perf_counter() - t0, 3)
@@ -1061,6 +1667,7 @@ def run_hypothesis_campaign(
     abs_tol: float,
     eager_max_samples: int,
     eager_stride: int,
+    path_check_stride: int = DEFAULT_PATH_CHECK_STRIDE,
 ) -> dict[str, Any]:
     import hypothesis
     from hypothesis import HealthCheck, Phase, Verbosity, given, settings, strategies as st
@@ -1136,6 +1743,10 @@ def run_hypothesis_campaign(
         stats["cases"] += 1
         stats["by_family"][fam] = stats["by_family"].get(fam, 0) + 1
         run_eager = (n <= eager_max_samples) or (eager_stride > 0 and (idx % eager_stride == 0) and n <= 48_000)
+        verify_path = (
+            (path_check_stride > 0 and (idx % path_check_stride == 0))
+            or (n in DETERMINISTIC_BOUNDARY_LENGTHS)
+        )
         _evaluate_pair(
             worker,
             tmp_dir,
@@ -1147,12 +1758,16 @@ def run_hypothesis_campaign(
             run_eager=run_eager,
             abs_tol=abs_tol,
             stats=stats,
+            verify_path=verify_path,
+            verify_paths_enabled=True,
         )
         if (idx + 1) % (250 if tier == "short" else 20) == 0:
             elapsed = time.perf_counter() - t0
             print(
                 f"PROGRESS tier={tier} done={idx + 1}/{num_examples} "
                 f"elapsed={elapsed:.1f}s non_bit_exact={stats['non_bit_exact_count']} "
+                f"paths_checked={stats['paths_checked']} "
+                f"path_mismatches={stats['within_tol_path_mismatches']} "
                 f"above_thresh={len(stats['above_threshold_divergences'])} "
                 f"tie_flips={sum(b['dtw_tie_flips'] for b in stats['by_backend'].values())}",
                 flush=True,
@@ -1203,10 +1818,148 @@ def collect_environment(worker_bin: Path) -> dict[str, Any]:
     return env
 
 
+def _count_stage_failures(stage_data: dict[str, Any]) -> int:
+    by_backend = stage_data.get("by_backend", {})
+    uncapped = 0
+    for bstat in by_backend.values():
+        uncapped += int(bstat.get("same_path_divergences", 0))
+        uncapped += int(bstat.get("path_divergences", 0))
+        uncapped += int(bstat.get("unresolved_path_sensitive", 0))
+        uncapped += int(bstat.get("within_tol_path_mismatches", 0))
+        uncapped += int(bstat.get("stereo_reduction_mismatches", 0))
+        uncapped += int(bstat.get("eager_vs_fused_backend_mismatches", 0))
+        uncapped += int(bstat.get("stereo_mono_replay_mismatches", 0))
+    return max(uncapped, len(stage_data.get("above_threshold_divergences", [])))
+
+
+def build_public_summary(
+    report: dict[str, Any],
+    *,
+    private_report_written: bool = False,
+    private_report_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Build a confidentiality-safe stdout summary omitting all per-case witness payloads."""
+    summary: dict[str, Any] = {
+        "harness_role": report.get("harness_role"),
+        "witnesses_redacted": True,
+        "private_report_written": bool(private_report_written),
+        "private_report_sha256": private_report_sha256,
+        "environment": report.get("environment"),
+        "mode": report.get("mode"),
+        "triage_abs_threshold": report.get("triage_abs_threshold"),
+        "abs_tol": report.get("abs_tol"),
+        "total_channel_evals": report.get("total_channel_evals", 0),
+        "non_bit_exact_count": report.get("non_bit_exact_count", 0),
+        "paths_checked": report.get("paths_checked", 0),
+        "paths_matched": report.get("paths_matched", 0),
+        "within_tol_path_mismatches": report.get("within_tol_path_mismatches", 0),
+        "paths_skipped": report.get("paths_skipped", 0),
+        "total_wall_seconds": report.get("total_wall_seconds"),
+    }
+    if "gates" in report and isinstance(report["gates"], dict):
+        gates = report["gates"]
+        summary["gates"] = {
+            "ready": gates.get("ready"),
+            "verify_distance_exact_matches": gates.get("verify_distance_exact_matches"),
+            "order_permutation": gates.get("order_permutation"),
+            "limit_816001_rejection": {
+                dev: {"rejected": bool(info.get("rejected"))}
+                for dev, info in (gates.get("limit_816001_rejection") or {}).items()
+                if isinstance(info, dict)
+            },
+        }
+    if "planted_controls" in report and isinstance(report["planted_controls"], dict):
+        controls = report["planted_controls"]
+        ctrl_summary: dict[str, Any] = {"summary": controls.get("summary")}
+        for key, val in controls.items():
+            if key == "summary" or not isinstance(val, dict):
+                continue
+            entry: dict[str, Any] = {
+                "control_kind": val.get("control_kind"),
+                "caught_and_shrunk": bool(val.get("caught_and_shrunk")),
+                "witness_present": bool(val.get("witness")),
+            }
+            if "noop_meta_control" in val:
+                entry["noop_meta_control"] = val["noop_meta_control"]
+            ctrl_summary[key] = entry
+        summary["planted_controls"] = ctrl_summary
+    for stage in ("adversarial", "short", "long"):
+        stage_data = report.get(stage)
+        if not isinstance(stage_data, dict):
+            continue
+        stage_summary: dict[str, Any] = {
+            "cases": stage_data.get("cases", 0),
+            "non_bit_exact_count": stage_data.get("non_bit_exact_count", 0),
+            "paths_checked": stage_data.get("paths_checked", 0),
+            "paths_matched": stage_data.get("paths_matched", 0),
+            "within_tol_path_mismatches": stage_data.get("within_tol_path_mismatches", 0),
+            "paths_skipped": stage_data.get("paths_skipped", 0),
+            "stereo_reduction_mismatches": stage_data.get("stereo_reduction_mismatches", 0),
+            "eager_vs_fused_backend_mismatches": stage_data.get(
+                "eager_vs_fused_backend_mismatches", 0
+            ),
+            "stereo_mono_replay_mismatches": stage_data.get("stereo_mono_replay_mismatches", 0),
+            "above_threshold_divergence_count": _count_stage_failures(stage_data),
+            "tie_flip_count": sum(
+                int(b.get("dtw_tie_flips", 0))
+                for b in stage_data.get("by_backend", {}).values()
+            ),
+            "by_family": stage_data.get("by_family", {}),
+            "by_backend": stage_data.get("by_backend", {}),
+            "seconds": stage_data.get("seconds"),
+        }
+        for meta_key in ("requested_examples", "min_samples", "max_samples", "stereo_cases"):
+            if meta_key in stage_data:
+                stage_summary[meta_key] = stage_data[meta_key]
+        summary[stage] = stage_summary
+    if "worker_metrics" in report and isinstance(report["worker_metrics"], dict):
+        wm = report["worker_metrics"]
+        summary["worker_metrics"] = {
+            "eval_count": wm.get("eval_count", 0),
+            "restart_count": wm.get("restart_count", 0),
+            "unexpected_restart_count": wm.get("unexpected_restart_count", 0),
+            "stderr_bytes_peak": wm.get("stderr_bytes_peak", 0),
+        }
+    return summary
+
+
+def _write_report_and_print_summary(
+    report: dict[str, Any],
+    *,
+    output_json: Path | None,
+    print_witnesses_unsafe: bool = False,
+    stream=None,
+) -> dict[str, Any]:
+    """Write full witnesses only to a private 0o600 file and print summary-only stdout by default."""
+    out_stream = sys.stdout if stream is None else stream
+    full_serialized = json.dumps(report, indent=2, allow_nan=False) + "\n"
+    private_sha256: str | None = None
+    if output_json is not None:
+        write_private_text(output_json, full_serialized)
+        private_sha256 = hashlib.sha256(full_serialized.encode("utf-8")).hexdigest()
+
+    public_summary = build_public_summary(
+        report,
+        private_report_written=output_json is not None,
+        private_report_sha256=private_sha256,
+    )
+    payload = report if print_witnesses_unsafe else public_summary
+    out_stream.write("PYOHRLI_FUZZ_REPORT_BEGIN\n")
+    out_stream.write(json.dumps(payload, indent=2, allow_nan=False) + "\n")
+    out_stream.write("PYOHRLI_FUZZ_REPORT_END\n")
+    out_stream.flush()
+    return public_summary
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker-bin", type=Path, required=True, help="Compiled pyohrli_worker binary")
     parser.add_argument("--scorer-commit", default="local", help="torchzimtohrli commit SHA")
+    parser.add_argument(
+        "--staged-source-sha256",
+        default=None,
+        help="Optional staged-source SHA-256 digest from modal_fuzz.py provenance",
+    )
     parser.add_argument(
         "--mode",
         choices=("all", "gates", "controls", "adversarial", "short", "long"),
@@ -1228,7 +1981,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=40,
         help="Also run eager backends every Nth case up to 48,000 samples",
     )
-    parser.add_argument("--output-json", type=Path, default=None)
+    parser.add_argument(
+        "--path-check-stride",
+        type=int,
+        default=DEFAULT_PATH_CHECK_STRIDE,
+        help="Verify DTW paths on every Nth bit-exact Hypothesis case (1=every case, 0=non-bit-exact & boundaries only)",
+    )
+    parser.add_argument(
+        "--output-json",
+        type=Path,
+        default=None,
+        help="Write full detailed witness JSON to a private (0o600) file",
+    )
+    parser.add_argument(
+        "--print-witnesses-unsafe",
+        action="store_true",
+        help="Opt-in local debug only: print full witness payloads to stdout instead of summary-only",
+    )
     return parser.parse_args(argv)
 
 
@@ -1243,6 +2012,8 @@ def main(argv: list[str] | None = None) -> int:
     has_cuda = torch.cuda.is_available()
     env = collect_environment(args.worker_bin)
     env["scorer_commit"] = args.scorer_commit
+    if args.staged_source_sha256 is not None:
+        env["staged_source_sha256"] = args.staged_source_sha256
     if has_cuda and not env.get("cuda_fused_available"):
         raise RuntimeError("CUDA is available but torchzimtohrli cuda_fused backend is unavailable")
 
@@ -1254,6 +2025,10 @@ def main(argv: list[str] | None = None) -> int:
         "abs_tol": args.abs_tol,
         "total_channel_evals": 0,
         "non_bit_exact_count": 0,
+        "paths_checked": 0,
+        "paths_matched": 0,
+        "within_tol_path_mismatches": 0,
+        "paths_skipped": 0,
         "non_bit_exact_witnesses": [],
     }
     t_total = time.perf_counter()
@@ -1294,7 +2069,9 @@ def main(argv: list[str] | None = None) -> int:
                     "STAGE_DONE adversarial",
                     f"cases={report['adversarial']['cases']} "
                     f"non_bit_exact={report['adversarial']['non_bit_exact_count']} "
-                    f"above_thresh={len(report['adversarial']['above_threshold_divergences'])}",
+                    f"paths_checked={report['adversarial']['paths_checked']} "
+                    f"path_mismatches={report['adversarial']['within_tol_path_mismatches']} "
+                    f"above_thresh={_count_stage_failures(report['adversarial'])}",
                     flush=True,
                 )
 
@@ -1310,13 +2087,16 @@ def main(argv: list[str] | None = None) -> int:
                     abs_tol=args.abs_tol,
                     eager_max_samples=args.eager_max_samples,
                     eager_stride=args.eager_stride,
+                    path_check_stride=args.path_check_stride,
                 )
                 print(
                     "STAGE_DONE short",
                     f"cases={report['short']['cases']} "
                     f"seconds={report['short']['seconds']} "
                     f"non_bit_exact={report['short']['non_bit_exact_count']} "
-                    f"above_thresh={len(report['short']['above_threshold_divergences'])}",
+                    f"paths_checked={report['short']['paths_checked']} "
+                    f"path_mismatches={report['short']['within_tol_path_mismatches']} "
+                    f"above_thresh={_count_stage_failures(report['short'])}",
                     flush=True,
                 )
 
@@ -1332,31 +2112,44 @@ def main(argv: list[str] | None = None) -> int:
                     abs_tol=args.abs_tol,
                     eager_max_samples=0,
                     eager_stride=0,
+                    path_check_stride=1 if args.path_check_stride > 0 else 0,
                 )
                 print(
                     "STAGE_DONE long",
                     f"cases={report['long']['cases']} "
                     f"seconds={report['long']['seconds']} "
                     f"non_bit_exact={report['long']['non_bit_exact_count']} "
-                    f"above_thresh={len(report['long']['above_threshold_divergences'])}",
+                    f"paths_checked={report['long']['paths_checked']} "
+                    f"path_mismatches={report['long']['within_tol_path_mismatches']} "
+                    f"above_thresh={_count_stage_failures(report['long'])}",
                     flush=True,
                 )
 
             report["worker_metrics"] = {
                 "eval_count": worker.eval_count,
                 "restart_count": worker.restart_count,
-                "restart_reasons": worker.restart_reasons,
+                "restart_reasons": list(worker.restart_reasons),
+                "unexpected_restart_count": worker.unexpected_restart_count,
+                "unexpected_restart_reasons": list(worker.unexpected_restart_reasons),
                 "stderr_bytes_peak": worker.stderr_bytes_peak,
             }
 
     top_witnesses: list[dict[str, Any]] = []
     total_evals = 0
     total_non_bit_exact = 0
+    total_paths_checked = 0
+    total_paths_matched = 0
+    total_within_tol_path_mismatches = 0
+    total_paths_skipped = 0
     for stage in ("adversarial", "short", "long"):
         stage_data = report.get(stage)
         if not isinstance(stage_data, dict):
             continue
         total_non_bit_exact += int(stage_data.get("non_bit_exact_count", 0))
+        total_paths_checked += int(stage_data.get("paths_checked", 0))
+        total_paths_matched += int(stage_data.get("paths_matched", 0))
+        total_within_tol_path_mismatches += int(stage_data.get("within_tol_path_mismatches", 0))
+        total_paths_skipped += int(stage_data.get("paths_skipped", 0))
         total_evals += sum(
             int(b.get("channel_evals", 0))
             for b in stage_data.get("by_backend", {}).values()
@@ -1366,22 +2159,26 @@ def main(argv: list[str] | None = None) -> int:
                 top_witnesses.append({"stage": stage, **w})
     report["total_channel_evals"] = total_evals
     report["non_bit_exact_count"] = total_non_bit_exact
+    report["paths_checked"] = total_paths_checked
+    report["paths_matched"] = total_paths_matched
+    report["within_tol_path_mismatches"] = total_within_tol_path_mismatches
+    report["paths_skipped"] = total_paths_skipped
     report["non_bit_exact_witnesses"] = top_witnesses
 
     report["total_wall_seconds"] = round(time.perf_counter() - t_total, 3)
-    serialized = json.dumps(report, indent=2, allow_nan=False)
-    if args.output_json is not None:
-        args.output_json.parent.mkdir(parents=True, exist_ok=True)
-        args.output_json.write_text(serialized + "\n", encoding="utf-8")
-    print("PYOHRLI_FUZZ_REPORT_BEGIN", flush=True)
-    print(serialized, flush=True)
-    print("PYOHRLI_FUZZ_REPORT_END", flush=True)
-
-    above_threshold_divs = sum(
-        len(report.get(k, {}).get("above_threshold_divergences", []))
-        for k in ("adversarial", "short", "long")
+    _write_report_and_print_summary(
+        report,
+        output_json=args.output_json,
+        print_witnesses_unsafe=args.print_witnesses_unsafe,
     )
-    return 1 if above_threshold_divs > 0 else 0
+
+    total_failures = sum(
+        _count_stage_failures(report[k])
+        for k in ("adversarial", "short", "long")
+        if isinstance(report.get(k), dict)
+    )
+    unexpected_restarts = int(report.get("worker_metrics", {}).get("unexpected_restart_count", 0))
+    return 1 if (total_failures > 0 or unexpected_restarts > 0) else 0
 
 
 if __name__ == "__main__":
