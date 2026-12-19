@@ -23,7 +23,7 @@ from pathlib import Path
 # pytorch/pytorch:2.14.1-cuda13.0-cudnn9-runtime, Python 3.12, CUDA 13.0.3.
 IMAGE = "pytorch/pytorch@sha256:3c0b174a1339193a5bcc4b37d737c9f5ca3c4782a2293d3888e4271367eddf44"
 PACKAGES = ("torchmetrics==1.9.0", "pytest==9.2.0", "packaging==26.4", "numpy==2.5.5",
-            "scipy==1.18.1", "uv-build==0.13.8")
+            "scipy==1.18.1", "uv-build==0.13.10")
 TESTS = ("tests/test_cuda_stress.py", "tests/test_cuda.py", "tests/test_cuda_alignment.py",
          "tests/test_cuda_fused.py", "tests/test_cuda_loader.py", "tests/test_cuda_walk.py")
 SOURCE = "https://codeload.github.com/turian/torchzimtohrli/tar.gz/"

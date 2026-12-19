@@ -93,7 +93,7 @@ PIP_PACKAGES = (
     "hypothesis==6.170.27",
     "pytest==9.2.0",
     "packaging==26.4",
-    "uv-build==0.13.8",
+    "uv-build==0.13.10",
     "PyYAML==6.0.4",
     "uv==0.13.10",
 )
