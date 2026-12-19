@@ -281,14 +281,17 @@ def test_estimate_frames_after_the_first_edge_stop_get_no_gradient(monkeypatch):
     first_unread = 6 * 564 + 30
     assert first_unread == 3414
 
-    # Perturb strictly in [first_unread:] (zero read samples touched) with a
-    # loud tone at 5,745.49 Hz (band 92, the maximum-gain perceptual band) that
-    # moves the estimate's global peak into frames 6-7 while leaving unscaled
-    # frames 0-5 bitwise unchanged.
+    # Perturb strictly inside [first_unread:]—specifically [frame7_start:] = [3978:],
+    # which feeds only unvisited frame 7—with a loud tone at 5,745.49 Hz (band 92,
+    # the maximum-gain perceptual band). This moves the estimate's global peak
+    # into frame 7 while leaving unscaled frames 0-6 bitwise unchanged.
+    frame7_start = 7 * 564 + 30
+    assert frame7_start == 3978 and frame7_start > first_unread
     scaled_tail = estimate.clone()
-    t_tail = torch.arange(N - first_unread, dtype=torch.float32) / 48_000.0
-    scaled_tail[first_unread:] = 0.95 * torch.sin(2.0 * math.pi * 5_745.49 * t_tail)
+    t_tail = torch.arange(N - frame7_start, dtype=torch.float32) / 48_000.0
+    scaled_tail[frame7_start:] = 0.95 * torch.sin(2.0 * math.pi * 5_745.49 * t_tail)
     assert torch.equal(scaled_tail[:first_unread], estimate[:first_unread])
+    assert torch.equal(scaled_tail[:frame7_start], estimate[:frame7_start])
 
     refs = reference.expand(2, -1)
     pair = torch.stack((estimate, scaled_tail))
@@ -299,8 +302,8 @@ def test_estimate_frames_after_the_first_edge_stop_get_no_gradient(monkeypatch):
     scaled_path = diag.paths[1, : int(diag.lengths[1])].tolist()
 
     assert path[-1] == [7, 5]
-    # Unscaled frames 0-5 are bitwise identical because only [first_unread:] changed.
-    assert torch.equal(diag.estimate[0, :6], diag.estimate[1, :6])
+    # Unscaled frames 0-6 are bitwise identical because only [frame7_start:] changed.
+    assert torch.equal(diag.estimate[0, :7], diag.estimate[1, :7])
 
     (d0, d_scaled), grads = _gradient_batch(refs, pair)
     g, g_scaled = grads[0], grads[1]
@@ -323,16 +326,29 @@ def test_estimate_frames_after_the_first_edge_stop_get_no_gradient(monkeypatch):
     assert d_zeroed_tail == d0
     assert d_zeroed_read != d0
 
-    # Pure scaling-mediated effect from strictly [first_unread:]: the estimate
-    # maximum moves from visited frames (< 6 * 128) into unvisited frames
-    # (>= 6 * 128), while the alignment route still stops at [7, 5] (never
-    # visiting estimate frames 6 or 7). The score changes and the unread tail
-    # gets a nonzero gradient solely through _perceptual._maxima.
+    # Pure scaling-mediated effect from strictly [frame7_start:] (subset of
+    # [first_unread:]): the estimate maximum moves from visited frames (< 6 * 128)
+    # into unvisited frame 7 (>= 7 * 128), while frame 7 remains unvisited by
+    # the alignment route (scaled_path[-1][1] < 7). Even with the baseline
+    # [7, 5] route held fixed, the rescaled spectrograms change the distance,
+    # and detaching _perceptual._maxima restores exact zero gradient on
+    # [frame7_start:]—proving the gradient there is 100% scaling-mediated.
     assert int(fp.indices[0, 1]) < 6 * 128
-    assert int(fp.indices[1, 1]) >= 6 * 128
-    assert scaled_path[-1] == [7, 5]
+    assert int(fp.indices[1, 1]) >= 7 * 128
+    assert scaled_path[-1][1] < 7
     assert d_scaled != d0
-    assert torch.count_nonzero(g_scaled[first_unread:]) > 0
+    with torch.no_grad():
+        d_fixed_route = (
+            1.0
+            - nsim(
+                diag.scaled_reference[1:2],
+                diag.scaled_estimate[1:2],
+                diag.paths[0:1],
+                diag.lengths[0:1],
+            )[0]
+        ).item()
+    assert d_fixed_route != d0
+    assert torch.count_nonzero(g_scaled[frame7_start:]) > 0
 
     maxima = _perceptual._maxima
 
@@ -342,30 +358,54 @@ def test_estimate_frames_after_the_first_edge_stop_get_no_gradient(monkeypatch):
 
     monkeypatch.setattr(_perceptual, "_maxima", detached)
     _, g_scaled_no_max = _gradient_batch(reference[None], scaled_tail[None])
-    assert torch.count_nonzero(g_scaled_no_max[0, first_unread:]) == 0
+    assert torch.count_nonzero(g_scaled_no_max[0, frame7_start:]) == 0
 
 
 def test_unread_tail_alignment_mediated_flip_without_scaling_change():
     # Companion to the scaling-mediated test above (https://github.com/turian/torchzimtohrli/issues/357):
     # isolate a purely alignment-mediated dependence strictly in [first_unread:]
     # without altering the global scaling peak or factors.
-    reference = tones()
-    advance = 2 * 564
-    estimate = torch.cat((reference[advance:], torch.zeros(advance, dtype=reference.dtype)))
+    t = torch.arange(N, dtype=torch.float32) / 48_000.0
+    s300 = torch.sin(2.0 * math.pi * 300.0 * t)
+    s600 = torch.sin(2.0 * math.pi * 600.0 * t)
+    s900 = torch.sin(2.0 * math.pi * 900.0 * t)
+    s1800 = torch.sin(2.0 * math.pi * 1_800.0 * t)
+    s5745 = torch.sin(2.0 * math.pi * 5_745.49 * t)
+
+    # Lock the global scaling peak on both sides with an identical 0.85-amp
+    # 5,745.49 Hz burst (band 92) at reference frame 3 / estimate frame 1.
+    # Estimate leads reference by 2 frames; frame 5 partially matches frame 7
+    # (1,800 Hz) while frames 6-7 are silent so the baseline route stops at [7, 5].
+    reference = torch.zeros(N, dtype=torch.float32)
+    reference[0 : 3 * 564] = 0.25 * s300[0 : 3 * 564]
+    reference[3 * 564 : 4 * 564] = 0.85 * s5745[3 * 564 : 4 * 564]
+    reference[4 * 564 : 6 * 564] = 0.25 * s600[4 * 564 : 6 * 564]
+    reference[6 * 564 : 7 * 564] = 0.25 * s900[6 * 564 : 7 * 564]
+    reference[7 * 564 :] = 0.35 * s1800[7 * 564 :]
+
+    estimate = torch.zeros(N, dtype=torch.float32)
+    estimate[0:564] = 0.25 * s300[0:564]
+    estimate[564 : 2 * 564] = 0.85 * s5745[3 * 564 : 4 * 564]
+    estimate[2 * 564 : 4 * 564] = 0.25 * s600[2 * 564 : 4 * 564]
+    estimate[4 * 564 : 5 * 564] = 0.25 * s900[4 * 564 : 5 * 564]
+    estimate[5 * 564 : 6 * 564] = (
+        0.25 * s900[5 * 564 : 6 * 564] + 0.08 * s1800[5 * 564 : 6 * 564]
+    )
+
     first_unread = 6 * 564 + 30
     assert first_unread == 3414
 
-    # Replace strictly [first_unread:] with a smoothly faded-in, attenuated copy
-    # of reference's unfaded tones so frame 6/7 match reference closely without
-    # creating a step transient or exceeding the estimate's peak in frames 0-5.
+    # Insert a smoothly ramped 1,800 Hz tone strictly in [first_unread:] so
+    # estimate frame 6 closely matches reference frame 7 without disturbing the
+    # 5,745.49 Hz global scaling peak.
     tail_len = N - first_unread
-    fade = 128
-    ramp = torch.ones(tail_len, dtype=reference.dtype)
+    fade = 64
+    ramp = torch.ones(tail_len, dtype=torch.float32)
     ramp[:fade] = 0.5 * (
-        1.0 - torch.cos(math.pi * torch.arange(fade, dtype=reference.dtype) / fade)
+        1.0 - torch.cos(math.pi * torch.arange(fade, dtype=torch.float32) / fade)
     )
     aligned_tail = estimate.clone()
-    aligned_tail[first_unread:] = 0.6 * ramp * reference[first_unread:]
+    aligned_tail[first_unread:] = 0.35 * ramp * s1800[first_unread:]
     assert torch.equal(aligned_tail[:first_unread], estimate[:first_unread])
 
     refs = reference.expand(2, -1)
