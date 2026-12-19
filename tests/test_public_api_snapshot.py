@@ -1,4 +1,4 @@
-"""Lock the unified SemVer 1.0 public API snapshot, signatures, and runnable recipes."""
+"""Check the public API, signatures, and runnable recipes."""
 
 from __future__ import annotations
 

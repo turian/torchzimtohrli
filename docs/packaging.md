@@ -2,9 +2,9 @@
 
 We identify each tested archive by its SHA-256 and keep the source commit and
 lock digest alongside it, because a version string alone can refer to many
-builds. We build release and source-checkout archives for version `0.9.3` (aligned with
-[CITATION.cff](../CITATION.cff), released `2026-12-18`, and the
-[v0.9.3 release](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.3)). The
+builds. The source checkout and [citation](../CITATION.cff) identify the `0.9.4`
+candidate. We published [0.9.3](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.3)
+on 2026-12-18. Its results apply only to those archives. The
 [installed-distribution checks](https://github.com/turian/torchzimtohrli/issues/10)
 cover the Python package. The
 [independent numerical checks](https://github.com/turian/verifyzimtohrli/issues/9)

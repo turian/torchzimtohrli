@@ -8,7 +8,7 @@ opt-in for an isolated replay and leaves both registered columns unchanged.
 We exercise it separately from both historical scorers.
 
 The worker writes one series named
-`torchzimtohrli_0_9_3_bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94`.
+`torchzimtohrli_0_9_4_bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94`.
 The suffix identifies the proposed [Google distance profile](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L659-L670).
 We have yet to establish numerical compatibility.
 
