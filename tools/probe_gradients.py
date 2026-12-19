@@ -1,6 +1,7 @@
 """Development-only directional and descent probes on fixed mono waveforms."""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -12,9 +13,9 @@ import subprocess
 import torch
 from torch import Tensor
 
-from torchzimtohrli import zimtohrli
+from torchzimtohrli import _api, _cuda_fused, zimtohrli
 from torchzimtohrli._alignment import alignment_trace
-from torchzimtohrli._api import _diagnose
+from torchzimtohrli._inputs import prepare_pair
 from torchzimtohrli._nsim import STRUCTURE_FLOOR, nsim
 from torchzimtohrli._perceptual import scale_fingerprint
 
@@ -81,13 +82,102 @@ def valid_path(path: list[list[int]], rows: int, columns: int) -> bool:
     return path[-1][0] == rows - 1 or path[-1][1] == columns - 1
 
 
+@contextmanager
+def _capture_public_execution():
+    """Observe backend dispatch and the exact NSIM operands during a public call."""
+    captured: dict = {"fused_frontend": 0, "nsim_calls": []}
+    real_frontend = _cuda_fused.frontend
+    real_nsim = _api.nsim
+
+    def observe_frontend(pcm: Tensor):
+        captured["fused_frontend"] += 1
+        return real_frontend(pcm)
+
+    def observe_nsim(a: Tensor, b: Tensor, paths: Tensor, lengths: Tensor, *args, **kwargs):
+        captured["nsim_calls"].append(
+            {
+                "scaled_a": a.detach().clone(),
+                "scaled_b": b.detach().clone(),
+                "paths": paths.detach().clone(),
+                "lengths": lengths.detach().clone(),
+            }
+        )
+        return real_nsim(a, b, paths, lengths, *args, **kwargs)
+
+    _cuda_fused.frontend = observe_frontend
+    _api.nsim = observe_nsim
+    try:
+        yield captured
+    finally:
+        _cuda_fused.frontend = real_frontend
+        _api.nsim = real_nsim
+
+
+def _diagnose_backend(reference: Tensor, estimate: Tensor, *, backend: str):
+    """Run diagnostic replay on an explicit backend and report the backend that executed."""
+    a, b = prepare_pair(
+        reference, estimate, batched=True, sample_rate=48_000, reduction="none"
+    )
+    with _capture_public_execution() as diag_captured:
+        _, trace = _api._score(a, b, diagnostics=True, backend=backend)
+    assert trace is not None
+    diag_backend = "cuda_fused" if diag_captured["fused_frontend"] else "torch"
+    return trace, diag_backend
+
+
 @torch.no_grad()
-def observe(reference: Tensor, x: Tensor, score: Tensor | None = None) -> dict:
+def observe(
+    reference: Tensor,
+    x: Tensor,
+    score: Tensor | None = None,
+    *,
+    backend: str | None = None,
+    live: dict | None = None,
+) -> dict:
     """Replay the exact public result with inspectable decisions on one channel."""
+    score_requires_grad = bool(
+        (score is not None and score.requires_grad)
+        or x.requires_grad
+        or reference.requires_grad
+    )
     if score is None:
-        score = zimtohrli(x, reference)
+        with _capture_public_execution() as captured:
+            score = (
+                zimtohrli(x, reference)
+                if backend is None
+                else zimtohrli(x, reference, backend=backend)
+            )
+        if len(captured["nsim_calls"]) != 1:
+            raise RuntimeError(
+                f"expected one NSIM call during public scoring, got {len(captured['nsim_calls'])}"
+            )
+        live = {
+            "backend": "cuda_fused" if captured["fused_frontend"] else "torch",
+            **captured["nsim_calls"][0],
+        }
     score = score.detach()
-    trace = _diagnose(reference[None, None], x[None, None])
+
+    if backend is not None:
+        if live is not None and live["backend"] != backend:
+            raise RuntimeError(
+                f"observed public backend {live['backend']!r} differs from requested {backend!r}"
+            )
+        requested_backend = backend
+    elif live is not None:
+        requested_backend = live["backend"]
+    elif score_requires_grad:
+        # Gradient-bearing public calls always execute on eager backend="torch".
+        requested_backend = "torch"
+    else:
+        requested_backend = "auto"
+
+    trace, diag_backend = _diagnose_backend(
+        reference[None, None], x[None, None], backend=requested_backend
+    )
+    if live is not None and diag_backend != live["backend"]:
+        raise RuntimeError(
+            f"diagnostic replay backend {diag_backend!r} differs from observed {live['backend']!r}"
+        )
     scale = scale_fingerprint(trace.reference, trace.estimate)
     # A consistently wrong in-range winner would survive every branch comparison.
     # Stable sorting retains the first frame-major index on ties.
@@ -100,11 +190,20 @@ def observe(reference: Tensor, x: Tensor, score: Tensor | None = None) -> dict:
     ):
         raise RuntimeError("maximum index, value or margin differs from unscaled spectrogram")
     a, b = trace.scaled_reference, trace.scaled_estimate
+    n = int(trace.lengths[0])
+    path = trace.paths[0, :n]
+    if live is not None:
+        live_n = int(live["lengths"][0])
+        if (
+            live_n != n
+            or not torch.equal(live["paths"][0, :live_n], path)
+            or not torch.equal(live["scaled_a"], a)
+            or not torch.equal(live["scaled_b"], b)
+        ):
+            raise RuntimeError("live NSIM alignment or scaled inputs differ from diagnostic replay")
     route = alignment_trace(a, b)
     stats = {}
     similarity = nsim(a, b, trace.paths, trace.lengths, trace=stats)
-    n = int(trace.lengths[0])
-    path = trace.paths[0, :n]
     coordinates = path.tolist()
     winners = scale.indices[0].tolist()
     if (
@@ -139,6 +238,8 @@ def observe(reference: Tensor, x: Tensor, score: Tensor | None = None) -> dict:
         raise RuntimeError("invalid or nonfinite decision margin")
     return {
         "distance": float(score),
+        "backend": diag_backend,
+        "live_nsim_verified": live is not None,
         "maxima": maxima.tolist(),
         "margins": margins,
         "strict": min(gaps) > 0 and bool((maxima > 0).all()),
@@ -161,9 +262,17 @@ def stable(a: dict, b: dict) -> bool:
 
 def gradient_at(reference: Tensor, x: Tensor) -> tuple[dict, Tensor]:
     estimate = x.detach().requires_grad_()
-    score = zimtohrli(estimate, reference)
+    with _capture_public_execution() as captured:
+        score = zimtohrli(estimate, reference)
+    if captured["fused_frontend"] != 0:
+        raise RuntimeError("gradient-bearing call unexpectedly executed cuda_fused frontend")
+    if len(captured["nsim_calls"]) != 1:
+        raise RuntimeError(
+            f"expected one NSIM call during gradient pass, got {len(captured['nsim_calls'])}"
+        )
+    live = {"backend": "torch", **captured["nsim_calls"][0]}
     (g,) = torch.autograd.grad(score, estimate)
-    return observe(reference, estimate, score), g
+    return observe(reference, estimate, score, backend="torch", live=live), g
 
 
 def conditioning(g: Tensor) -> dict:

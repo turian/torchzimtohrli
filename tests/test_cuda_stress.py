@@ -19,9 +19,10 @@ import torch
 
 from test_cuda import _decisions
 from test_gradient_direction import _advanced_noise, _clipped_tone, _sign_step, chirp, noise, tones
-from torchzimtohrli import _alignment, _cuda_fused
+from torchzimtohrli import _alignment, _api, _cuda_fused
 from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._api import _diagnose, _score
+from torchzimtohrli._inputs import prepare_pair
 from torchzimtohrli.functional import zimtohrli
 
 DEVICE = os.environ.get("TORCHZIMTOHRLI_STRESS_DEVICE", "cuda")
@@ -63,6 +64,24 @@ def _watch():
         yield seen
     finally:
         _cuda_fused.frontend, _alignment._cuda_walk = frontend, walk
+
+
+@contextmanager
+def _capture_nsim_routes():
+    """Capture the exact alignment routes consumed by NSIM during a live public call."""
+    routes = []
+    real_nsim = _api.nsim
+
+    def observe_nsim(a, b, paths, lengths, *args, **kwargs):
+        n = int(lengths[0])
+        routes.append(paths[0, :n].detach().cpu().tolist())
+        return real_nsim(a, b, paths, lengths, *args, **kwargs)
+
+    _api.nsim = observe_nsim
+    try:
+        yield routes
+    finally:
+        _api.nsim = real_nsim
 
 
 @cache
@@ -278,14 +297,28 @@ def test_mixed_devices_fail_without_moving_either_input():
 
 def _gradient(reference, estimate, device):
     x = estimate.to(device).clone().requires_grad_()
-    value = distance(reference.to(device), x)
+    with _watch() as seen, _capture_nsim_routes() as routes:
+        value = distance(reference.to(device), x)
+    assert seen == {"frontend": 0, "walk": 0}, (
+        f"gradient-bearing call unexpectedly executed fused kernels: {seen}"
+    )
+    assert len(routes) == 1, f"expected one NSIM call during gradient pass, got {len(routes)}"
     (g,) = torch.autograd.grad(value, x)
-    return value.item(), g.cpu()
+    return value.item(), g.cpu(), routes[0]
 
 
-def _route(reference, estimate, device):
+def _route(reference, estimate, device, *, backend="torch"):
+    """Replay diagnostic alignment on an explicit backend (default eager 'torch')."""
     with torch.no_grad():
-        trace = _diagnose(reference.to(device)[None, None], estimate.to(device)[None, None])
+        a, b = prepare_pair(
+            reference.to(device)[None, None],
+            estimate.to(device)[None, None],
+            batched=True,
+            sample_rate=48_000,
+            reduction="none",
+        )
+        _, trace = _score(a, b, diagnostics=True, backend=backend)
+    assert trace is not None
     return trace.paths[0, : int(trace.lengths[0])].tolist()
 
 
@@ -300,19 +333,21 @@ def _equal_peaks():
 @pytest.mark.parametrize("case", ["route-216", "dead-tail-217", "equal-peaks", "silence",
                                   "silent-estimate"])
 def test_gradients_match_cpu_on_the_known_gradient_findings(case):
-    # Same route, same exact zeros, finite values. We report the worst gap.
+    # Same route consumed by NSIM during the gradient-bearing call, same exact zeros, finite values.
     pairs = {**_fixtures(), "equal-peaks": _equal_peaks()}
     reference, estimate = pairs[case]
-    d_cpu, g_cpu = _gradient(reference, estimate, "cpu")
-    d_dev, g_dev = _gradient(reference, estimate, DEVICE)
+    d_cpu, g_cpu, route_cpu = _gradient(reference, estimate, "cpu")
+    d_dev, g_dev, route_dev = _gradient(reference, estimate, DEVICE)
     scale = g_cpu.abs().max().item()
     gap = (g_cpu - g_dev).abs().max().item()
     cosine = torch.nn.functional.cosine_similarity(g_cpu.double(), g_dev.double(), dim=0).item()
     same_zeros = torch.equal(g_cpu == 0, g_dev == 0)
-    _emit("gradient", case=case, distance=[d_cpu, d_dev], max_abs=scale, gap=gap,
-          cosine=cosine, zeros=[int((g_cpu == 0).sum()), int((g_dev == 0).sum())])
+    _emit("gradient", case=case, backend="torch", distance=[d_cpu, d_dev], max_abs=scale, gap=gap,
+          cosine=cosine, route_length=[len(route_cpu), len(route_dev)],
+          zeros=[int((g_cpu == 0).sum()), int((g_dev == 0).sum())])
     assert torch.isfinite(g_dev).all()
-    assert _route(reference, estimate, "cpu") == _route(reference, estimate, DEVICE)
+    assert route_cpu == route_dev
+    assert route_dev == _route(reference, estimate, DEVICE, backend="torch")
     assert same_zeros
     # The repo's development closeness for device comparisons (test_cuda_fused._close,
     # docs/streaming.md); it sets no release budget. A halved gradient fails it.
@@ -323,15 +358,40 @@ def test_gradients_match_cpu_on_the_known_gradient_findings(case):
 def test_route_change_witness_on_the_device():
     # Issue 216 on this device: does the h = 1e-5 sign step change the route and raise the distance?
     reference, estimate = _fixtures()["route-216"]
-    d0, g = _gradient(reference, estimate, DEVICE)
-    start = _route(reference, estimate, DEVICE)
+    d0, g, start_grad = _gradient(reference, estimate, DEVICE)
+    assert start_grad == _route(reference, estimate, DEVICE, backend="torch")
+    with torch.no_grad(), _watch() as base_seen, _capture_nsim_routes() as base_routes:
+        d0_no_grad = distance(reference.to(DEVICE), estimate.to(DEVICE)).item()
+    assert len(base_routes) == 1
+    start_no_grad = base_routes[0]
+    no_grad_backend = "cuda_fused" if base_seen["frontend"] else "torch"
+    assert start_grad == start_no_grad
     for h in (3e-6, 1e-5, 1e-4):
         x, projected = _sign_step(estimate, g, h)
-        with torch.no_grad():
+        with torch.no_grad(), _watch() as step_seen, _capture_nsim_routes() as step_routes:
             d = distance(reference.to(DEVICE), x.to(DEVICE)).item()
-        changed = _route(reference, x, DEVICE) != start
-        _emit("route-216", h=h, route_changed=changed, change=d - d0, projected=projected)
-        assert changed == (h > 5e-6), ROUTE
+        assert len(step_routes) == 1
+        step_no_grad_route = step_routes[0]
+        step_no_grad_backend = "cuda_fused" if step_seen["frontend"] else "torch"
+        step_eager_route = _route(reference, x, DEVICE, backend="torch")
+        eager_changed = step_eager_route != start_grad
+        no_grad_changed = step_no_grad_route != start_no_grad
+        _emit(
+            "route-216",
+            h=h,
+            grad_backend="torch",
+            no_grad_backend=step_no_grad_backend,
+            route_changed=eager_changed,
+            no_grad_route_changed=no_grad_changed,
+            eager_vs_no_grad_route_equal=(step_eager_route == step_no_grad_route),
+            change=d - d0,
+            no_grad_change=d - d0_no_grad,
+            projected=projected,
+        )
+        assert step_no_grad_backend == no_grad_backend
+        assert step_eager_route == step_no_grad_route
+        assert eager_changed == (h > 5e-6), ROUTE
+        assert no_grad_changed == (h > 5e-6), ROUTE
 
 
 def test_vmap_fails_with_the_cpu_error_on_the_device():

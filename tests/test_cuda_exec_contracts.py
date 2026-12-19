@@ -531,6 +531,191 @@ def test_cuda_16_thread_cold_nvrtc_compile_race():
         assert data["avail_currsize"] == 1
 
 
+def _lane_isolation_probe_spec(
+    lanes_pairs: int, samples: int
+) -> tuple[tuple[int, ...], tuple[tuple[int, int], ...]]:
+    """Return probed lane indices (including walk chunk boundaries) and boundary pairs."""
+    if lanes_pairs < 2:
+        raise ValueError("lane isolation probe requires at least 2 lanes")
+    frames = (samples + 563) // 564
+    chunks = _alignment._walk_chunks(lanes_pairs, frames)
+    indices = {0, lanes_pairs - 1}
+    boundary_pairs: list[tuple[int, int]] = []
+    offset = 0
+    for size in chunks[:-1]:
+        offset += size
+        boundary_pairs.append((offset - 1, offset))
+        indices.update((offset - 1, offset))
+    if not boundary_pairs and lanes_pairs >= 4:
+        mid = lanes_pairs // 2
+        boundary_pairs.append((mid - 1, mid))
+        indices.update((mid - 1, mid))
+    return tuple(sorted(indices)), tuple(boundary_pairs)
+
+
+def _build_lane_isolation_batch(
+    lanes_pairs: int,
+    samples: int,
+    *,
+    device: torch.device | str,
+    probe_lanes: tuple[int, ...],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build a batch whose probed lanes have distinct spectral content in [-1, 1].
+
+    Avoids polarity negation (``-x``), which preserves linear-analyzer squared
+    energy bitwise and therefore cannot distinguish lane copying.
+    """
+    t = torch.arange(samples, device=device, dtype=torch.float32)
+    tau_over_fs = 2.0 * torch.pi / 48_000.0
+    base = torch.sin(t * (tau_over_fs * 440.0)) * 0.5
+    ref = base.unsqueeze(0).expand(lanes_pairs, samples).contiguous()
+    est = (base.roll(19) * 0.7).unsqueeze(0).expand(lanes_pairs, samples).contiguous()
+
+    def _recipe(slot: int) -> torch.Tensor:
+        if slot == 0:
+            return 0.45 * base + 0.35 * torch.sin(t * (tau_over_fs * 1600.0))
+        if slot == 1:
+            return 0.45 * torch.sin(t * (tau_over_fs * 4800.0)) + 0.35 * torch.sin(
+                t * (tau_over_fs * 9600.0)
+            )
+        if slot == 2:
+            return (
+                0.30 * torch.sin(t * (tau_over_fs * 1200.0))
+                + 0.30 * torch.sin(t * (tau_over_fs * 3200.0))
+                + 0.30 * torch.sin(t * (tau_over_fs * 6400.0))
+            )
+        freq = 1800.0 + 700.0 * slot
+        return 0.45 * torch.sin(t * (tau_over_fs * freq)) + 0.30 * torch.sin(
+            t * (tau_over_fs * (freq * 1.5))
+        )
+
+    for slot, lane in enumerate(lane for lane in probe_lanes if lane != 0):
+        est[lane] = _recipe(slot)
+    return ref, est
+
+
+def _assert_standalone_lane_separation(
+    standalone: dict[int, torch.Tensor],
+    *,
+    lanes_pairs: int,
+    boundary_pairs: tuple[tuple[int, int], ...] = (),
+    min_separation: float = 1e-3,
+) -> None:
+    """Assert standalone probed lanes are finite and spectrally separated before batching."""
+    last_lane = lanes_pairs - 1
+    if 0 not in standalone or last_lane not in standalone:
+        raise AssertionError("standalone probe must include first and last lanes")
+    for lane, single in standalone.items():
+        if not torch.isfinite(single).all():
+            raise AssertionError(f"nonfinite standalone score for lane {lane}")
+    first_score = float(standalone[0].item())
+    for lane, single in standalone.items():
+        if lane == 0:
+            continue
+        score = float(single.item())
+        sep = abs(first_score - score)
+        if sep <= min_separation:
+            raise AssertionError(
+                f"lane {lane} is not spectrally distinct from lane 0: "
+                f"|{first_score:.6g} - {score:.6g}| = {sep:.6g} <= {min_separation}"
+            )
+    for left, right in boundary_pairs:
+        if left not in standalone or right not in standalone:
+            raise AssertionError(f"boundary pair {(left, right)} missing from standalone probe")
+        left_score = float(standalone[left].item())
+        right_score = float(standalone[right].item())
+        sep = abs(left_score - right_score)
+        if sep <= min_separation:
+            raise AssertionError(
+                f"boundary lanes {(left, right)} are not spectrally distinct: "
+                f"|{left_score:.6g} - {right_score:.6g}| = {sep:.6g} <= {min_separation}"
+            )
+
+
+def _assert_batch_matches_standalone(
+    batch_out: torch.Tensor,
+    standalone: dict[int, torch.Tensor],
+    *,
+    lanes_pairs: int,
+    boundary_pairs: tuple[tuple[int, int], ...] = (),
+    min_separation: float = 1e-3,
+) -> None:
+    """Assert batch scores match standalone per-lane scores bitwise on separated lanes."""
+    _assert_standalone_lane_separation(
+        standalone,
+        lanes_pairs=lanes_pairs,
+        boundary_pairs=boundary_pairs,
+        min_separation=min_separation,
+    )
+    if batch_out.shape != (lanes_pairs,):
+        raise AssertionError(f"expected shape {(lanes_pairs,)}, got {tuple(batch_out.shape)}")
+    if not torch.isfinite(batch_out).all():
+        raise AssertionError("nonfinite batch score")
+    for lane, single in standalone.items():
+        if not torch.equal(batch_out[lane], single):
+            raise AssertionError(
+                f"lane isolation mismatch at lane {lane}: "
+                f"batch={batch_out[lane].item()!r} != standalone={single.item()!r}"
+            )
+
+
+def test_lane_isolation_probe_and_planted_controls_on_cpu():
+    """Verify spectral lane-isolation helper, chunk-boundary selection, and lane-copy rejection."""
+    # Exact admitted ceiling probe indices cover both sides of the (14, 14) walk chunk boundary.
+    assert _lane_isolation_probe_spec(28, 816_000) == ((0, 13, 14, 27), ((13, 14),))
+    assert _lane_isolation_probe_spec(64, 384_000) == ((0, 31, 32, 63), ((31, 32),))
+
+    lanes_pairs, samples = 4, 1128
+    probe_lanes, boundary_pairs = _lane_isolation_probe_spec(lanes_pairs, samples)
+    assert probe_lanes == (0, 1, 2, 3)
+    assert boundary_pairs == ((1, 2),)
+
+    with torch.no_grad():
+        ref, est = _build_lane_isolation_batch(
+            lanes_pairs, samples, device="cpu", probe_lanes=probe_lanes
+        )
+
+        # Demonstrate why polarity negation (-est) is a false-pass probe: linear
+        # analyzer squaring erases the sign bit, yielding bitwise identical scores.
+        neg_est = est[0].unsqueeze(0).expand(lanes_pairs, samples).clone()
+        neg_est[-1] = -neg_est[-1]
+        neg_standalone = {
+            lane: zimtohrli(neg_est[lane], ref[lane], backend="torch") for lane in (0, lanes_pairs - 1)
+        }
+        assert torch.equal(neg_standalone[0], neg_standalone[lanes_pairs - 1])
+        with pytest.raises(AssertionError, match="not spectrally distinct"):
+            _assert_standalone_lane_separation(neg_standalone, lanes_pairs=lanes_pairs)
+
+        # Spectrally distinct probe lanes must separate BEFORE batch evaluation.
+        standalone = {
+            lane: zimtohrli(est[lane], ref[lane], backend="torch") for lane in probe_lanes
+        }
+        _assert_standalone_lane_separation(
+            standalone, lanes_pairs=lanes_pairs, boundary_pairs=boundary_pairs
+        )
+        assert abs(standalone[0].item() - standalone[lanes_pairs - 1].item()) > 1e-3
+
+        batch_out = zimtohrli(est, ref, backend="torch")
+        _assert_batch_matches_standalone(
+            batch_out, standalone, lanes_pairs=lanes_pairs, boundary_pairs=boundary_pairs
+        )
+
+        # Planted lane-copy negative controls must fail loudly.
+        copied_last = batch_out.clone()
+        copied_last[-1] = copied_last[0]
+        with pytest.raises(AssertionError, match="lane isolation mismatch at lane 3"):
+            _assert_batch_matches_standalone(
+                copied_last, standalone, lanes_pairs=lanes_pairs, boundary_pairs=boundary_pairs
+            )
+
+        copied_boundary = batch_out.clone()
+        copied_boundary[2] = copied_boundary[1]
+        with pytest.raises(AssertionError, match="lane isolation mismatch at lane 2"):
+            _assert_batch_matches_standalone(
+                copied_boundary, standalone, lanes_pairs=lanes_pairs, boundary_pairs=boundary_pairs
+            )
+
+
 @_CUDA
 @pytest.mark.skipif(
     os.environ.get("TORCHZIMTOHRLI_FULL_CUDA") != "1",
@@ -540,16 +725,38 @@ def test_cuda_max_extent_816k_and_64x384k_runtime_probe():
     """Runtime probe at the exact admitted (28, 816_000) and (64, 384_000) ceilings."""
     with torch.no_grad():
         for lanes_pairs, samples in ((28, 816_000), (64, 384_000)):
-            t = torch.arange(samples, device="cuda", dtype=torch.float32)
-            base = torch.sin(t * (2.0 * torch.pi * 440.0 / 48_000.0)) * 0.5
-            ref = base.unsqueeze(0).expand(lanes_pairs, samples).contiguous()
-            est = (base.roll(19) * 0.7).unsqueeze(0).expand(lanes_pairs, samples).contiguous()
-            # Perturb the final lane so we verify the highest flat index lane computes independently
-            est[-1] = -est[-1]
+            probe_lanes, boundary_pairs = _lane_isolation_probe_spec(lanes_pairs, samples)
+            ref, est = _build_lane_isolation_batch(
+                lanes_pairs, samples, device="cuda", probe_lanes=probe_lanes
+            )
+            standalone = {
+                lane: zimtohrli(est[lane], ref[lane], backend="cuda_fused")
+                for lane in probe_lanes
+            }
+            # Assert first-lane vs last-lane and chunk-boundary separation BEFORE batching.
+            _assert_standalone_lane_separation(
+                standalone, lanes_pairs=lanes_pairs, boundary_pairs=boundary_pairs
+            )
             batch_out = zimtohrli(est, ref, backend="cuda_fused")
-            assert batch_out.shape == (lanes_pairs,)
-            assert torch.isfinite(batch_out).all()
-            last_single = zimtohrli(est[-1], ref[-1], backend="cuda_fused")
-            assert torch.equal(batch_out[-1], last_single)
-            del ref, est, batch_out
+            _assert_batch_matches_standalone(
+                batch_out, standalone, lanes_pairs=lanes_pairs, boundary_pairs=boundary_pairs
+            )
+            # Planted lane-copy negative controls prove the check rejects lane aliasing.
+            copied_last = batch_out.clone()
+            copied_last[-1] = copied_last[0]
+            with pytest.raises(AssertionError, match=f"lane isolation mismatch at lane {lanes_pairs - 1}"):
+                _assert_batch_matches_standalone(
+                    copied_last, standalone, lanes_pairs=lanes_pairs, boundary_pairs=boundary_pairs
+                )
+            for left, right in boundary_pairs:
+                copied_boundary = batch_out.clone()
+                copied_boundary[right] = copied_boundary[left]
+                with pytest.raises(AssertionError, match=f"lane isolation mismatch at lane {right}"):
+                    _assert_batch_matches_standalone(
+                        copied_boundary,
+                        standalone,
+                        lanes_pairs=lanes_pairs,
+                        boundary_pairs=boundary_pairs,
+                    )
+            del ref, est, batch_out, standalone
             torch.cuda.empty_cache()
