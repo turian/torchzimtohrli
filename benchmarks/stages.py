@@ -20,6 +20,12 @@ else:
 
     sys.path.pop(0)
 
+OBSERVATION_ORIGINS = (
+    "executed_public_call",
+    "diagnostic_replay",
+    "independent_reconstruction",
+    "predicted_dispatch",
+)
 
 _STAGES = (
     "input_copy", "validation", "combine", "drive", "filterbank", "perceptual",
@@ -173,13 +179,18 @@ def profile(args, report):
         for name, values in seconds.items():
             summary = measure.stats(values, audio_seconds)
             del summary["audio_seconds_per_second"]
-            stages[name] = dict(summary, extra_peak_allocated_bytes=peak_bytes.get(name))
+            stages[name] = dict(
+                summary,
+                extra_peak_allocated_bytes=peak_bytes.get(name),
+                observation_origin="diagnostic_replay",
+            )
         if args.device == "cuda":
             report.update(
                 nvidia_driver=measure.nvidia_driver(),
                 cuda_runtime_version=measure.cuda_runtime_version(torch),
             )
         report.update(
+            observation_origin="diagnostic_replay",
             stages=stages,
             slowest_stage_by_median=max(
                 stages, key=lambda name: stages[name]["median_seconds"]
@@ -207,6 +218,7 @@ def main(argv=None):
     report = dict(
         {key: value for key, value in vars(args).items() if key != "workers"},
         schema="stages-v1",
+        observation_origin="diagnostic_replay",
         python=platform.python_version(),
         processor=measure.cpu_name(),
         timer="time.perf_counter",

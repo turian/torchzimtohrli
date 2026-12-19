@@ -21,6 +21,12 @@ from torchzimtohrli._perceptual import scale_fingerprint
 
 EPS = torch.finfo(torch.float32).eps
 STEPS = (2**-8, 2**-9, 2**-10, 2**-11)
+OBSERVATION_ORIGINS = (
+    "executed_public_call",
+    "diagnostic_replay",
+    "independent_reconstruction",
+    "predicted_dispatch",
+)
 CASES = {
     "gain-1137": ("gain", 1137),
     "signs-1137": ("splitmix64", 1137),
@@ -203,7 +209,9 @@ def observe(
             raise RuntimeError("live NSIM alignment or scaled inputs differ from diagnostic replay")
     route = alignment_trace(a, b)
     stats = {}
-    similarity = nsim(a, b, trace.paths, trace.lengths, trace=stats)
+    similarity = nsim(
+        a, b, trace.paths, trace.lengths, trace=stats, validate_operands=True
+    )
     coordinates = path.tolist()
     winners = scale.indices[0].tolist()
     if (
@@ -240,6 +248,9 @@ def observe(
         "distance": float(score),
         "backend": diag_backend,
         "live_nsim_verified": live is not None,
+        "observation_origin": (
+            "executed_public_call" if live is not None else "diagnostic_replay"
+        ),
         "maxima": maxima.tolist(),
         "margins": margins,
         "strict": min(gaps) > 0 and bool((maxima > 0).all()),
@@ -455,7 +466,9 @@ def run(device: str, case: str = "gain-1137") -> dict:
     original, g = gradient_at(a, x)
     stats = conditioning(g)
     report = {
-        "protocol": "directional-f32-v3", "case": case, "direction": name, "device": device,
+        "protocol": "directional-f32-v3",
+        "observation_origin": "executed_public_call",
+        "case": case, "direction": name, "device": device,
         "direction_sha256": _digest(direction), "gradient_sha256": _digest(g),
         "torch": torch.__version__,
         "python": platform.python_version(), "dtype": str(x.dtype), "rate": 48000,

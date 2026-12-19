@@ -66,6 +66,12 @@ hash_alignment_path = _protocol.hash_alignment_path
 write_private_text = _protocol.write_private_text
 
 DEFAULT_PATH_CHECK_STRIDE = 10
+OBSERVATION_ORIGINS = (
+    "executed_public_call",
+    "diagnostic_replay",
+    "independent_reconstruction",
+    "predicted_dispatch",
+)
 DETERMINISTIC_BOUNDARY_LENGTHS = (
     1,
     2,
@@ -558,6 +564,7 @@ def _evaluate_fmad_control_step(
     clean_hex = float32_to_hex(clean_val)
     mutated_hex = float32_to_hex(mutated_val)
     return {
+        "observation_origin": "executed_public_call",
         "samples": int(samples),
         "seed": int(seed),
         "amp": float(amp),
@@ -712,6 +719,7 @@ def run_planted_controls(
                 baseline_torch=snap,
             )
             witness = {
+                "observation_origin": "diagnostic_replay",
                 "samples": samples,
                 "seed": seed,
                 "amp": amp,
@@ -794,6 +802,7 @@ def run_planted_controls(
             )
             if cls.classification != "dtw_tie_flip":
                 witness = {
+                    "observation_origin": "diagnostic_replay",
                     "samples": samples,
                     "seed": seed,
                     "amp": amp,
@@ -1011,6 +1020,7 @@ def _check_stereo_and_backend_parity(
     if len(public_none_vals) != channels or len(got_vals) != channels:
         findings.append(
             {
+                "observation_origin": "executed_public_call",
                 "case": case_label,
                 "family": family,
                 "backend": bkey,
@@ -1049,6 +1059,8 @@ def _check_stereo_and_backend_parity(
     if not (all_pub_finite and mean_ok and rms_ok):
         findings.append(
             {
+                "observation_origin": "executed_public_call",
+                "public_backend_origin": "predicted_dispatch",
                 "case": case_label,
                 "family": family,
                 "backend": bkey,
@@ -1078,6 +1090,8 @@ def _check_stereo_and_backend_parity(
         if not exact_match:
             findings.append(
                 {
+                    "observation_origin": "executed_public_call",
+                    "public_backend_origin": "predicted_dispatch",
                     "case": case_label,
                     "family": family,
                     "backend": bkey,
@@ -1101,6 +1115,8 @@ def _check_stereo_and_backend_parity(
         if not math.isfinite(max_diff) or max_diff > abs_tol:
             findings.append(
                 {
+                    "observation_origin": "executed_public_call",
+                    "public_backend_origin": "predicted_dispatch",
                     "case": case_label,
                     "family": family,
                     "backend": bkey,
@@ -1141,6 +1157,7 @@ def _verify_stereo_mono_replay_parity(
     both_finite = math.isfinite(stereo_val) and math.isfinite(mono_snap.distance)
     abs_diff = abs(stereo_val - mono_snap.distance) if both_finite else math.inf
     return {
+        "observation_origin": "diagnostic_replay",
         "case": case_label,
         "family": family,
         "backend": backend,
@@ -1279,22 +1296,25 @@ def _evaluate_channel_comparison(
     ):
         input_sha, ref_sha, est_sha = get_hashes()
         stats["non_bit_exact_witnesses"].append(
-            build_non_bit_exact_witness(
-                case_label=case_label,
-                family=family,
-                backend=bkey,
-                channel=ch,
-                samples=samples,
-                input_sha256=input_sha,
-                ref_sha256=ref_sha,
-                est_sha256=est_sha,
-                torch_f32_hex=val_hex,
-                cpp_f32_hex=cpp_r.dist_f32_hex,
-                torch_path_len=torch_snap.path_len,
-                torch_path_sha256=torch_snap.path_sha256,
-                cpp_path_len=cpp_r.path_len,
-                cpp_path_sha256=cpp_r.path_sha256,
-            )
+            {
+                "observation_origin": "diagnostic_replay",
+                **build_non_bit_exact_witness(
+                    case_label=case_label,
+                    family=family,
+                    backend=bkey,
+                    channel=ch,
+                    samples=samples,
+                    input_sha256=input_sha,
+                    ref_sha256=ref_sha,
+                    est_sha256=est_sha,
+                    torch_f32_hex=val_hex,
+                    cpp_f32_hex=cpp_r.dist_f32_hex,
+                    torch_path_len=torch_snap.path_len,
+                    torch_path_sha256=torch_snap.path_sha256,
+                    cpp_path_len=cpp_r.path_len,
+                    cpp_path_sha256=cpp_r.path_sha256,
+                ),
+            }
         )
 
     if abs_diff <= abs_tol:
@@ -1308,6 +1328,7 @@ def _evaluate_channel_comparison(
             if len(stats["above_threshold_divergences"]) < 50:
                 stats["above_threshold_divergences"].append(
                     {
+                        "observation_origin": "diagnostic_replay",
                         "case": case_label,
                         "family": family,
                         "backend": bkey,
@@ -1346,6 +1367,7 @@ def _evaluate_channel_comparison(
     ]
     input_sha, ref_sha, est_sha = get_hashes()
     witness = {
+        "observation_origin": "diagnostic_replay",
         "case": case_label,
         "family": family,
         "backend": bkey,
@@ -1841,6 +1863,7 @@ def build_public_summary(
     """Build a confidentiality-safe stdout summary omitting all per-case witness payloads."""
     summary: dict[str, Any] = {
         "harness_role": report.get("harness_role"),
+        "observation_origin": report.get("observation_origin", "executed_public_call"),
         "witnesses_redacted": True,
         "private_report_written": bool(private_report_written),
         "private_report_sha256": private_report_sha256,
@@ -2019,6 +2042,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report: dict[str, Any] = {
         "harness_role": "discovery_tooling",
+        "observation_origin": "executed_public_call",
         "environment": env,
         "mode": args.mode,
         "triage_abs_threshold": args.abs_tol,
