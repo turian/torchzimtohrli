@@ -5,6 +5,7 @@ import json
 import struct
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import numpy as np
@@ -444,3 +445,20 @@ def test_load_candidate_version_rejects_standalone_or_foreign_checkout(tmp_path)
         (synthetic_repo / "pyproject.toml").write_text(bad_toml, encoding="utf-8")
         with pytest.raises(ValueError, match=r"project\.version"):
             worker._load_candidate_version(synthetic_script)
+
+    # Planted pyproject.toml missing [project] (or with non-table project) is rejected.
+    for missing_project in (
+        "",
+        "[build-system]\nrequires = []\n",
+        'project = "torchzimtohrli"\n',
+    ):
+        (synthetic_repo / "pyproject.toml").write_text(missing_project, encoding="utf-8")
+        with pytest.raises(ValueError, match=r"project\.name == 'torchzimtohrli'"):
+            worker._load_candidate_version(synthetic_script)
+
+    # Planted malformed TOML fails closed with tomllib.TOMLDecodeError.
+    (synthetic_repo / "pyproject.toml").write_text(
+        '[project\nname = "torchzimtohrli"\nversion = "0.9.3"\n', encoding="utf-8"
+    )
+    with pytest.raises(tomllib.TOMLDecodeError):
+        worker._load_candidate_version(synthetic_script)
