@@ -238,13 +238,24 @@ during `forward`, this leaves the metric in TorchMetrics' temporary empty
 batch state (`total == 0`) or with the previous grad mode unrestored.
 `load_state_dict` validates and losslessly promotes any supplied
 `sum_distance` to `torch.float64` (finite and non-negative) and `total` to
-`torch.int64` (non-negative) before mutating state, rejecting invalid dtypes,
-layouts, shapes, values or cross-`meta` transfers (`assign=False`) atomically
-while leaving prior state and `_computed` untouched. With `assign=False`
+`torch.int64` (non-negative, with `sum_distance == 0` whenever `total == 0`)
+before mutating state, rejecting invalid dtypes, layouts, shapes, values,
+inconsistent zero-count sums, or cross-`meta` transfers (`assign=False`)
+atomically while leaving prior state and `_computed` untouched. Direct
+`metric.load_state_dict(..., strict=True)` calls also roll back atomically on
+unexpected or missing keys, preserving prior totals and cached results. When
+`Zimtohrli` is loaded as a submodule through an outer `nn.Module.load_state_dict(..., strict=True)`,
+invalid `Zimtohrli` entries still fail atomically before mutating the metric,
+but PyTorch provides no cross-submodule rollback if `Zimtohrli`'s own entries
+are valid and the parent call later raises `RuntimeError` for a parent or
+sibling unexpected/missing key. With `assign=False`
 loaded tensors are copied onto the metric's current device; `assign=True`
 adopts the incoming device (including `meta` materialization) and rejects
 partial loads that would split `sum_distance` and `total` across devices. We
 can correct the input and continue when the device and process remain usable.
+Accumulation in `update`, `forward`, and `merge_state` checks `int64` count
+addition and `float64` sum finiteness before committing and raises
+`OverflowError` atomically on overflow.
 A new forward call returns its batch mean with its
 own gradient path attached while storing a detached copy in `_forward_cache`,
 so dropping the returned tensor releases the batch's autograd graph and saved
@@ -253,11 +264,15 @@ differentiable forward call. We never backpropagate through earlier batches,
 and we keep persistent metric state detached from reverse-mode graphs,
 forward-mode tangents and `torch.inference_mode()`.
 
-`merge_state` copies incoming scalar totals onto the receiving metric's device
-without mutating the source metric or dictionary, rejects non-`float64`
-`sum_distance` and non-`int64` `total` tensors with `TypeError`, and refuses
-cross-device merges involving dataless `meta` tensors with `RuntimeError`,
-leaving the receiver unchanged.
+`merge_state` applies the same scalar, layout, finiteness, non-negativity,
+and `total == 0 => sum_distance == 0` state contract as `load_state_dict`
+while requiring canonical `torch.float64` `sum_distance` and `torch.int64`
+`total` tensors. It copies incoming scalar totals onto the receiving metric's
+device without mutating the source metric or dictionary, rejects non-tensor
+scalars and non-canonical dtypes with `TypeError`, rejects functorch-wrapped,
+forward-AD dual, grad-tracking, or cross-device `meta` tensors with
+`RuntimeError`, and rejects `int64`/`float64` accumulation overflow with
+`OverflowError`, leaving the receiver unchanged.
 
 Automatic synchronization can fail separately during `metric.compute()`
 or a forward call with `dist_sync_on_step=True`. We restore the local
@@ -285,7 +300,12 @@ retains `float64` accumulation, `float32` results and finite gradients.
 We can group `Zimtohrli` inside `torchmetrics.MetricCollection` (for example
 `MetricCollection({"zimtohrli": Zimtohrli()})`) for `forward`, `update`,
 `compute`, `reset` and `clone`; casts applied to the collection preserve the
-same `float64` and `int64` state dtypes.
+same `float64` and `int64` state dtypes. When placing multiple `Zimtohrli`
+instances with different `channel_dim`, `channel_reduction`, or `backend`
+options in one `MetricCollection`, pass `compute_groups=False`: TorchMetrics'
+default `compute_groups=True` merges metrics whose states match on the first
+batch (for example, mono `[B, 1, T]` audio) and then skips updating grouped
+peers on subsequent stereo `[B, 2, T]` batches.
 
 In distributed training we keep `Zimtohrli` outside
 `torch.nn.parallel.DistributedDataParallel` (DDP) as a separate per-rank metric
@@ -301,6 +321,11 @@ update locally on its own batch and lets TorchMetrics reduce `sum_distance` and
 with `dist_sync_on_step=True`). Because both the sum and waveform count are
 summed independently before dividing, the synchronized mean matches the
 concatenated single-rank reference even when per-rank batch sizes differ.
+While distributed synchronization is active (`sync_on_compute=True` with an
+initialized process group), `compute()` bypasses local `_computed` caching so
+every rank enters the collective even when only a subset of ranks called
+`update()` since the previous `compute()` without `reset()`; single-process
+`compute()` caching remains intact.
 
 When `Zimtohrli` runs inside `torch.utils.checkpoint.checkpoint` (with either
 `use_reentrant=True` or `use_reentrant=False`, including with
