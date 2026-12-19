@@ -1,6 +1,7 @@
 """TorchMetrics Audio conventions exercised through the installed package."""
 
 import inspect
+import sys
 import warnings
 
 import pytest
@@ -815,11 +816,14 @@ def _issue_303_pair_and_dist() -> tuple[torch.Tensor, torch.Tensor, float]:
 
 
 class _UncheckedStateDictMetric(Zimtohrli):
-    """Planted-mistake control: pre-fix _load_from_state_dict delegates directly to Metric."""
+    """Planted-mistake control: pre-fix _load_from_state_dict and _reduce_states delegate directly to Metric."""
 
     def _load_from_state_dict(self, *args, **kwargs) -> None:
         self._computed = None
         Metric._load_from_state_dict(self, *args, **kwargs)
+
+    def _reduce_states(self, incoming_state) -> None:
+        Metric._reduce_states(self, incoming_state)
 
 
 class TestMetricStateDictDtypeHardening:
@@ -950,8 +954,8 @@ class TestMetricStateDictDtypeHardening:
         with pytest.raises(TypeError, match="torch.float64|torch.int64"):
             Zimtohrli().merge_state(broken_3)
 
-        # Pre-fix merge_state (Metric.merge_state directly) silently corrupts total to float32(-1.5).
-        unguarded_receiver = Zimtohrli()
+        # Pre-fix merge_state (Metric.merge_state with unguarded _reduce_states) silently corrupts total to float32(-1.5).
+        unguarded_receiver = _UncheckedStateDictMetric()
         Metric.merge_state(unguarded_receiver, broken_3)
         assert unguarded_receiver.total.dtype == torch.float32
         assert unguarded_receiver.total.item() == -1.5
@@ -980,7 +984,7 @@ class TestMetricStateDictDtypeHardening:
                     warnings.simplefilter("ignore", UserWarning)
                     torch.testing.assert_close(m.compute(), torch.tensor(0.5, dtype=torch.float32))
 
-        # strict=True still rejects unexpected keys; strict=False reports them.
+        # strict=True rejects unexpected keys atomically; strict=False reports them.
         m_strict = Zimtohrli()
         m_strict.persistent(True)
         with pytest.raises(RuntimeError):
@@ -989,6 +993,8 @@ class TestMetricStateDictDtypeHardening:
                 "total": torch.tensor(1, dtype=torch.int32),
                 "extra_key": torch.tensor(0),
             }, strict=True)
+        assert m_strict.sum_distance.item() == 0.0
+        assert m_strict.total.item() == 0
         res = m_strict.load_state_dict({
             "sum_distance": torch.tensor(0.5, dtype=torch.float16),
             "total": torch.tensor(1, dtype=torch.int32),
@@ -1220,3 +1226,522 @@ class TestMetricStateDictDtypeHardening:
             assert torch.equal(metric.sum_distance, before_sum)
             assert torch.equal(metric.total, before_total)
             assert metric._computed is before_computed
+
+
+class _UncachedDistributedBypassMetric(Zimtohrli):
+    """Planted-mistake control: pre-fix _wrap_compute returns stale local _computed in distributed mode."""
+
+    def _wrap_compute(self, compute):
+        return Metric._wrap_compute(self, compute)
+
+
+class TestMetricStateContractHardening:
+    def test_merge_state_enforces_full_state_contract_atomically(self):
+        receiver = Zimtohrli()
+        receiver.persistent(True)
+        receiver.load_state_dict({
+            "sum_distance": torch.tensor(0.75, dtype=torch.float64),
+            "total": torch.tensor(3, dtype=torch.int64),
+        })
+        before_sum = receiver.sum_distance.clone()
+        before_total = receiver.total.clone()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            before_computed = receiver.compute()
+
+        bad_merge_cases = (
+            ("nan_sum", ValueError, {
+                "sum_distance": torch.tensor(float("nan"), dtype=torch.float64),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("pos_inf_sum", ValueError, {
+                "sum_distance": torch.tensor(float("inf"), dtype=torch.float64),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("neg_inf_sum", ValueError, {
+                "sum_distance": torch.tensor(float("-inf"), dtype=torch.float64),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("neg_sum", ValueError, {
+                "sum_distance": torch.tensor(-0.25, dtype=torch.float64),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("neg_total", ValueError, {
+                "sum_distance": torch.tensor(0.25, dtype=torch.float64),
+                "total": torch.tensor(-1, dtype=torch.int64),
+            }),
+            ("positive_sum_zero_total", ValueError, {
+                "sum_distance": torch.tensor(1.0, dtype=torch.float64),
+                "total": torch.tensor(0, dtype=torch.int64),
+            }),
+            ("non_scalar_sum", ValueError, {
+                "sum_distance": torch.tensor([0.25], dtype=torch.float64),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("non_scalar_total", ValueError, {
+                "sum_distance": torch.tensor(0.25, dtype=torch.float64),
+                "total": torch.tensor([1], dtype=torch.int64),
+            }),
+            ("python_float_sum", TypeError, {
+                "sum_distance": 0.25,
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("python_int_total", TypeError, {
+                "sum_distance": torch.tensor(0.25, dtype=torch.float64),
+                "total": 1,
+            }),
+            ("sparse_sum", TypeError, {
+                "sum_distance": torch.zeros((), dtype=torch.float64).to_sparse(),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("nested_sum", TypeError, {
+                "sum_distance": torch.nested.nested_tensor(
+                    [torch.tensor([0.25], dtype=torch.float64)], layout=torch.jagged
+                ),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("grad_tracking_sum", RuntimeError, {
+                "sum_distance": torch.tensor(0.25, dtype=torch.float64, requires_grad=True),
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+            ("missing_total", ValueError, {
+                "sum_distance": torch.tensor(0.25, dtype=torch.float64),
+            }),
+            ("missing_sum", ValueError, {
+                "total": torch.tensor(1, dtype=torch.int64),
+            }),
+        )
+
+        for label, exc_type, bad_state in bad_merge_cases:
+            with pytest.raises(exc_type):
+                receiver.merge_state(bad_state)
+            assert torch.equal(receiver.sum_distance, before_sum), label
+            assert torch.equal(receiver.total, before_total), label
+            assert receiver._computed is before_computed, label
+
+        # Forward-AD dual tensor rejected atomically by merge_state.
+        with torch.autograd.forward_ad.dual_level():
+            dual_sum = torch.autograd.forward_ad.make_dual(
+                torch.tensor(0.25, dtype=torch.float64),
+                torch.tensor(1.0, dtype=torch.float64),
+            )
+            with pytest.raises(RuntimeError, match="dual"):
+                receiver.merge_state({
+                    "sum_distance": dual_sum,
+                    "total": torch.tensor(1, dtype=torch.int64),
+                })
+        assert torch.equal(receiver.sum_distance, before_sum)
+        assert torch.equal(receiver.total, before_total)
+        assert receiver._computed is before_computed
+
+        # Functorch-wrapped tensor rejected atomically by merge_state.
+        def _merge_wrapped(x: torch.Tensor) -> torch.Tensor:
+            receiver.merge_state({
+                "sum_distance": x,
+                "total": torch.tensor(1, dtype=torch.int64),
+            })
+            return x
+
+        with pytest.raises(RuntimeError, match="functorch"):
+            torch.func.vmap(_merge_wrapped)(torch.tensor([0.25, 0.5], dtype=torch.float64))
+        assert torch.equal(receiver.sum_distance, before_sum)
+        assert torch.equal(receiver.total, before_total)
+        assert receiver._computed is before_computed
+
+        # Empty valid state (sum_distance == 0, total == 0) still merges cleanly.
+        receiver.merge_state({
+            "sum_distance": torch.tensor(0.0, dtype=torch.float64),
+            "total": torch.tensor(0, dtype=torch.int64),
+        })
+        assert torch.equal(receiver.sum_distance, before_sum)
+        assert torch.equal(receiver.total, before_total)
+
+        # Planted-mistake negative control: unguarded Metric.merge_state + Metric._reduce_states
+        # broadcasts 1-D shapes, accepts Python scalars, and merges (sum > 0, total == 0) into +inf.
+        unguarded_shape = _UncheckedStateDictMetric()
+        Metric.merge_state(unguarded_shape, {
+            "sum_distance": torch.tensor([0.5], dtype=torch.float64),
+            "total": torch.tensor(1, dtype=torch.int64),
+        })
+        assert unguarded_shape.sum_distance.shape == (1,)
+
+        unguarded_scalar = _UncheckedStateDictMetric()
+        Metric.merge_state(unguarded_scalar, {"sum_distance": 0.5, "total": 1})
+        assert unguarded_scalar.sum_distance.item() == 0.5 and unguarded_scalar.total.item() == 1
+
+        unguarded_inf = _UncheckedStateDictMetric()
+        Metric.merge_state(unguarded_inf, {
+            "sum_distance": torch.tensor(1.0, dtype=torch.float64),
+            "total": torch.tensor(0, dtype=torch.int64),
+        })
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            assert torch.isinf(unguarded_inf.compute()).item()
+
+    def test_zero_total_positive_sum_rejected_on_load_atomically(self):
+        metric = Zimtohrli()
+        metric.persistent(True)
+        metric.load_state_dict({
+            "sum_distance": torch.tensor(0.5, dtype=torch.float64),
+            "total": torch.tensor(2, dtype=torch.int64),
+        })
+        before_sum = metric.sum_distance.clone()
+        before_total = metric.total.clone()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            before_computed = metric.compute()
+
+        for strict in (True, False):
+            for assign in (False, True):
+                for sum_dtype in (torch.float32, torch.float64):
+                    with pytest.raises(ValueError, match="total.*0|0"):
+                        metric.load_state_dict({
+                            "sum_distance": torch.tensor(1.0, dtype=sum_dtype),
+                            "total": torch.tensor(0, dtype=torch.int64),
+                        }, strict=strict, assign=assign)
+                    assert torch.equal(metric.sum_distance, before_sum)
+                    assert torch.equal(metric.total, before_total)
+                    assert metric._computed is before_computed
+
+        # Partial strict=False load that would leave (sum > 0, total == 0) fails atomically.
+        with pytest.raises(ValueError, match="total.*0|0"):
+            metric.load_state_dict({"total": torch.tensor(0, dtype=torch.int64)}, strict=False)
+        assert torch.equal(metric.sum_distance, before_sum)
+        assert torch.equal(metric.total, before_total)
+        assert metric._computed is before_computed
+
+        empty_metric = Zimtohrli()
+        empty_metric.persistent(True)
+        with pytest.raises(ValueError, match="total.*0|0"):
+            empty_metric.load_state_dict(
+                {"sum_distance": torch.tensor(0.5, dtype=torch.float64)}, strict=False
+            )
+        assert empty_metric.sum_distance.item() == 0.0 and empty_metric.total.item() == 0
+
+        # Valid empty state (0.0, 0) loads cleanly and compute() returns documented NaN.
+        metric.load_state_dict({
+            "sum_distance": torch.tensor(0.0, dtype=torch.float64),
+            "total": torch.tensor(0, dtype=torch.int64),
+        })
+        assert metric.sum_distance.item() == 0.0 and metric.total.item() == 0
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            assert torch.isnan(metric.compute()).item()
+
+        # Planted-mistake negative control: pre-fix loader accepts (sum > 0, total == 0) -> +inf.
+        broken = _UncheckedStateDictMetric()
+        broken.persistent(True)
+        broken.load_state_dict({
+            "sum_distance": torch.tensor(1.0, dtype=torch.float64),
+            "total": torch.tensor(0, dtype=torch.int64),
+        })
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            assert torch.isinf(broken.compute()).item()
+
+    def test_checked_int64_and_float64_overflow_rejected_atomically(self, monkeypatch):
+        pair_pred, pair_ref, _ = _issue_303_pair_and_dist()
+        int64_max = (1 << 63) - 1
+
+        # 1. total == 2**63 - 1 rejects update(), forward(), and merge_state() atomically.
+        for dist_sync_on_step in (False, True):
+            metric = Zimtohrli(
+                dist_sync_on_step=dist_sync_on_step,
+                distributed_available_fn=(lambda: True) if dist_sync_on_step else None,
+                dist_sync_fn=(lambda value, group=None: [value]) if dist_sync_on_step else None,
+            )
+            metric.persistent(True)
+            metric.load_state_dict({
+                "sum_distance": torch.tensor(1.0, dtype=torch.float64),
+                "total": torch.tensor(int64_max, dtype=torch.int64),
+            })
+            before_sum = metric.sum_distance.clone()
+            before_total = metric.total.clone()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                before_computed = metric.compute()
+
+            with pytest.raises(OverflowError, match="int64"):
+                metric.update(pair_pred, pair_ref)
+            assert torch.equal(metric.sum_distance, before_sum)
+            assert torch.equal(metric.total, before_total)
+            assert metric.update_count == 0
+            assert metric._computed is before_computed
+
+            with pytest.raises(OverflowError, match="int64"):
+                metric(pair_pred, pair_ref)
+            assert torch.equal(metric.sum_distance, before_sum)
+            assert torch.equal(metric.total, before_total)
+            assert metric.update_count == 0
+            assert metric._computed is before_computed
+
+            if not dist_sync_on_step:
+                with pytest.raises(OverflowError, match="int64"):
+                    metric.merge_state({
+                        "sum_distance": torch.tensor(0.25, dtype=torch.float64),
+                        "total": torch.tensor(1, dtype=torch.int64),
+                    })
+                assert torch.equal(metric.sum_distance, before_sum)
+                assert torch.equal(metric.total, before_total)
+                assert metric._computed is before_computed
+
+        # 2. 63x self-merge doubles cleanly 62 times to 2**62, then rejects the 63rd atomically.
+        doubler = Zimtohrli()
+        doubler.persistent(True)
+        doubler.load_state_dict({
+            "sum_distance": torch.tensor(0.25, dtype=torch.float64),
+            "total": torch.tensor(1, dtype=torch.int64),
+        })
+        for _ in range(62):
+            doubler.merge_state(doubler.clone())
+        assert doubler.total.item() == 1 << 62
+        before_doubled_sum = doubler.sum_distance.clone()
+        before_doubled_total = doubler.total.clone()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            before_doubled_computed = doubler.compute()
+
+        with pytest.raises(OverflowError, match="int64"):
+            doubler.merge_state(doubler.clone())
+        assert torch.equal(doubler.sum_distance, before_doubled_sum)
+        assert torch.equal(doubler.total, before_doubled_total)
+        assert doubler._computed is before_doubled_computed
+
+        # 3. float64 sum_distance overflow rejected atomically in merge_state(), update(), and forward().
+        fmax_metric = Zimtohrli()
+        fmax_metric.persistent(True)
+        fmax_metric.load_state_dict({
+            "sum_distance": torch.tensor(sys.float_info.max, dtype=torch.float64),
+            "total": torch.tensor(1, dtype=torch.int64),
+        })
+        before_fmax_sum = fmax_metric.sum_distance.clone()
+        before_fmax_total = fmax_metric.total.clone()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            before_fmax_computed = fmax_metric.compute()
+
+        with pytest.raises(OverflowError, match="float64"):
+            fmax_metric.merge_state({
+                "sum_distance": torch.tensor(1.0e308, dtype=torch.float64),
+                "total": torch.tensor(1, dtype=torch.int64),
+            })
+        assert torch.equal(fmax_metric.sum_distance, before_fmax_sum)
+        assert torch.equal(fmax_metric.total, before_fmax_total)
+        assert fmax_metric._computed is before_fmax_computed
+
+        monkeypatch.setattr(
+            "torchzimtohrli.metric.zimtohrli",
+            lambda preds, target, *args, **kwargs: torch.tensor([1.0e308], dtype=torch.float64),
+        )
+        with pytest.raises(OverflowError, match="float64"):
+            fmax_metric.update(pair_pred, pair_ref)
+        assert torch.equal(fmax_metric.sum_distance, before_fmax_sum)
+        assert torch.equal(fmax_metric.total, before_fmax_total)
+        assert fmax_metric._computed is before_fmax_computed
+
+        with pytest.raises(OverflowError, match="float64"):
+            fmax_metric(pair_pred, pair_ref)
+        assert torch.equal(fmax_metric.sum_distance, before_fmax_sum)
+        assert torch.equal(fmax_metric.total, before_fmax_total)
+        assert fmax_metric._computed is before_fmax_computed
+        monkeypatch.undo()
+
+        # 4. Planted-mistake negative control: unguarded Metric._reduce_states wraps int64 negative
+        # and overflows float64 to +inf.
+        unguarded_int = Zimtohrli()
+        unguarded_int.load_state_dict({
+            "sum_distance": torch.tensor(1.0, dtype=torch.float64),
+            "total": torch.tensor(int64_max, dtype=torch.int64),
+        })
+        Metric._reduce_states(unguarded_int, {
+            "sum_distance": torch.tensor(0.25, dtype=torch.float64),
+            "total": torch.tensor(1, dtype=torch.int64),
+        })
+        assert unguarded_int.total.item() == -(1 << 63)
+
+        unguarded_float = Zimtohrli()
+        unguarded_float.load_state_dict({
+            "sum_distance": torch.tensor(1.0e308, dtype=torch.float64),
+            "total": torch.tensor(1, dtype=torch.int64),
+        })
+        Metric._reduce_states(unguarded_float, {
+            "sum_distance": torch.tensor(1.0e308, dtype=torch.float64),
+            "total": torch.tensor(1, dtype=torch.int64),
+        })
+        assert torch.isinf(unguarded_float.sum_distance).item()
+
+    def test_strict_load_state_dict_rejection_is_atomic_and_parent_boundary(self):
+        metric = Zimtohrli()
+        metric.persistent(True)
+        metric.load_state_dict({
+            "sum_distance": torch.tensor(1.5, dtype=torch.float64),
+            "total": torch.tensor(3, dtype=torch.int64),
+        })
+        before_sum = metric.sum_distance.clone()
+        before_total = metric.total.clone()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            before_computed = metric.compute()
+
+        # Direct strict=True load with valid replacement totals + unexpected key is atomic.
+        for assign in (False, True):
+            with pytest.raises(RuntimeError, match="Unexpected key"):
+                metric.load_state_dict({
+                    "sum_distance": torch.tensor(0.25, dtype=torch.float16),
+                    "total": torch.tensor(2, dtype=torch.int32),
+                    "extra_key": torch.tensor(0),
+                }, strict=True, assign=assign)
+            assert torch.equal(metric.sum_distance, before_sum)
+            assert torch.equal(metric.total, before_total)
+            assert metric._computed is before_computed
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                assert metric.compute() is before_computed
+
+        # Direct strict=True load missing a persistent key is atomic.
+        with pytest.raises(RuntimeError, match="Missing key"):
+            metric.load_state_dict({
+                "sum_distance": torch.tensor(0.25, dtype=torch.float64),
+            }, strict=True)
+        assert torch.equal(metric.sum_distance, before_sum)
+        assert torch.equal(metric.total, before_total)
+        assert metric._computed is before_computed
+
+        with pytest.raises(RuntimeError, match="Missing key"):
+            metric.load_state_dict({}, strict=True)
+        assert torch.equal(metric.sum_distance, before_sum)
+        assert torch.equal(metric.total, before_total)
+        assert metric._computed is before_computed
+
+        # Planted-mistake negative control: bypassing Zimtohrli.load_state_dict via
+        # torch.nn.Module.load_state_dict directly mutates metric before raising RuntimeError.
+        leaky = Zimtohrli()
+        leaky.persistent(True)
+        leaky.load_state_dict({
+            "sum_distance": torch.tensor(1.5, dtype=torch.float64),
+            "total": torch.tensor(3, dtype=torch.int64),
+        })
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            leaky_cached = leaky.compute()
+        assert leaky_cached.item() == 0.5
+        with pytest.raises(RuntimeError, match="Unexpected key"):
+            torch.nn.Module.load_state_dict(
+                leaky,
+                {
+                    "sum_distance": torch.tensor(0.25, dtype=torch.float16),
+                    "total": torch.tensor(2, dtype=torch.int32),
+                    "extra_key": torch.tensor(0),
+                },
+                strict=True,
+            )
+        assert leaky.sum_distance.item() == 0.25
+        assert leaky.total.item() == 2
+        assert leaky._computed is None
+
+        # Parent-module boundary: invalid metric entries still fail atomically before mutating
+        # the child metric, whereas PyTorch does not roll back a validly loaded child metric
+        # when the outer Module.load_state_dict(..., strict=True) fails on a sibling key.
+        child = Zimtohrli()
+        child.persistent(True)
+        child.load_state_dict({
+            "sum_distance": torch.tensor(1.5, dtype=torch.float64),
+            "total": torch.tensor(3, dtype=torch.int64),
+        })
+        parent = torch.nn.ModuleDict({"metric": child, "other": torch.nn.Linear(1, 1)})
+        parent_state = parent.state_dict()
+        bad_child_state = dict(parent_state)
+        bad_child_state["metric.sum_distance"] = torch.tensor(float("nan"), dtype=torch.float64)
+        with pytest.raises(ValueError):
+            parent.load_state_dict(bad_child_state, strict=True)
+        assert child.sum_distance.item() == 1.5 and child.total.item() == 3
+
+        sibling_unexpected = dict(parent_state)
+        sibling_unexpected["metric.sum_distance"] = torch.tensor(0.25, dtype=torch.float64)
+        sibling_unexpected["metric.total"] = torch.tensor(2, dtype=torch.int64)
+        sibling_unexpected["other.unexpected"] = torch.tensor(0.0)
+        with pytest.raises(RuntimeError, match="Unexpected key"):
+            parent.load_state_dict(sibling_unexpected, strict=True)
+        assert child.sum_distance.item() == 0.25 and child.total.item() == 2
+
+    def test_distributed_compute_bypasses_local_cache_while_single_process_caches(self):
+        preds, target = pairs()
+
+        # Single-process compute() preserves exact object caching.
+        single = Zimtohrli()
+        single.update(preds[:1], target[:1])
+        cached = single.compute()
+        assert single.compute() is cached
+
+        # Distributed sync active: compute() bypasses local _computed so a rank that skipped
+        # update() still enters the collective and observes remote updates.
+        remote_sum = torch.tensor(0.0, dtype=torch.float64)
+        remote_total = torch.tensor(0, dtype=torch.int64)
+        sync_rounds = 0
+
+        def gather(value: torch.Tensor, group=None):
+            nonlocal sync_rounds
+            if value.is_floating_point():
+                sync_rounds += 1
+                return [value, remote_sum]
+            return [value, remote_total]
+
+        distributed = Zimtohrli(distributed_available_fn=lambda: True, dist_sync_fn=gather)
+        distributed.update(preds[:1], target[:1])
+        s0 = zimtohrli(preds[:1], target[:1]).double().item()
+        s1 = zimtohrli(preds[1:2], target[1:2]).double().item()
+        assert abs(s0 - s1) > 1e-4
+
+        v1 = distributed.compute()
+        assert sync_rounds == 1
+        torch.testing.assert_close(v1, torch.tensor(s0, dtype=torch.float32))
+
+        # Remote rank updates while this rank does NOT call update().
+        remote_sum = torch.tensor(s1, dtype=torch.float64)
+        remote_total = torch.tensor(1, dtype=torch.int64)
+        v2 = distributed.compute()
+        assert sync_rounds == 2
+        torch.testing.assert_close(v2, torch.tensor((s0 + s1) / 2.0, dtype=torch.float32))
+
+        # Opting out via sync_on_compute=False preserves local caching without invoking gather.
+        no_sync_calls = 0
+
+        def unused_gather(value: torch.Tensor, group=None):
+            nonlocal no_sync_calls
+            no_sync_calls += 1
+            return [value]
+
+        local_only = Zimtohrli(
+            sync_on_compute=False,
+            distributed_available_fn=lambda: True,
+            dist_sync_fn=unused_gather,
+        )
+        local_only.update(preds[:1], target[:1])
+        local_cached = local_only.compute()
+        assert local_only.compute() is local_cached
+        assert no_sync_calls == 0
+
+        # Planted-mistake negative control: pre-fix _wrap_compute returns stale cached value
+        # and skips the collective entirely (which deadlocks peers in real distributed runs).
+        stale_rounds = 0
+
+        def stale_gather(value: torch.Tensor, group=None):
+            nonlocal stale_rounds
+            if value.is_floating_point():
+                stale_rounds += 1
+                return [value, remote_sum]
+            return [value, remote_total]
+
+        remote_sum = torch.tensor(0.0, dtype=torch.float64)
+        remote_total = torch.tensor(0, dtype=torch.int64)
+        broken = _UncachedDistributedBypassMetric(
+            distributed_available_fn=lambda: True, dist_sync_fn=stale_gather
+        )
+        broken.update(preds[:1], target[:1])
+        first_broken = broken.compute()
+        assert stale_rounds == 1
+        remote_sum = torch.tensor(s1, dtype=torch.float64)
+        remote_total = torch.tensor(1, dtype=torch.int64)
+        second_broken = broken.compute()
+        assert stale_rounds == 1
+        assert second_broken is first_broken

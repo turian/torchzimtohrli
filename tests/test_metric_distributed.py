@@ -1,8 +1,10 @@
 """Mixed-precision cast hardening, MetricCollection, and two-rank gloo sync for Zimtohrli."""
 
+import datetime
 import os
 import socket
 import sys
+import time
 
 import pytest
 import torch
@@ -530,3 +532,201 @@ def test_two_rank_nccl_uneven_multi_batch_and_partial_final_batches():
         nprocs=2,
         join=True,
     )
+
+
+def _four_distinct_mono_pairs(samples: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Four mono pairs whose cumulative means strictly drop across rounds (d0 -> 2/3 d0 -> 1/2 d0)."""
+    base = torch.linspace(-0.75, 0.75, samples)
+    repeats = (samples + 3) // 4
+    alt = torch.tensor([0.8, -0.8, 0.4, -0.4], dtype=torch.float32).repeat(repeats)[:samples]
+    targets = torch.stack([alt, alt, base, base])
+    preds = torch.stack([
+        torch.zeros_like(alt),
+        torch.zeros_like(alt),
+        base.clone(),
+        base.clone(),
+    ])
+    return preds, targets
+
+
+def _uneven_compute_cache_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    backend: str,
+    samples: int,
+    pg_timeout_seconds: int,
+) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    if backend == "gloo" and "GLOO_SOCKET_IFNAME" not in os.environ:
+        if sys.platform == "darwin":
+            os.environ["GLOO_SOCKET_IFNAME"] = "lo0"
+        elif sys.platform.startswith("linux"):
+            os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    if backend == "nccl":
+        device = torch.device("cuda", rank)
+        torch.cuda.set_device(device)
+    else:
+        device = torch.device("cpu")
+
+    init_kwargs: dict[str, object] = {
+        "backend": backend,
+        "init_method": f"tcp://127.0.0.1:{port}",
+        "rank": rank,
+        "world_size": world_size,
+        "timeout": datetime.timedelta(seconds=pg_timeout_seconds),
+    }
+    if backend == "nccl":
+        init_kwargs["device_id"] = device
+    dist.init_process_group(**init_kwargs)
+    try:
+        preds, targets = _four_distinct_mono_pairs(samples)
+        preds, targets = preds.to(device), targets.to(device)
+        ref_scores = zimtohrli(preds, targets, backend="auto")
+        expected_1 = ref_scores[:2].double().mean().to(torch.float32)
+        expected_2 = ref_scores[:3].double().mean().to(torch.float32)
+        expected_3 = ref_scores[:4].double().mean().to(torch.float32)
+        assert abs(expected_2.item() - expected_1.item()) > 1e-4
+        assert abs(expected_3.item() - expected_2.item()) > 1e-4
+
+        metric = Zimtohrli(backend="auto", dist_sync_on_step=False).to(device)
+
+        # Round 1: both ranks update, then both compute() (populates local _computed).
+        if rank == 0:
+            metric.update(preds[0:1], targets[0:1])
+        else:
+            metric.update(preds[1:2], targets[1:2])
+        val_1 = metric.compute()
+        assert val_1.dtype == torch.float32
+        torch.testing.assert_close(val_1, expected_1, rtol=1e-6, atol=1e-6)
+
+        # Round 2 (no reset): only rank 1 updates; rank 0 must still sync instead of returning stale cache.
+        if rank == 1:
+            metric.update(preds[2:3], targets[2:3])
+        val_2 = metric.compute()
+        assert val_2.dtype == torch.float32
+        torch.testing.assert_close(val_2, expected_2, rtol=1e-6, atol=1e-6)
+
+        # Round 3 (no reset): only rank 0 updates; rank 1 must still sync instead of returning stale cache.
+        if rank == 0:
+            metric.update(preds[3:4], targets[3:4])
+        val_3 = metric.compute()
+        assert val_3.dtype == torch.float32
+        torch.testing.assert_close(val_3, expected_3, rtol=1e-6, atol=1e-6)
+
+        # Round 4 (no reset): neither rank updates; repeated compute() still syncs cleanly.
+        val_4 = metric.compute()
+        assert val_4.dtype == torch.float32
+        torch.testing.assert_close(val_4, expected_3, rtol=1e-6, atol=1e-6)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def _spawn_with_strict_timeout(
+    fn,
+    args: tuple[object, ...],
+    *,
+    nprocs: int,
+    wall_timeout_seconds: float,
+) -> None:
+    ctx = mp.spawn(fn, args=args, nprocs=nprocs, join=False)
+    deadline = time.monotonic() + wall_timeout_seconds
+    while not ctx.join(timeout=0.5):
+        if time.monotonic() > deadline:
+            for proc in ctx.processes:
+                if proc.is_alive():
+                    proc.terminate()
+            for proc in ctx.processes:
+                proc.join(timeout=5.0)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=5.0)
+            pytest.fail(
+                f"Distributed worker timed out after {wall_timeout_seconds:.1f}s (collective deadlock)"
+            )
+
+
+def test_two_rank_gloo_uneven_update_repeated_compute_no_deadlock_or_stale_cache():
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("torch.distributed gloo backend unavailable")
+    port = _free_port()
+    _spawn_with_strict_timeout(
+        _uneven_compute_cache_worker,
+        args=(2, port, "gloo", 96, 20),
+        nprocs=2,
+        wall_timeout_seconds=30.0,
+    )
+
+
+@pytest.mark.skipif(
+    not (
+        torch.cuda.is_available()
+        and torch.cuda.device_count() >= 2
+        and dist.is_available()
+        and dist.is_nccl_available()
+    ),
+    reason="requires >= 2 CUDA GPUs and NCCL",
+)
+def test_two_rank_nccl_uneven_update_repeated_compute_no_deadlock_or_stale_cache():
+    port = _free_port()
+    _spawn_with_strict_timeout(
+        _uneven_compute_cache_worker,
+        args=(2, port, "nccl", 4096, 20),
+        nprocs=2,
+        wall_timeout_seconds=45.0,
+    )
+
+
+def test_metric_collection_mono_first_then_stereo_compute_groups_safety():
+    mono_p, mono_t = _mono_pairs()
+    mono_p = mono_p[:2, None, :]  # [2, 1, 96]
+    mono_t = mono_t[:2, None, :]  # [2, 1, 96]
+    stereo_p, stereo_t = _stereo_pairs()
+    stereo_p = stereo_p[:2]  # [2, 2, 96]
+    stereo_t = stereo_t[:2]  # [2, 2, 96]
+
+    # Standalone references for [B, 1, T] followed by [B, 2, T].
+    ref_mono = Zimtohrli()
+    ref_stereo_rms = Zimtohrli(channel_dim=-2, channel_reduction="rms")
+    for p, t in ((mono_p, mono_t), (stereo_p, stereo_t)):
+        ref_mono.update(p, t)
+        ref_stereo_rms.update(p, t)
+    expected_mono = ref_mono.compute()
+    expected_stereo_rms = ref_stereo_rms.compute()
+    assert ref_mono.total.item() == 6 and ref_stereo_rms.total.item() == 4
+    assert abs(expected_mono.item() - expected_stereo_rms.item()) > 1e-4
+
+    # Safe configuration: compute_groups=False keeps mixed-channel Zimtohrli metrics independent.
+    safe = MetricCollection(
+        {
+            "mono": Zimtohrli(),
+            "stereo_rms": Zimtohrli(channel_dim=-2, channel_reduction="rms"),
+        },
+        compute_groups=False,
+    )
+    safe.update(mono_p, mono_t)
+    safe.update(stereo_p, stereo_t)
+    safe_out = safe.compute()
+    assert safe["mono"].total.item() == 6
+    assert safe["stereo_rms"].total.item() == 4
+    torch.testing.assert_close(safe_out["mono"], expected_mono, rtol=0, atol=0)
+    torch.testing.assert_close(safe_out["stereo_rms"], expected_stereo_rms, rtol=0, atol=0)
+
+    # Negative control: TorchMetrics' default compute_groups=True merges both metrics after the
+    # [B, 1, T] batch (identical initial state) and then skips updating stereo_rms on [B, 2, T].
+    unsafe = MetricCollection(
+        {
+            "mono": Zimtohrli(),
+            "stereo_rms": Zimtohrli(channel_dim=-2, channel_reduction="rms"),
+        },
+        compute_groups=True,
+    )
+    unsafe.update(mono_p, mono_t)
+    assert len(unsafe.compute_groups) == 1
+    unsafe.update(stereo_p, stereo_t)
+    unsafe_out = unsafe.compute()
+    assert unsafe["stereo_rms"].total.item() == 6
+    torch.testing.assert_close(unsafe_out["stereo_rms"], expected_mono, rtol=0, atol=0)
+    assert abs(unsafe_out["stereo_rms"].item() - expected_stereo_rms.item()) > 1e-4
