@@ -78,7 +78,7 @@ class DistributionChecks(unittest.TestCase):
                     _package_fields({name: no_extra}, wheel=wheel)
 
     def test_validate_rejects_wrong_archive_version(self):
-        self.assertEqual(VERSION, "0.9.3")
+        self.assertEqual(VERSION, "0.9.4")
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
         self.assertEqual(VERSION, project["version"])
         tie_spec = importlib.util.spec_from_file_location(
@@ -143,7 +143,7 @@ class DistributionChecks(unittest.TestCase):
         for wheel in (False, True):
             valid = build_files(wheel=wheel, version=VERSION)
             self.assertEqual(validate(valid, wheel=wheel, citation=citation)["version"], VERSION)
-            for wrong in ("0.9.2", "0.9.4"):
+            for wrong in ("0.9.3", "0.9.5"):
                 with self.subTest(wheel=wheel, wrong=wrong):
                     matching_citation = citation.replace(
                         f'\nversion: "{VERSION}"', f'\nversion: "{wrong}"', 1
@@ -154,7 +154,7 @@ class DistributionChecks(unittest.TestCase):
                         validate(bad, wheel=wheel, citation=matching_citation)
 
     def test_installed_probe_rejects_wrong_version(self):
-        self.assertEqual(VERSION, "0.9.3")
+        self.assertEqual(VERSION, "0.9.4")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             purelib = root / "purelib"
@@ -205,10 +205,10 @@ class DistributionChecks(unittest.TestCase):
                     check=False,
                 )
 
-            ok = run_with_installed_version("0.9.3")
+            ok = run_with_installed_version("0.9.4")
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("no-torchmetrics", ok.stdout)
-            for wrong in ("0.9.2", "0.9.4"):
+            for wrong in ("0.9.3", "0.9.5"):
                 with self.subTest(installed=wrong):
                     bad = run_with_installed_version(wrong)
                     self.assertNotEqual(bad.returncode, 0)

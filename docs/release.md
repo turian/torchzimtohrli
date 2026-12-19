@@ -130,13 +130,13 @@ for the Lake and Cargo consumer checks. Only the Torch package goes to PyPI.
 ## Publish and verify
 
 We keep `make deploy` blocked. The [manual workflow](../.github/workflows/publish.yml)
-can publish **only 0.9.3** from `refs/tags/v0.9.3`, paired with the
+can publish **only 0.9.4** from `refs/tags/v0.9.4`, paired with the
 [staging workflow](../.github/workflows/stage.yml) for approved release assets.
 Before dispatch we need a frozen pair, the independent
 [artifact qualification pass](https://github.com/turian/verifyzimtohrli/issues/9),
 [release authorization](https://github.com/turian/torchzimtohrli/issues/12),
 the GitHub `pypi` environment deployment-branch policy rotated
-from `tag: v0.9.2` to `tag: v0.9.3`, and the
+from `tag: v0.9.3` to `tag: v0.9.4`, and the
 [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 for `turian/torchzimtohrli`, workflow `publish.yml`, environment `pypi`.
 

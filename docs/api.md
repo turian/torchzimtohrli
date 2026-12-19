@@ -17,8 +17,8 @@ We no longer export the legacy reference-first helpers `distance` and
 `distance_batch` from top-level `torchzimtohrli`. They remain in internal
 `torchzimtohrli._api` for repository tests and verification harnesses, without
 a SemVer stability guarantee. See
-[COMPATIBILITY.md](../COMPATIBILITY.md) for the `1.0` SemVer contract and
-`0.9.x → 1.0` migration table.
+the [0.9.3 to 0.9.4 migration table](../COMPATIBILITY.md#upgrading-from-093-to-094)
+for the new argument order and channel reductions.
 
 The functional API (`zimtohrli`, `zimtohrli_details`, `ZimtohrliDetails`, and
 `zimtohrli_to_mos`) requires only PyTorch. `Zimtohrli` is imported lazily and

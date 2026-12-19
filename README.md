@@ -5,6 +5,53 @@ For inputs shaped `[..., time]`, `zimtohrli(preds, target)` returns one lower-is
 It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training).
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
+## Upgrading from 0.9.3
+
+> **torchzimtohrli 0.9.4 removes `distance` and `distance_batch` from the
+> top-level namespace.** Both took the reference first. Every remaining
+> positional scoring call takes the degraded estimate first, so a call renamed
+> without reordering silently scores the swapped pair.
+
+On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
+swapping the arguments changed Google's dissimilarity score from 0.01363 to
+0.00958. We migrate each call in four steps.
+
+1. **Roles.** We replace `distance(reference, estimate)` and
+   `distance_batch(reference, estimate)` with
+   `zimtohrli_details(reference=reference, degraded=estimate)` and read
+   `.distance`. The positional equivalent is `zimtohrli(estimate, reference)`.
+2. **Sample rate.** We rename `sample_rate=48_000` to `fs=48_000`.
+3. **Channel pooling.** For `[C, T]` and batched `[B, C, T]` inputs, 0.9.3
+   averaged the channels by default. We pass `channel_dim=-2` to keep
+   that mean and add `channel_reduction="rms"` where the old call passed
+   `reduction="rms"`. Where it passed `reduction="none"`, we omit `channel_dim`.
+4. **Pin.** Until every call is migrated, we pin `torchzimtohrli==0.9.3`.
+
+Importing a removed name raises `ImportError`, and the old `sample_rate` and
+`reduction` keywords raise `TypeError`. A swapped positional order and a
+missing `channel_dim` raise no error.
+
+```python
+import torch
+from torchzimtohrli import zimtohrli, zimtohrli_details
+
+t = torch.arange(192, dtype=torch.float32)
+reference = (0.5 * torch.sin(2 * torch.pi * 440 * t / 48_000)).repeat(2, 1)  # stereo [2, T]
+estimate = 0.6 * reference.roll(23, dims=-1)
+
+# 0.9.3: distance(reference, estimate, sample_rate=48_000)
+details = zimtohrli_details(reference=reference, degraded=estimate, fs=48_000, channel_dim=-2)
+score = zimtohrli(estimate, reference, fs=48_000, channel_dim=-2)
+assert score.shape == () and torch.equal(details.distance, score)
+
+# 0.9.3: distance(reference, estimate, reduction="none")
+per_channel = zimtohrli(estimate, reference, fs=48_000)
+assert per_channel.shape == details.channel_distances.shape == (2,)
+```
+
+The [migration table](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md#upgrading-from-093-to-094)
+maps the 0.9.3 call forms to their 0.9.4 replacements.
+
 ## Background
 
 [Zimtohrli](https://github.com/google/zimtohrli)
@@ -76,7 +123,8 @@ whether the dissimilarity score satisfies mathematical metric axioms).
 
 [Independent exact-wheel verification results (through 0.9.3)](https://github.com/turian/verifyzimtohrli/issues/9)
 and the [v0.9.3 release notes](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.3)
-identify the tested wheel, reference builds and devices.
+identify the tested wheel, reference builds and devices. These records are
+historical and predate 0.9.4.
 
 ### Known limitations of torchzimtohrli
 
@@ -109,7 +157,7 @@ optional `metrics` extra since `0.9.1`. Install it with
 `pip install "torchzimtohrli[metrics]"`. We import `Zimtohrli` lazily, so
 accessing it without the extra raises `ModuleNotFoundError` naming
 `torchzimtohrli[metrics]`. See
-[the compatibility policy and `0.9.x → 1.0` migration guide](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md).
+[the `0.9.3 → 0.9.4` migration guide](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md#upgrading-from-093-to-094).
 
 We tested this locked CPU example with uv 0.13.10 on Linux x86-64 (Python
 `>=3.12`). The lockfile also covers macOS arm64, and CI runs fast CPU smoke
@@ -137,7 +185,7 @@ degraded labels, we provide the strictly keyword-only diagnostic helper
 `zimtohrli_details(reference=..., degraded=...)`. It rejects positional
 arguments with `TypeError`, so asymmetric inputs cannot be silently swapped. See
 [COMPATIBILITY.md](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md)
-for the SemVer `1.x` contract and `0.9.x → 1.0` migration table.
+for the `0.9.3 → 0.9.4` migration table and the SemVer policy we plan for `1.x`.
 
 ```python
 import torch
@@ -372,21 +420,21 @@ profile are witnessed deterministically in
 
 ## Psychoacoustic blind spots and cross-corpus summary
 
-Across `69` deterministic `48 kHz` psychoacoustic probes,
-`torchzimtohrli==0.9.2` CPU matches pinned C++ `Pyohrli` `bca3c9cd` SSE2 to
+Across `69` deterministic `48 kHz` psychoacoustic probes, the historical
+`torchzimtohrli==0.9.2` release on CPU matched pinned C++ `Pyohrli` `bca3c9cd` SSE2 to
 `0.00e+00` on `65/69` probes (max `5.96e-08`, 1 ULP `f32`), and L4 CUDA
-`cuda_fused` matches CPU to `0.00e+00` on all `69/69` probes. These results are
+`cuda_fused` matched CPU to `0.00e+00` on all `69/69` probes. These results are
 `MEASURED` on the `0.9.2` baseline in
 [verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948).
-Exact-wheel `0.9.3` qualification against ODAQ and synthetic controls is
+The historical exact-wheel `0.9.3` qualification against ODAQ and synthetic controls is
 recorded in [verifyzimtohrli#9](https://github.com/turian/verifyzimtohrli/issues/9),
 and reference classifications live in
 [verifyzimtohrli's reference ledger](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md).
 
-The scorer is strictly monotonic on AWGN SNR (`60 → 0 dB`), low-pass cutoff
-(`16 → 3.5 kHz`) and hard clipping (`-9 → -18 dBFS`). It shows strong
+On the 0.9.2 probes the scorer was strictly monotonic on AWGN SNR (`60 → 0 dB`), low-pass cutoff
+(`16 → 3.5 kHz`) and hard clipping (`-9 → -18 dBFS`). It showed strong
 simultaneous masking (`1.05 kHz` in-band `0.000004` vs. `4.0 kHz` out-of-band
-`0.011692`, `~2,600×`) and catches silent-reference injection
+`0.011692`) and caught silent-reference injection
 `(0, x) → 0.050722`. Practitioners should account for four measured blind spots
 and non-metric behaviors inherited from Google's scorer:
 
@@ -473,8 +521,8 @@ from the clean checkout used in the study.
 @software{turian_torchzimtohrli,
   author = {Turian, Joseph},
   title = {{torchzimtohrli}},
-  version = {0.9.3},
-  year = {2026},
+  version = {0.9.4},
+  note = {Development snapshot},
   url = {https://github.com/turian/torchzimtohrli}
 }
 ```

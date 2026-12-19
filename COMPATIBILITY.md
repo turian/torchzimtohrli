@@ -1,13 +1,92 @@
 # Compatibility and Semantic Versioning Policy
 
-Beginning with the `1.0.0` series, torchzimtohrli keeps its public names and
-signatures stable within a major version and keeps scores within the pinned
-reference tolerances. This page states that contract and gives a migration
-guide from `0.9.x`.
+**torchzimtohrli `0.9.4` is a micro release that breaks code written for
+`0.9.3`.** It removes the reference-first functions `distance` and
+`distance_batch` from the top-level namespace and adds no aliases for them.
+This page gives the migration first, then the `0.9.4` public API, then the
+Semantic Versioning policy we plan for the `1.x` series. That policy starts at
+`1.0.0` and covers no `0.9.x` release.
+
+<a id="migration-guide-09x--10"></a>
+
+## Upgrading from 0.9.3 to 0.9.4
+
+Through `0.9.3`, the top-level `torchzimtohrli` namespace mixed prediction-first
+entry points (`zimtohrli(preds, target)`, `Zimtohrli()(preds, target)`) with
+reference-first entry points (`distance(reference, estimate)`,
+`distance_batch(reference, estimate)`). Zimtohrli alignment tie-breaking
+and perceptual scaling are asymmetric, so exposing both positional orders at the
+top level allowed silent argument swaps. For example, swapping a 5,640-sample
+[pair](https://github.com/turian/torchzimtohrli/issues/180) changes Google's dissimilarity score from `0.01363` to `0.00958`.
+
+In `0.9.4`, all positional tensor calls use **`(preds, target)`**
+(degraded/estimate first, clean reference second), and DSP-oriented
+reference-first calls use strictly keyword-only
+**`zimtohrli_details(reference=..., degraded=...)`**.
+
+Code written for `0.9.3` shows four symptoms after the upgrade.
+
+- `from torchzimtohrli import distance` or `distance_batch` raises
+  `ImportError`, and `torchzimtohrli.distance` raises `AttributeError`.
+- `zimtohrli` and `zimtohrli_details` reject the `0.9.3` keywords
+  `sample_rate` and `reduction` with `TypeError`.
+- A call renamed from `distance` to `zimtohrli` with the reference still first
+  raises no error and scores the swapped pair.
+- A `[C, T]` or `[B, C, T]` call that relied on the `0.9.3` default
+  `reduction="mean"` returns one score per channel until we pass
+  `channel_dim=-2`.
+
+We migrate each call in four steps.
+
+1. **Roles.** We replace `distance(reference, estimate)` and
+   `distance_batch(reference, estimate)` with
+   `zimtohrli_details(reference=reference, degraded=estimate)` and read
+   `.distance`. Its keyword-only arguments keep each tensor in its `0.9.3`
+   role. The positional equivalent is `zimtohrli(estimate, reference)`.
+2. **Sample rate.** We rename `sample_rate=48_000` to `fs=48_000`.
+3. **Channel pooling.** For `[C, T]` and batched `[B, C, T]` inputs we
+   pass `channel_dim=-2` to keep the `0.9.3` channel mean, with
+   `channel_reduction="rms"` where the old call passed `reduction="rms"`.
+   Where it passed `reduction="none"`, we omit `channel_dim`.
+4. **Pin.** Until every call is migrated, we pin `torchzimtohrli==0.9.3`.
+
+```python
+import torch
+from torchzimtohrli import zimtohrli, zimtohrli_details
+
+t = torch.arange(192, dtype=torch.float32)
+tone = 0.5 * torch.sin(2 * torch.pi * 440 * t / 48_000)
+refs = tone.repeat(3, 2, 1)                                  # [B, C, T] = [3, 2, 192]
+ests = refs * torch.tensor([1.0, 0.8, 0.6]).view(3, 1, 1)
+
+# 0.9.3: distance_batch(refs, ests, reduction="rms")
+rms = zimtohrli(ests, refs, fs=48_000, channel_dim=-2, channel_reduction="rms")
+assert rms.shape == (3,)
+
+# 0.9.3: distance_batch(refs, ests, reduction="none")
+details = zimtohrli_details(reference=refs, degraded=ests, fs=48_000, channel_dim=-2)
+per_channel = zimtohrli(ests, refs, fs=48_000)
+assert per_channel.shape == details.channel_distances.shape == (3, 2)
+```
+
+| `0.9.3` top-level API | `0.9.4` replacement | Notes |
+| --- | --- | --- |
+| `zimtohrli(preds, target, fs=48_000, backend=...)` | `zimtohrli(preds, target, fs=48_000, backend=...)` | Unchanged. Mono `[..., T]` returns `[...]`. Pass `channel_dim=-2` to pool stereo `[B, 2, T]` to `[B]`. |
+| `Zimtohrli(fs=48_000, backend=...)` | `Zimtohrli(fs=48_000, backend=...)` | Unchanged. Requires `torchzimtohrli[metrics]`. Also accepts `channel_dim` and `channel_reduction`. |
+| `distance(reference, estimate)` (mono `[T]`) | `zimtohrli(estimate, reference, fs=48_000)` or `zimtohrli_details(reference=reference, degraded=estimate).distance` | **Argument order reversed** in `zimtohrli(preds, target)`. Use keyword-only `zimtohrli_details` to keep explicit `reference=` / `degraded=` roles. |
+| `distance(reference, estimate, reduction="none")` (mono `[T]`) | `zimtohrli_details(reference=reference, degraded=estimate).channel_distances` | Preserves the one-element shape `[1]`. The `.distance` field is a scalar. |
+| `distance(..., sample_rate=48_000)` | `zimtohrli(..., fs=48_000)` or `zimtohrli_details(..., fs=48_000)` | Both functions name the sample rate `fs` and raise `TypeError` for `sample_rate`. |
+| `distance(reference, estimate, reduction="mean")` (stereo `[2, T]`) | `zimtohrli(estimate, reference, fs=48_000, channel_dim=-2)` | Returns scalar arithmetic channel mean. `reduction="mean"` was the `0.9.3` default. |
+| `distance(reference, estimate, reduction="rms")` (stereo `[2, T]`) | `zimtohrli(estimate, reference, fs=48_000, channel_dim=-2, channel_reduction="rms")` | Returns scalar stereo RMS (Google CLI / ODAQ convention). |
+| `distance(reference, estimate, reduction="none")` (stereo `[2, T]`) | `zimtohrli(estimate, reference, fs=48_000)` or `zimtohrli_details(reference=reference, degraded=estimate, channel_dim=-2).channel_distances` | Returns unreduced `[2]` per-channel dissimilarities. |
+| `distance_batch(refs, ests, reduction="mean")` (`[B, C, T]`) | `zimtohrli(ests, refs, fs=48_000, channel_dim=-2)` | **Argument order reversed** (`preds=ests`, `target=refs`). Returns `[B]`. `reduction="mean"` was the `0.9.3` default. |
+| `distance_batch(refs, ests, reduction="rms")` (`[B, C, T]`) | `zimtohrli(ests, refs, fs=48_000, channel_dim=-2, channel_reduction="rms")` | Returns `[B]` stereo RMS per example. |
+| `distance_batch(refs, ests, reduction="none")` (`[B, C, T]`) | `zimtohrli(ests, refs, fs=48_000)` or `zimtohrli_details(reference=refs, degraded=ests, channel_dim=-2).channel_distances` | Returns `[B, C]` per-channel dissimilarities. |
+| `from torchzimtohrli import distance, distance_batch` | Removed from the top-level namespace | Migrate to `zimtohrli` or `zimtohrli_details`. Internal `_api.distance` and `_api.distance_batch` remain only for repository tests and verification harnesses. They sit outside the public API and can change in any release. |
 
 ## Public API surface
 
-The stable public namespace of torchzimtohrli consists of the five names
+In `0.9.4`, the public namespace of torchzimtohrli consists of the five names
 exported in `torchzimtohrli.__all__` plus the lazily resolved module attribute
 `torchzimtohrli.__version__` (kept outside `__all__` so `from torchzimtohrli import *`
 never overwrites a caller's `__version__`):
@@ -26,10 +105,16 @@ We maintain internal submodules under `torchzimtohrli.*` (including `torchzimtoh
 `torchzimtohrli._filterbank`, `torchzimtohrli._inputs`, `torchzimtohrli._nsim`,
 `torchzimtohrli._perceptual`, and `torchzimtohrli._resonator`) for internal
 tests and [verifyzimtohrli](https://github.com/turian/verifyzimtohrli)
-observers. They fall outside the SemVer `1.0` stability guarantee and may
-change or be reorganized without a major version bump.
+observers. They fall outside the public API and the planned `1.x` guarantee
+below, and they can change or be reorganized in any release.
 
 ## Semantic Versioning (`1.x`): API + reference-tolerance SemVer
+
+This section states the policy we plan for `1.0.0` and later. It does not
+apply to `0.9.x` releases, which can change the public API in a micro release,
+as `0.9.4` does. Beginning with `1.0.0`, we plan to keep public names and
+signatures stable within a major version and to keep scores within the pinned
+reference tolerances.
 
 Across `1.x` we follow **API + reference-tolerance Semantic Versioning**. The
 version number tracks the public API and agreement with the pinned reference
@@ -73,31 +158,3 @@ tie-breaking, gradient numerics, or edge-case behavior documents the exact
 change, witness, and measured drift against `google_bca3c9cd` in the GitHub
 Release notes and records pinned-reference findings in
 [verifyzimtohrli's reference ledger](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md).
-
-## Migration guide: `0.9.x` → `1.0`
-
-Prior to `1.0`, the top-level `torchzimtohrli` namespace mixed prediction-first
-entry points (`zimtohrli(preds, target)`, `Zimtohrli()(preds, target)`) with
-reference-first entry points (`distance(reference, estimate)`,
-`distance_batch(reference, estimate)`). Zimtohrli alignment tie-breaking
-and perceptual scaling are asymmetric, so exposing both positional orders at the
-top level allowed silent argument swaps. For example, swapping a 5,640-sample
-pair changes Google's dissimilarity score from `0.01363` to `0.00958`.
-
-In the unified API, all positional tensor calls use **`(preds, target)`**
-(degraded/estimate first, clean reference second), and DSP-oriented
-reference-first calls use strictly keyword-only
-**`zimtohrli_details(reference=..., degraded=...)`**.
-
-| `0.9.x` top-level API | `1.0` replacement | Notes |
-| --- | --- | --- |
-| `zimtohrli(preds, target, fs=48_000, backend=...)` | `zimtohrli(preds, target, fs=48_000, backend=...)` | Unchanged; mono `[..., T]` returns `[...]`. Pass `channel_dim=-2` to pool stereo `[B, 2, T]` to `[B]`. |
-| `Zimtohrli(fs=48_000, backend=...)` | `Zimtohrli(fs=48_000, backend=...)` | Unchanged; requires `torchzimtohrli[metrics]`. Also accepts `channel_dim` and `channel_reduction`. |
-| `distance(reference, estimate)` (mono `[T]`) | `zimtohrli(estimate, reference, fs=48_000)` or `zimtohrli_details(reference=reference, degraded=estimate).distance` | **Argument order reversed** in `zimtohrli(preds, target)`. Use keyword-only `zimtohrli_details` to keep explicit `reference=` / `degraded=` roles. |
-| `distance(reference, estimate, reduction="mean")` (stereo `[2, T]`) | `zimtohrli(estimate, reference, fs=48_000, channel_dim=-2)` | Returns scalar arithmetic channel mean. |
-| `distance(reference, estimate, reduction="rms")` (stereo `[2, T]`) | `zimtohrli(estimate, reference, fs=48_000, channel_dim=-2, channel_reduction="rms")` | Returns scalar stereo RMS (Google CLI / ODAQ convention). |
-| `distance(reference, estimate, reduction="none")` (stereo `[2, T]`) | `zimtohrli(estimate, reference, fs=48_000)` or `zimtohrli_details(reference=reference, degraded=estimate, channel_dim=-2).channel_distances` | Returns unreduced `[2]` per-channel dissimilarities. |
-| `distance_batch(refs, ests, reduction="mean")` (`[B, C, T]`) | `zimtohrli(ests, refs, fs=48_000, channel_dim=-2)` | **Argument order reversed** (`preds=ests`, `target=refs`). Returns `[B]`. |
-| `distance_batch(refs, ests, reduction="rms")` (`[B, C, T]`) | `zimtohrli(ests, refs, fs=48_000, channel_dim=-2, channel_reduction="rms")` | Returns `[B]` stereo RMS per example. |
-| `distance_batch(refs, ests, reduction="none")` (`[B, C, T]`) | `zimtohrli(ests, refs, fs=48_000)` or `zimtohrli_details(reference=refs, degraded=ests, channel_dim=-2).channel_distances` | Returns `[B, C]` per-channel dissimilarities. |
-| `from torchzimtohrli import distance, distance_batch` | Removed from `torchzimtohrli.__all__` | Migrate to `zimtohrli` or `zimtohrli_details`. Internal `_api.distance` and `_api.distance_batch` remain only for repository tests and verification harnesses without a SemVer stability guarantee. |
