@@ -132,11 +132,10 @@ def build_python_install_command() -> str:
 
 
 def build_pip_install_command() -> str:
-    quoted = " ".join(shlex.quote(pkg) for pkg in PIP_PACKAGES)
     return (
         "set -eu; "
         "/opt/python/bin/python3.13 -m pip install --no-cache-dir "
-        f"--extra-index-url {shlex.quote(PIP_INDEX_URL)} {quoted}"
+        f"--extra-index-url {shlex.quote(PIP_INDEX_URL)} {shlex.join(PIP_PACKAGES)}"
     )
 
 

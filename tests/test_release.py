@@ -204,6 +204,8 @@ def test_installed_replay_matches_both_archives_and_restores_the_wheel(manifest)
         check(source, wheel, changed | {"observation": obs}, restored)
     # Planted negative control: restored observation differs from original while still schema-valid.
     restored_diff = _tie_observation(python, module, public_distance=0.005)
+    with pytest.raises(ValueError, match="original sdist and wheel observations differ"):
+        check(source | {"observation": restored_diff}, wheel, changed, restored)
     with pytest.raises(ValueError, match="restored wheel observation"):
         check(source, wheel, changed, restored | {"observation": restored_diff})
     assert check(source, wheel, changed, restored) == original
@@ -256,6 +258,8 @@ def test_installed_replay_matches_both_archives_and_restores_the_wheel(manifest)
     source_312 = source | {"observation": obs_312}
     wheel_312 = wheel | {"observation": obs_312}
     assert check(source_312, wheel_312)["installed_tie_checked"]
+    with pytest.raises(ValueError, match="original sdist and wheel observations differ"):
+        check(source_312, wheel_312 | {"observation": _tie_observation(python, module, public_distance=0.005)})
 
 
 def test_combined_job_log_keeps_the_two_installs_separate():
@@ -363,6 +367,28 @@ def test_workflow_required_steps_and_planted_step_controls():
     )
     with pytest.raises(ValueError, match="unsupported ci.yml step condition"):
         release.workflow_required_steps(bad_cond_workflow)
+
+
+def test_workflow_cannot_remove_qualification_by_changing_the_source():
+    workflow = (release.ROOT / ".github/workflows/ci.yml").read_text()
+    rust = "Compare the installed wheel, wrong move and restoration with Rust"
+    torch_only = "Test the source tree without TorchMetrics"
+    for label in (rust, torch_only, release.COSINE_CONTROL):
+        before, found, after = workflow.partition(f"      - name: {label}\n")
+        assert found
+        _, next_name, remaining = after.partition("\n      - name:")
+        shortened = before + (next_name + remaining if next_name else "")
+        with pytest.raises(ValueError, match="missing qualification steps"):
+            release.workflow_required_steps(shortened)
+        for value in ("true", "${{ always() }}"):
+            with pytest.raises(ValueError, match="continue-on-error"):
+                release.workflow_required_steps(before + found + f"        continue-on-error: {value}\n" + after)
+        assert release.workflow_required_steps(before + found + "        continue-on-error: false\n" + after)
+
+    # The primary interpreter still sees the step, the secondary ones lose it.
+    gated = workflow.replace(f"- name: {torch_only}", f"- name: {torch_only}\n        if: matrix.python == '3.13.18'")
+    with pytest.raises(ValueError, match="CPU on Python 3.12.16: missing qualification steps"):
+        release.workflow_required_steps(gated)
 
 
 def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch):
@@ -509,11 +535,16 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
     head, _, tail = workflow_text.partition(f"      - name: {release.TORCH_215}\n")
     _, _, after_215 = tail.partition("      - name: Stage the independent alignment checker\n")
     historical_ci = head + "      - name: Stage the independent alignment checker\n" + after_215
+    with pytest.raises(ValueError, match="missing qualification steps"):
+        execute(omit_torch_215_in_jobs=True, ci_text=historical_ci)
+    monkeypatch.setattr(release, "_predates_baseline", lambda commit: commit == ref)
     assert execute(omit_torch_215_in_jobs=True, ci_text=historical_ci) == 0
 
 
 def test_torch_215_runs_only_on_the_primary_interpreter():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+    required = release.workflow_required_steps(workflow.read_text())
+    primary = required["CPU compatibility"]
     steps = [
         {"name": line.strip().removeprefix("- name: "), "number": i, "conclusion": "success"}
         for i, line in enumerate(workflow.read_text().splitlines(), 1)
@@ -521,13 +552,16 @@ def test_torch_215_runs_only_on_the_primary_interpreter():
     ]
     extra, = (step for step in steps if step["name"] == release.TORCH_215)
     job = {"name": "CPU compatibility", "conclusion": "success", "steps": steps}
-    entry = release.installation_log(job, torch_215=True)
+    entry = release.installation_log(job, required_steps=primary)
     assert entry.endswith(f"_{release.TIE_INSTALL}.txt")
     extra["conclusion"] = "skipped"
     with pytest.raises(ValueError, match="Torch 2.15 CPU did not pass"):
-        release.installation_log(job, torch_215=True)
-    release.installation_log(job | {"name": "CPU on Python 3.12.16"}, torch_215=True)
+        release.installation_log(job, required_steps=primary)
+    secondary = "CPU on Python 3.12.16"
+    release.installation_log(job | {"name": secondary}, required_steps=required[secondary])
     steps.remove(extra)
     with pytest.raises(ValueError, match="exactly one step"):
-        release.installation_log(job, torch_215=True)
-    assert release.installation_log(job, torch_215=False) == entry  # Historical workflow.
+        release.installation_log(job, required_steps=primary)
+    for invalid in ((), primary + primary, (release.BUILD,)):
+        with pytest.raises(ValueError, match="required_steps"):
+            release.installation_log(job, required_steps=invalid)

@@ -77,21 +77,25 @@ class ReleaseReceiptTest(unittest.TestCase):
             if line.strip().startswith("- name: ")
         ]
         job = {"name": "CPU compatibility", "conclusion": "success", "steps": steps}
+        required = release.workflow_required_steps(path.read_text())[job["name"]]
+
+        def check(entries):
+            return release.installation_log(job | {"steps": entries}, required_steps=required)
+
         install, = (s for s in steps if s["name"] in release.INSTALL)
         expected = f"CPU compatibility/{install['number']}_{install['name']}.txt"
-        self.assertEqual(release.installation_log(job), expected)
+        self.assertEqual(check(steps), expected)
 
         controls, = (s for s in steps if s["name"] in release.CPU_CONTROLS)
         others = [s for s in steps if s is not controls]
         old = controls | {"name": "Record the two public 31-sample CPU controls"}
-        self.assertEqual(release.installation_log(job | {"steps": others + [old]}), expected)
-        for changed in (others, steps + [old], steps + [install]):
+        for changed in (others, others + [old], steps + [old], steps + [install]):
             with self.assertRaisesRegex(ValueError, "exactly one step"):
-                release.installation_log(job | {"steps": changed})
+                check(changed)
         for status in ("skipped", "failure"):
             with self.assertRaisesRegex(ValueError, "did not pass"):
-                release.installation_log(job | {"steps": others + [controls | {"conclusion": status}]})
-        self.assertEqual(release.installation_log(job), expected)
+                check(others + [controls | {"conclusion": status}])
+        self.assertEqual(check(steps), expected)
 
     def test_run_binding_and_incomplete_matrix(self):
         from unittest.mock import patch

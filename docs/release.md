@@ -37,10 +37,15 @@ python3 scripts/release.py --ref "$SHA"
 We require one successful installation step and one successful 31-sample
 CPU control step per job. We recognize the recorded names before and after
 the [cosine sensitivity check](cpu-witness.md) was added. An earlier run
-provides evidence only for the controls it executed. Missing, duplicate
-or skipped required steps fail the check. We compare the installed
+provides evidence only for the controls it executed. We derive the applicable
+steps from the reviewed workflow and require the [minimum set](../scripts/release.py)
+from [the workflow qualification change](https://github.com/turian/torchzimtohrli/pull/365)
+onward. To apply the earlier rules we require local Git history proving the
+commit predates that change. Missing, duplicate, skipped or failure-tolerant
+required steps fail the check. We compare the installed
 alignment receipts with the source commit, archive and module hashes
-in the primary manifest. We check the deliberate tie fault and the
+in the primary manifest and require identical original observations for
+the sdist and wheel on each interpreter. We check the deliberate tie fault and the
 restored execution. For workflows that include the extra Torch 2.15
 step we also require that step to pass on the shared interpreter.
 The historical log reader reports step completion separately from the
