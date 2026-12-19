@@ -7,7 +7,7 @@ import struct
 import pytest
 import torch
 
-from torchzimtohrli import _api
+from torchzimtohrli import _api, zimtohrli
 from torchzimtohrli._api import distance_batch
 from torchzimtohrli._perceptual import scale_pair
 
@@ -97,3 +97,52 @@ def test_stereo_association_and_rms_on_pinned_pairs(monkeypatch):
         assert torch.equal(wrong, squared_sum.sqrt())
         assert (wrong > expected).all()
     assert torch.equal(score("rms"), expected)
+
+
+@torch.no_grad()
+def test_stereo_single_channel_polarity_reversal_scores_zero_despite_mono_cancellation():
+    # Regression for https://github.com/turian/torchzimtohrli/issues/357:
+    # Zimtohrli scores each stereo channel independently using squared band
+    # energies, so flipping one channel's polarity ([x, x] vs [x, -x]) scores
+    # exactly 0.0 even though a mono downmix cancels completely to silence.
+    samples = 2 * 564
+    t = torch.arange(samples, dtype=torch.float32) / 48_000.0
+    x = 0.5 * torch.sin(2.0 * math.pi * 440.0 * t) + 0.25 * torch.sin(
+        2.0 * math.pi * 1_500.0 * t
+    )
+    assert x.abs().max().item() > 0.5
+
+    ref = torch.stack((x, x), dim=0)
+    est = torch.stack((x, -x), dim=0)
+
+    # Mono downmix of the polarity-inverted estimate cancels completely to silence.
+    mono_ref = ref.mean(dim=0)
+    mono_est = est.mean(dim=0)
+    assert torch.equal(mono_ref, x)
+    assert torch.equal(mono_est, torch.zeros_like(x))
+
+    # Per-channel, mean-pooled, RMS-pooled, and batched stereo scores are all 0.0.
+    zero_pair = torch.zeros(2, dtype=torch.float32)
+    zero_scalar = torch.tensor(0.0, dtype=torch.float32)
+    assert torch.equal(zimtohrli(est, ref), zero_pair)
+    for reduction in ("mean", "rms"):
+        assert torch.equal(
+            zimtohrli(est, ref, channel_dim=-2, channel_reduction=reduction),
+            zero_scalar,
+        )
+        assert torch.equal(
+            zimtohrli(est[None], ref[None], channel_dim=-2, channel_reduction=reduction),
+            torch.zeros(1, dtype=torch.float32),
+        )
+        assert torch.equal(
+            distance_batch(ref[None], est[None], reduction=reduction),
+            torch.zeros(1, dtype=torch.float32),
+        )
+
+    # Positive controls: the mono cancellation itself scores strictly positive,
+    # and changing the inverted channel's amplitude is detected on that channel.
+    assert zimtohrli(mono_est, mono_ref).item() > 1e-3
+    attenuated = torch.stack((x, -0.5 * x), dim=0)
+    att_scores = zimtohrli(attenuated, ref)
+    assert att_scores[0].item() == 0.0
+    assert att_scores[1].item() > 0.0

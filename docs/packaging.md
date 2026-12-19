@@ -1,8 +1,10 @@
 # Which package did we test?
 
-We build a private development snapshot with version `0.9.3`. A version string
-can refer to many builds. We identify each archive by its SHA-256 and keep
-the source commit and lock digest alongside it. The
+We build release and source-checkout archives for version `0.9.3` (aligned with
+[CITATION.cff](../CITATION.cff), released `2026-12-18`, and the
+[v0.9.3 release](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.3)).
+A version string alone can refer to many builds, so we identify each archive by
+its SHA-256 and keep the source commit and lock digest alongside it. The
 [installed-distribution checks](https://github.com/turian/torchzimtohrli/issues/10)
 cover the Python package. The
 [independent numerical checks](https://github.com/turian/verifyzimtohrli/issues/9)
