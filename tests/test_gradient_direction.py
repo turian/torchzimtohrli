@@ -282,11 +282,12 @@ def test_estimate_frames_after_the_first_edge_stop_get_no_gradient(monkeypatch):
     assert first_unread == 3414
 
     # Perturb strictly in [first_unread:] (zero read samples touched) with a
-    # loud tone that moves the estimate's global peak into frames 6-7 while
-    # leaving unscaled frames 0-5 bitwise unchanged.
+    # loud tone at 5,745.49 Hz (band 92, the maximum-gain perceptual band) that
+    # moves the estimate's global peak into frames 6-7 while leaving unscaled
+    # frames 0-5 bitwise unchanged.
     scaled_tail = estimate.clone()
     t_tail = torch.arange(N - first_unread, dtype=torch.float32) / 48_000.0
-    scaled_tail[first_unread:] = 0.95 * torch.sin(2.0 * math.pi * 1_000.0 * t_tail)
+    scaled_tail[first_unread:] = 0.95 * torch.sin(2.0 * math.pi * 5_745.49 * t_tail)
     assert torch.equal(scaled_tail[:first_unread], estimate[:first_unread])
 
     refs = reference.expand(2, -1)
@@ -354,11 +355,17 @@ def test_unread_tail_alignment_mediated_flip_without_scaling_change():
     first_unread = 6 * 564 + 30
     assert first_unread == 3414
 
-    # Replace strictly [first_unread:] with an attenuated copy of reference's
-    # unfaded tones so frame 6/7 match reference closely without exceeding the
-    # estimate's existing peak in frames 0-4.
+    # Replace strictly [first_unread:] with a smoothly faded-in, attenuated copy
+    # of reference's unfaded tones so frame 6/7 match reference closely without
+    # creating a step transient or exceeding the estimate's peak in frames 0-5.
+    tail_len = N - first_unread
+    fade = 128
+    ramp = torch.ones(tail_len, dtype=reference.dtype)
+    ramp[:fade] = 0.5 * (
+        1.0 - torch.cos(math.pi * torch.arange(fade, dtype=reference.dtype) / fade)
+    )
     aligned_tail = estimate.clone()
-    aligned_tail[first_unread:] = 0.7 * reference[first_unread:]
+    aligned_tail[first_unread:] = 0.6 * ramp * reference[first_unread:]
     assert torch.equal(aligned_tail[:first_unread], estimate[:first_unread])
 
     refs = reference.expand(2, -1)
