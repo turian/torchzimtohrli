@@ -189,17 +189,18 @@ independent crop distances would change the filters, maxima, alignment and windo
 
 We support single-call `torch.func` transforms (`grad`, `vjp`, `jacrev`,
 `jacfwd`, `hessian`, `jvp`) as well as `torch.autograd.forward_ad`. We reject
-`torch.func.vmap` (including `vmap(grad(...))`) with a `ValueError` because
-sample validation and alignment routes are data-dependent. Because batch and
+`torch.func.vmap` over primal inputs (including `vmap(grad(...))`) with a
+`ValueError` because sample validation and alignment routes are data-dependent. Because batch and
 channel lanes are independent to the bit, we compute per-example gradients in
 one backward pass through `zimtohrli(preds, target).sum()` (or
 `zimtohrli(preds, target, channel_dim=-2).sum()`).
 
 The `B*C*T <= 16,384` autograd cap bounds only **primal input elements** for a
-single first-order forward or reverse pass; it does **not** bound memory or
-compute for dense higher-order transforms (`jacrev`, `jacfwd`, `hessian`). For
-`N = B*C*T` primal variables, `jacfwd` evaluates `N` tangent passes without
-`vmap` vectorization, and a dense `float32` Hessian of a scalar loss requires
+single first-order forward or reverse pass. Dense transforms (`jacrev`,
+`jacfwd`, `hessian`) can cost much more. For `N = B*C*T` primal variables,
+`torch.func.jacfwd` uses `vmap` over the basis tangents, holding all `N`
+tangents live at once while the primal input stays fixed. A dense
+`float32` Hessian of a scalar loss requires
 `4 * N^2` bytes for the output matrix alone—`16,384^2 * 4 = 1,073,741,824`
 bytes (`1 GiB`) at the cap, before intermediate filterbank activations and
 double-backward saved state. For directional first- or second-order curvature
@@ -369,9 +370,10 @@ Cross-GPU device/stream isolation, cross-GPU `merge_state`, and two-rank real
 `LOCAL_RANK=1` without `set_device(1)`, mixed-precision casts, and `reset()` +
 recompute) are covered in [our multi-GPU isolation suite](../tests/test_cuda_multigpu.py)
 and [our multi-GPU audit suite](../tests/test_cuda_multigpu_audit.py), and were
-measured on `2× NVIDIA L4` (`PyTorch 2.14.1+cu130`, `CUDA 13.0`, `NCCL 2.30.7`;
-receipt in [torchzimtohrli#319](https://github.com/turian/torchzimtohrli/issues/319#issuecomment-7826216146),
-merged in [torchzimtohrli#321](https://github.com/turian/torchzimtohrli/pull/321)).
+measured on `2× NVIDIA L4` (`PyTorch 2.14.1+cu130`, `CUDA 13.0`, `NCCL 2.30.7`).
+We recorded the [isolation suite](https://github.com/turian/torchzimtohrli/issues/229#issuecomment-7826215269)
+and [audit suite](https://github.com/turian/torchzimtohrli/issues/319#issuecomment-7826216146)
+in separate receipts for [the multi-GPU changes](https://github.com/turian/torchzimtohrli/pull/321).
 GitHub-hosted CPU PR CI skips CUDA and `nccl` tests, and multi-node or
 more-than-two-GPU `nccl` topologies remain unmeasured.
 

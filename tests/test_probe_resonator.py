@@ -134,15 +134,15 @@ def test_dense_fir_local_replay_and_reduction_tree_negative_control(monkeypatch)
     assert restored["first_mismatch"] is None
 
 
-def _synthetic_dense_fir_trace():
-    """Build a schema-valid synthetic dense-fir/1 trace using the dot32_tree model."""
+def _synthetic_dense_fir_trace(model="sse2_4wide"):
+    """Reconstruct the recorder layout with either reduction order."""
     trace = {
         **probe.DENSE_FIR_PINS,
         "fields": list(probe.DENSE_FIR_FIELDS),
         "cases": [],
     }
     for case in probe.dense_fir_cases():
-        rows = probe.reference_fir_trace(case["samples"], model="dot32_tree")
+        rows = probe.reference_fir_trace(case["samples"], model=model)
         trace["cases"].append({
             "id": case["id"],
             "length": case["length"],
@@ -152,13 +152,64 @@ def _synthetic_dense_fir_trace():
                 for t, row in enumerate(rows)
             ],
         })
+    trace["controls"] = [
+        {"case": "two_term_cross_group", "fault": "omit_linear", "sample": 0,
+         "field": "drive", "original": "3edc112b", "altered": "bc6dc493"},
+        {"case": "two_term_cross_group", "fault": "reset_resonator", "sample": 1,
+         "field": "x_after", "original": "bc221ce3", "altered": "3b7d40f0"},
+    ]
     return trace
 
 
-def test_dense_fir_native_trace_loader_comparison_and_controls(tmp_path, capsys):
+def _stage_dense(path, trace):
+    raw = json.dumps(trace).encode()
+    path.write_bytes(raw)
+    smoke = {
+        "schema": "native-smoke-v1",
+        "build": {"google_dispatch": "Highway static SSE2"},
+        "dense_fir_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    path.with_name("smoke.json").write_text(json.dumps(smoke), encoding="utf-8")
+
+
+def test_dense_fir_reconstruction_matches_native_pins_and_exposes_first_ulp(tmp_path, capsys):
+    path = tmp_path / "dense-fir.json"
     trace = _synthetic_dense_fir_trace()
+    _stage_dense(path, trace)
+    # The loader checks all five native hashes from the independent SSE2 run.
+    loaded = probe.load_dense_fir_trace(path)
+    report = probe.compare_dense_fir_trace(loaded)
+    first = report["first_mismatch"]
+    assert not report["ok"]
+    assert first["case"] == "two_term_cross_group"
+    assert first["sample"] == 9 and first["field"] == "linear_fir"
+    assert (first["native"], first["torch"], first["ulp_diff"]) == ("3f9c16f8", "3f9c16f9", 1)
+    assert probe.main(["--dense-fir-trace", str(path)]) == 1
+    capsys.readouterr()
+
+    # Even a new smoke receipt cannot turn the eager tree into a native result.
+    _stage_dense(path, _synthetic_dense_fir_trace("dot32_tree"))
+    with pytest.raises(ValueError, match="native words mismatch"):
+        probe.load_dense_fir_trace(path)
+    assert probe.main(["--dense-fir-trace", str(path)]) == 2
+
+
+def test_dense_fir_native_trace_loader_comparison_and_controls(tmp_path, capsys, monkeypatch):
+    # Isolate the ULP policy with a synthetic exact baseline and one planted
+    # mutation. Only this test substitutes its own known word digests.
+    def pin_fixture(fixture):
+        for case in fixture["cases"]:
+            words = b"".join(
+                bytes.fromhex(word)[::-1] for row in case["rows"] for word in row[1:]
+            )
+            monkeypatch.setitem(
+                probe.DENSE_FIR_WORDS_SHA256, case["id"], hashlib.sha256(words).hexdigest()
+            )
+
+    trace = _synthetic_dense_fir_trace("dot32_tree")
+    pin_fixture(trace)
     trace_path = tmp_path / "dense-fir.json"
-    trace_path.write_text(json.dumps(trace), encoding="utf-8")
+    _stage_dense(trace_path, trace)
 
     loaded = probe.load_dense_fir_trace(trace_path)
     result = probe.compare_dense_fir_trace(loaded, max_ulp_tol=0)
@@ -191,7 +242,8 @@ def test_dense_fir_native_trace_loader_comparison_and_controls(tmp_path, capsys)
     assert bumped_word != orig_word
     target_case["rows"][0][2] = bumped_word
     bumped_path = tmp_path / "dense-fir-bumped.json"
-    bumped_path.write_text(json.dumps(mutated), encoding="utf-8")
+    pin_fixture(mutated)
+    _stage_dense(bumped_path, mutated)
 
     loaded_bumped = probe.load_dense_fir_trace(bumped_path)
     strict_res = probe.compare_dense_fir_trace(loaded_bumped, max_ulp_tol=0)
@@ -213,6 +265,7 @@ def test_dense_fir_native_trace_loader_comparison_and_controls(tmp_path, capsys)
     capsys.readouterr()
 
     # Planted negative controls B-D: bad provenance pin, bad input hash, nonfinite word.
+    pin_fixture(trace)
     for mutator, pattern in (
         (lambda d: d.update(google_dispatch="AVX2"), "provenance pin"),
         (lambda d: d["cases"][0].update(input_sha256="0" * 64), "input mismatch"),
@@ -221,11 +274,58 @@ def test_dense_fir_native_trace_loader_comparison_and_controls(tmp_path, capsys)
         bad = json.loads(json.dumps(trace))
         mutator(bad)
         bad_path = tmp_path / "bad.json"
-        bad_path.write_text(json.dumps(bad), encoding="utf-8")
+        _stage_dense(bad_path, bad)
         with pytest.raises(ValueError, match=pattern):
             probe.load_dense_fir_trace(bad_path)
         assert probe.main(["--dense-fir-trace", str(bad_path)]) == 2
         capsys.readouterr()
+
+
+def test_dense_fir_blocks_malformed_or_unbound_traces(tmp_path, capsys):
+    path = tmp_path / "dense-fir.json"
+    receipt = tmp_path / "smoke.json"
+    trace = _synthetic_dense_fir_trace()
+
+    def blocked():
+        assert probe.main(["--dense-fir-trace", str(path)]) == 2
+        assert capsys.readouterr().out.startswith("BLOCKED:")
+
+    for invalid in ([], None, "trace"):
+        _stage_dense(path, invalid)
+        blocked()
+    for mutate in (
+        *(lambda d, key=key: d.pop(key) for key in (
+            "source_sha256", "header_sha256", "probe_sha256", "instrumented_sha256", "controls"
+        )),
+        lambda d: d.update(probe_sha256="0" * 64),
+        lambda d: d["cases"].__setitem__(1, []),
+        lambda d: d["controls"][0].update(altered="3edc112b"),
+        lambda d: d["controls"][1].update(altered="00000000"),
+        lambda d: d["controls"][1].update(sample=True),
+        lambda d: d["cases"][0]["rows"][0].__setitem__(5, "3edc112c"),
+    ):
+        modified = json.loads(json.dumps(trace))
+        mutate(modified)
+        _stage_dense(path, modified)
+        blocked()
+
+    _stage_dense(path, trace)
+    path.write_bytes(path.read_bytes() + b" ")
+    blocked()
+    _stage_dense(path, trace)
+    receipt.unlink()
+    blocked()
+    for invalid in ("[]", '{"build": null}', '{"build": {}, "build": {}}', '{"x": NaN}'):
+        receipt.write_text(invalid, encoding="utf-8")
+        blocked()
+    _stage_dense(path, trace)
+    smoke = json.loads(receipt.read_bytes())
+    smoke["build"]["google_dispatch"] = "AVX2"
+    receipt.write_text(json.dumps(smoke), encoding="utf-8")
+    blocked()
+    _stage_dense(path, trace)
+    loaded = probe.load_dense_fir_trace(path)
+    assert loaded["smoke_sha256"] == hashlib.sha256(receipt.read_bytes()).hexdigest()
 
 
 def test_dense_fir_cli_check_and_input_export(tmp_path, capsys):

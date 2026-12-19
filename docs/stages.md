@@ -23,6 +23,8 @@ from an older record as unobserved.
 
 | Field | What we record |
 | --- | --- |
+| `observation_origin` | We mark the overall timing and each timed stage `diagnostic_replay`. |
+| `public_control_origin` | We mark `channel_distances` as `executed_public_call` only after the public control returns and passes validation. |
 | `progress` | Whether we requested provisional messages on standard error. |
 | `input_pcm_agreement` | `EXACT` when the host PCM matches both ordered hashes per pair before scoring and after the public call, each warmup and every measured replay. |
 | `public_channel_agreement` | `EXACT` when every replay matches every channel distance from the public control. |

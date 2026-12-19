@@ -421,6 +421,7 @@ def test_unread_tail_alignment_mediated_flip_without_scaling_change():
     # zero scaling-mediated change.
     assert torch.equal(fp.maxima[0], fp.maxima[1])
     assert torch.equal(fp.indices[0], fp.indices[1])
+    assert torch.all(fp.indices[:, 1] < 6 * 128)
     assert torch.equal(fp.factors[0], fp.factors[1])
     assert torch.equal(fp.branch[0], fp.branch[1])
 
@@ -433,9 +434,8 @@ def test_unread_tail_alignment_mediated_flip_without_scaling_change():
     assert torch.count_nonzero(g_base[:first_unread]) == first_unread
     assert torch.count_nonzero(g_base[first_unread:]) == 0
 
-    # Pure alignment-mediated effect: the route flips to visit estimate frame
-    # >= 6, changing the score and activating gradient in [first_unread:] via NSIM.
-    assert aligned_path[-1][1] >= 6
+    # The route now visits estimate frame 6, activating the tail via NSIM.
+    assert aligned_path[-1] == [7, 6]
     assert d_aligned != d0
     assert torch.count_nonzero(g_aligned[first_unread:]) > 0
 
@@ -541,20 +541,21 @@ def test_a_tenth_of_a_decibel_has_a_descent_direction(tenth_db_case):
     assert g.double() @ (reference - estimate).double() < 0
 
 
-@pytest.mark.parametrize(
+_clamp_devices = pytest.mark.parametrize(
     "device",
     [
         "cpu",
         pytest.param(
             "cuda",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available(), reason="requires CUDA"
-            ),
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
         ),
     ],
 )
+
+
+@_clamp_devices
 def test_clamp_boundary_and_adjacent_ulps_reverse_and_forward_ad(device):
-    # Characterize the final similarity clamp pre_clamp.clamp(0, 1) (_nsim.py:223)
+    # Characterize the final similarity clamp pre_clamp.clamp(0, 1) (_nsim.py:357)
     # at both lower (0.0) and upper (1.0) boundaries and their adjacent binary32
     # ULPs across reverse-mode AD and forward-mode AD (jvp, jacfwd, forward_ad).
     # CUDA runs when a GPU is available; CPU PR CI leaves CUDA UNMEASURED.
@@ -595,18 +596,27 @@ def test_clamp_boundary_and_adjacent_ulps_reverse_and_forward_ad(device):
         )
 
 
-@pytest.mark.parametrize(
-    "device",
-    [
-        "cpu",
-        pytest.param(
-            "cuda",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available(), reason="requires CUDA"
-            ),
-        ),
-    ],
-)
+@_clamp_devices
+def test_nsim_lower_clamp_and_interior_slope(device):
+    # A padded lane with zero active steps reaches the final clamp with exact
+    # +0.0. Its input gradient is masked on both versions of Torch. Inspect the
+    # actual clamp edge instead, alongside a live one-step lane on the same path.
+    a = torch.full((2, 1, 1), 16.0, dtype=torch.float32, device=device)
+    b = torch.full_like(a, 1.0, requires_grad=True)
+    paths = torch.zeros((2, 1, 2), dtype=torch.long, device=device)
+    lengths = torch.tensor([0, 1], dtype=torch.long, device=device)
+    trace = {}
+    score = nsim(a, b, paths, lengths, trace=trace)
+    raw = trace["pre_clamp"]
+    assert raw[0].item() == 0.0 and not raw[0].signbit().item()
+    assert 0 < raw[1].item() < 1
+    assert torch.equal(score, raw)
+    slope, input_grad = torch.autograd.grad(score.sum(), (raw, b))
+    assert slope.tolist() == [0.0 if _CLAMP_BOUNDARY_ZERO else 1.0, 1.0]
+    assert input_grad[0].item() == 0 and input_grad[1].item() > 0
+
+
+@_clamp_devices
 def test_nsim_upper_clamp_and_adjacent_ulp_reverse_and_forward_ad(device):
     # Exercise _nsim.nsim directly at pre_clamp == 1.0 and at the adjacent
     # binary32 ULP below 1.0 (1 - 2^-24) using jacrev, jacfwd, jvp, and forward_ad.

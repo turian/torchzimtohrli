@@ -33,24 +33,33 @@ CASES = [
 ]
 SAMPLES = 565
 
-OBSERVATION_ORIGINS = (
-    "executed_public_call",
-    "diagnostic_replay",
-    "independent_reconstruction",
-    "predicted_dispatch",
-)
 DENSE_FIR_SCHEMA = "dense-fir/1"
 DENSE_FIR_INPUTS_SCHEMA = "dense-fir-inputs/1"
 DENSE_FIR_OPERANDS = ("reso_fir", "linear_fir", "x_after", "y_after", "drive")
 DENSE_FIR_FIELDS = ("sample", *DENSE_FIR_OPERANDS)
 DENSE_FIR_PINS = {
     "schema": DENSE_FIR_SCHEMA,
+    "source_sha256": PINS["source_sha256"],
+    "header_sha256": PINS["header_sha256"],
+    # The dense recorder captures both FIRs, the two updated states and drive.
+    # Its main.cc and modified zimtohrli.cc differ from the impulse recorder.
+    "probe_sha256": "8481178bfcf0e700db99f5a4f0e70c9c07115712b158556cb1c2a110a4060ade",
+    "instrumented_sha256": "ff6c83b1788f6a82fdb8ea60e8145cc5ffe913e970a8909f3d2508c69e1dc3d3",
     "profile": PINS["profile"],
     "revision": PINS["revision"],
     "rate": PINS["rate"],
     "compiler": PINS["compiler"],
     "cxxflags": PINS["cxxflags"],
     "google_dispatch": "Highway static SSE2",
+}
+# Row-major little-endian binary32 words from the independent native run.
+# A trace and its own smoke receipt alone cannot establish native identity.
+DENSE_FIR_WORDS_SHA256 = {
+    "two_term_cross_group": "cecc115edcaaf20327401e7a3c58b18e06963aed8d4bcadabdd8013f1a1f667b",
+    "dense_broadband": "de6f9185410757562398a9435a251bc87884578250234f9bf1450aa8c8232bf4",
+    "alternating_sign_cancelling": "ebfdbe0245b8b21823349233a8b15fafd6f43cffc1b446b6883dd6bfbc662a1e",
+    "near_cancelling_final_reduction": "8daf041ac7017cdb532671c496654a0699072c0edaef99d3b0b4d4da0ebe7094",
+    "chunk_crossing": "12131367ba3723c04c2d8a8f6b7a63ffca4c2b1cf35eb5822dc99ee3677a8889",
 }
 _DEFAULT_CHUNK = 2048
 _LOOKAHEAD = 31
@@ -523,7 +532,8 @@ def reference_dot32_sse2_f32(window, taps):
         for lane in range(4):
             prod = _f32(_f32(window[group + lane]) * _f32(taps[group + lane]))
             acc[lane] = _f32(acc[lane] + prod)
-    return _f32(_f32(acc[0] + acc[2]) + _f32(acc[1] + acc[3]))
+    # Highway reverses four lanes and then two, folding (0, 3) and (1, 2).
+    return _f32(_f32(acc[0] + acc[3]) + _f32(acc[1] + acc[2]))
 
 
 def reference_dot32_f64(window, taps):
@@ -683,15 +693,75 @@ def compare_dense_fir_local(cases=None):
     }
 
 
+def _dense_record(raw):
+    def unique_fields(pairs):
+        record = dict(pairs)
+        if len(record) != len(pairs):
+            raise ValueError("duplicate dense FIR field")
+        return record
+
+    def invalid_constant(value):
+        raise ValueError(f"invalid dense FIR constant {value}")
+
+    try:
+        record = json.loads(raw, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+    except RecursionError as error:
+        raise ValueError("excessive dense FIR nesting") from error
+    if not isinstance(record, dict):
+        raise ValueError("expected dense FIR object")
+    return record
+
+
+def _check_dense_controls(trace):
+    # Two distinct faults in the first case. Omitting the linear branch leaves
+    # x_after as the drive. Resetting both accumulators before update 1 leaves
+    # exactly that sample's resonator FIR output as x_after.
+    first, second = trace["cases"][0]["rows"][:2]
+    controls = trace.get("controls")
+    if not isinstance(controls, list) or len(controls) != 2:
+        raise ValueError("dense-fir/1 native controls missing")
+    for control, fault, row, field, altered in (
+        (controls[0], "omit_linear", first, "drive", "x_after"),
+        (controls[1], "reset_resonator", second, "x_after", "reso_fir"),
+    ):
+        original = row[DENSE_FIR_FIELDS.index(field)]
+        changed = row[DENSE_FIR_FIELDS.index(altered)]
+        if (
+            original == changed
+            or not isinstance(control, dict)
+            or type(control.get("sample")) is not int
+            or control != {
+                "case": "two_term_cross_group",
+                "fault": fault,
+                "sample": row[0],
+                "field": field,
+                "original": original,
+                "altered": changed,
+            }
+        ):
+            raise ValueError(f"ineffective dense-fir/1 native control: {fault}")
+
+
 def load_dense_fir_trace(path):
-    """Load and validate a pinned native C++ dense-fir/1 JSON trace."""
-    raw = Path(path).read_bytes()
-    trace = json.loads(raw)
+    """Check the dense trace against its trusted stage's smoke receipt."""
+    path = Path(path)
+    raw = path.read_bytes()
+    trace = _dense_record(raw)
     if trace.get("fields") != list(DENSE_FIR_FIELDS):
         raise ValueError("dense-fir/1 fields mismatch")
     for key, expected in DENSE_FIR_PINS.items():
-        if trace.get(key) != expected:
+        if type(trace.get(key)) is not type(expected) or trace[key] != expected:
             raise ValueError(f"dense-fir/1 provenance pin mismatch for {key}")
+    digest = hashlib.sha256(raw).hexdigest()
+    smoke_raw = (path.parent / "smoke.json").read_bytes()
+    smoke = _dense_record(smoke_raw)
+    if (
+        smoke.get("schema") != "native-smoke-v1"
+        or not isinstance(smoke.get("build"), dict)
+        or smoke["build"].get("google_dispatch") != trace["google_dispatch"]
+        or smoke.get("dense_fir_sha256") != digest
+    ):
+        raise ValueError("dense-fir/1 smoke binding")
     expected_cases = dense_fir_cases()
     raw_cases = trace.get("cases")
     if not isinstance(raw_cases, list) or len(raw_cases) != len(expected_cases):
@@ -699,7 +769,9 @@ def load_dense_fir_trace(path):
     decoded = []
     for entry, spec in zip(raw_cases, expected_cases, strict=True):
         if (
-            entry.get("id") != spec["id"]
+            not isinstance(entry, dict)
+            or type(entry.get("length")) is not int
+            or entry.get("id") != spec["id"]
             or entry.get("length") != spec["length"]
             or entry.get("input_sha256") != spec["input_sha256"]
         ):
@@ -719,9 +791,14 @@ def load_dense_fir_trace(path):
             if not all(map(math.isfinite, values)):
                 raise ValueError("dense-fir/1 nonfinite native operand")
             expected_rows.append(values)
+        words = b"".join(struct.pack("<5f", *row) for row in expected_rows)
+        if hashlib.sha256(words).hexdigest() != DENSE_FIR_WORDS_SHA256[spec["id"]]:
+            raise ValueError(f"dense-fir/1 native words mismatch for {spec['id']}")
         decoded.append((spec, expected_rows))
+    _check_dense_controls(trace)
     return {
-        "trace_sha256": hashlib.sha256(raw).hexdigest(),
+        "trace_sha256": digest,
+        "smoke_sha256": hashlib.sha256(smoke_raw).hexdigest(),
         "decoded": decoded,
     }
 
@@ -820,6 +897,7 @@ def compare_dense_fir_trace(loaded, *, max_ulp_tol=0, max_abs_tol=None):
         "observation_origin": "diagnostic_replay",
         "native_cpp_comparison": "MEASURED",
         "trace_sha256": loaded["trace_sha256"],
+        "smoke_sha256": loaded["smoke_sha256"],
         "max_ulp_tol": max_ulp_tol,
         "max_abs_tol": max_abs_tol,
         "ok": all_ok,

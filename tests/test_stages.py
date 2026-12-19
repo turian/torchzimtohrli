@@ -20,6 +20,7 @@ def test_stage_replay_or_unavailable_device(capsys, device, channels):
     if device == "cuda" and (not torch.version.cuda or not torch.cuda.is_available()):
         assert code == 2 and record["status"] == "BLOCKED"
         assert record["reason"] == "CUDA unavailable" and "stages" not in record
+        assert "public_control_origin" not in record
         return
     assert code == 0 and record["status"] == "MEASURED"
     assert record["input_pcm_agreement"] == "EXACT"

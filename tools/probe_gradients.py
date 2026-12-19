@@ -21,12 +21,6 @@ from torchzimtohrli._perceptual import scale_fingerprint
 
 EPS = torch.finfo(torch.float32).eps
 STEPS = (2**-8, 2**-9, 2**-10, 2**-11)
-OBSERVATION_ORIGINS = (
-    "executed_public_call",
-    "diagnostic_replay",
-    "independent_reconstruction",
-    "predicted_dispatch",
-)
 CASES = {
     "gain-1137": ("gain", 1137),
     "signs-1137": ("splitmix64", 1137),

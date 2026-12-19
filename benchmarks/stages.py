@@ -20,13 +20,6 @@ else:
 
     sys.path.pop(0)
 
-OBSERVATION_ORIGINS = (
-    "executed_public_call",
-    "diagnostic_replay",
-    "independent_reconstruction",
-    "predicted_dispatch",
-)
-
 _STAGES = (
     "input_copy", "validation", "combine", "drive", "filterbank", "perceptual",
     "scaling", "alignment", "nsim", "fold", "output_copy",
@@ -159,6 +152,7 @@ def profile(args, report):
         if args.progress:
             print("public control started", file=sys.stderr, flush=True)
         expected = check(public())
+        report["public_control_origin"] = "executed_public_call"
         report["channel_distances"] = expected.tolist()
         seconds, peak_bytes = {}, {}
         for i in range(args.warmup + args.repeats):
