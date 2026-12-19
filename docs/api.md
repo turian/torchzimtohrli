@@ -365,8 +365,8 @@ state (`sum_distance`, `total`, `update_count`, cached outputs and flags)
 before returning. Direct `update` calls inside a backward graph task return
 without accumulating. Each waveform is therefore counted once while preserving
 the uncheckpointed batch mean and gradients. PyTorch exposes no public
-checkpoint-recomputation predicate, so we rely on this private check, which has
-a cost. Any
+checkpoint-recomputation predicate, so we rely on this private check. It also
+affects calls made from backward hooks. Any
 `Zimtohrli` call executed inside a tensor or module backward hook or a custom
 `torch.autograd.Function.backward` also sees an active graph task and skips
 persistent state updates (`forward` still returns the batch mean, while

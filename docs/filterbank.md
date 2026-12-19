@@ -83,7 +83,8 @@ differences, long-run drift, throughput or peak memory. We still need a
 
 ## Subnormal decay on Intel CPUs
 
-Digital silence after a transient can slow Intel CPU scoring by 2.1x–4.1x.
+On an Intel Xeon 6975P-C, scoring an impulse followed by silence took
+4.07 times as long as scoring white noise with flush-to-zero disabled.
 The ear-drum [resonator](resonator.md) decays into binary32 subnormals, at
 zero-based sample 5,086 for a 48 kHz leading unit impulse. It enters a
 44-sample subnormal limit cycle beginning at zero-based sample 6,319 (`acc0`
@@ -94,9 +95,9 @@ all 128 rotator accumulators in `frame_energy`
 ([torchzimtohrli#208](https://github.com/turian/torchzimtohrli/issues/208)).
 
 We measured eight mono 48,000-sample lanes under `torch.no_grad()`, with one
-intra-op thread on CPU. With flush-to-zero disabled, hardware subnormal
-microcode assists slowed Intel Xeon CPU `frame_energy` and scoring by
-2.1x–4.1x relative to white noise. We observed no slowdown on the measured
+intra-op thread on CPU. On that Xeon, the same comparison gave a ratio of
+3.33 for `frame_energy` alone. With flush-to-zero enabled, both ratios fell
+to 1.00. We observed no slowdown on the measured
 AMD EPYC (1.00x–1.01x), Apple arm64 (0.86x–0.96x) or NVIDIA L4 CUDA (0.997x
 fused on eight lanes, 1.008x eager on one lane) configurations.
 
