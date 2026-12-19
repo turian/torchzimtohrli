@@ -11,7 +11,7 @@ import torch
 
 from benchmarks import measure, stages, stream
 from test_cpu_witness import _observe as cpu_witness_observe
-from tools import probe_gradients
+from tools import probe_gradients, probe_resonator
 from torchzimtohrli import _api, functional
 
 _FUZZ_PATH = Path(__file__).resolve().parents[1] / "tools" / "pyohrli_fuzz" / "fuzz_driver.py"
@@ -180,28 +180,25 @@ def test_stream_explicit_torch_backend_observes_execution_and_rejects_bypass(mon
 
 
 def test_observation_origin_emitted_and_enforced_across_diagnostic_tools(capsys):
-    # Canonical enum parity across modules.
-    assert set(measure.OBSERVATION_ORIGINS) == ALLOWED_OBSERVATION_ORIGINS
+    # Canonical enum parity across diagnostic modules.
+    assert set(stream.OBSERVATION_ORIGINS) == ALLOWED_OBSERVATION_ORIGINS
+    assert set(stages.OBSERVATION_ORIGINS) == ALLOWED_OBSERVATION_ORIGINS
     assert set(probe_gradients.OBSERVATION_ORIGINS) == ALLOWED_OBSERVATION_ORIGINS
+    assert set(probe_resonator.OBSERVATION_ORIGINS) == ALLOWED_OBSERVATION_ORIGINS
     assert set(fuzz_driver.OBSERVATION_ORIGINS) == ALLOWED_OBSERVATION_ORIGINS
 
-    # 1. benchmarks/measure.py
-    assert measure.main(["batch", "--warmup", "0", "--repeats", "1"]) == 0
-    measure_report = json.loads(capsys.readouterr().out)
-    _assert_valid_origin(measure_report, "executed_public_call")
-
-    # 2. benchmarks/stream.py
+    # 1. benchmarks/stream.py
     stream_report = stream.measure(batch=2, samples=64, training=False, device="cpu")
     _assert_valid_origin(stream_report, "executed_public_call")
 
-    # 3. benchmarks/stages.py
+    # 2. benchmarks/stages.py
     assert stages.main(["--warmup", "0", "--repeats", "1"]) == 0
     stages_report = json.loads(capsys.readouterr().out)
     _assert_valid_origin(stages_report, "diagnostic_replay")
     for stage_row in stages_report["stages"].values():
         _assert_valid_origin(stage_row, "diagnostic_replay")
 
-    # 4. tools/probe_gradients.py (live public call vs precomputed-score diagnostic replay)
+    # 3. tools/probe_gradients.py (live public call vs precomputed-score diagnostic replay)
     a, x = probe_gradients.waveform_pair(96)
     live_obs = probe_gradients.observe(a, x)
     assert live_obs["live_nsim_verified"] is True

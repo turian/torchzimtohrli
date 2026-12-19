@@ -20,6 +20,12 @@ else:
 
     sys.path.pop(0)
 
+OBSERVATION_ORIGINS = (
+    "executed_public_call",
+    "diagnostic_replay",
+    "independent_reconstruction",
+    "predicted_dispatch",
+)
 
 _STAGES = (
     "input_copy", "validation", "combine", "drive", "filterbank", "perceptual",

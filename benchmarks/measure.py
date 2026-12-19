@@ -23,12 +23,6 @@ RATE = 48_000
 BATCHES = (1, 2, 8, 14, 16, 32)
 SAMPLES = {"latency": 512, "checkpoint": 8 * RATE, "stress": 10 * RATE}
 NATIVE = {"google": "pyohrli", "challenge": "zimtohrli"}
-OBSERVATION_ORIGINS = (
-    "executed_public_call",
-    "diagnostic_replay",
-    "independent_reconstruction",
-    "predicted_dispatch",
-)
 TORCH_APIS = {
     "functional": "torchzimtohrli.functional.zimtohrli",
     "batch": "torchzimtohrli._api.distance_batch",
@@ -443,7 +437,6 @@ def main(argv=None):
     args = parse_args(argv)
     report = {
         "schema": 1,
-        "observation_origin": "executed_public_call",
         "profile": args.profile,
         "case": args.case,
         "device": args.device,
