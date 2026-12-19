@@ -148,12 +148,34 @@ to the arithmetic order needs its own [drift checks](recurrence.md).
 
 ## Backward on short windows
 
-We limit each autograd call to 16,384 channel samples. At 256 samples
-per channel a batch of 32 fits exactly. At 1,137 samples per channel
-we can differentiate seven stereo pairs per call. The final group can
-be smaller. We divide each group sum by the original `2 * B`, so every
-pair and channel has the same weight. An eight-second stereo pair alone
-exceeds the cap. Splitting a batch across examples cannot solve that case.
+We limit each autograd call to `B * C * T <= 16,384` primal channel samples
+(`_MAX_GRAD_LANE_SAMPLES` in `src/torchzimtohrli/_inputs.py`). At 256 samples
+per channel a stereo batch of 32 fits exactly; at 1,137 samples per channel we
+can differentiate seven stereo pairs per call (`7 * 2 * 1,137 = 15,918`). The
+final group can be smaller. We divide each group sum by the original `2 * B`,
+so every pair and channel has the same weight. An eight-second stereo pair
+alone exceeds the cap. Splitting a batch across examples cannot solve that
+case.
+
+Because the filterbank emits `F = ceil(T / 564) = (T + 563) // 564` frames per
+channel (`564` samples / `11.75 ms` per frame at 48 kHz), **autograd execution
+does not imply multi-frame temporal DTW alignment**. When `F = 1` (`T <= 564`),
+the greedy walk returns `[(0, 0)]` with zero alignment decisions; when `F = 2`
+(`565 <= T <= 1,128`), border costs (`DBL_MAX` at `(1, 0)` and `(0, 1)`) force
+the single step `(0, 0) -> (1, 1)` with no axial warping choice. Nontrivial
+multi-frame DTW warping requires `F >= 3` (`T >= 1,129`, for example the
+`1,137`-sample rows below).
+
+| Layout | Batch `B` | Max samples/ch `T` (`B·C·T <= 16,384`) | Duration at 48 kHz | Emitted frames `F = ceil(T / 564)` | Temporal DTW alignment behavior |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Stereo (`C=2`) | 32 | 256 | 5.33 ms | 1 | Autograd executes; 0 DTW decisions (single frame) |
+| Stereo (`C=2`) | 16 | 512 | 10.67 ms | 1 | Autograd executes; 0 DTW decisions (single frame; same `T=512` as `examples/train.py`) |
+| Stereo (`C=2`) | 8 | 1,024 | 21.33 ms | 2 | 2 frames; border costs force `(0, 0) -> (1, 1)` (no axial warping) |
+| Stereo (`C=2`) | 7 | 1,137 | 23.69 ms | 3 | Multi-frame DTW active (`F >= 3`; matches the 1,137-sample benchmark rows below) |
+| Stereo (`C=2`) | 4 | 2,048 | 42.67 ms | 4 | Multi-frame DTW active |
+| Stereo (`C=2`) | 2 | 4,096 | 85.33 ms | 8 | Multi-frame DTW active (matches `tests/test_gradient_direction.py`) |
+| Stereo (`C=2`) | 1 | 8,192 | 170.67 ms | 15 | Maximum stereo autograd window (multi-frame DTW active) |
+| Mono (`C=1`) | 1 | 16,384 | 341.33 ms | 30 | Maximum mono autograd window (multi-frame DTW active) |
 
 | Pairs | Samples per channel | Mean forward s | Mean backward s | Mean total s | Earlier L4 peak allocation |
 | ---: | ---: | ---: | ---: | ---: | ---: |

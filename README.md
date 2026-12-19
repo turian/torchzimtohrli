@@ -72,7 +72,8 @@ and executable tests to find discrepancies between the paper,
 Google’s reference code, and downstream practitioner assumptions (such as
 whether the dissimilarity score satisfies mathematical metric axioms).
 
-[Verification results for 0.9.0](https://github.com/turian/verifyzimtohrli/issues/9)
+[Independent exact-wheel verification results (through 0.9.3)](https://github.com/turian/verifyzimtohrli/issues/9)
+and the [v0.9.3 release notes](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.3)
 identify the tested wheel, reference builds and devices.
 
 ### Known limitations of torchzimtohrli
@@ -80,9 +81,16 @@ identify the tested wheel, reference builds and devices.
 - **Rounding can change the alignment.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
   an earlier CPU build returned 0.00958 where Google returned 0.01363.
   Our regression checks Google’s scores and paths in both argument orders.
-- **Backpropagation is limited to short clips.** With gradients enabled, we
-  accept [at most 16,384 samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
-  That allows 8,192 samples per channel for one stereo pair.
+- **Backpropagation is experimental, short-window, and can produce misleading gradients.**
+  With gradients enabled, we accept
+  [at most 16,384 primal samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits)
+  (8,192 samples per channel for one stereo pair; stereo batches of 16 or 32
+  emit only a single frame with zero DTW decisions—see the
+  [emitted-frames table](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows)).
+  Three active gradient pathologies—upward jumps on route flips, dead gradients
+  on unvisited tails, and zero gradients at the similarity-clamp boundary—make
+  torchzimtohrli unsuitable as a standalone training loss; see
+  [training gradient hazards](#training-gradient-hazards-do-not-optimize-standalone).
   [Two 1,137-sample gradient checks](https://github.com/turian/torchzimtohrli/issues/8#issuecomment-7730292674)
   remain unresolved on CPU and an L4.
 - **Google’s CPU scorer can be faster.** For [one generated eight-second stereo pair](https://github.com/turian/torchzimtohrli/issues/11#issuecomment-7734305783),
@@ -275,11 +283,13 @@ separate from the fused CUDA runs above.
 
 ### Speed and memory frontier
 
-We also measured `torchzimtohrli==0.9.2` (`48 kHz` mono) alongside pinned
-Google C++ `Pyohrli` (`bca3c9cd`, single-core Highway dynamic SIMD and portable
-SSE2) in ephemeral Modal containers (`NVIDIA L4 sm_89`, `8` vCPU / `16 GiB`
-RAM, `torch 2.16.0+cu132`; wall-clock latency, throughput `RTF = B × D /
-wall_s`, and reported GPU memory `MEASURED` in
+We also measured the historical `torchzimtohrli==0.9.2` release baseline
+(`48 kHz` mono; not re-timed on `0.9.3`, whose exact-wheel qualification is
+recorded in [verifyzimtohrli#9](https://github.com/turian/verifyzimtohrli/issues/9))
+alongside pinned Google C++ `Pyohrli` (`bca3c9cd`, single-core Highway dynamic
+SIMD and portable SSE2) in ephemeral Modal containers (`NVIDIA L4 sm_89`, `8`
+vCPU / `16 GiB` RAM, `torch 2.16.0+cu132`; wall-clock latency, throughput
+`RTF = B × D / wall_s`, and reported GPU memory `MEASURED` in
 [verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948)):
 
 | Implementation / device | `B=1, 1 s` | `B=1, 5 s` | `B=1, 10 s` | `B=64, 1 s` | `B=64, 5 s` | `B=64, 10 s` |
@@ -318,13 +328,54 @@ kernels keep only the running state. For derivatives we use the original
 differentiable operations so PyTorch can retain the required intermediates.
 
 For training we can [backpropagate through short windows](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows).
-We cannot yet differentiate one eight-second stereo pair.
+We cannot yet differentiate one eight-second stereo pair. Under the
+`B * C * T <= 16,384` primal-sample autograd cap, stereo batches of 32
+(`T = 256`) or 16 (`T = 512`) emit only 1 frame (zero DTW alignment decisions),
+and batch 8 (`T = 1,024`) emits 2 frames with no axial warping choice; see the
+[emitted-frames table](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows)
+and the [higher-order transform memory caveat](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
+
+#### Training gradient hazards (do not optimize standalone)
+
+> **Warning:** Differentiable `torchzimtohrli` is experimental and should be
+> paired with complementary smooth losses (such as waveform L1/L2,
+> multi-resolution STFT, and phase/spatial losses) rather than optimized
+> standalone. We have not measured training benefit or conducted listener
+> studies on models trained with torchzimtohrli.
+
+Three active gradient pathologies inherited from Google’s pinned forward
+profile are witnessed deterministically in
+[tests/test_gradient_direction.py](https://github.com/turian/torchzimtohrli/blob/main/tests/test_gradient_direction.py):
+
+- **Upward dissimilarity jumps on alignment route flips
+  ([torchzimtohrli#216](https://github.com/turian/torchzimtohrli/issues/216)):**
+  Autograd differentiates with the discrete DTW alignment route held fixed.
+  Even small Adam-sized steps (`h = 1e-5` on the clipped-tone witness) can flip
+  the forward route and raise dissimilarity sharply while the fixed-route
+  gradient predicts strict descent.
+- **Exact zero gradient on unmatched estimate tails
+  ([torchzimtohrli#217](https://github.com/turian/torchzimtohrli/issues/217)):**
+  Because Google’s forward greedy walk stops at the first boundary it reaches,
+  when the estimate leads the reference, samples that feed only unvisited
+  trailing estimate frames receive an exact zero derivative until a discrete
+  decision (the global scaling peak or the alignment route) flips.
+- **Zero loss and dead gradient at the similarity-clamp boundary
+  ([torchzimtohrli#212](https://github.com/turian/torchzimtohrli/issues/212)):**
+  Small degradations (such as a `0.1 dB` attenuation on our 4,096-sample
+  witnesses) can round pre-clamp NSIM to `1.0` in `float32`, yielding
+  dissimilarity `0.0`. On PyTorch `2.14+`, `torch.clamp(0, 1)` returns
+  subgradient `0` at `1.0` in both reverse-mode and forward-mode AD, zeroing
+  the gradient even though the pre-clamp derivative still points toward the
+  reference.
 
 ## Psychoacoustic blind spots and cross-corpus summary
 
-Across `69` deterministic `48 kHz` psychoacoustic probes (`MEASURED` in
+Across `69` deterministic `48 kHz` psychoacoustic probes (`MEASURED` on the
+`0.9.2` baseline in
 [verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948);
-reference classifications in
+exact-wheel `0.9.3` qualification against ODAQ and synthetic controls is
+recorded in [verifyzimtohrli#9](https://github.com/turian/verifyzimtohrli/issues/9),
+and reference classifications live in
 [verifyzimtohrli's reference ledger](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md)),
 `torchzimtohrli==0.9.2` CPU matches pinned C++ `Pyohrli` `bca3c9cd` SSE2 to
 `0.00e+00` on `65/69` probes (max `5.96e-08`, 1 ULP `f32`), and L4 CUDA
@@ -336,11 +387,18 @@ simultaneous masking (`1.05 kHz` in-band `0.000004` vs. `4.0 kHz` out-of-band
 `(0, x) → 0.050722`. Practitioners should account for four measured blind spots
 and non-metric behaviors inherited from Google's scorer:
 
-- **Polarity invariance (mono and single-channel stereo):** `polarity_invert
-  (x, -x)` and `stereo_single_ch_polarity (L, -R)` both score `0.000000`
-  because the scorer compares squared band energies, which a sign flip leaves
-  unchanged, and scores each channel independently, so flipping one channel is
-  also invisible.
+- **Polarity invariance and stereo mono-downmix cancellation:**
+  `polarity_invert (x, -x)` and single-channel stereo polarity reversal
+  `ref = [x, x]` vs. `est = [x, -x]` both score exactly `0.000000` (per
+  channel, mean-pooled, and RMS-pooled; regression-tested in
+  [tests/test_stereo_nsim.py](https://github.com/turian/torchzimtohrli/blob/main/tests/test_stereo_nsim.py))
+  because the linear front end is odd under negation, the filterbank squares
+  band energies (erasing sign flips), and channels are scored independently.
+  Consequently, `[x, -x]` scores zero dissimilarity against `[x, x]` even
+  though its mono downmix (`est.mean(0)`) cancels completely to silence. For
+  stereo codecs, neural audio enhancers, or source-separation models, pair
+  torchzimtohrli with complementary phase-, coherence-, or mid/side spatial
+  losses (or score mid/side channels explicitly).
 - **Level and SPL dependence:** jointly scaling a fixed `20 dB SNR` pair from
   `-12 dBFS` down to `-48 dBFS` drops dissimilarity `17×` (`0.014614` at
   `-12 dBFS` → `0.007133` at `-36 dBFS` → `0.000872` at `-48 dBFS`) as energy

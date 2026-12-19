@@ -195,6 +195,18 @@ channel lanes are independent to the bit, we compute per-example gradients in
 one backward pass through `zimtohrli(preds, target).sum()` (or
 `zimtohrli(preds, target, channel_dim=-2).sum()`).
 
+The `B*C*T <= 16,384` autograd cap bounds only **primal input elements** for a
+single first-order forward or reverse pass; it does **not** bound memory or
+compute for dense higher-order transforms (`jacrev`, `jacfwd`, `hessian`). For
+`N = B*C*T` primal variables, `jacfwd` evaluates `N` tangent passes without
+`vmap` vectorization, and a dense `float32` Hessian of a scalar loss requires
+`4 * N^2` bytes for the output matrix alone—`16,384^2 * 4 = 1,073,741,824`
+bytes (`1 GiB`) at the cap, before intermediate filterbank activations and
+double-backward saved state. For directional first- or second-order curvature
+queries at larger `N`, prefer matrix-free `torch.func.jvp` (or
+`torch.autograd.forward_ad`) and Hessian-vector products (HVPs) rather than
+materializing dense `jacrev`/`jacfwd`/`hessian` tensors.
+
 The following storage estimates explain the limits. We write `L=B*C`
 and use `F` allocated frames per waveform.
 
@@ -349,9 +361,19 @@ exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype
 moves, CPU `bfloat16` autocast, `MetricCollection`, `reset()` followed by an
 active nonidentity stereo batch, and two-rank CPU `gloo` synchronization with
 unequal per-rank batch sizes for both `dist_sync_on_step=False` and
-`dist_sync_on_step=True`. Single-GPU CPU/CUDA `merge_state` is exercised in
-[our CUDA stress battery](../tests/test_cuda_stress.py); multi-GPU `nccl`
-synchronization remains unmeasured here.
+`dist_sync_on_step=True` (plus two-rank CUDA `nccl` uneven-workload and
+repeated-compute tests guarded on `>= 2` CUDA GPUs). Single-GPU CPU/CUDA
+`merge_state` is exercised in [our CUDA stress battery](../tests/test_cuda_stress.py).
+Cross-GPU device/stream isolation, cross-GPU `merge_state`, and two-rank real
+`nccl` DDP synchronization (equal and unequal batches, empty ranks,
+`LOCAL_RANK=1` without `set_device(1)`, mixed-precision casts, and `reset()` +
+recompute) are covered in [our multi-GPU isolation suite](../tests/test_cuda_multigpu.py)
+and [our multi-GPU audit suite](../tests/test_cuda_multigpu_audit.py), and were
+measured on `2× NVIDIA L4` (`PyTorch 2.14.1+cu130`, `CUDA 13.0`, `NCCL 2.30.7`;
+receipt in [torchzimtohrli#319](https://github.com/turian/torchzimtohrli/issues/319#issuecomment-7826216146),
+merged in [torchzimtohrli#321](https://github.com/turian/torchzimtohrli/pull/321)).
+GitHub-hosted CPU PR CI skips CUDA and `nccl` tests, and multi-node or
+more-than-two-GPU `nccl` topologies remain unmeasured.
 
 ## Locating a batch disagreement
 

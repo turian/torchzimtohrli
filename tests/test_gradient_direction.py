@@ -10,12 +10,14 @@ import math
 
 import pytest
 import torch
+from torch.autograd import forward_ad
 
 from tools.probe_gradients import clamp_boundary_zero
 from torchzimtohrli import _api, _perceptual
 from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import nsim
+from torchzimtohrli._perceptual import scale_fingerprint
 
 N = 4096
 ROUTE_ISSUE = "https://github.com/turian/torchzimtohrli/issues/216"
@@ -266,35 +268,49 @@ def _advanced_noise(tail_gain: float) -> tuple[torch.Tensor, torch.Tensor]:
     return reference, torch.cat((reference[advance:], tail)).clamp(-1, 1)
 
 
-def test_estimate_frames_after_the_first_edge_stop_get_no_gradient():
-    # First-edge-stop characterization, https://github.com/turian/torchzimtohrli/issues/217.
+def test_estimate_frames_after_the_first_edge_stop_get_no_gradient(monkeypatch):
+    # First-edge-stop characterization, https://github.com/turian/torchzimtohrli/issues/217
+    # and https://github.com/turian/torchzimtohrli/issues/357.
     # The estimate leads by two frames, so the route reaches the last
-    # reference frame first and never visits estimate frames 6 and 7. Every
-    # sample that feeds only those frames has an exactly zero derivative:
-    # zeroing the unread tail leaves the distance unchanged, whereas zeroing
-    # the preceding read frame changes it and doubling the tail moves the
-    # maximum and route and raises the distance.
+    # reference frame first and never visits estimate frames 6 and 7.
+    # Frame 5 ends at step 6 * 564 - 1 = 3383; its final energy uses drive[3382],
+    # and the 32-tap FIR reads 31 samples ahead (up to sample 3413), so every
+    # sample from first_unread = 6 * 564 + 30 = 3414 onward feeds only unvisited
+    # frames 6 and 7.
     reference, estimate = _advanced_noise(1.0)
-    louder = _advanced_noise(2.0)[1]
-    assert torch.equal(louder[:2968], estimate[:2968])
+    first_unread = 6 * 564 + 30
+    assert first_unread == 3414
+
+    # Perturb strictly in [first_unread:] (zero read samples touched) with a
+    # loud tone that moves the estimate's global peak into frames 6-7 while
+    # leaving unscaled frames 0-5 bitwise unchanged.
+    scaled_tail = estimate.clone()
+    t_tail = torch.arange(N - first_unread, dtype=torch.float32) / 48_000.0
+    scaled_tail[first_unread:] = 0.95 * torch.sin(2.0 * math.pi * 1_000.0 * t_tail)
+    assert torch.equal(scaled_tail[:first_unread], estimate[:first_unread])
 
     refs = reference.expand(2, -1)
-    pair = torch.stack((estimate, louder))
-    path, louder_path = _routes_batch(refs, pair)
-    assert path[-1] == [7, 5]
-    (d0, d_louder), grads = _gradient_batch(refs, pair)
-    g, g_louder = grads[0], grads[1]
+    pair = torch.stack((estimate, scaled_tail))
+    with torch.no_grad():
+        diag = _diagnose(refs[:, None], pair[:, None])
+    fp = scale_fingerprint(diag.reference, diag.estimate)
+    path = diag.paths[0, : int(diag.lengths[0])].tolist()
+    scaled_path = diag.paths[1, : int(diag.lengths[1])].tolist()
 
-    # Frame 5 ends at 6 * 564 = 3384. The FIR reads 31 samples ahead.
-    first_unread = 6 * 564 + 30
+    assert path[-1] == [7, 5]
+    # Unscaled frames 0-5 are bitwise identical because only [first_unread:] changed.
+    assert torch.equal(diag.estimate[0, :6], diag.estimate[1, :6])
+
+    (d0, d_scaled), grads = _gradient_batch(refs, pair)
+    g, g_scaled = grads[0], grads[1]
+
     assert d0 > 0
     assert torch.count_nonzero(g[:first_unread]) == first_unread
     assert torch.count_nonzero(g[first_unread:]) == 0
 
     # Zeroing the unread tail leaves the distance bitwise unchanged, whereas
     # zeroing the 564 read samples just before it changes the distance
-    # (positive control). This shows the distance does not depend on the tail
-    # over this range; the exact zero from autograd is the structural evidence.
+    # (positive control).
     zeroed_tail = estimate.clone()
     zeroed_tail[first_unread:] = 0
     assert not torch.equal(zeroed_tail[first_unread:], estimate[first_unread:])
@@ -306,12 +322,74 @@ def test_estimate_frames_after_the_first_edge_stop_get_no_gradient():
     assert d_zeroed_tail == d0
     assert d_zeroed_read != d0
 
-    assert d_louder > 1.2 * d0
-    # Doubling the tail moves the estimate maximum into frame 6 and extends the
-    # route to frame 7, so the gradient reaches the tail through NSIM on the
-    # new route and through the scaling factor.
-    assert louder_path[-1][1] == 7
-    assert torch.count_nonzero(g_louder[first_unread:]) > 0
+    # Pure scaling-mediated effect from strictly [first_unread:]: the estimate
+    # maximum moves from visited frames (< 6 * 128) into unvisited frames
+    # (>= 6 * 128), while the alignment route still stops at [7, 5] (never
+    # visiting estimate frames 6 or 7). The score changes and the unread tail
+    # gets a nonzero gradient solely through _perceptual._maxima.
+    assert int(fp.indices[0, 1]) < 6 * 128
+    assert int(fp.indices[1, 1]) >= 6 * 128
+    assert scaled_path[-1] == [7, 5]
+    assert d_scaled != d0
+    assert torch.count_nonzero(g_scaled[first_unread:]) > 0
+
+    maxima = _perceptual._maxima
+
+    def detached(a, b):
+        values, indices = maxima(a, b)
+        return values.detach(), indices
+
+    monkeypatch.setattr(_perceptual, "_maxima", detached)
+    _, g_scaled_no_max = _gradient_batch(reference[None], scaled_tail[None])
+    assert torch.count_nonzero(g_scaled_no_max[0, first_unread:]) == 0
+
+
+def test_unread_tail_alignment_mediated_flip_without_scaling_change():
+    # Companion to the scaling-mediated test above (https://github.com/turian/torchzimtohrli/issues/357):
+    # isolate a purely alignment-mediated dependence strictly in [first_unread:]
+    # without altering the global scaling peak or factors.
+    reference = tones()
+    advance = 2 * 564
+    estimate = torch.cat((reference[advance:], torch.zeros(advance, dtype=reference.dtype)))
+    first_unread = 6 * 564 + 30
+    assert first_unread == 3414
+
+    # Replace strictly [first_unread:] with an attenuated copy of reference's
+    # unfaded tones so frame 6/7 match reference closely without exceeding the
+    # estimate's existing peak in frames 0-4.
+    aligned_tail = estimate.clone()
+    aligned_tail[first_unread:] = 0.7 * reference[first_unread:]
+    assert torch.equal(aligned_tail[:first_unread], estimate[:first_unread])
+
+    refs = reference.expand(2, -1)
+    pair = torch.stack((estimate, aligned_tail))
+    with torch.no_grad():
+        diag = _diagnose(refs[:, None], pair[:, None])
+    fp = scale_fingerprint(diag.reference, diag.estimate)
+    base_path = diag.paths[0, : int(diag.lengths[0])].tolist()
+    aligned_path = diag.paths[1, : int(diag.lengths[1])].tolist()
+
+    assert torch.equal(diag.estimate[0, :6], diag.estimate[1, :6])
+    # Scaling maxima, winner indices, factors, and branch are bitwise identical:
+    # zero scaling-mediated change.
+    assert torch.equal(fp.maxima[0], fp.maxima[1])
+    assert torch.equal(fp.indices[0], fp.indices[1])
+    assert torch.equal(fp.factors[0], fp.factors[1])
+    assert torch.equal(fp.branch[0], fp.branch[1])
+
+    (d0, d_aligned), grads = _gradient_batch(refs, pair)
+    g_base, g_aligned = grads[0], grads[1]
+
+    assert d0 > 0
+    assert base_path[-1] == [7, 5]
+    assert torch.count_nonzero(g_base[:first_unread]) == first_unread
+    assert torch.count_nonzero(g_base[first_unread:]) == 0
+
+    # Pure alignment-mediated effect: the route flips to visit estimate frame
+    # >= 6, changing the score and activating gradient in [first_unread:] via NSIM.
+    assert aligned_path[-1][1] >= 6
+    assert d_aligned != d0
+    assert torch.count_nonzero(g_aligned[first_unread:]) > 0
 
 
 def _pre_clamp(reference: torch.Tensor, estimate: torch.Tensor) -> tuple[float, torch.Tensor]:
@@ -413,6 +491,168 @@ def test_a_tenth_of_a_decibel_has_a_descent_direction(tenth_db_case):
     # dead through 0.25 dB on macOS arm64.
     reference, estimate, _, g = tenth_db_case("noise")
     assert g.double() @ (reference - estimate).double() < 0
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_clamp_boundary_and_adjacent_ulps_reverse_and_forward_ad(device):
+    # Characterize the final similarity clamp pre_clamp.clamp(0, 1) (_nsim.py:223)
+    # at both lower (0.0) and upper (1.0) boundaries and their adjacent binary32
+    # ULPs across reverse-mode AD and forward-mode AD (jvp, jacfwd, forward_ad).
+    # CUDA runs when a GPU is available; CPU PR CI leaves CUDA UNMEASURED.
+    dev = torch.device(device)
+    zero = torch.tensor(0.0, dtype=torch.float32, device=dev)
+    one = torch.tensor(1.0, dtype=torch.float32, device=dev)
+    two = torch.tensor(2.0, dtype=torch.float32, device=dev)
+    smallest_normal = torch.tensor(
+        torch.finfo(torch.float32).smallest_normal, dtype=torch.float32, device=dev
+    )
+    boundary_expected = 0.0 if _CLAMP_BOUNDARY_ZERO else 1.0
+
+    points = (
+        ("below-0-ulp", torch.nextafter(zero, -one), 0.0),
+        ("at-0", zero, boundary_expected),
+        ("above-0-ulp", torch.nextafter(zero, one), 1.0),
+        ("above-0-normal", smallest_normal, 1.0),
+        ("below-1-ulp", torch.nextafter(one, zero), 1.0),
+        ("at-1", one, boundary_expected),
+        ("above-1-ulp", torch.nextafter(one, two), 0.0),
+    )
+
+    fn = lambda t: t.clamp(0, 1)
+    for label, point, expected in points:
+        x = point.clone().requires_grad_(True)
+        (rev_grad,) = torch.autograd.grad(fn(x), x)
+        _, jvp_out = torch.func.jvp(fn, (point,), (one,))
+        jacfwd_out = torch.func.jacfwd(fn)(point)
+        with forward_ad.dual_level():
+            dual = forward_ad.make_dual(point, one)
+            fwd_tangent = forward_ad.unpack_dual(fn(dual)).tangent
+
+        assert rev_grad.item() == expected, f"{device} {label} rev={rev_grad.item()}"
+        assert jvp_out.item() == expected, f"{device} {label} jvp={jvp_out.item()}"
+        assert jacfwd_out.item() == expected, f"{device} {label} jacfwd={jacfwd_out.item()}"
+        assert fwd_tangent is not None and fwd_tangent.item() == expected, (
+            f"{device} {label} forward_ad={fwd_tangent}"
+        )
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_nsim_upper_clamp_and_adjacent_ulp_reverse_and_forward_ad(device):
+    # Exercise _nsim.nsim directly at pre_clamp == 1.0 and at the adjacent
+    # binary32 ULP below 1.0 (1 - 2^-24) using jacrev, jacfwd, jvp, and forward_ad.
+    dev = torch.device(device)
+    a = torch.tensor([[[15.0, 14.0, 13.0, 12.0, 11.0]]], dtype=torch.float32, device=dev)
+    paths = torch.zeros((1, 1, 2), dtype=torch.long, device=dev)
+    lengths = torch.ones((1,), dtype=torch.long, device=dev)
+    one_ulp_below = torch.nextafter(
+        torch.tensor(1.0, dtype=torch.float32, device=dev),
+        torch.tensor(0.0, dtype=torch.float32, device=dev),
+    )
+
+    def nsim_scalar(est: torch.Tensor) -> torch.Tensor:
+        return nsim(a, est, paths, lengths)[0]
+
+    def pre_clamp_scalar(est: torch.Tensor) -> torch.Tensor:
+        stats: dict[str, torch.Tensor] = {}
+        nsim(a, est, paths, lengths, trace=stats)
+        return stats["pre_clamp"][0]
+
+    # Boundary witness: b = 0.9995 * a rounds pre_clamp to exact 1.0 in float32
+    # while pre_clamp still has a strictly nonzero derivative toward a.
+    b_boundary = (a * 0.9995).contiguous()
+    v_boundary = a - b_boundary
+    pre_val = pre_clamp_scalar(b_boundary)
+    assert pre_val.item() == 1.0
+    pre_jacrev = torch.func.jacrev(pre_clamp_scalar)(b_boundary)
+    assert float((pre_jacrev.double() * v_boundary.double()).sum()) > 0
+
+    clamped_jacrev = torch.func.jacrev(nsim_scalar)(b_boundary)
+    clamped_jacfwd = torch.func.jacfwd(nsim_scalar)(b_boundary)
+    primal_jvp, tangent_jvp = torch.func.jvp(nsim_scalar, (b_boundary,), (v_boundary,))
+    with forward_ad.dual_level():
+        dual = forward_ad.make_dual(b_boundary, v_boundary)
+        fwd_out = forward_ad.unpack_dual(nsim_scalar(dual))
+
+    assert primal_jvp.item() == 1.0 and fwd_out.primal.item() == 1.0
+    assert fwd_out.tangent is not None
+    if _CLAMP_BOUNDARY_ZERO:
+        assert torch.count_nonzero(clamped_jacrev) == 0
+        assert torch.count_nonzero(clamped_jacfwd) == 0
+        assert tangent_jvp.item() == 0.0
+        assert fwd_out.tangent.item() == 0.0
+    else:
+        torch.testing.assert_close(clamped_jacrev, pre_jacrev, rtol=1e-6, atol=1e-7)
+        torch.testing.assert_close(clamped_jacfwd, pre_jacrev, rtol=1e-6, atol=1e-7)
+        expected_dir = float((pre_jacrev.double() * v_boundary.double()).sum())
+        assert tangent_jvp.item() == pytest.approx(expected_dir, rel=1e-5, abs=1e-7)
+        assert fwd_out.tangent.item() == pytest.approx(expected_dir, rel=1e-5, abs=1e-7)
+
+    # Adjacent-ULP interior witness: b = 0.9990 * a lands at 1 - 2^-24 (strictly
+    # inside (0, 1)), so reverse and forward AD both recover the live pre-clamp slope.
+    b_interior = (a * 0.9990).contiguous()
+    v_interior = a - b_interior
+    assert torch.equal(pre_clamp_scalar(b_interior), one_ulp_below)
+    pre_int_jac = torch.func.jacrev(pre_clamp_scalar)(b_interior)
+    int_jacrev = torch.func.jacrev(nsim_scalar)(b_interior)
+    int_jacfwd = torch.func.jacfwd(nsim_scalar)(b_interior)
+    _, int_jvp = torch.func.jvp(nsim_scalar, (b_interior,), (v_interior,))
+    expected_int_dir = float((pre_int_jac.double() * v_interior.double()).sum())
+    assert expected_int_dir > 0
+    torch.testing.assert_close(int_jacrev, pre_int_jac, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(int_jacfwd, pre_int_jac, rtol=1e-5, atol=1e-7)
+    assert int_jvp.item() == pytest.approx(expected_int_dir, rel=1e-5, abs=1e-7)
+
+
+def test_a_tenth_of_a_decibel_forward_mode_ad_matches_clamp_boundary(
+    tenth_db_case, tenth_db_pre_clamp
+):
+    # Extend the full 4,096-sample upper-clamp witness to forward-mode AD
+    # (torch.func.jvp and torch.autograd.forward_ad) along v = reference - estimate.
+    reference, estimate, d0, g = tenth_db_case("noise")
+    similarity, before = tenth_db_pre_clamp("noise")
+    v = reference - estimate
+    assert d0 == 0.0 and similarity == 1.0
+    pre_dir = float(before.double() @ v.double())
+    assert pre_dir < 0
+
+    primal_jvp, tangent_jvp = torch.func.jvp(
+        lambda x: distance(reference, x), (estimate,), (v,)
+    )
+    with forward_ad.dual_level():
+        dual = forward_ad.make_dual(estimate, v)
+        fwd_out = forward_ad.unpack_dual(distance(reference, dual))
+
+    assert primal_jvp.item() == 0.0 and fwd_out.primal.item() == 0.0
+    assert fwd_out.tangent is not None
+    if _CLAMP_BOUNDARY_ZERO:
+        assert float(g.double() @ v.double()) == 0.0
+        assert tangent_jvp.item() == 0.0
+        assert fwd_out.tangent.item() == 0.0
+    else:
+        assert tangent_jvp.item() == pytest.approx(pre_dir, rel=1e-4, abs=1e-7)
+        assert fwd_out.tangent.item() == pytest.approx(pre_dir, rel=1e-4, abs=1e-7)
 
 
 @pytest.mark.parametrize("samples", [3, 31, 32, 33, 565])
