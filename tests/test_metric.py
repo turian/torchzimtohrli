@@ -816,11 +816,14 @@ def _issue_303_pair_and_dist() -> tuple[torch.Tensor, torch.Tensor, float]:
 
 
 class _UncheckedStateDictMetric(Zimtohrli):
-    """Planted-mistake control: pre-fix _load_from_state_dict delegates directly to Metric."""
+    """Planted-mistake control: pre-fix _load_from_state_dict and _reduce_states delegate directly to Metric."""
 
     def _load_from_state_dict(self, *args, **kwargs) -> None:
         self._computed = None
         Metric._load_from_state_dict(self, *args, **kwargs)
+
+    def _reduce_states(self, incoming_state) -> None:
+        Metric._reduce_states(self, incoming_state)
 
 
 class TestMetricStateDictDtypeHardening:
@@ -951,8 +954,8 @@ class TestMetricStateDictDtypeHardening:
         with pytest.raises(TypeError, match="torch.float64|torch.int64"):
             Zimtohrli().merge_state(broken_3)
 
-        # Pre-fix merge_state (Metric.merge_state directly) silently corrupts total to float32(-1.5).
-        unguarded_receiver = Zimtohrli()
+        # Pre-fix merge_state (Metric.merge_state with unguarded _reduce_states) silently corrupts total to float32(-1.5).
+        unguarded_receiver = _UncheckedStateDictMetric()
         Metric.merge_state(unguarded_receiver, broken_3)
         assert unguarded_receiver.total.dtype == torch.float32
         assert unguarded_receiver.total.item() == -1.5
@@ -1353,20 +1356,20 @@ class TestMetricStateContractHardening:
         assert torch.equal(receiver.sum_distance, before_sum)
         assert torch.equal(receiver.total, before_total)
 
-        # Planted-mistake negative control: unguarded Metric.merge_state broadcasts 1-D shapes,
-        # accepts Python scalars, and merges (sum > 0, total == 0) into +inf.
-        unguarded_shape = Zimtohrli()
+        # Planted-mistake negative control: unguarded Metric.merge_state + Metric._reduce_states
+        # broadcasts 1-D shapes, accepts Python scalars, and merges (sum > 0, total == 0) into +inf.
+        unguarded_shape = _UncheckedStateDictMetric()
         Metric.merge_state(unguarded_shape, {
             "sum_distance": torch.tensor([0.5], dtype=torch.float64),
             "total": torch.tensor(1, dtype=torch.int64),
         })
         assert unguarded_shape.sum_distance.shape == (1,)
 
-        unguarded_scalar = Zimtohrli()
+        unguarded_scalar = _UncheckedStateDictMetric()
         Metric.merge_state(unguarded_scalar, {"sum_distance": 0.5, "total": 1})
         assert unguarded_scalar.sum_distance.item() == 0.5 and unguarded_scalar.total.item() == 1
 
-        unguarded_inf = Zimtohrli()
+        unguarded_inf = _UncheckedStateDictMetric()
         Metric.merge_state(unguarded_inf, {
             "sum_distance": torch.tensor(1.0, dtype=torch.float64),
             "total": torch.tensor(0, dtype=torch.int64),

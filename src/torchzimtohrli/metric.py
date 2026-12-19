@@ -558,11 +558,21 @@ class Zimtohrli(Metric):
             raise ValueError(
                 f"Expected state variable {missing[0]} to be present in incoming state {incoming_state}"
             )
+        inc_sum = incoming_state["sum_distance"]
+        inc_total = incoming_state["total"]
+        if not isinstance(inc_sum, Tensor):
+            raise TypeError(
+                f"Expected incoming 'sum_distance' state to be a torch.Tensor, got {type(inc_sum).__name__}"
+            )
+        if not isinstance(inc_total, Tensor):
+            raise TypeError(
+                f"Expected incoming 'total' state to be a torch.Tensor, got {type(inc_total).__name__}"
+            )
         _check_state_addition(
             self.sum_distance,
             self.total,
-            incoming_state["sum_distance"],
-            incoming_state["total"],
+            inc_sum,
+            inc_total,
             operation="state reduction",
         )
         super()._reduce_states(incoming_state)
