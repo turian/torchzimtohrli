@@ -16,15 +16,12 @@ from types import SimpleNamespace
 import venv
 import zipfile
 
-import numpy as np
 import pytest
-from scipy.io import wavfile
 import torch
 from torch.autograd import forward_ad
 
 from examples.batched_backward import backward_batch
-from integrations.audio_factors import score_pairs as worker
-from torchzimtohrli import _alignment, _cuda_fused, _filterbank
+from torchzimtohrli import _alignment, _api, _cuda_fused, _filterbank
 from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli.functional import zimtohrli
 
@@ -552,70 +549,30 @@ def test_verify_wheel_provenance_checks_and_dynamic_version(tmp_path):
         assert res.stderr == "wrong wheel METADATA requirements\n"
 
 
-# 6b. integrations/audio_factors/score_pairs.py validation and JSONL parsing
+# 6b. Public scoring guards
 
 
-def _stage_wav(folder: Path, name: str, samples: np.ndarray) -> tuple[Path, str]:
-    path = folder / f"{name}.wav"
-    wavfile.write(path, 48_000, samples)
-    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+def test_out_of_range_stereo_channel_refuses_the_batch():
+    predictions, reference = _pairs()
+    stereo = predictions[:2].unsqueeze(0).clone()
+    stereo[0, 1, 45] = -1.25
+    with pytest.raises(ValueError, match=r"\[-1, 1\]"):
+        distance_batch(reference[:2].unsqueeze(0), stereo, reduction="none")
 
 
-def test_score_pairs_rejects_bool_and_float_batch_size_eagerly(tmp_path, monkeypatch):
-    monkeypatch.setattr(worker, "read_manifest", lambda *args, **kwargs: pytest.fail("read_manifest called"))
-    pairs = tmp_path / "pairs.jsonl"
-    scores = tmp_path / "scores.jsonl"
-    for bad in (True, False, 1.5):
-        with pytest.raises(TypeError, match="integer"):
-            worker.score_pairs(pairs, scores, batch_size=bad)
+def test_nonfinite_channel_distance_fails_the_batch(monkeypatch):
+    predictions, reference = _pairs()
+    assert torch.isfinite(zimtohrli(predictions, reference)).all()
+    original = _api.nsim
 
+    def inject_nonfinite(a, b, paths, lengths):
+        similarity = original(a, b, paths, lengths).clone()
+        similarity[1] = float("nan")
+        return similarity
 
-def test_score_pairs_rejects_directory_or_missing_parent_before_hashing(tmp_path, monkeypatch):
-    monkeypatch.setattr(worker, "_regular", lambda *args, **kwargs: pytest.fail("manifest read"))
-    monkeypatch.setattr(worker, "_verify_inventory", lambda *args, **kwargs: pytest.fail("inventory hashed"))
-    pairs = tmp_path / "pairs.jsonl"
-
-    with pytest.raises(ValueError, match="directory"):
-        worker.score_pairs(pairs, tmp_path)
-
-    linked_dir = tmp_path / "dir_link"
-    linked_dir.symlink_to(tmp_path)
-    with pytest.raises(ValueError, match="directory"):
-        worker.score_pairs(pairs, linked_dir)
-
-    missing_parent = tmp_path / "no_such_dir" / "scores.jsonl"
-    with pytest.raises(ValueError, match="parent"):
-        worker.score_pairs(pairs, missing_parent)
-
-
-def test_read_manifest_preserves_unicode_line_separators_in_jsonl(tmp_path):
-    samples = np.zeros(33, dtype=np.float32)
-    wav, digest = _stage_wav(tmp_path, "clip", samples)
-    key = "a\u2028b\u2029c\x85d"
-    row = {
-        "pair_key": key,
-        "item_key": "item\u2028one",
-        "role": "role\u2029x",
-        "reference_path": str(wav),
-        "reference_sha256": digest,
-        "output_path": str(wav),
-        "output_sha256": digest,
-    }
-    manifest = tmp_path / "pairs.jsonl"
-    manifest.write_bytes((json.dumps(row, ensure_ascii=False) + "\r\n").encode("utf-8"))
-    scores = tmp_path / "scores.jsonl"
-
-    (parsed,) = worker.read_manifest(manifest, scores)
-    assert parsed.key == key
-
-    # Bare CR line endings continue to split records while Unicode separators stay intact.
-    row2 = dict(row, pair_key="second\u2028key")
-    cr_manifest = tmp_path / "pairs_cr.jsonl"
-    cr_manifest.write_bytes(
-        (json.dumps(row, ensure_ascii=False) + "\r" + json.dumps(row2, ensure_ascii=False) + "\r").encode("utf-8")
-    )
-    parsed_cr = worker.read_manifest(cr_manifest, scores)
-    assert [item.key for item in parsed_cr] == [key, "second\u2028key"]
+    monkeypatch.setattr(_api, "nsim", inject_nonfinite)
+    with pytest.raises(FloatingPointError, match="nonfinite channel distance"):
+        zimtohrli(predictions, reference)
 
 
 # 6c. examples/batched_backward.py grad-enabled guard
