@@ -17,3 +17,13 @@ With `ZIMT_OBSERVE_CALLS=1` the study launcher also writes a private
 the sample rate, dtype, a SHA-256 digest for each stereo input in each role
 (channel-major little-endian binary32), and the returned distance pairs.
 We keep these observations on the study worker and disable them for timing.
+
+For [live autograd replay](https://github.com/turian/verifyzimtohrli/issues/411)
+we pass the verifier's recipe on stdin to [the observer](../autograd_edges.py)
+through `verify_wheel.py` in an isolated interpreter. We record each binary64
+value and its exact bits. The wheel digest comes from the installation check.
+We call the installed alignment trace, masked square root, trailing sum,
+rescaling factors and public MOS mapping. We reconstruct the scalar intensity,
+structure and clamp expressions on supplied operands. The raw and smoothed
+DTW costs are analytical references. Only the detached case runs the
+alignment trace. We keep tolerances and acceptance in verifyzimtohrli.
