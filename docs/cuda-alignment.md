@@ -93,6 +93,26 @@ NVRTC `-lineinfo` and performs these checks.
   energy/distance, six non-contiguous or special views, eight-lane heterogeneous
   batch isolation, backward finiteness, and pinned Google C++ `Pyohrli` scores.
 
+To check a published wheel on the CUDA worker we install it in a clean
+environment and run from the root of the reviewed test checkout. We use
+the archive digest from the release record.
+
+```sh
+python -I -u tools/cuda_audit.py --worker --wheel "$WHEEL" --wheel-sha256 "$SHA256"
+TORCHZIMTOHRLI_FULL_CUDA=1 python -m pytest -q tests/test_cuda_exec_contracts.py::test_cuda_max_extent_816k_and_64x384k_runtime_probe
+python -m pytest -q -s tests/test_cuda_loader.py tests/test_cuda_streams.py tests/test_cuda_stress.py
+```
+
+We bind the worker and each sanitizer workload to the archive and the
+installed Python module bytes. The worker needs Compute Sanitizer and
+the pinned C++ build in the audit image, with `--skip-cpp` available
+for a CUDA-only run. The four sanitizer workloads use a non-default
+stream and run the 28-lane (14, 14) schedule on six frames to bound
+instrumentation cost. The separate opt-in public probe covers the full
+816,000- and 384,000-sample inputs without instrumentation. We retain
+the tool output and worker digest for the [independent diagnostic
+check](https://github.com/turian/verifyzimtohrli/issues/275).
+
 [`tests/test_cuda_exec_contracts.py`](../tests/test_cuda_exec_contracts.py) adds
 a deterministic static lint and an analytic 32-bit signed `int` index bound
 check. The bound check covers every subscript in `fir`, `resonate`, `bank` and

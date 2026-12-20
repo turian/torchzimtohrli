@@ -21,8 +21,10 @@ import re
 import shlex
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -330,10 +332,12 @@ def _run_sanitizer_workload_child(tool: str) -> int:
         lengths = (1, 31, 32, 33, 563, 564, 565, 1128, 4096, 4097, 48000)
         walk_frames = (2, 31, 32, 33, 257)
     else:
-        lengths = (1, 32, 33, 564, 565)
+        lengths = (1, 32, 33, 563, 564, 565, 4096, 4097)
         walk_frames = (2, 31, 32, 33)
 
-    with torch.no_grad():
+    stream = torch.cuda.Stream()
+    with torch.no_grad(), torch.cuda.stream(stream):
+        assert torch.cuda.current_stream() != torch.cuda.default_stream()
         for length in lengths:
             pair = (torch.rand((2, length), generator=gen, dtype=torch.float32) * 2.0 - 1.0).cuda()
             drive, energy = _cuda_fused.frontend(pair)
@@ -355,16 +359,27 @@ def _run_sanitizer_workload_child(tool: str) -> int:
 
         # Exercise _alignment._WALK_SOURCE shared-memory ring buffer.
         for frames in walk_frames:
-            local = torch.rand((2, frames, frames), generator=gen, dtype=torch.float64).cuda()
+            local = torch.rand((1 if frames == 2 else 2, frames, frames), generator=gen, dtype=torch.float64).cuda()
             paths, out_lengths, audit_grid = _alignment._cuda_walk(local, audit=(frames <= 33))
             assert (out_lengths >= 1).all() and (paths >= 0).all()
             if audit_grid is not None:
                 assert audit_grid.shape == local.shape
 
+        # Replay the real long-input schedule on a bounded grid under each
+        # sanitizer. The full-sized public dispatch is tested separately.
+        chunks = _alignment._walk_chunks(28, 1447)
+        assert chunks == (14, 14)
+        frames = torch.rand((28, 6, 128), generator=gen).cuda()
+        paths, sizes = _alignment._chunked_walk(frames, frames, chunks)
+        assert (sizes == 6).all() and (paths[:, :6, 0] == paths[:, :6, 1]).all()
+
     torch.cuda.synchronize()
     assert len(observed_flags) >= 2, f"expected frontend and walk NVRTC compiles, got {observed_flags}"
     assert all("-lineinfo" in fl for fl in observed_flags), f"missing -lineinfo in {observed_flags}"
-    print(f"LINEINFO_VERIFIED compiles={len(observed_flags)} flags={observed_flags}", flush=True)
+    print("LINEINFO_VERIFIED " + serialize_audit_json({
+        "lengths": lengths, "walk_frames": walk_frames, "chunks": chunks, "chunk_frames": 6,
+        "non_default": stream != torch.cuda.default_stream(), "flags": observed_flags,
+    }), flush=True)
     return 0
 
 
@@ -833,6 +848,26 @@ def aggregate_cpp_crosscheck(
     }
 
 
+def _check_installed(wheel: Path, pin: str) -> None:
+    """Bind the exact archive and imported source modules before running probes."""
+    import torchzimtohrli
+
+    if hashlib.sha256(wheel.read_bytes()).hexdigest() != pin:
+        raise ValueError("wheel digest differs")
+    root = Path(sysconfig.get_path("purelib")).resolve()
+    package = root / "torchzimtohrli"
+    if Path(torchzimtohrli.__file__).resolve() != package / "__init__.py":
+        raise ValueError("expected installed torchzimtohrli")
+    with zipfile.ZipFile(wheel) as archive:
+        names = [n for n in archive.namelist() if n.startswith("torchzimtohrli/") and n.endswith(".py")]
+        actual = {p.relative_to(root).as_posix() for p in package.rglob("*.py")}
+        if not names or len(names) != len(actual) or set(names) != actual:
+            raise ValueError("installed package inventory differs from wheel")
+        for name in names:
+            if (root / name).read_bytes() != archive.read(name):
+                raise ValueError(f"installed module differs from wheel: {name}")
+
+
 def _worker_run(args: argparse.Namespace) -> int:
     import numpy as np
     import torch
@@ -876,7 +911,13 @@ def _worker_run(args: argparse.Namespace) -> int:
     except Exception:
         cpu_isa = "unknown"
 
+    from cuda.bindings import nvrtc
+
     env_info = {
+        "wheel_sha256": args.wheel_sha256,
+        "observer_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "nvrtc": _cuda_fused._nvrtc_version(nvrtc),
+        "driver_api": _cuda_fused._driver_cuda_version(),
         "python": sys.version.split()[0],
         "torch": torch.__version__,
         "cuda_build": torch.version.cuda,
@@ -993,7 +1034,10 @@ def _worker_run(args: argparse.Namespace) -> int:
     workload_report: dict[str, Any] = {}
     workloads_clean = 0
     for tool, extra_args in workload_specs:
-        res = _run_sanitizer_cmd(tool, extra_args, ["--sanitizer-workload", tool])
+        flags = ["--sanitizer-workload", tool]
+        if args.wheel:
+            flags.extend(["--wheel", str(args.wheel), "--wheel-sha256", args.wheel_sha256])
+        res = _run_sanitizer_cmd(tool, extra_args, flags)
         out = res["full_output"]
         zero_errors = (
             "ERROR SUMMARY: 0 errors" in out
@@ -1486,6 +1530,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run", action="store_true", help="Allocate Modal GPU and run the suite")
     parser.add_argument("--skip-cpp", action="store_true", help="Skip pinned Google C++ Pyohrli check")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--wheel", type=Path, help="Installed archive for --worker")
+    parser.add_argument("--wheel-sha256", help="Expected digest of the installed archive")
     parser.add_argument("--pyohrli-dir", default=PYOHRLI_DIR, help=argparse.SUPPRESS)
     parser.add_argument(
         "--sanitizer-control",
@@ -1505,6 +1551,12 @@ def main(argv: list[str] | None = None) -> int:
         help=argparse.SUPPRESS,
     )
     args = parser.parse_args(argv)
+
+    if args.wheel is not None or args.wheel_sha256 is not None:
+        if not (args.worker or args.sanitizer_workload) or not args.wheel or not args.wheel_sha256:
+            parser.error("supply both wheel options on the CUDA worker")
+        args.wheel = args.wheel.resolve()
+        _check_installed(args.wheel, args.wheel_sha256)
 
     if args.sanitizer_control:
         return _run_sanitizer_control_child(args.sanitizer_control)

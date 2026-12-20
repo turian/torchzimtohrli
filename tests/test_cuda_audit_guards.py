@@ -21,8 +21,15 @@ NONFINITE_SCALARS = (float("nan"), float("inf"), float("-inf"))
 
 
 def _scan_json_dumps_allow_nan_false(source: str, filename: str = "<string>") -> list[tuple[int, str]]:
-    """Return (lineno, message) for every json.dumps call missing allow_nan=False."""
+    """Require an explicit false flag on dump(s), even with unpacked keywords."""
     tree = ast.parse(source, filename=filename)
+    modules = {"json"}
+    functions = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(n.asname or n.name for n in node.names if n.name == "json")
+        if isinstance(node, ast.ImportFrom) and node.module == "json":
+            functions.update(n.asname or n.name for n in node.names if n.name in {"dump", "dumps"})
     violations: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -30,10 +37,10 @@ def _scan_json_dumps_allow_nan_false(source: str, filename: str = "<string>") ->
         func = node.func
         is_json_dumps = (
             isinstance(func, ast.Attribute)
-            and func.attr == "dumps"
+            and func.attr in {"dump", "dumps"}
             and isinstance(func.value, ast.Name)
-            and func.value.id == "json"
-        )
+            and func.value.id in modules
+        ) or (isinstance(func, ast.Name) and func.id in functions)
         if not is_json_dumps:
             continue
         allow_nan_kw = next((kw for kw in node.keywords if kw.arg == "allow_nan"), None)
@@ -41,16 +48,15 @@ def _scan_json_dumps_allow_nan_false(source: str, filename: str = "<string>") ->
             isinstance(allow_nan_kw.value, ast.Constant) and allow_nan_kw.value.value is False
         ):
             violations.append(
-                (node.lineno, f"{filename}:{node.lineno}: json.dumps must pass allow_nan=False")
+                (node.lineno, f"{filename}:{node.lineno}: JSON writers must pass allow_nan=False")
             )
     return violations
 
 
 def test_cuda_audit_json_serialization_rejects_nonfinite_and_static_lint():
     """Every JSON emission in tools/cuda_audit.py enforces allow_nan=False."""
-    assert _scan_json_dumps_allow_nan_false(
-        CUDA_AUDIT_PATH.read_text(encoding="utf-8"), str(CUDA_AUDIT_PATH.relative_to(REPO_ROOT))
-    ) == []
+    for path in (CUDA_AUDIT_PATH, REPO_ROOT / "tools/probe_gradients.py", REPO_ROOT / "tests/test_cuda_stress.py"):
+        assert _scan_json_dumps_allow_nan_false(path.read_text(), str(path.relative_to(REPO_ROOT))) == []
 
     # Planted negative control: bare json.dumps or allow_nan=True must fail the static check.
     bad_source = (
@@ -60,6 +66,17 @@ def test_cuda_audit_json_serialization_rejects_nonfinite_and_static_lint():
     )
     violations = _scan_json_dumps_allow_nan_false(bad_source, "planted_json_dumps.py")
     assert len(violations) == 2
+    aliases = """import json as j
+from json import dumps, dump as write
+j.dump(x, stream)
+j.dumps(x, **options)
+dumps(x, **{"allow_nan": True})
+write(x, stream, allow_nan=policy)
+write(x, stream, allow_nan=False, **options)
+"""
+    assert [line for line, _ in _scan_json_dumps_allow_nan_false(aliases)] == [3, 4, 5, 6]
+    with pytest.raises(ValueError):
+        test_cuda_stress._emit("planted", value=float("nan"))
 
     # Valid finite payload serializes cleanly.
     encoded = cuda_audit.serialize_audit_json({"ok": True, "max_abs_diff": 0.0, "cases": 2})
@@ -352,6 +369,26 @@ def test_probe_gradients_observes_live_nsim_alignment_and_rejects_mismatch(monke
     assert direct_obs["backend"] == "torch"
     assert direct_obs["live_nsim_verified"] is False
     assert direct_obs["branch"] == obs["branch"]
+
+    with torch.no_grad(), monkeypatch.context() as patch:
+        estimate = zimtohrli(est, a)
+        assert est.requires_grad and not estimate.requires_grad
+        patch.setattr(_api, "_score", record_backend)
+        probe_gradients.observe(a, est, estimate)
+        assert seen_backends[-1] == "auto"
+
+    with pytest.raises(RuntimeError, match="observed public backend .* differs from requested"):
+        probe_gradients.observe(a, est, score, backend="torch", live={"backend": "cuda_fused"})
+    diagnose = probe_gradients._diagnose_backend
+
+    def wrong_backend(*args, **kwargs):
+        trace, _ = diagnose(*args, **kwargs)
+        return trace, "cuda_fused"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(probe_gradients, "_diagnose_backend", wrong_backend)
+        with pytest.raises(RuntimeError, match="diagnostic replay backend .* differs from observed"):
+            probe_gradients.gradient_at(a, x)
 
     # Planted negative control A: if diagnostic replay yields a different alignment path
     # from the live gradient-bearing NSIM call, gradient_at must reject it loudly.
