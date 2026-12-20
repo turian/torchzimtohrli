@@ -58,6 +58,7 @@ t = torch.arange(192, dtype=torch.float32)
 tone = 0.5 * torch.sin(2 * torch.pi * 440 * t / 48_000)
 refs = tone.repeat(3, 2, 1)                                  # [B, C, T] = [3, 2, 192]
 ests = refs * torch.tensor([1.0, 0.8, 0.6]).view(3, 1, 1)
+ests[:, 0] = refs[:, 0].roll(23, dims=-1)  # Make channel mean and RMS distinguishable.
 
 # 0.9.3: distance_batch(refs, ests, reduction="rms")
 rms = zimtohrli(ests, refs, fs=48_000, channel_dim=-2, channel_reduction="rms")

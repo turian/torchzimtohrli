@@ -6,6 +6,15 @@ and each scorer stage to its reference page. The
 tracks scope and dependencies. Each linked work item holds its acceptance
 criteria and current results.
 
+We [migrate reference-first calls](../COMPATIBILITY.md#upgrading-from-093-to-094)
+before upgrading to [the published 0.9.4 files](https://pypi.org/project/torchzimtohrli/0.9.4/#files).
+The [release notes](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.4)
+identify the archives and the [paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.4).
+We propose to keep the [public scoring API](../README.md#what-we-plan-to-keep-stable-in-1x)
+in 1.x. [Training](../README.md#what-changes-for-training) remains experimental.
+Alignment can leave part of the prediction unexamined, and clipping can
+suppress gradients.
+
 ## Where to start
 
 | Question | Work items |
