@@ -5,7 +5,6 @@ import subprocess
 import sys
 import warnings
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 
 import pytest
@@ -355,18 +354,3 @@ def test_import_and_scoring_in_a_fresh_interpreter():
     assert report["score_diff"] == []
     assert report["warnings"] == []
     assert report["bits"] == BASELINE
-
-
-def test_thread_pool_calls_match_serial_calls_bitwise():
-    g = torch.Generator().manual_seed(5)
-    pairs = []
-    for _ in range(8):
-        reference = torch.rand(3, 400, generator=g) * 2 - 1
-        estimate = (reference + 0.1 * torch.randn(3, 400, generator=g)).clamp(-1, 1)
-        pairs.append((estimate, reference))
-    serial = [_bits(zimtohrli(*pair)) for pair in pairs]
-    # A swapped or shared result would be visible: every call differs.
-    assert len({tuple(bits) for bits in serial}) == len(pairs)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        parallel = list(pool.map(lambda pair: _bits(zimtohrli(*pair)), pairs * 2))
-    assert parallel == serial * 2

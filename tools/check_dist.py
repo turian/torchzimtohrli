@@ -93,8 +93,9 @@ def _package_fields(files: dict[str, bytes], *, wheel: bool):
     if fields.get_all("Provides-Extra", []) != ["metrics"]:
         raise ValueError(f"invalid optional extras in {name}")
     requirements = fields.get_all("Requires-Dist", [])
-    if len(requirements) != 2 or set(map(Requirement, requirements)) != {
-        Requirement("torch>=2.4.0"),
+    if len(requirements) != 3 or set(map(Requirement, requirements)) != {
+        Requirement("torch>=2.4.0; python_full_version < '3.15'"),
+        Requirement("torch>=2.15; python_full_version >= '3.15'"),
         Requirement('torchmetrics>=1.9; extra == "metrics"'),
     }:
         raise ValueError(f"invalid public requirements in {name}")

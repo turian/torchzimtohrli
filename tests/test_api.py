@@ -1,5 +1,7 @@
 """Installed-package smoke checks. We use only public calls, pytest and torch."""
 
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 import torch
 
@@ -10,6 +12,32 @@ from torchzimtohrli import (
     zimtohrli_details,
     zimtohrli_to_mos,
 )
+
+
+def test_torch_alone_in_a_worker_thread():
+    # One view operation exposed the Python 3.15 crash independently of the scorer.
+    values = torch.arange(6.0).reshape(2, 3)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(lambda: values.movedim(0, 1).sum().item()).result()
+    assert result == 15.0
+
+
+def test_thread_pool_calls_match_serial_calls_bitwise():
+    def _bits(values: torch.Tensor) -> list[int]:
+        return values.detach().contiguous().view(torch.int32).flatten().tolist()
+
+    g = torch.Generator().manual_seed(5)
+    pairs = []
+    for _ in range(8):
+        reference = torch.rand(3, 400, generator=g) * 2 - 1
+        estimate = (reference + 0.1 * torch.randn(3, 400, generator=g)).clamp(-1, 1)
+        pairs.append((estimate, reference))
+    serial = [_bits(zimtohrli(*pair)) for pair in pairs]
+    # A swapped or shared result would be visible: every call differs.
+    assert len({tuple(bits) for bits in serial}) == len(pairs)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        parallel = list(pool.map(lambda pair: _bits(zimtohrli(*pair)), pairs * 2))
+    assert parallel == serial * 2
 
 
 def test_signed_pair_mono_and_batch_shapes():

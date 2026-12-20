@@ -20,8 +20,7 @@ We leave deployment disabled.
 
 We pin both the uv installer and the
 [build backend](https://docs.astral.sh/uv/concepts/build-backend/) to 0.13.10.
-We use one Torch and TorchMetrics version across Python
-interpreters so that a failed compatibility check is easier to reproduce.
+We pin Torch separately for Python 3.15 and keep TorchMetrics at 1.9.0.
 We run the same source suite, package build and offline installation checks
 for both formats in every job on GitHub-hosted Ubuntu 24.04 x86-64.
 
@@ -37,14 +36,12 @@ updates. We check and print the actual interpreter, Torch and TorchMetrics
 versions before testing.
 
 The [lock](../uv.lock) covers Linux x86-64 and macOS arm64 on CPython `>=3.12`
-and selects Torch 2.14.1+cpu from the
+and selects Torch 2.14.1+cpu through Python 3.14 and 2.15.0+cpu on Python
+3.15 from the
 [CPU index](https://download.pytorch.org/whl/cpu/torch/) on Linux and
 TorchMetrics 1.9.0 from PyPI. For CPython 3.15 we also take the macOS arm64
-Torch wheel from the CPU index. The [PyPI release](https://pypi.org/project/torch/2.14.1/#files)
-provides wheels through CPython 3.14. When installing our archives on
-3.15 outside the locked project, first install the matching Torch wheel
-from the CPU index. The source selection in uv does not travel in wheel
-metadata. Separately from the locked Linux x86-64 suite, the
+Torch wheel from the CPU index. The source selection in uv does not travel
+in wheel metadata. Separately from the locked Linux x86-64 suite, the
 [cross-platform smoke workflow](../.github/workflows/platform-smoke.yml)
 verifies installation, warm import speed and core CPU smoke tests on Linux
 x86-64 at the minimum floor (Python 3.11 and Torch 2.4.0), macOS arm64
@@ -59,8 +56,12 @@ We require Python `>=3.11,<3.16`. Role-annotated validation errors use
 `BaseException.add_note`, which requires Python 3.11+, and PyTorch wheels
 currently span through Python 3.15. Published `0.9.0` on PyPI still installs
 `torchmetrics>=1.9` unconditionally, and `0.9.1`–`0.9.2` pinned
-`torch>=2.14.1`. We now publish `torch>=2.4.0` as the sole required
-dependency and `torchmetrics>=1.9` under the optional `metrics` extra
+`torch>=2.14.1`. We require `torch>=2.4.0` on Python 3.11–3.14 and
+`torch>=2.15` on Python 3.15 following the
+[PyTorch worker-thread crash](https://github.com/pytorch/pytorch/issues/200779).
+We run a single Torch operation on one worker and compare concurrent scores
+bitwise with serial scores in the [installed API tests](../tests/test_api.py).
+We keep `torchmetrics>=1.9` under the optional `metrics` extra
 (`pip install "torchzimtohrli[metrics]"`). PyTorch 2.4.0 is the lowest release
 that provides the device-typed `torch.is_autocast_enabled(device_type)`,
 CPU `float16` autocast and `torch.OutOfMemoryError` APIs used by our guards

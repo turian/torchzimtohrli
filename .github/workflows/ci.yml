@@ -46,7 +46,8 @@ jobs:
           from importlib.metadata import version
 
           actual = platform.python_version(), version("torch"), version("torchmetrics")
-          expected = os.environ["UV_PYTHON"], "2.14.1+cpu", "1.9.0"
+          python = os.environ["UV_PYTHON"]
+          expected = python, "2.15.0+cpu" if python == "3.15.2" else "2.14.1+cpu", "1.9.0"
           print("Python, Torch, TorchMetrics", actual)
           if actual != expected:
               raise SystemExit(f"Expected {expected}")

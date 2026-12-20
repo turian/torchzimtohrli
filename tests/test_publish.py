@@ -53,7 +53,8 @@ def candidate(
             fields = (
                 f"Name: {dist.NAME}\nVersion: {version}\n"
                 f"{extras_line}"
-                f"Requires-Dist: torch>=2.4.0\n"
+                f"Requires-Dist: torch>=2.4.0 ; python_full_version < '3.15'\n"
+                f"Requires-Dist: torch>=2.15 ; python_full_version >= '3.15'\n"
                 f"Requires-Dist: {metrics_req}\n"
             ).encode()
             if name == private:
