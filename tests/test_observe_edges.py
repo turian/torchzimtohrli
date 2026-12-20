@@ -59,6 +59,8 @@ def test_observe_installed_operations(tmp_path):
         dict(kind="zimtohrli_to_mos_edge", id="negative", d=-1),
     ]
     results = {row["id"]: row for row in observe(tmp_path, cases)}
+    assert results["root"]["forward"]["kind"] == "finite"
+    assert len(results["root"]["grad1"]) == 2
     assert results["route"]["cost_requires_grad"] is False
     assert results["peaks"]["tie_grad_peak"]["kind"] == "finite"
     assert results["windows"]["isolated_vjp_prefix"][0]["kind"] == "finite"

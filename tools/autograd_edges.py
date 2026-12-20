@@ -50,7 +50,7 @@ def reverse(f, x, v):
 def second_order(f, x, v, encode):
     y, g, h = reverse(f, x, v)
     return dict(
-        forward=encode(y),
+        forward=number(y),
         grad1=encode(g),
         rev_over_rev=encode(h),
         functional_hvp=encode(hvp(f, x, v)[1]),
