@@ -20,6 +20,8 @@ uv run --locked python -m pytest -q tests/test_backward.py
 uv run --locked python tools/probe_gradients.py --device cpu
 uv run --locked python tools/probe_gradients.py --device cpu --case signs-1137
 uv run --locked python tools/probe_gradients.py --device cpu --case signs-96
+uv run --locked python tools/probe_gradients.py --device cpu --case shifted-5640
+uv run --locked python -m pytest -q tests/test_multiframe.py
 ```
 
 We run the commands separately and keep every result. We use fixed signed
@@ -32,6 +34,7 @@ in little-endian binary32 order.
 | `gain-1137` (default) | We divide the original 1,137-sample estimate by its peak to obtain the direction. The [reported CPU and CUDA sweeps](https://github.com/turian/torchzimtohrli/issues/8) remain unresolved. |
 | `signs-1137` | We keep those waveforms and change only the direction to SplitMix64 signs. |
 | `signs-96` | We use the unscaled 96-sample pair from the batch isolation test and the first 96 signs. We require a resolvable nonzero response in this separate development control. |
+| `shifted-5640` | We shift ten frames of amplitude-modulated signs by one frame and divide by 16. The [resolved gain sweep and frame boundary controls](multiframe.md) cover repeated coordinates, pair scaling and NSIM window eviction. |
 
 We start SplitMix64 at seed zero and take the high bit of each successive
 word in sample order. A set bit gives +1 and a clear bit gives −1. We fix
@@ -46,7 +49,7 @@ below its resolution floor of 0.001962. The long sign sweep had a larger
 slope, but its one-sided residual was −0.003235 against a budget of
 0.002838. Both updates lowered the distance.
 
-For all three cases we use the same provisional
+For all four cases we use the same provisional
 thresholds of [directional-f32-v3](https://github.com/turian/verifyzimtohrli/blob/217f45e2ec3a92c26873258f1630d1dab09da94d/docs/gradient.md).
 For each step from 2⁻⁸ through 2⁻¹¹ we compare the distance slope with the
 gradient projected onto the actual rounded sample difference. We require the
@@ -162,6 +165,8 @@ the project environment, we preserve that environment with `--no-sync`.
 uv run --locked --no-sync python tools/probe_gradients.py --device cuda
 uv run --locked --no-sync python tools/probe_gradients.py --device cuda --case signs-1137
 uv run --locked --no-sync python tools/probe_gradients.py --device cuda --case signs-96
+uv run --locked --no-sync python tools/probe_gradients.py --device cuda --case shifted-5640
+uv run --locked --no-sync python -m pytest -q tests/test_multiframe.py -k cuda
 uv run --locked --no-sync python -m pytest -q -rs tests/test_backward.py -k cuda
 uv run --locked --no-sync python -m pytest -q -rs tests/test_cuda.py
 ```
