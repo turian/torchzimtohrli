@@ -39,7 +39,7 @@ ROUTE = "https://github.com/turian/torchzimtohrli/issues/216"
 
 
 def _emit(check, **fields):
-    print("CUDA_STRESS " + json.dumps({"check": check, "device": DEVICE, **fields}, default=str))
+    print("CUDA_STRESS " + json.dumps({"check": check, "device": DEVICE, **fields}, default=str, allow_nan=False))
 
 
 def _bits(x):
@@ -707,7 +707,7 @@ out[:] = [[], []]
 both(20)
 print(json.dumps({"errors": errors, "compiles": compiles,
     "first_same": [torch.equal(a, b) for a, b in zip(first, serial)],
-    "repeat_same": all(torch.equal(x, serial[i]) for i in range(2) for x in out[i])}))
+    "repeat_same": all(torch.equal(x, serial[i]) for i in range(2) for x in out[i])}, allow_nan=False))
 """
 
 
