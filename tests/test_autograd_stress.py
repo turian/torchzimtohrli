@@ -367,6 +367,8 @@ def test_reduce_channels_rms_underflow_overflow_and_normal_bit_exactness():
     # and both pure-relative checks must reject 0.0 loudly.
     naive_under = under.detach().square().mean(dim=1).sqrt()
     assert naive_under.item() == 0.0
+    # The default 1e-12 absolute tolerance accepted complete underflow.
+    assert 0.0 == pytest.approx(1e-23 * inv_sqrt2)
     assert naive_under.item() != pytest.approx(1e-23 * inv_sqrt2, rel=1e-6, abs=0.0)
     with pytest.raises(AssertionError):
         torch.testing.assert_close(

@@ -135,11 +135,6 @@ def observe(
     live: dict | None = None,
 ) -> dict:
     """Replay the exact public result with inspectable decisions on one channel."""
-    score_requires_grad = bool(
-        (score is not None and score.requires_grad)
-        or x.requires_grad
-        or reference.requires_grad
-    )
     if score is None:
         with _capture_public_execution() as captured:
             score = (
@@ -155,6 +150,8 @@ def observe(
             "backend": "cuda_fused" if captured["fused_frontend"] else "torch",
             **captured["nsim_calls"][0],
         }
+    # Inputs may require gradients even when the scored call ran under no_grad.
+    score_requires_grad = score.requires_grad
     score = score.detach()
 
     if backend is not None:
@@ -555,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.device == "cuda" and not torch.cuda.is_available():
         print(json.dumps({
             "device": "cuda", "case": args.case, "verdict": "BLOCKED", "reason": "CUDA unavailable"
-        }))
+        }, allow_nan=False))
         return 2
     report = run(args.device, args.case)
     report["verdict"], report["reason"] = outcome(report)

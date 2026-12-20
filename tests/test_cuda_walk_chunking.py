@@ -199,6 +199,24 @@ def test_chunked_dispatch_distinct_reordered_singletons_and_swapped_control(monk
     _assert_exact_alignment(expected_paths, expected_lengths, paths, lengths, expected_scores, scores)
     assert torch.equal(paths, expected_paths)
 
+    # Supply the last lane of chunk 0 at offset zero of chunk 1 inside
+    # dispatch. Equal path lengths make this invisible to a length-only check.
+    real_walk = _alignment._cuda_walk
+    previous = []
+
+    def wrong_offset(grid):
+        if len(previous) == 1:
+            grid[0].copy_(previous[0])
+        previous.append(grid[-1].clone())
+        return real_walk(grid)
+
+    with patch.object(_alignment, "_cuda_walk", wrong_offset):
+        broken_paths, broken_lengths = align(a, b, fused=True)
+    assert len(previous) == 3
+    with pytest.raises(AssertionError, match="path mismatch at lane 2, step 2"):
+        _assert_exact_alignment(expected_paths, expected_lengths, broken_paths, broken_lengths)
+    _assert_exact_alignment(expected_paths, expected_lengths, *align(a, b, fused=True))
+
     # Reordered and duplicated batch across uneven chunks (5 lanes -> 2, 2, 1).
     order = [4, 2, 5, 1, 0]
     observed.clear()
