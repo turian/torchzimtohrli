@@ -36,7 +36,9 @@ MODULES = {
     "__init__", "_alignment", "_api", "_cuda_fused", "_filterbank", "_inputs", "_nsim",
     "_perceptual", "_resonator", "functional", "metric",
 }
-PACKAGE_DATA = {"py.typed"}
+CAPABILITIES = "gpu-capabilities.json"
+GPU_CAPABILITIES = b'{"schema":"gpu-capabilities-v1","tier":"custom","kernels":["bank","fir","resonate","walk"]}\n'
+PACKAGE_DATA = {"py.typed", CAPABILITIES}
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
 PUBLIC_SUITES = ("test_api", "test_metric", "test_wav")
 
@@ -131,6 +133,9 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
     diff = files.keys() ^ (generated | embedded.keys())
     if diff:
         raise ValueError(f"unexpected or missing distribution files: {sorted(diff)}")
+    prefix = NAME if wheel else f"src/{NAME}"
+    if files[f"{prefix}/{CAPABILITIES}"] != GPU_CAPABILITIES:
+        raise ValueError("unexpected GPU capability manifest")
     if wheel:
         validate_wheel(files)
     for name, source in embedded.items():
@@ -210,14 +215,21 @@ def _archive_files(payload: bytes, *, wheel: bool) -> dict[str, bytes]:
     return files
 
 
-def _module_hashes(files: dict[str, bytes], *, wheel: bool) -> dict[str, str]:
+def _module_hashes(files: dict[str, bytes], *, wheel: bool, capabilities: bool = False) -> dict[str, str]:
     prefix = f"{NAME}/" if wheel else f"src/{NAME}/"
     members = {
         path.removeprefix(prefix): data
         for path, data in files.items() if path.startswith(prefix)
     }
     extra = members.keys() - {f"{module}.py" for module in MODULES}
-    if extra - PACKAGE_DATA or any(members[name] for name in extra):
+    # Retained archives may predate either data file. Only new pairs ship the
+    # capability manifest, always alongside the empty PEP 561 marker.
+    if capabilities:
+        if extra != PACKAGE_DATA or members[CAPABILITIES] != GPU_CAPABILITIES:
+            raise ValueError("unexpected GPU capability manifest")
+    elif extra - {"py.typed"}:
+        raise ValueError("unexpected archive module inventory")
+    if members.get("py.typed", b""):
         raise ValueError("unexpected archive module inventory")
     hashes = {
         name: hashlib.sha256(data).hexdigest()
@@ -272,7 +284,7 @@ def audit(archive: Path) -> dict:
         "metadata": metadata,
         "sha256": hashlib.sha256(payload).hexdigest(),
         "files": sorted(files),
-        "module_sha256": _module_hashes(files, wheel=wheel),
+        "module_sha256": _module_hashes(files, wheel=wheel, capabilities=True),
     }
 
 
@@ -581,6 +593,9 @@ def verify_manifest(path: Path, expected_sha256: str) -> dict:
         raise ValueError("unexpected module inventory")
     if source["metadata"]["name"] != NAME or source["metadata"]["version"] != VERSION:
         raise ValueError("unexpected package name or version")
+    capabilities = f"{NAME}/{CAPABILITIES}" in wheel.get("files", [])
+    if capabilities != (f"src/{NAME}/{CAPABILITIES}" in source.get("files", [])):
+        raise ValueError("sdist and wheel differ in GPU capability inventory")
     for name, row in zip(ARCHIVES, rows, strict=True):
         with _regular_file(path.parent / name, "archive") as stream:
             payload = stream.read()
@@ -589,7 +604,7 @@ def verify_manifest(path: Path, expected_sha256: str) -> dict:
         # Reopen nothing by path. Inspect the same bytes whose digest we just checked.
         is_wheel = name.endswith(".whl")
         files = _archive_files(payload, wheel=is_wheel)
-        for module, actual in _module_hashes(files, wheel=is_wheel).items():
+        for module, actual in _module_hashes(files, wheel=is_wheel, capabilities=capabilities).items():
             if row["module_sha256"][module] != actual:
                 raise ValueError(f"module SHA-256 mismatch: {name} {module}")
     return manifest

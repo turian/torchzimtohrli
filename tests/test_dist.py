@@ -255,7 +255,23 @@ class DistributionChecks(unittest.TestCase):
         )
         self.assertEqual((package / "py.typed").read_bytes(), b"")
 
-    def test_module_hashes_allow_only_empty_package_data(self):
+    def test_gpu_capabilities_require_the_complete_profile(self):
+        data = (ROOT / "src" / NAME / "gpu-capabilities.json").read_bytes()
+        for wheel, prefix in ((True, f"{NAME}/"), (False, f"src/{NAME}/")):
+            modules = {f"{prefix}{m}.py": b"" for m in MODULES}
+            path = f"{prefix}gpu-capabilities.json"
+            typed = modules | {f"{prefix}py.typed": b""}
+            complete = typed | {path: data}
+            with self.subTest(wheel=wheel):
+                self.assertEqual(_module_hashes(complete, wheel=wheel, capabilities=True),
+                                 _module_hashes(typed, wheel=wheel))
+                with self.assertRaisesRegex(ValueError, "unexpected archive module inventory"):
+                    _module_hashes(complete, wheel=wheel)
+                for bad in (typed, typed | {path: data.replace(b"custom", b"base")}, modules | {path: data}):
+                    with self.assertRaisesRegex(ValueError, "GPU capability manifest"):
+                        _module_hashes(bad, wheel=wheel, capabilities=True)
+
+    def test_legacy_module_hashes_allow_only_empty_package_data(self):
         modules = {f"{m}.py": b"" for m in MODULES}
         for wheel, prefix in ((True, f"{NAME}/"), (False, f"src/{NAME}/")):
             base = {f"{prefix}{name}": data for name, data in modules.items()}
