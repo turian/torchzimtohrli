@@ -294,6 +294,7 @@ def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch
 
     nvrtc_compile = SimpleNamespace(
         nvrtcVersion=lambda: (0, 13, 2),
+        nvrtcGetSupportedArchs=lambda: (0, [70, 89]),
         nvrtcCreateProgram=lambda *args: (0, object()),
         nvrtcCompileProgram=lambda *args: (0,),
         nvrtcGetPTXSize=lambda prog: (0, 4),

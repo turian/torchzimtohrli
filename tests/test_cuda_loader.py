@@ -1,8 +1,10 @@
 """Check optional CUDA discovery separately from compilation and launch faults."""
 
+import ast
 from contextlib import nullcontext
 import ctypes
 from functools import cache
+from pathlib import Path
 import sys
 import threading
 import time
@@ -163,6 +165,8 @@ _DECISION_TABLE = (
     ((13, 0), (13, 2), False, False),
     ((13, 2), (13, 2), True, True),
     ((13, 2), (13, 2), False, True),
+    ((13, 5), (13, 0), True, True),
+    ((13, 5), (13, 0), False, True),
     ((12, 8), (13, 0), True, False),
     ((12, 8), (13, 0), False, False),
     ((14, 0), (13, 2), True, True),
@@ -179,7 +183,9 @@ def _evaluate_decision_table(checker):
     ]
 
 
-def test_loader_decision_table_and_mutant_controls(monkeypatch):
+@pytest.mark.parametrize("walk", [False, True])
+@pytest.mark.parametrize("archs", [(89, 90, 120), (89, 120), (), None])
+def test_loader_decision_table(monkeypatch, walk, archs):
     device = torch.device("cuda:0")
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
@@ -188,8 +194,11 @@ def test_loader_decision_table_and_mutant_controls(monkeypatch):
         sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError)
     )
 
-    for driver_v, nvrtc_v, use_cubin, expected_allowed in _DECISION_TABLE:
-        nvrtc, calls = _fake_nvrtc(version=nvrtc_v, archs=(90,), with_cubin=use_cubin)
+    for driver_v, nvrtc_v, use_cubin, versions_ok in _DECISION_TABLE:
+        nvrtc, calls = _fake_nvrtc(version=nvrtc_v, archs=archs, with_cubin=use_cubin)
+        if archs is None:
+            del nvrtc.nvrtcGetSupportedArchs
+        expected_allowed = versions_ok and 90 in (archs or ())
         loaded = []
 
         def load_module(binary, names):
@@ -213,21 +222,32 @@ def test_loader_decision_table_and_mutant_controls(monkeypatch):
 
         assert (
             fused._version_incompatibility(driver_v, nvrtc_v, use_cubin=use_cubin) is None
-        ) is expected_allowed
+        ) is versions_ok
         assert fused.available.__wrapped__(device) is expected_allowed
         reason = fused._unavailable_reason(device)
         if expected_allowed:
             assert reason is None
-            kernels = fused._kernels.__wrapped__(device, walk=False)
-            assert len(kernels) == 3 and len(loaded) == 1
+            kernels = fused._kernels.__wrapped__(device, walk=walk)
+            assert len(kernels) == (1 if walk else 3) and len(loaded) == 1
         else:
             assert reason is not None and "backend='torch'" in reason
             if driver_v is None:
                 assert "driver version" in reason
-            with pytest.raises(RuntimeError, match="backend='torch'"):
-                fused._kernels.__wrapped__(device, walk=False)
+            if versions_ok:
+                assert "sm_90" in reason
+            with pytest.raises(fused._KernelLoadError) as error:
+                fused._kernels.__wrapped__(device, walk=walk)
+            assert str(error.value) == reason
             assert calls == []
 
+
+def test_loader_decision_table_mutant_controls(monkeypatch):
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setitem(
+        sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError)
+    )
     # Unsupported compute capability (12.1 not in supported archs) must fail closed
     # with an actionable message naming arch, NVRTC version, and driver version.
     nvrtc, _ = _fake_nvrtc(version=(13, 2), archs=(89, 90, 100, 120), with_cubin=True)
@@ -287,6 +307,63 @@ def test_loader_decision_table_and_mutant_controls(monkeypatch):
         mutant_fail_open_on_none,
     ):
         assert _evaluate_decision_table(mutant) != expected
+
+
+def _assert_compile_and_load_sites_gated(sources):
+    """Pin the package's direct NVRTC and module loader calls to the guarded block."""
+    trees = {name: ast.parse(source) for name, source in sources.items()}
+    functions = {
+        node.name: node for node in trees["_cuda_fused.py"].body if isinstance(node, ast.FunctionDef)
+    }
+    compiler = functions["_compile_kernels"]
+    device_scope, = (node for node in compiler.body if isinstance(node, ast.With))
+    gate, = (
+        node for node in device_scope.body
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "_require_supported_target"
+    )
+    # Only direct statements dominate every path to later operations in this scope.
+    guarded = {
+        node for stmt in device_scope.body[device_scope.body.index(gate) + 1:]
+        for node in ast.walk(stmt)
+    }
+    allowed = {
+        "nvrtcCreateProgram": guarded,
+        "_compile": guarded,
+        "_cuda_load_module": guarded,
+        "nvrtcCompileProgram": set(ast.walk(functions["_compile"])),
+    }
+    direct = {
+        name: {node.func for node in sites if isinstance(node, ast.Call)}
+        for name, sites in allowed.items()
+    }
+    # The probe tests loader availability without compiling or loading.
+    for node in ast.walk(functions["_unavailable_reason"]):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "callable":
+            direct["_cuda_load_module"].update(node.args)
+    for tree in trees.values():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.alias) and node.name in allowed:
+                assert node.asname is None, f"aliased CUDA import: {node.name}"
+            name = getattr(node, "id", None) or getattr(node, "attr", None)
+            if name in allowed:
+                assert node in direct[name], f"ungated call to {name} on line {node.lineno}"
+
+
+def test_package_compile_and_load_sites_require_target_gate():
+    root = Path(fused.__file__).parent
+    sources = {str(path.relative_to(root)): path.read_text(encoding="utf-8") for path in root.rglob("*.py")}
+    _assert_compile_and_load_sites_gated(sources)
+    for call in ("nvrtc.nvrtcCompileProgram()", "_compile()", "_cuda_load_module()", "load = _cuda_load_module"):
+        with pytest.raises(AssertionError, match="ungated call"):
+            _assert_compile_and_load_sites_gated({**sources, "extra.py": f"def bypass(): {call}"})
+    early = sources["_cuda_fused.py"].replace(
+        "        _require_supported_target(\n            nvrtc, (major, minor)",
+        "        _cuda_load_module()\n        _require_supported_target(\n            nvrtc, (major, minor)",
+    )
+    with pytest.raises(AssertionError, match="ungated call"):
+        _assert_compile_and_load_sites_gated({**sources, "_cuda_fused.py": early})
 
 
 def test_cuda_graph_capture_guard_checks_target_device_stream(monkeypatch):
@@ -704,6 +781,39 @@ def test_real_cuda_loads_sass_cubin_for_frontend_and_walk(monkeypatch):
 
 
 @cuda
+@pytest.mark.parametrize("missing", [False, True])
+def test_real_cuda_architecture_fallback_precedes_compilation(monkeypatch, missing):
+    from cuda.bindings import nvrtc
+    from torch.cuda import _utils
+
+    target = torch.linspace(-0.5, 0.5, 4096, device="cuda")
+    preds = target * 0.7
+    baseline = zimtohrli(preds, target, backend="torch")
+    major, minor = torch.cuda.get_device_capability(target.device)
+    pattern = rf"sm_{major}{minor}.*backend='torch'"
+    monkeypatch.delenv(fused._STRICT_ENV, raising=False)
+    monkeypatch.setattr(nvrtc, "nvrtcGetSupportedArchs", None if missing else lambda: (0, []))
+    monkeypatch.setattr(nvrtc, "nvrtcCreateProgram", pytest.fail)
+    monkeypatch.setattr(_utils, "_cuda_load_module", pytest.fail)
+    fused.available.cache_clear()
+    fused._kernels.cache_clear()
+    try:
+        with pytest.warns(UserWarning, match=pattern) as caught:
+            for _ in range(2):
+                actual = zimtohrli(preds, target, backend="auto")
+                torch.testing.assert_close(actual, baseline, atol=0, rtol=0)
+        assert len(caught) == 1
+        with pytest.raises(RuntimeError, match=pattern):
+            zimtohrli(preds, target, backend="cuda_fused")
+        monkeypatch.setenv(fused._STRICT_ENV, "1")
+        with pytest.raises(RuntimeError, match=pattern):
+            zimtohrli(preds, target, backend="auto")
+    finally:
+        fused.available.cache_clear()
+        fused._kernels.cache_clear()
+
+
+@cuda
 def test_real_cuda_incompatible_driver_falls_back_in_auto_and_refuses_explicit(monkeypatch):
     from cuda.bindings import nvrtc
 
@@ -998,7 +1108,7 @@ def test_mocked_older_driver_ptx_and_unsupported_arch_fallback_warning_and_stric
 
         # 2. Unsupported arch (sm_121 not in nvrtcGetSupportedArchs) falls back with one warning.
         fused.available.cache_clear()
-        nvrtc_cubin, _ = _fake_nvrtc(version=(13, 2), archs=(89, 90, 100, 120), with_cubin=True)
+        nvrtc_cubin, calls = _fake_nvrtc(version=(13, 2), archs=(89, 90, 100, 120), with_cubin=True)
         driver_132 = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13020))
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (12, 1))
         monkeypatch.setitem(
@@ -1017,6 +1127,15 @@ def test_mocked_older_driver_ptx_and_unsupported_arch_fallback_warning_and_stric
             patch.setenv(fused._STRICT_ENV, "1")
             with pytest.raises(RuntimeError, match=r"sm_121.*13\.2.*CUDA driver 13\.2"):
                 _api._forward_backend(pcm, None)
+
+        # A binding without architecture discovery cannot authorize a compile.
+        fused.available.cache_clear()
+        del nvrtc_cubin.nvrtcGetSupportedArchs
+        with pytest.warns(UserWarning, match="sm_121.*nvrtcGetSupportedArchs") as missing:
+            assert _api._forward_backend(pcm, None) == "torch"
+            assert _api._forward_backend(pcm, None) == "torch"
+        assert len(missing) == 1
+        assert calls == []
     finally:
         fused._available_cache_clear()
         fused._kernels_cache_clear()
