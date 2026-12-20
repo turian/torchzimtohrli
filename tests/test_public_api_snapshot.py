@@ -155,6 +155,33 @@ class PublicApiSnapshot(unittest.TestCase):
         with self.assertRaises(TypeError):
             tz.zimtohrli_details(x, degraded=x)  # type: ignore[misc]
 
+    @torch.no_grad()
+    def test_quiet_band_additions(self):
+        # Google bca3c9cd, static SSE2, GCC 14.2, contraction off. Synthesize
+        # once on CPU so both backends see exactly the same float32 samples.
+        t = torch.arange(48_000, dtype=torch.float64) / 48_000
+        for hz, change in ((1000, 0.013409435749053955), (15000, 0.028046607971191406),
+                           (23000, 0.01617377996444702)):
+            tone = torch.sin(2 * math.pi * hz * t).float()
+            quiet = 1e-6 * tone
+            loud = quiet + 0.5 * tone
+            for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+                with self.subTest(hz=hz, device=device):
+                    ref = torch.stack([quiet, quiet, loud, loud]).to(device)
+                    deg = torch.stack([quiet, loud, quiet, loud]).to(device)
+                    singles = torch.stack([
+                        tz.zimtohrli_details(reference=r, degraded=d, fs=48_000).distance
+                        for r, d in zip(ref, deg, strict=True)
+                    ])
+                    self.assertEqual(singles[[0, 3]].tolist(), [0., 0.])
+                    torch.testing.assert_close(singles[[1, 2]], singles.new_full((2,), change),
+                                               rtol=0, atol=2**-24)
+                    order = [2, 0, 3, 1]
+                    batch = tz.zimtohrli_details(reference=ref[order], degraded=deg[order], fs=48_000)
+                    torch.testing.assert_close(batch.distance, singles[order], rtol=0, atol=0)
+                    torch.testing.assert_close(batch.channel_distances, singles[order, None],
+                                               rtol=0, atol=0)
+
     def test_preds_target_parity_and_argument_order_asymmetry(self):
         # Asymmetric directional-tie witness from tests/test_batch.py ("first").
         wave = torch.zeros(2, 2820, dtype=torch.float32)
