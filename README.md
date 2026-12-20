@@ -3,6 +3,8 @@
 **torchzimtohrli implements the Zimtohrli full-reference psychoacoustic dissimilarity score in native PyTorch.**
 For inputs shaped `[..., time]`, `zimtohrli(preds, target)` returns one lower-is-closer `float32` score per waveform pair, shaped `[...]` on the input device.
 It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training).
+See the [0.9.4 hardware and dependency matrix](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md)
+for the tested CPU, CUDA and multi-GPU configurations.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
 ## Upgrading from 0.9.3

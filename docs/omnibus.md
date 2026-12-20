@@ -10,6 +10,7 @@ criteria and current results.
 
 | Question | Work items |
 | --- | --- |
+| Which Python, Torch, CPU and GPU configurations did we test? | [0.9.4 support matrix and 1.0 checks](support-matrix.md) |
 | What do the caller and the reference agree on? | [Tensor contract](https://github.com/turian/torchzimtohrli/issues/2) and [Profile comparison](https://github.com/turian/verifyzimtohrli/issues/15) |
 | Where does the baseline spend its time? | [Native baselines](https://github.com/turian/torchzimtohrli/issues/15), [Filterbank prototype](https://github.com/turian/torchzimtohrli/issues/16) and [Alignment prototype](https://github.com/turian/torchzimtohrli/issues/17) |
 | How do samples become perceptual frames? | [Input validation](https://github.com/turian/torchzimtohrli/issues/18), [Rotators](https://github.com/turian/torchzimtohrli/issues/3), [Resonator](https://github.com/turian/torchzimtohrli/issues/19) and [Perceptual mapping](https://github.com/turian/torchzimtohrli/issues/4) |
