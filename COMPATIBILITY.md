@@ -152,6 +152,36 @@ The `1.x` series defaults to the canonical **`google_bca3c9cd`** baseline:
   can shift trailing IEEE-754 bits or tie-sensitive discrete alignment moves
   without constituting a SemVer breaking change.
 
+### How we check forward scores
+
+For the `1.x` contract we compare CPU and CUDA separately against the
+pinned Google build on aligned 48 kHz inputs. We record the wheel digest,
+device, backend, reference build and [registered limits](https://github.com/turian/verifyzimtohrli/issues/17#issuecomment-7877575915)
+with each release. We freeze the limits before scoring a candidate.
+We report any missing configuration as unmeasured.
+
+For the 210 ODAQ trials we use the following acceptance criteria on each
+registered device.
+
+- We set an absolute tolerance of `2^-24` and zero relative tolerance for each
+  of the 420 channel distances and each of the 210 stereo RMS distances.
+  We check both, including near zero. The default channel mean and the
+  approximate MOS conversion are separate outputs.
+- We require two identical Google runs and a minimum positive reference
+  RMS gap above `1.48e-7`. We require two fresh processes on each device
+  to agree exactly.
+  We check all 21,945 trial pairs for reversals, new ties and split ties.
+  We require all three counts to be zero and every midrank to stay unchanged.
+
+The [0.9.4 replay](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-7878203306)
+met these limits on one AVX512 CPU thread and an A100. Changing one
+channel by `2^-10` made both the channel and RMS checks fail. This comparison
+covers that benchmark and those execution profiles. On other inputs a
+small rounding difference can select a different [alignment path](https://github.com/turian/torchzimtohrli/issues/180).
+We check paths separately on the cases that specify them. We treat
+backpropagation as experimental. A forward score within tolerance gives
+no bound on its derivative.
+
 ### Numerical-behavior release notes
 
 Every release that changes floating-point evaluation, discrete alignment
