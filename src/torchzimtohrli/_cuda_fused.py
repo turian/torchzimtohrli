@@ -275,12 +275,28 @@ def _version_incompatibility(
     return None
 
 
-def _driver_incompatibility(
-    nvrtc, *, use_cubin: bool, arch: str | None = None
-) -> str | None:
-    return _version_incompatibility(
-        _driver_cuda_version(), _nvrtc_version(nvrtc), use_cubin=use_cubin, arch=arch
-    )
+def _require_supported_target(
+    nvrtc,
+    capability: tuple[int, int],
+    driver_version: tuple[int, int] | None,
+    nvrtc_version: tuple[int, int],
+    *,
+    use_cubin: bool,
+) -> None:
+    """Apply the same driver and architecture checks to discovery and compilation."""
+    major, minor = capability
+    arch = f"sm_{major}{minor}"
+    reason = _version_incompatibility(driver_version, nvrtc_version, use_cubin=use_cubin, arch=arch)
+    if reason is not None:
+        raise _KernelLoadError(reason)
+    if not callable(getattr(nvrtc, "nvrtcGetSupportedArchs", None)):
+        raise _KernelLoadError(
+            f"cuda_fused cannot verify {arch} with NVRTC {_format_version(nvrtc_version)} "
+            f"(CUDA driver {_format_version(driver_version)}). "
+            "Install bindings with nvrtcGetSupportedArchs or pass backend='torch'"
+        )
+    if 10 * major + minor not in _checked(nvrtc.nvrtcGetSupportedArchs()):
+        raise _KernelLoadError(_unsupported_arch_reason(arch, driver_version, nvrtc_version))
 
 
 def _unavailable_reason(device: torch.device) -> str | None:
@@ -303,7 +319,7 @@ def _unavailable_reason(device: torch.device) -> str | None:
         from torch.cuda._utils import _cuda_load_module
 
         required = (
-            "nvrtcVersion", "nvrtcGetSupportedArchs", "nvrtcCreateProgram",
+            "nvrtcVersion", "nvrtcCreateProgram",
             "nvrtcCompileProgram", "nvrtcDestroyProgram",
         )
         has_cubin = _supports_cubin(nvrtc)
@@ -315,18 +331,14 @@ def _unavailable_reason(device: torch.device) -> str | None:
         ):
             return _UNAVAILABLE
         # The binding can defer loading the shared library to its first call.
-        architectures = _checked(nvrtc.nvrtcGetSupportedArchs())
-        nvrtc_ver = _nvrtc_version(nvrtc)
-        driver_ver = _driver_cuda_version()
+        _require_supported_target(
+            nvrtc, torch.cuda.get_device_capability(device), _driver_cuda_version(),
+            _nvrtc_version(nvrtc), use_cubin=has_cubin,
+        )
+    except _KernelLoadError as exc:
+        return str(exc)
     except (ImportError, OSError, DynamicLibNotFoundError):
         return _UNAVAILABLE
-    major, minor = torch.cuda.get_device_capability(device)
-    arch = f"sm_{major}{minor}"
-    reason = _version_incompatibility(driver_ver, nvrtc_ver, use_cubin=has_cubin, arch=arch)
-    if reason is not None:
-        return reason
-    if 10 * major + minor not in architectures:
-        return _unsupported_arch_reason(arch, driver_ver, nvrtc_ver)
     return None
 
 
@@ -476,14 +488,9 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
     with torch.cuda.device(device):
         major, minor = torch.cuda.get_device_capability(device)
         arch = f"sm_{major}{minor}"
-        reason = _version_incompatibility(driver_ver, nvrtc_ver, use_cubin=use_cubin, arch=arch)
-        if reason is not None:
-            raise _KernelLoadError(reason)
-        get_archs = getattr(nvrtc, "nvrtcGetSupportedArchs", None)
-        if callable(get_archs):
-            architectures = _checked(get_archs())
-            if 10 * major + minor not in architectures:
-                raise _KernelLoadError(_unsupported_arch_reason(arch, driver_ver, nvrtc_ver))
+        _require_supported_target(
+            nvrtc, (major, minor), driver_ver, nvrtc_ver, use_cubin=use_cubin,
+        )
         if walk:
             from ._alignment import _WALK_SOURCE
 
