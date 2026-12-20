@@ -23,6 +23,7 @@ EPS = torch.finfo(torch.float32).eps
 STEPS = (2**-8, 2**-9, 2**-10, 2**-11)
 CASES = {
     "gain-1137": ("gain", 1137),
+    "shifted-5640": ("gain", 5640),
     "signs-1137": ("splitmix64", 1137),
     "signs-96": ("splitmix64", 96),
 }
@@ -66,6 +67,14 @@ def seeded_signs(samples: int) -> list[float]:
         z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & mask
         signs.append(1.0 if (z ^ (z >> 31)) >> 63 else -1.0)
     return signs
+
+
+def shifted_pair() -> tuple[Tensor, Tensor]:
+    """Ten full frames with a one-frame circular delay and a 16:1 peak ratio."""
+    signs = torch.tensor(seeded_signs(5640), dtype=torch.float32)
+    frames = torch.arange(5640) // 564
+    reference = signs * (1 + (7 * frames + 3) % 8) / 16
+    return reference, reference.roll(564) / 16
 
 
 def _digest(x: Tensor) -> str:
@@ -309,7 +318,10 @@ def difference_rows(reference: Tensor, x: Tensor, direction: Tensor, g: Tensor) 
     rows = []
     for h in STEPS:
         lo, hi = x - h * direction, x + h * direction
-        minus, plus = observe(reference, lo), observe(reference, hi)
+        # A no-grad CUDA call can dispatch to the fused frontend, whereas
+        # the public backward path always uses the eager frontend.
+        minus = observe(reference, lo, backend="torch")
+        plus = observe(reference, hi, backend="torch")
         projection = float(g.double().dot(hi.double() - lo.double())) / (2 * h)
         rows.append(difference(h, minus, plus, projection))
     return rows
@@ -454,7 +466,8 @@ def _cuda_driver_versions() -> list[str] | None:
 
 def run(device: str, case: str = "gain-1137") -> dict:
     name, samples = CASES[case]
-    a, x = (v.to(device) for v in waveform_pair(samples))
+    pair = shifted_pair() if case == "shifted-5640" else waveform_pair(samples)
+    a, x = (v.to(device) for v in pair)
     direction = x / x.abs().amax() if name == "gain" else x.new_tensor(seeded_signs(samples))
     settings = replay_settings(device)
     original, g = gradient_at(a, x)
@@ -507,7 +520,7 @@ def run(device: str, case: str = "gain-1137") -> dict:
         "identical": torch.equal(g, repeated),
     }
     updated = (x - (g / g.abs().amax()) / 512).clamp(-1, 1)
-    after = observe(a, updated)
+    after = observe(a, updated, backend="torch")
     decrease = original["distance"] - after["distance"]
     report["descent"] = {
         "no_update": control, "updated": after, "decrease": decrease,
