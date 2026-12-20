@@ -381,6 +381,29 @@ def _python_examples(name):
 
 
 class RunnableExamplesSmoke(unittest.TestCase):
+    @torch.no_grad()
+    def test_window_support_example(self):
+        # Pinned Google bca3c9cd on the same float32 chirp and its reversal.
+        example, = _python_examples("docs/alignment.md")
+        ns = {}
+        with redirect_stdout(StringIO()):
+            exec(example, ns)
+        self.assertEqual(ns["missing"].nonzero().tolist(), [[1, 15]])
+        for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+            with self.subTest(device=device):
+                order = [2, 0, 1]
+                ref, deg = (ns[k][order].to(device) for k in ("ref", "deg"))
+                lengths, last, a, b = ns["support"](ref, deg)
+                self.assertEqual(lengths.tolist(), [92, 86, 92])
+                self.assertEqual(last.tolist(), [[85, 78], [85, 85], [78, 85]])
+                self.assertEqual(a[:, -1].tolist(), [7, 6, 0])
+                self.assertEqual(b[:, -1].tolist(), [0, 6, 7])
+                for counts in (a, b):
+                    self.assertTrue(torch.equal(counts.sum(1), lengths))
+                details = tz.zimtohrli_details(reference=ref, degraded=deg)
+                expected = ref.new_tensor([0.018233954906463623, 0., 0.018233954906463623])
+                torch.testing.assert_close(details.distance, expected, rtol=0, atol=2**-24)
+
     def test_migration_examples(self):
         # Platform smoke installs a wheel. Refuse to test a checkout shadowing it.
         if os.environ.get("SMOKE_PY"):
