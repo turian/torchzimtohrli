@@ -324,6 +324,30 @@ after pair energy rescaling. We avoid trailing zero-padding to match batch
 lengths because it can change frame energies and alignment, and long shared
 silent tails can dilute dissimilarity.
 
+### Quiet references and high frequencies
+
+For full-rate subbands we keep the original 48 kHz clock and gain on both
+sides. We pass a batch shaped `[bands, samples]` to
+`zimtohrli_details(reference=ref, degraded=pred)` without a channel axis.
+Each band gets its own distance. We apply no reference activity gate.
+Neither the distance nor the MOS or channel fields measure audibility or
+the fraction of a band represented by the model.
+
+We [tested](https://github.com/turian/torchzimtohrli/issues/404) one-second
+mono sines with peak amplitude `1e-6`. We added a sine of peak `0.5` at the
+same frequency and phase. In [Google's pinned build](https://github.com/google/zimtohrli/tree/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94)
+the distances in either direction were 0.01340944 at 1 kHz, 0.02804661 at
+15 kHz and 0.01617378 at 23 kHz. Both self-comparisons gave zero at each
+frequency. The highest [filter center](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.h)
+is 19,658.3 Hz. A center frequency gives no sharp cutoff. Even the 23 kHz
+probe produced a response.
+
+The filter responses, internal noise floor and alignment can leave little
+or no distance for different inputs. We keep those scores and report an
+aligned residual such as `(pred.double() - ref.double()).square().mean(-1)`
+separately when the question is whether the waveform changed. We have no
+validated frequency or energy threshold for marking a band unassessed.
+
 ### Standard batch length
 
 We use **eight seconds at 48 kHz** for our checkpoint benchmark. That is
