@@ -175,6 +175,7 @@ jobs:
             "$py" -I "$GITHUB_WORKSPACE/tools/check_dist.py" \
               --verify-manifest "$GITHUB_WORKSPACE/dist/manifest.json" \
               --expected-sha256 "$MANIFEST" --check-installed-wheel
+          "$py" -m pytest -q "$GITHUB_WORKSPACE/tests/test_observe_edges.py" -k final_clamp
       - name: Exercise the inclusive clamp boundary on Torch 2.13 CPU
         if: matrix.python == '3.13.18'
         env:
@@ -186,8 +187,8 @@ jobs:
             --require-hashes "torch @ $WHEEL#sha256=$SHA256"
           uv --no-config pip check --python "$py"
           "$py" -I -c 'import torch; assert torch.__version__ == "2.13.0+cpu"'
-          "$py" -m pytest -q -v tests/test_gradient_direction.py \
-            -k 'clamp_boundary_and_adjacent or nsim_lower_clamp or nsim_upper_clamp'
+          "$py" -m pytest -q -v tests/test_gradient_direction.py tests/test_observe_edges.py \
+            -k 'final_clamp_observation or clamp_boundary_and_adjacent or nsim_lower_clamp or nsim_upper_clamp'
       - name: Stage the independent alignment checker
         if: matrix.python == '3.13.18'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
