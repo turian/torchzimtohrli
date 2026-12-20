@@ -53,8 +53,15 @@ and the channel folds.
 We can trace a waveform through [FIR and resonance](resonator.md),
 [rotators](filterbank.md), [perceptual mapping](perceptual.md),
 [alignment](alignment.md) and [similarity](nsim.md). We separate the
-[derivative probes](backward.md), [staged application](adapter.md) and
+[derivative probes](backward.md),
+[staged application replay](https://github.com/turian/verifyzimtohrli/blob/809cb609ec4e765130abb71e59d764113341db60/docs/application.md) and
 [benchmark harness](benchmark.md) from release qualification.
+
+We require finite float32 waveforms in [−1, 1] on both sides.
+We [moved the staged worker](https://github.com/turian/torchzimtohrli/issues/329)
+to `metric_environments/torchzimtohrli/score_pairs.py` in audio-factors.
+There we clip copies of the staged waveforms for scoring and report the
+original levels alongside each pair's channel distances.
 
 We prioritize [automatic forward scoring](streaming.md#automatic-cuda-forward-scoring)
 for the first release. We retain short-window autograd regression tests and
