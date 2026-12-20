@@ -28,7 +28,7 @@ from xml.etree import ElementTree
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = "torchzimtohrli-distributions-v1"
 NAME = "torchzimtohrli"
-VERSION = "0.9.4"
+VERSION = "0.9.5"
 PREFIX = f"{NAME}-{VERSION}"
 INFO = f"{PREFIX}.dist-info"
 ARCHIVES = (f"{PREFIX}.tar.gz", f"{PREFIX}-py3-none-any.whl")
@@ -427,7 +427,7 @@ def _stage_installed_tests(work: Path, commit: str, *, standalone: bool) -> None
     if not standalone:
         paths.extend((
             "examples/tensors.py", "tools/installed_tie.py", "tests/test_installed_tie.py",
-            "tools/probe_gradients.py",
+            "tools/probe_gradients.py", "tests/test_public_api_snapshot.py",
         ))
 
     checked = {}
@@ -463,7 +463,10 @@ def _direction_receipt(report: dict, commit: str, wheel_sha256: str) -> dict:
 
 def _exercise_observers(work: Path, commit: str, wheel_sha256: str, env: dict) -> None:
     """Run the CPU observers on synthetic inputs before imports create bytecode."""
-    for name in ("verify_wheel", "observe_walk", "odaq_device", "test_odaq_device", "observe_ranks"):
+    for name in (
+        "verify_wheel", "observe_walk", "odaq_device", "test_odaq_device", "observe_ranks",
+        "gpu_loader", "test_gpu_loader_install",
+    ):
         (work / f"{name}.py").write_bytes(_reviewed_blob(commit, f"tools/verification/{name}.py"))
     venv = work / ".venv"
     python = venv / "bin/python"
@@ -471,6 +474,10 @@ def _exercise_observers(work: Path, commit: str, wheel_sha256: str, env: dict) -
     walk = subprocess.check_output(
         [python, "-IB", "verify_wheel.py", "observe_walk.py", "walk.json", "--device", "cpu"],
         cwd=work, env=dict(env, VIRTUAL_ENV=str(venv), ZIMT_WHEEL_SHA256=wheel_sha256),
+    )
+    subprocess.run(
+        [python, "-IB", "test_gpu_loader_install.py", venv / ARCHIVES[1], wheel_sha256],
+        cwd=work, check=True, env=env,
     )
     # The separate launcher integration requires the verifier's /odaq.py mount.
     subprocess.run(
@@ -542,11 +549,17 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
         TORCHZIMTOHRLI_TIE_VERSION=VERSION,
         TORCHZIMTOHRLI_ALIGNMENT_SHA256=receipt["module_sha256"]["_alignment.py"],
     )
-    # The tie replay emits its own receipt. Preserve the v1 manifest's three suite keys.
-    uv(*run, "-m", "pytest", "-q", "-s", "--junitxml=tie.xml", "test_installed_tie.py")
+    # Run the 0.9.4 signature contract against each installed archive without
+    # copying the checkout examples or changing the v1 manifest's suite keys.
+    snapshot = "test_public_api_snapshot.py::PublicApiSnapshot"
+    uv(*run, "-m", "pytest", "-q", "-s", "--junitxml=tie.xml", "test_installed_tie.py",
+       f"{snapshot}::test_exact_all_dir_and_version",
+       f"{snapshot}::test_exact_public_signatures",
+       f"{snapshot}::test_removed_legacy_exports_absent_from_top_level")
     cases = ElementTree.parse(work / "tie.xml").findall(".//testcase")
-    if not cases or any(case.find("skipped") is not None for case in cases):
-        raise ValueError("expected all installed tie controls to execute")
+    if (not any(case.get("classname") == "test_installed_tie" for case in cases)
+            or any(case.find("skipped") is not None for case in cases)):
+        raise ValueError("expected all installed tie and signature controls to execute")
     return _public_tests(work, ("uv", *run), env)
 
 

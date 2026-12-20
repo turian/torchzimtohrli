@@ -84,7 +84,7 @@ class DistributionChecks(unittest.TestCase):
                     _package_fields({name: no_extra}, wheel=wheel)
 
     def test_validate_rejects_wrong_archive_version(self):
-        self.assertEqual(VERSION, "0.9.4")
+        self.assertEqual(VERSION, "0.9.5")
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
         self.assertEqual(VERSION, project["version"])
         tie_spec = importlib.util.spec_from_file_location(
@@ -150,7 +150,7 @@ class DistributionChecks(unittest.TestCase):
         for wheel in (False, True):
             valid = build_files(wheel=wheel, version=VERSION)
             self.assertEqual(validate(valid, wheel=wheel, citation=citation)["version"], VERSION)
-            for wrong in ("0.9.3", "0.9.5"):
+            for wrong in ("0.9.4", "0.9.6"):
                 with self.subTest(wheel=wheel, wrong=wrong):
                     matching_citation = citation.replace(
                         f'\nversion: "{VERSION}"', f'\nversion: "{wrong}"', 1
@@ -161,7 +161,7 @@ class DistributionChecks(unittest.TestCase):
                         validate(bad, wheel=wheel, citation=matching_citation)
 
     def test_installed_probe_rejects_wrong_version(self):
-        self.assertEqual(VERSION, "0.9.4")
+        self.assertEqual(VERSION, "0.9.5")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             purelib = root / "purelib"
@@ -212,10 +212,10 @@ class DistributionChecks(unittest.TestCase):
                     check=False,
                 )
 
-            ok = run_with_installed_version("0.9.4")
+            ok = run_with_installed_version("0.9.5")
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("no-torchmetrics", ok.stdout)
-            for wrong in ("0.9.3", "0.9.5"):
+            for wrong in ("0.9.4", "0.9.6"):
                 with self.subTest(installed=wrong):
                     bad = run_with_installed_version(wrong)
                     self.assertNotEqual(bad.returncode, 0)
@@ -267,9 +267,40 @@ class DistributionChecks(unittest.TestCase):
                                  _module_hashes(typed, wheel=wheel))
                 with self.assertRaisesRegex(ValueError, "unexpected archive module inventory"):
                     _module_hashes(complete, wheel=wheel)
-                for bad in (typed, typed | {path: data.replace(b"custom", b"base")}, modules | {path: data}):
+                for bad in (
+                    typed, typed | {path: data.replace(b"custom", b"base")}, modules | {path: data},
+                    typed | {path: data.replace(b"\n", b"\r\n")},
+                ):
                     with self.assertRaisesRegex(ValueError, "GPU capability manifest"):
                         _module_hashes(bad, wheel=wheel, capabilities=True)
+
+    def test_gpu_capabilities_must_ship_in_both_archives(self):
+        modules = {f"{module}.py": b"" for module in MODULES}
+        digests = {name: hashlib.sha256(data).hexdigest() for name, data in modules.items()}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / "manifest.json"
+
+            def check(source, wheel):
+                rows = []
+                for name, marked, prefix in zip(ARCHIVES, (source, wheel), (f"src/{NAME}", NAME), strict=True):
+                    files = modules | {"py.typed": b""}
+                    if marked:
+                        files["gpu-capabilities.json"] = (ROOT / "src" / NAME / "gpu-capabilities.json").read_bytes()
+                    rows.append({
+                        "filename": name, "sha256": write_modules(root / name, files),
+                        "metadata": {"name": NAME, "version": VERSION}, "module_sha256": digests,
+                        "files": [f"{prefix}/{path}" for path in files],
+                    })
+                data = json.dumps({"schema": SCHEMA, "artifacts": rows}).encode()
+                manifest.write_bytes(data)
+                verify_manifest(manifest, hashlib.sha256(data).hexdigest())
+
+            check(True, True)
+            for source in (False, True):
+                with self.subTest(source=source), self.assertRaisesRegex(ValueError, "differ in GPU capability inventory"):
+                    check(source, not source)
+            check(True, True)
 
     def test_legacy_module_hashes_allow_only_empty_package_data(self):
         modules = {f"{m}.py": b"" for m in MODULES}
@@ -358,7 +389,7 @@ class DistributionChecks(unittest.TestCase):
             public = ("examples/score_wav.py", "tests/test_api.py", "tests/test_metric.py", "tests/test_wav.py")
             scripts = (
                 *public, "examples/tensors.py", "tools/installed_tie.py", "tests/test_installed_tie.py",
-                "tools/probe_gradients.py",
+                "tools/probe_gradients.py", "tests/test_public_api_snapshot.py",
             )
             for path in scripts:
                 (root / path).parent.mkdir(exist_ok=True)

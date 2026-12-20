@@ -30,7 +30,7 @@ COMMIT = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=dist.ROOT, te
 
 def candidate(
     *, private=None, commit=COMMIT, corrupt=None, extra=False, changed_module=False, wrong_lock=False,
-    unconditional_metrics=None, missing_extra=None, archive_version=None,
+    unconditional_metrics=None, missing_extra=None, archive_version=None, unsafe_torch=None,
 ):
     modules = {f"{m}.py": (dist.ROOT / "src" / dist.NAME / f"{m}.py").read_bytes() for m in dist.MODULES}
     if changed_module:
@@ -57,6 +57,8 @@ def candidate(
                 f"Requires-Dist: torch>=2.15 ; python_full_version >= '3.15'\n"
                 f"Requires-Dist: {metrics_req}\n"
             ).encode()
+            if name == unsafe_torch:
+                fields = fields.replace(b"torch>=2.15", b"torch>=2.14.1")
             if name == private:
                 fields += b"Classifier: Private :: Do Not Upload\n"
             data = io.BytesIO()
@@ -114,7 +116,7 @@ class Promotion(unittest.TestCase):
                 check_stage(root, pin, COMMIT)
 
     def test_only_the_reviewed_pair(self):
-        self.assertEqual(dist.VERSION, "0.9.4")
+        self.assertEqual(dist.VERSION, "0.9.5")
         bundle, pin, hashes = candidate()
         self.assertEqual(verify_pair(bundle, pin, COMMIT), hashes)
         with self.assertRaisesRegex(ValueError, "manifest SHA-256"):
@@ -127,11 +129,12 @@ class Promotion(unittest.TestCase):
             *[({"corrupt": name}, "archive SHA-256") for name in dist.ARCHIVES],
             *[({"private": name}, "private distribution") for name in dist.ARCHIVES],
             *[({"unconditional_metrics": name}, "invalid release requirements") for name in dist.ARCHIVES],
+            *[({"unsafe_torch": name}, "invalid release requirements") for name in dist.ARCHIVES],
             *[({"missing_extra": name}, "invalid release requirements") for name in dist.ARCHIVES],
             *[
                 ({"archive_version": (name, wrong)}, "invalid release metadata")
                 for name in dist.ARCHIVES
-                for wrong in ("0.9.3", "0.9.5")
+                for wrong in ("0.9.4", "0.9.6")
             ],
         ]:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
@@ -211,7 +214,7 @@ class Promotion(unittest.TestCase):
             ("wrong attempt workflow path", artifact, run, attempt_run | {"path": ".github/workflows/ci.yml"}, "workflow path"),
             ("mismatched attempt_run run_attempt", artifact, run, attempt_run | {"run_attempt": 1}, "run_attempt mismatch"),
             ("stale attempt-1 artifact name for attempt-2 run", artifact | {"name": expected_staging_artifact_name(1)}, run, attempt_run, "artifact name"),
-            ("wrong version artifact name", artifact | {"name": f"{dist.NAME}-0.9.3-{run_attempt}"}, run, attempt_run, "artifact name"),
+            ("wrong version artifact name", artifact | {"name": f"{dist.NAME}-0.9.4-{run_attempt}"}, run, attempt_run, "artifact name"),
             ("unrelated artifact name", artifact | {"name": "qualified-assets"}, run, attempt_run, "artifact name"),
             ("missing attempt suffix in artifact name", artifact | {"name": f"{dist.NAME}-{dist.VERSION}"}, run, attempt_run, "artifact name"),
             ("boolean run_attempt", artifact, run | {"run_attempt": True}, attempt_run, "invalid run_attempt"),

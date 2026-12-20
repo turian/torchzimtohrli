@@ -7,6 +7,16 @@ See the [0.9.4 hardware and dependency matrix](https://github.com/turian/torchzi
 for the tested CPU, CUDA and multi-GPU configurations.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
+## Upgrading from 0.9.4
+
+We are preparing [0.9.5](https://github.com/turian/torchzimtohrli/issues/402)
+with the same public names, argument order and defaults as
+[0.9.4](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.4).
+We keep `zimtohrli(preds, target)` and `Zimtohrli()(preds, target)`
+estimate first. On Python 3.15 we now require Torch 2.15 or later for
+[worker-thread scoring](https://github.com/turian/torchzimtohrli/pull/389).
+We keep the Torch 2.4.0 floor on Python 3.11–3.14.
+
 ## Upgrading from 0.9.3
 
 > **torchzimtohrli 0.9.4 removes `distance` and `distance_batch` from the
@@ -556,8 +566,8 @@ from the clean checkout used in the study.
 @software{turian_torchzimtohrli,
   author = {Turian, Joseph},
   title = {{torchzimtohrli}},
-  version = {0.9.4},
-  year = {2026},
+  version = {0.9.5},
+  note = {Development snapshot},
   url = {https://github.com/turian/torchzimtohrli}
 }
 ```

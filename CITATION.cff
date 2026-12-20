@@ -5,8 +5,7 @@ type: software
 authors:
   - family-names: "Turian"
     given-names: "Joseph"
-version: "0.9.4"
-date-released: "2026-12-20"
+version: "0.9.5"
 repository-code: "https://github.com/turian/torchzimtohrli"
 license: Apache-2.0
 references:
