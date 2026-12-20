@@ -55,6 +55,14 @@ eager drive function to distinguish fallback during automatic dispatch.
 The driver version reports the CUDA API level from `cuDriverGetVersion`.
 It does not identify an NVIDIA driver package build.
 
+In the [CPU installation test](test_gpu_loader_install.py) we remove one
+installed module, replace it with changed bytes and restore the original.
+The GPU observer checks the Python inventory. The separate
+[wheel check](verify_wheel.py) validates the archive’s `RECORD` and compares
+its package entries with the installed files and their recorded digests,
+including `py.typed` and `gpu-capabilities.json`. It permits installer-specific
+metadata outside the package, such as `direct_url.json`.
+
 We score three deterministic pairs and record each metric replica before
 merging a single lane with two lanes. We use device 1 under ambient device 0
 when available. A single GPU run cannot demonstrate cross-device restoration.

@@ -2,9 +2,11 @@
 
 We identify each tested archive by its SHA-256 and keep the source commit and
 lock digest alongside it, because a version string alone can refer to many
-builds. The source checkout and [citation](../CITATION.cff) identify the `0.9.4`
-candidate. We published [0.9.3](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.3)
-on 2026-12-18. Its results apply only to those archives. The
+builds. We are preparing [0.9.5](https://github.com/turian/torchzimtohrli/issues/402).
+The [citation](../CITATION.cff) identifies the development version.
+Each published tag retains its own build backend and archive hashes.
+The [0.9.4 results](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.4)
+apply only to those archives. The
 [installed-distribution checks](https://github.com/turian/torchzimtohrli/issues/10)
 cover the Python package. The
 [independent numerical checks](https://github.com/turian/verifyzimtohrli/issues/9)
@@ -126,8 +128,10 @@ injects the checkout to confirm rejection. With Torch alone, it verifies that
 run and that accessing `Zimtohrli` raises `ModuleNotFoundError` naming
 `torchzimtohrli[metrics]`. It then installs the locked `metrics` extra and runs
 the [tensor](../examples/tensors.py) example before adding test dependencies.
-We then add the locked test group and require executed public API, TorchMetrics
-and WAV decoding tests in each environment.
+We then add the locked test group and check the
+[0.9.4 public names and signatures](../tests/test_public_api_snapshot.py)
+against both installations. We require executed public API, TorchMetrics and
+WAV decoding tests in each environment.
 
 The workflow prints `dist/manifest.json` to the job log. CI discards the
 development archives with the worker. We upload no package, source audio
