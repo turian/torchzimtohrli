@@ -10,6 +10,7 @@ from io import StringIO
 import math
 import os
 from pathlib import Path
+import re
 import runpy
 import statistics
 import subprocess
@@ -346,7 +347,52 @@ print(f"{elapsed_ms:.6f}")
         )
 
 
+def _python_examples(name):
+    markdown = (REPO_ROOT / name).read_text(encoding="utf-8")
+    blocks = re.findall(r"^```python\n(.*?)\n```$", markdown, re.MULTILINE | re.DOTALL)
+    return [compile(block, name, "exec") for block in blocks]
+
+
 class RunnableExamplesSmoke(unittest.TestCase):
+    def test_migration_examples(self):
+        # Platform smoke installs a wheel. Refuse to test a checkout shadowing it.
+        if os.environ.get("SMOKE_PY"):
+            dist_info = metadata.distribution("torchzimtohrli")
+            installed = dist_info.locate_file("torchzimtohrli/__init__.py")
+            self.assertTrue(Path(tz.__file__).samefile(installed))
+
+        migration, _ = _python_examples("README.md")
+        readme = {}
+        exec(migration, readme)
+        channels = tz.zimtohrli(readme["estimate"], readme["reference"])
+        self.assertEqual(channels.shape, (2,))
+        self.assertGreater(channels[1].item(), channels[0].item())
+        torch.testing.assert_close(readme["per_channel"], channels)
+        torch.testing.assert_close(readme["score"], channels.mean())
+
+        guide = {}
+        exec(_python_examples("COMPATIBILITY.md")[0], guide)
+        channels = tz.zimtohrli(guide["ests"], guide["refs"])
+        self.assertEqual(channels.shape, (3, 2))
+        torch.testing.assert_close(guide["per_channel"], channels)
+        torch.testing.assert_close(guide["details"].channel_distances, channels)
+        torch.testing.assert_close(guide["rms"], channels.square().mean(-1).sqrt())
+        self.assertFalse(torch.allclose(guide["rms"], channels.mean(-1)))
+
+    def test_documented_api_and_metric(self):
+        example, = _python_examples("docs/api.md")
+        api = {}
+        exec(example, api)
+        self.assertEqual(api["score"].dtype, torch.float32)
+        self.assertTrue(torch.isfinite(api["pooled"]).all())
+        if HAS_TORCHMETRICS:
+            _, metric = _python_examples("README.md")
+            batch = {}
+            with redirect_stdout(StringIO()):
+                exec(metric, batch)
+            self.assertTrue(torch.isfinite(batch["preds"].grad).all())
+            torch.testing.assert_close(batch["details"].distance, batch["scores"].detach())
+
     def test_evaluate_recipe(self):
         out = StringIO()
         with redirect_stdout(out):

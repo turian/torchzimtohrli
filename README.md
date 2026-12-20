@@ -37,7 +37,7 @@ from torchzimtohrli import zimtohrli, zimtohrli_details
 
 t = torch.arange(192, dtype=torch.float32)
 reference = (0.5 * torch.sin(2 * torch.pi * 440 * t / 48_000)).repeat(2, 1)  # stereo [2, T]
-estimate = 0.6 * reference.roll(23, dims=-1)
+estimate = torch.stack((reference[0], 0.6 * reference[1].roll(23)))
 
 # 0.9.3: distance(reference, estimate, sample_rate=48_000)
 details = zimtohrli_details(reference=reference, degraded=estimate, fs=48_000, channel_dim=-2)
@@ -51,6 +51,32 @@ assert per_channel.shape == details.channel_distances.shape == (2,)
 
 The [migration table](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md#upgrading-from-093-to-094)
 maps the 0.9.3 call forms to their 0.9.4 replacements.
+
+## What we plan to keep stable in 1.x
+
+We propose to keep the [published 0.9.4 API](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.4)
+for scoring. The [compatibility policy](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md)
+starts at 1.0.0. It covers documented top-level calls and result fields.
+Internal modules can change in any release.
+
+- We pass the **estimate first** to `zimtohrli(preds, target)` and the
+  optional `Zimtohrli` metric. Both follow the [48 kHz tensor rules](#inputs-and-limits).
+  We score each waveform independently unless we select a one- or two-channel
+  axis. Then we pool dissimilarities by mean (default) or RMS.
+- We use `zimtohrli_details(reference=target, degraded=preds)` for diagnostics.
+  In the `ZimtohrliDetails` tuple, `distance` and `mos` have the score shape.
+  `channel_distances` adds a final channel axis of length one when no axis
+  was selected, or the selected channel count otherwise. All three tensors
+  use `float32` on the input device. `sample_rate` is the integer 48,000.
+  `zimtohrli_to_mos` maps scores to an approximate scale. We measure no
+  listener ratings with this conversion.
+
+> [!CAUTION]
+> **[Training remains experimental](#what-changes-for-training).** Alignment
+> can skip a changed tail entirely. Both skipped samples and similarity
+> clipping can give zero gradients. A local step can also change the path
+> and increase dissimilarity. We limit gradient calls to 16,384 samples per
+> input across all channels and pairs, and avoid this score as the sole loss.
 
 ## Background
 
@@ -121,10 +147,13 @@ and executable tests to find discrepancies between the paper,
 Google’s reference code, and downstream practitioner assumptions (such as
 whether the dissimilarity score satisfies mathematical metric axioms).
 
-[Independent exact-wheel verification results (through 0.9.3)](https://github.com/turian/verifyzimtohrli/issues/9)
-and the [v0.9.3 release notes](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.3)
-identify the tested wheel, reference builds and devices. These records are
-historical and predate 0.9.4.
+For [the published 0.9.4 files](https://pypi.org/project/torchzimtohrli/0.9.4/#files),
+we compared [210 ODAQ trials against Google’s reference](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-7878203306).
+The largest absolute differences on CPU and CUDA were 2⁻²⁴ per channel and
+3.09 × 10⁻⁸ for stereo RMS. We [reinstalled the PyPI wheel](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-7879848849)
+and checked tensors, stereo WAV input and the optional metric. We report
+[the paired verification results](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.4)
+separately from the training limits below.
 
 ### Known limitations of torchzimtohrli
 
