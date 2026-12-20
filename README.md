@@ -151,7 +151,11 @@ historical and predate 0.9.4.
 ## Score a batch
 
 The functional API (`zimtohrli`, `zimtohrli_details`, `ZimtohrliDetails`, and
-`zimtohrli_to_mos`) requires Python `>=3.11,<3.16` and `torch>=2.4.0`.
+`zimtohrli_to_mos`) requires Python `>=3.11,<3.16`. We require Torch 2.4.0+
+on Python 3.11–3.14 and Torch 2.15+ on Python 3.15 because earlier builds
+can [crash in a worker thread](https://github.com/pytorch/pytorch/issues/200779).
+On Python 3.15.2 we test a Torch worker and concurrent scoring with
+Torch 2.15.0+cpu on Linux x86-64.
 The stateful `Zimtohrli` class also needs TorchMetrics, which has been the
 optional `metrics` extra since `0.9.1`. Install it with
 `pip install "torchzimtohrli[metrics]"`. We import `Zimtohrli` lazily, so

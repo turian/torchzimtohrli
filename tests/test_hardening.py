@@ -433,7 +433,8 @@ def _make_fake_venv(
     if meta_extra is None:
         meta_extra = (
             "Provides-Extra: metrics\n"
-            "Requires-Dist: torch>=2.4.0\n"
+            "Requires-Dist: torch>=2.4.0 ; python_full_version < '3.15'\n"
+            "Requires-Dist: torch>=2.15 ; python_full_version >= '3.15'\n"
             "Requires-Dist: torchmetrics>=1.9 ; extra == 'metrics'\n"
         )
     meta_bytes = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n{meta_extra}".encode()
@@ -524,9 +525,15 @@ def test_verify_wheel_provenance_checks_and_dynamic_version(tmp_path):
     assert not verify_wheel._recorded_sha256_matches({}, pin, url=linked.as_uri(), wheel=linked)
 
     # Reject wheels whose METADATA omits Provides-Extra: metrics or requires torchmetrics unconditionally.
+    torch_reqs = (
+        "Requires-Dist: torch>=2.4.0 ; python_full_version < '3.15'\n"
+        "Requires-Dist: torch>=2.15 ; python_full_version >= '3.15'\n"
+    )
+    metrics_req = "Requires-Dist: torchmetrics>=1.9 ; extra == 'metrics'\n"
     for case, bad_meta in (
-        ("unconditional", "Provides-Extra: metrics\nRequires-Dist: torch>=2.4.0\nRequires-Dist: torchmetrics>=1.9\n"),
-        ("missing-extra", "Requires-Dist: torch>=2.4.0\nRequires-Dist: torchmetrics>=1.9 ; extra == 'metrics'\n"),
+        ("unconditional", "Provides-Extra: metrics\n" + torch_reqs + "Requires-Dist: torchmetrics>=1.9\n"),
+        ("missing-extra", torch_reqs + metrics_req),
+        ("unsafe-worker", "Provides-Extra: metrics\n" + torch_reqs.replace("2.15", "2.14.1") + metrics_req),
     ):
         bad_env, bad_pin, _, _ = _make_fake_venv(tmp_path / case, "0.9.1", {}, meta_extra=bad_meta)
         res = subprocess.run(

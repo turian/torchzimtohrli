@@ -44,7 +44,8 @@ class DistributionChecks(unittest.TestCase):
     def test_release_archives_reject_private_classifiers(self):
         public = (
             b"Provides-Extra: metrics\n"
-            b"Requires-Dist: torch>=2.4.0\n"
+            b"Requires-Dist: torch>=2.4.0 ; python_full_version < '3.15'\n"
+            b"Requires-Dist: torch>=2.15 ; python_full_version >= '3.15'\n"
             b'Requires-Dist: torchmetrics>=1.9; extra == "metrics"\n\n'
         )
         for wheel, name in ((False, "PKG-INFO"), (True, f"{INFO}/METADATA")):
@@ -57,7 +58,8 @@ class DistributionChecks(unittest.TestCase):
     def test_public_floors_reject_caps_and_unconditional_torchmetrics_in_each_format(self):
         original = (
             b"Provides-Extra: metrics\n"
-            b"Requires-Dist: torch>=2.4.0\n"
+            b"Requires-Dist: torch>=2.4.0 ; python_full_version < '3.15'\n"
+            b"Requires-Dist: torch>=2.15 ; python_full_version >= '3.15'\n"
             b"Requires-Dist: torchmetrics>=1.9 ; extra == 'metrics'\n\n"
         )
         for wheel, name in ((False, "PKG-INFO"), (True, f"{INFO}/METADATA")):
@@ -68,6 +70,10 @@ class DistributionChecks(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "invalid public requirements"):
                         _package_fields({name: capped}, wheel=wheel)
                     _package_fields({name: original}, wheel=wheel)
+            with self.subTest(archive=name, fault="unsafe-worker-runtime"):
+                unsafe = original.replace(b"torch>=2.15", b"torch>=2.14.1")
+                with self.assertRaisesRegex(ValueError, "invalid public requirements"):
+                    _package_fields({name: unsafe}, wheel=wheel)
             with self.subTest(archive=name, fault="unconditional-torchmetrics"):
                 unconditional = original.replace(b" ; extra == 'metrics'", b"")
                 with self.assertRaisesRegex(ValueError, "invalid public requirements"):
@@ -104,7 +110,8 @@ class DistributionChecks(unittest.TestCase):
                 *(f"Classifier: {value}" for value in project["classifiers"]),
                 *(f"Project-URL: {label}, {url}" for label, url in project["urls"].items()),
                 "Provides-Extra: metrics",
-                "Requires-Dist: torch>=2.4.0",
+                "Requires-Dist: torch>=2.4.0 ; python_full_version < '3.15'",
+                "Requires-Dist: torch>=2.15 ; python_full_version >= '3.15'",
                 'Requires-Dist: torchmetrics>=1.9; extra == "metrics"',
             ]
             metadata_bytes = ("\n".join(headers) + "\n\n").encode("utf-8")
