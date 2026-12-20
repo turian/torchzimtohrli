@@ -274,14 +274,20 @@ unexpected or missing keys, preserving prior totals and cached results. When
 invalid `Zimtohrli` entries still fail atomically before mutating the metric,
 but PyTorch provides no cross-submodule rollback if `Zimtohrli`'s own entries
 are valid and the parent call later raises `RuntimeError` for a parent or
-sibling unexpected/missing key. With `assign=False`
+sibling unexpected/missing key. Persistent metrics report absent state keys
+as missing. If the parent supplies only one of `sum_distance` and `total` and
+the resulting pair is valid, that field can already be loaded when the parent
+reports the other missing key. With `assign=False`
 loaded tensors are copied onto the metric's current device. `assign=True`
 adopts the incoming device (including `meta` materialization) and rejects
 partial loads that would split `sum_distance` and `total` across devices. We
 can correct the input and continue when the device and process remain usable.
 Accumulation in `update`, `forward`, and `merge_state` checks `int64` count
 addition and `float64` sum finiteness before committing and raises
-`OverflowError` atomically on overflow.
+`OverflowError` atomically on overflow. `update` rejects a negative or non-finite
+batch sum (including `NaN`) with `ValueError`. Cross-rank reductions in `sync()`
+and synchronized `compute()` also raise `OverflowError` on count or sum overflow
+and restore the local state.
 
 A new forward call returns its batch mean with its
 own gradient path attached and stores a detached copy in `_forward_cache`.
@@ -349,10 +355,15 @@ with `dist_sync_on_step=True`). Because both the sum and waveform count are
 summed independently before dividing, the synchronized mean matches the
 concatenated single-rank reference even when per-rank batch sizes differ.
 While distributed synchronization is active (`sync_on_compute=True` with an
-initialized process group), `compute()` bypasses local `_computed` caching so
+initialized process group), every `compute()` is a collective. We call it
+on all ranks every time. It bypasses local `_computed` caching so
 every rank enters the collective even when only a subset of ranks called
 `update()` since the previous `compute()` without `reset()`. Single-process
 `compute()` caching remains intact.
+
+When training with a local batch mean and DDP's default gradient averaging,
+we multiply the loss by `world_size * local_count / global_count` before
+backward so each waveform carries equal weight even on unequal shards.
 
 When `Zimtohrli` runs inside `torch.utils.checkpoint.checkpoint` (with either
 `use_reentrant=True` or `use_reentrant=False`, including with

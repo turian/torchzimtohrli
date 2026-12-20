@@ -396,6 +396,69 @@ def _uneven_dataset(samples: int) -> tuple[torch.Tensor, torch.Tensor, torch.Ten
     return mono_preds, mono_targets, stereo_preds, stereo_targets
 
 
+class _Gain(torch.nn.Module):
+    def __init__(self, device):
+        super().__init__()
+        self.gain = torch.nn.Parameter(torch.tensor(0.85, device=device))
+
+    def forward(self, x):
+        return self.gain * x
+
+
+def _check_uneven_gradient(rank, preds, target):
+    """DDP averages gradients across ranks, so weight each local mean by its count."""
+    device = preds.device
+    model = torch.nn.parallel.DistributedDataParallel(
+        _Gain(device), device_ids=[rank] if device.type == "cuda" else None
+    )
+    gain = model.module.gain.detach().clone().requires_grad_()
+    scores = zimtohrli(gain * preds, target)
+    naive = (scores[:1].mean() + scores[1:].mean()) / 2
+    wrong, = torch.autograd.grad(naive, gain, retain_graph=True)
+    expected, = torch.autograd.grad(scores.mean(), gain)
+    assert expected.abs() > 1e-7
+    assert not torch.isclose(wrong, expected, rtol=1e-4, atol=1e-7)
+
+    shard = slice(0, 1) if rank == 0 else slice(1, 3)
+    metric = Zimtohrli().to(device)
+    mean = metric(model(preds[shard]), target[shard])
+    count = len(preds[shard])
+    assert metric.total.item() == count
+    (mean * (dist.get_world_size() * count / len(preds))).backward()
+    torch.testing.assert_close(model.module.gain.grad, expected, rtol=1e-4, atol=1e-7)
+    torch.testing.assert_close(metric.compute(), scores.detach().mean(), rtol=1e-6, atol=1e-7)
+
+
+def _check_rank_overflow(rank, device):
+    limit = torch.iinfo(torch.int64).max
+    metric = Zimtohrli().to(device)
+    for count, value, field in (
+        (limit if rank == 0 else 1, 1.0, "total"),
+        (1, 1e308, "sum_distance"),
+    ):
+        metric.reset()
+        metric.merge_state({
+            "total": torch.tensor(count, dtype=torch.int64),
+            "sum_distance": torch.tensor(value, dtype=torch.float64),
+        })
+        for action in (metric.sync, metric.compute):
+            with pytest.raises(OverflowError, match=field):
+                action()
+            assert not metric._is_synced and metric._cache is None
+            assert metric._computed is None
+            assert metric.total.device == metric.sum_distance.device == device
+            assert metric.total.item() == count and metric.sum_distance.item() == value
+
+    # Same group and metric recover at the exact int64 limit.
+    metric.reset()
+    metric.total.fill_(limit - 1 if rank == 0 else 1)
+    metric.sum_distance.fill_(1)
+    metric.sync()
+    assert metric.total.item() == limit and metric.sum_distance.item() == 2
+    metric.unsync()
+    assert metric.total.item() == (limit - 1 if rank == 0 else 1)
+
+
 def _uneven_ddp_worker(rank: int, world_size: int, port: int, backend: str, samples: int) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
@@ -451,6 +514,9 @@ def _uneven_ddp_worker(rank: int, world_size: int, port: int, backend: str, samp
         for start, stop in mono_batches:
             metric.update(mono_p[start:stop], mono_t[start:stop])
         assert metric.total.item() == (6 if rank == 0 else 3)
+
+        _check_uneven_gradient(rank, mono_p[5:8], mono_t[5:8])
+        _check_rank_overflow(rank, device)
         computed_mono = metric.compute()
         assert computed_mono.dtype == torch.float32
         torch.testing.assert_close(computed_mono, expected_mono, rtol=1e-6, atol=1e-6)
@@ -501,6 +567,23 @@ def _uneven_ddp_worker(rank: int, world_size: int, port: int, backend: str, samp
         dist.barrier()
     finally:
         dist.destroy_process_group()
+
+
+def test_rank_total_can_overflow_to_a_positive_number():
+    limit = torch.iinfo(torch.int64).max
+    metric = Zimtohrli(distributed_available_fn=lambda: True)
+    metric.total.fill_(limit)
+    metric.sum_distance.fill_(1)
+
+    def triple(value, group=None):
+        return [value, value, value]
+
+    # A check of the reduced sign alone would accept this wrapped total.
+    assert torch.stack(triple(metric.total)).sum().item() == limit - 2
+    with pytest.raises(OverflowError, match="total"):
+        metric.sync(dist_sync_fn=triple)
+    assert metric.total.item() == limit and metric.sum_distance.item() == 1
+    assert not metric._is_synced and metric._cache is None
 
 
 def test_two_rank_gloo_uneven_multi_batch_and_partial_final_batches():

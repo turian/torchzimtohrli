@@ -11,6 +11,7 @@ from torch import Tensor
 
 try:
     from torchmetrics import Metric
+    from torchmetrics.utilities.distributed import gather_all_tensors
 except ModuleNotFoundError as exc:
     if exc.name == "torchmetrics" or (exc.name is not None and exc.name.startswith("torchmetrics.")):
         raise ModuleNotFoundError(
@@ -341,6 +342,38 @@ class Zimtohrli(Metric):
                     self._forward_cache = self._forward_cache.detach()
                 self._detach_state()
             return value
+
+    def sync(
+        self,
+        dist_sync_fn: Callable | None = None,
+        process_group: Any = None,
+        should_sync: bool = True,
+        distributed_available: Callable | None = None,
+    ) -> None:
+        """Reject overflowing rank reductions and restore the local state on failure."""
+        gather = gather_all_tensors if dist_sync_fn is None else dist_sync_fn
+        counts = None
+
+        def collect(value: Tensor, group: Any = None) -> list[Tensor]:
+            nonlocal counts
+            gathered = gather(value, group=group)
+            if value.dtype == torch.int64:
+                counts = gathered
+            return gathered
+
+        with self._device_guard(), self._restore_on_error():
+            super().sync(collect, process_group, should_sync, distributed_available)
+            if counts is None:  # TorchMetrics skipped synchronization.
+                return
+            # Finish both collectives before checking. A wrapped sum can be
+            # positive again with three ranks, so add the counts as Python ints.
+            totals = torch.stack(counts).tolist()
+            if any(count < 0 for count in totals):
+                raise ValueError("Expected non-negative 'total' counts during sync")
+            if sum(totals) > _INT64_MAX:
+                raise OverflowError("Accumulated 'total' overflows int64 during sync")
+            if not math.isfinite(_scalar_float(self.sum_distance)):
+                raise OverflowError("Accumulated 'sum_distance' overflows float64 during sync")
 
     def _restore_on_error(self) -> _RestoreOnError:
         return _RestoreOnError(self)
