@@ -627,6 +627,13 @@ def test_inventory_enforces_setup_uv_checksum_and_case_insensitive_pin_alignment
         dependencies.inventory(misaligned_repo)
 
 
+def test_link_checker_uses_the_exact_commit_in_osv():
+    repo, sha = "turian/verify2fmodel", "ab" * 20
+    rows, queries = dependencies.audit_queries(set(), {(repo, sha)})
+    assert rows == [("Git commit", repo, sha)]
+    assert queries == [{"commit": sha}]
+
+
 def test_repo_workflows_declare_setup_uv_checksums():
     workflow_dir = REPO_ROOT / ".github" / "workflows"
     workflow_files = sorted(

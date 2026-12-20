@@ -463,16 +463,25 @@ def _github_tags(name):
     return tags
 
 
-def audit(packages, actions):
-    # Map the immutable action commits to public release versions, ignoring inline comments.
+def audit_queries(packages, actions):
     for name, sha in sorted(actions):
+        # The shared checker follows a source commit independently of verifier releases.
+        if name == "turian/verify2fmodel":
+            packages.add(("Git commit", name, sha))
+            continue
         tags = _github_tags(name)
         versions = {t["name"][1:] for t in tags if t["commit"]["sha"] == sha
                     and re.fullmatch(r"v\d+\.\d+\.\d+", t["name"])}
         require(len(versions) == 1, f"Check the release tag for {name}@{sha}")
         packages.add(("GitHub Actions", name, versions.pop()))
     rows = sorted(packages)
-    queries = [{"package": {"ecosystem": e, "name": n}, "version": v} for e, n, v in rows]
+    queries = [{"commit": v} if e == "Git commit" else {"package": {"ecosystem": e, "name": n}, "version": v}
+               for e, n, v in rows]
+    return rows, queries
+
+
+def audit(packages, actions):
+    rows, queries = audit_queries(packages, actions)
     req = Request("https://api.osv.dev/v1/querybatch", json.dumps({"queries": queries}).encode(),
                   {"Content-Type": "application/json"})
     with urlopen(req, timeout=30) as response:

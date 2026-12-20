@@ -287,6 +287,7 @@ def test_workflow_required_steps_and_planted_step_controls():
     for must_have in (
         "Stage pinned Python and dependencies",
         "Record the short and full directional checks",
+        "Check all tracked Markdown links",
         "Check the software citation and update policy",
         "Test the source tree without TorchMetrics",
         "Test the source tree",
@@ -301,6 +302,7 @@ def test_workflow_required_steps_and_planted_step_controls():
         assert must_have in primary_steps
 
     secondary_steps = required_by_job["CPU on Python 3.12.16"]
+    assert "Check all tracked Markdown links" not in secondary_steps
     assert "Test the source tree without TorchMetrics" in secondary_steps
     assert release.TORCH_215 not in secondary_steps
     assert "Stage the independent alignment checker" not in secondary_steps
