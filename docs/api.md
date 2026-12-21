@@ -10,6 +10,10 @@ keyword-only diagnostic helper
 `zimtohrli_details(*, reference, degraded, fs=48_000, channel_dim=None, channel_reduction="mean", backend="auto")`.
 It rejects positional arguments with `TypeError` and returns a typed
 `ZimtohrliDetails(distance, mos, channel_distances, sample_rate)` named tuple.
+These scores summarize whole pairs. Even with equal input lengths, alignment
+can stop before one side reaches its last frame. We [check time-window
+support](alignment.md#does-every-time-window-have-an-aligned-step) separately
+and mark a window with no aligned steps as missing.
 We also expose `zimtohrli_to_mos(distance)` for Google's approximate 1–5 MOS
 curve from pinned `cpp/zimt/mos.h` (`bca3c9cd`).
 

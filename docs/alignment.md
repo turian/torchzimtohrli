@@ -29,6 +29,63 @@ probe](https://github.com/turian/verifyzimtohrli/issues/7) distinguishes
 two routes even when an application only returns one number. We do not
 assume these supplied frames arise from waveforms.
 
+## Does every time window have an aligned step?
+
+No. During inference a pair can have a valid distance and no aligned steps
+in its last reference window. For a question about reference time, we keep
+that clock for every pair. We report the count with each window and mark
+an empty window as missing. A zero distance would imply a comparison.
+
+Here we divide one second into 16 equal windows. We label frame `i` by
+sample `564 * i` on its own clock. A step can repeat one index. We count
+every valid step once and exclude padding. This development example uses
+the private `_diagnose` helper on a mono batch. The public
+[`zimtohrli_details`](api.md) result has no alignment fields.
+
+```python
+import math
+import torch
+from torchzimtohrli._api import _diagnose
+
+@torch.no_grad()
+def support(reference, degraded):
+    # [batch, samples] at 48 kHz, with equal lengths
+    d = _diagnose(reference[:, None, :], degraded[:, None, :])
+    steps = torch.arange(d.paths.size(1), device=d.paths.device)
+    valid = steps[None, :] < d.lengths[:, None]
+    lanes = torch.arange(d.paths.size(0), device=d.paths.device)
+    last = d.paths[lanes, d.lengths - 1]
+
+    def counts(frame):
+        window = frame * 564 * 16 // reference.size(-1)
+        return torch.stack([(valid & (window == i)).sum(1) for i in range(16)], 1)
+
+    return d.lengths, last, counts(d.paths[..., 0]), counts(d.paths[..., 1])
+
+t = torch.arange(48_000, dtype=torch.float64) / 48_000
+x = (0.5 * torch.sin(2 * math.pi * (300*t + 3200*t*t))).float()
+y = torch.nn.functional.pad(x[:-4096], (4096, 0))
+ref, deg = torch.stack([x, x, y]), torch.stack([x, y, x])
+lengths, last, ref_counts, deg_counts = support(ref, deg)
+missing = ref_counts == 0
+print(lengths.tolist())         # [86, 92, 92]
+print(last.tolist())            # [[85, 85], [78, 85], [85, 78]]
+print(ref_counts[:, -1].tolist())  # [6, 0, 7]
+print(deg_counts[:, -1].tolist())  # [6, 7, 0]
+```
+
+The final window begins at sample 45,000 and contains frame labels 80–85.
+With the delay, the walk ends at (78, 85). Using the later of the two
+timestamps puts seven steps in the last window, all paired with reference
+frames 73–78. That convention describes progress along the joint path.
+It cannot establish reference coverage. We keep the whole-clip distance.
+
+These labels only locate aligned contributions. Filters overlap, peaks
+depend on the whole clip and [NSIM](nsim.md) uses trailing context. For
+physical changes in a specific interval we can also measure the mean
+squared difference of the original aligned samples there. Scoring each
+crop independently changes the model context.
+
 ## Rolling storage
 
 On anti-diagonal $k=i+j$ we need only $k-1$ and $k-2$ for the recurrence.
