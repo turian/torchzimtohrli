@@ -33,3 +33,22 @@ def test_score_law_observer():
     assert measured["rows"] == expected
     assert measured["reverse_first"] == expected[0][::-1]
     assert measured["single"] == zimtohrli(signals[1], signals[0]).item()
+
+
+def test_quiet_band_observer_orders_pairs_and_channels():
+    path = Path(__file__).resolve().parents[1] / "tools/verification/observe_gpu_sweep.py"
+    spec = importlib.util.spec_from_file_location("observe_gpu_sweep", path)
+    observer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(observer)
+    waves = torch.zeros(2, 2, 2820)
+    # Asymmetric tie from test_batch.py. Swapping the arguments changes the score.
+    a, b = waves[0]
+    a[564] = b[1128] = 2**-21
+    a[2202] = 0.5
+    b.view(torch.int32)[2512] = 0x3F2C1860
+    scores = [zimtohrli(y, x).item() for pair in waves for x in pair for y in pair]
+    assert scores[1] != scores[2]
+    result = observer.measure(waves, "torch")
+    assert result["single"] == scores
+    assert result["reversed_batch"] == scores[::-1]
+    assert result["channels"] == [[v] for v in scores[::-1]]
