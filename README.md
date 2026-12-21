@@ -9,8 +9,8 @@ for the tested CPU, CUDA and multi-GPU configurations.
 
 ## Upgrading from 0.9.4
 
-We are preparing [0.9.5](https://github.com/turian/torchzimtohrli/issues/402)
-with the same public names, argument order and defaults as
+[0.9.5](https://github.com/turian/torchzimtohrli/issues/402) keeps
+the same public names, argument order and defaults as
 [0.9.4](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.4).
 We keep `zimtohrli(preds, target)` and `Zimtohrli()(preds, target)`
 estimate first. On Python 3.15 we now require Torch 2.15 or later for
@@ -591,7 +591,7 @@ from the clean checkout used in the study.
   author = {Turian, Joseph},
   title = {{torchzimtohrli}},
   version = {0.9.5},
-  note = {Development snapshot},
+  year = {2026},
   url = {https://github.com/turian/torchzimtohrli}
 }
 ```
