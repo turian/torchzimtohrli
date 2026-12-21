@@ -108,7 +108,10 @@ value of `744,465.62` (binary32 ULP `0.0625`), so subnormal rotator energies
 below `2^-126` sit more than `10^36` times below one ULP of the floor. Enabling
 flush-denormal returned the Intel Xeon impulse-to-noise ratio to `1.00x–1.01x`
 and left the measured unit-impulse, white-noise and ambient-state batch scores
-bitwise unchanged.
+bitwise unchanged. In a [separate near-zero control](cpu-witness.md#can-a-score-hide-a-difference)
+we perturb a single energy bin and observe the change disappear at the noise
+floor. We check [quiet-band additions](../README.md#quiet-references-and-high-frequencies)
+with the original waveform gain.
 
 We do not call `torch.set_flush_denormal(True)` inside the package. PyTorch
 exposes no getter to restore the caller's thread-local MXCSR flag, and

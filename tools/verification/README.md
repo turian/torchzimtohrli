@@ -68,3 +68,21 @@ merging a single lane with two lanes. We use device 1 under ambient device 0
 when available. A single GPU run cannot demonstrate cross-device restoration.
 The observer reports no verdict. [The independent reader](https://github.com/turian/verifyzimtohrli/issues/274)
 checks this separate probe of the wheel alongside the private study evidence.
+
+## Quiet bands on each GPU
+
+We run [the sweep observer](observe_gpu_sweep.py) in a fresh process with
+the exact wheel installed, including the metrics extra. We supply the six
+mono signals from verifyzimtohrli as consecutive little-endian float32
+vectors of 48,000 samples.
+
+```sh
+python -I tools/verification/observe_gpu_sweep.py "$WHEEL" < quiet.f32 > "$SKU.json"
+```
+
+We run the [loader probe](gpu_loader.py) first. In the same process we
+record the public distances for each pair alone and in reversed batch
+order on CPU, eager CUDA, automatic CUDA and explicit fused CUDA. We keep
+the channel axis in the batch record. The loader counts refer to its own
+probe. We use [the independent reader](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md)
+for the waveform digest, device checks and comparison with Google.
