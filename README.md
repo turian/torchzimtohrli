@@ -83,6 +83,13 @@ Internal modules can change in any release.
   `zimtohrli_to_mos` maps scores to an approximate scale. We measure no
   listener ratings with this conversion.
 
+**During inference, a valid score can leave the end of a recording unvisited.**
+Even equal-length inputs can have [empty time windows](docs/alignment.md#does-every-time-window-have-an-aligned-step).
+In this follow-up to 0.9.5, we pass `return_alignment=True` to
+`zimtohrli_details` to receive `(details, alignment)` in one call.
+We use `alignment.windows(16, clock="reference")` for reference-time
+questions. We report `step_counts` and treat empty windows as missing.
+
 > [!CAUTION]
 > **[Training remains experimental](#what-changes-for-training).** Alignment
 > can skip a changed tail entirely. Both skipped samples and similarity
@@ -258,7 +265,7 @@ metric.reset()
 | Call | What we get |
 | --- | --- |
 | `zimtohrli(preds, target)` | A tensor shaped `[...]` for inputs shaped `[..., time]`. One waveform returns a scalar. Pass `channel_dim=-2` for `[B, 2, T]` stereo batches to return `[B]` (using `channel_reduction="mean"` or `"rms"`). |
-| `zimtohrli_details(reference=..., degraded=...)` | Keyword-only helper returning `ZimtohrliDetails(distance, mos, channel_distances, sample_rate)`. Rejects positional arguments with `TypeError`. |
+| `zimtohrli_details(reference=..., degraded=...)` | Keyword-only helper returning `ZimtohrliDetails(distance, mos, channel_distances, sample_rate)`. With `return_alignment=True` we also get the [per-channel alignment](docs/api.md#inspecting-the-alignment). |
 | `zimtohrli_to_mos(distance)` | Maps non-negative dissimilarity to Google's approximate 1–5 MOS scale (`cpp/zimt/mos.h`, pinned `bca3c9cd`). |
 | `metric(preds, target)` | The current batch mean (`Zimtohrli` optional extra). The call also updates the running sum and count. |
 | `metric.compute()` | The mean over all examples since reset, weighted by example count. With no observations it returns NaN. |

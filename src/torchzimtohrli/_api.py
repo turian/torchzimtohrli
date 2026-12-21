@@ -33,6 +33,7 @@ class _Diagnostics:
     lengths: Tensor
     similarity: Tensor
     distances: Tensor
+    step_similarity: Tensor
 
 
 def _forward_backend(pcm: Tensor, chunk_size: int | None) -> str:
@@ -128,7 +129,13 @@ def _score(
                     paths, lengths = align(scaled_a, scaled_b)
             else:
                 paths, lengths = align(scaled_a, scaled_b)
-        similarity = nsim(scaled_a, scaled_b, paths, lengths)
+        if diagnostics:
+            step_similarity = paths.new_full(paths.shape[:-1], float("nan"), dtype=torch.float64)
+            similarity = nsim(
+                scaled_a, scaled_b, paths, lengths, step_similarity_out=step_similarity
+            )
+        else:
+            similarity = nsim(scaled_a, scaled_b, paths, lengths)
         distances = (1 - similarity).reshape(batch, channels)
         if not torch.isfinite(distances).all():
             raise FloatingPointError("nonfinite channel distance")
@@ -136,7 +143,8 @@ def _score(
     if not diagnostics:
         return distances, None
     return distances, _Diagnostics(
-        signal, energy, a, b, scaled_a, scaled_b, paths, lengths, similarity, distances
+        signal, energy, a, b, scaled_a, scaled_b, paths, lengths, similarity, distances,
+        step_similarity,
     )
 
 

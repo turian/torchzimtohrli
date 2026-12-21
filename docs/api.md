@@ -7,13 +7,14 @@ the input device, where lower means perceptually closer. It and
 and the clean reference second (`higher_is_better=False`). For DSP workflows
 that prefer explicit reference and degraded roles, we expose the strictly
 keyword-only diagnostic helper
-`zimtohrli_details(*, reference, degraded, fs=48_000, channel_dim=None, channel_reduction="mean", backend="auto")`.
-It rejects positional arguments with `TypeError` and returns a typed
+`zimtohrli_details(*, reference, degraded, fs=48_000, channel_dim=None, channel_reduction="mean", backend="auto", return_alignment=False)`.
+It rejects positional arguments with `TypeError` and by default returns a typed
 `ZimtohrliDetails(distance, mos, channel_distances, sample_rate)` named tuple.
 These scores summarize whole pairs. Even with equal input lengths, alignment
 can stop before one side reaches its last frame. We [check time-window
 support](alignment.md#does-every-time-window-have-an-aligned-step) separately
-and mark a window with no aligned steps as missing.
+and mark a window with no aligned steps as missing. We request the
+[alignment](#inspecting-the-alignment) in the same scoring pass.
 We also expose `zimtohrli_to_mos(distance)` for Google's approximate 1–5 MOS
 curve from pinned `cpp/zimt/mos.h` (`bca3c9cd`).
 
@@ -47,6 +48,44 @@ channels = zimtohrli(pairs_deg, pairs_ref, fs=48_000)
 pooled = zimtohrli(pairs_deg, pairs_ref, fs=48_000, channel_dim=-2, channel_reduction="rms")
 assert channels.shape == (2, 1) and pooled.shape == (2,)
 ```
+
+## Inspecting the alignment
+
+With `return_alignment=True` we receive `(details, alignment)`. The
+ordinary scores use the same alignment and reduction. The extra tensors
+are detached and stay on the input device. For a channel score shape of
+`[..., C]` we keep `C=1` even for mono. The padded path capacity `P` can
+vary with input length.
+
+| Field | Shape | Meaning |
+| --- | --- | --- |
+| `lengths` | `[..., C]` | Number of valid steps including repeats |
+| `paths` | `[..., C, P, 2]` | Ordered zero-based (reference, degraded) frame indices, padded with `(-1, -1)` |
+| `valid_steps` | `[..., C, P]` | True only for the first `lengths` steps |
+| `last_frames` | `[..., C, 2]` | Last valid pair of indices |
+| `step_similarity` | `[..., C, P]` | Unclamped float64 mean of the 128 NSIM products per step, padded with NaN |
+| `sample_count`, `hop_samples` | integers | Input samples per channel and the 564-sample spacing between frame labels |
+
+We choose an explicit clock in `alignment.windows(count, clock=...)`.
+Use `"reference"` or `"degraded"` for a given signal. Use `"later"` only
+for joint progress, which assigns each step to the larger index.
+We split the full duration into `count` equal half-open intervals, with
+one to `sample_count` windows. Frame `i` belongs to interval
+`(i * hop_samples * count) // sample_count`.
+
+All window fields have shape `[..., C, count]`. We count repeated
+assignments in `step_counts` and distinct frame labels in `visited_frames`.
+Compare the latter with `total_frames` for partial coverage.
+`has_steps` means at least one step contributed. A window can have
+no frame label at all when we choose very fine intervals.
+
+`mean_similarity` averages the step similarities in each window. Empty
+windows have NaN. To reproduce the per-channel reduction, weight nonempty
+windows by step count, narrow the mean to float32, clamp it to [0, 1]
+and subtract it from one. Regrouping additions can change rounding.
+Use `details` for the original score and for channel pooling. A window
+summary retains context from elsewhere in the clip. We have no calibration
+for local perceptual quality.
 
 ## Automatic execution
 
