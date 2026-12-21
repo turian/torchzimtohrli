@@ -7,6 +7,7 @@ def main():
     torch.set_flush_denormal(False)
     stop = 0x7F800000
     block = 1 << 20
+    # https://github.com/turian/verifyzimtohrli/issues/303#issuecomment-7890682815
     anchor = 54.322349548339844
     smallest = torch.tensor([1], dtype=torch.int32).view(torch.float32)
     if smallest.item() <= 0 or torch.isfinite(anchor / smallest).any():

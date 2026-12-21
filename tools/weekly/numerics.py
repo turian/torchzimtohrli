@@ -35,14 +35,17 @@ def controls():
     torch.testing.assert_close(torch.autograd.grad(last, x)[0], x.new_tensor([0., 1., 1.]))
 
 
-cases = st.tuples(st.integers(1, 65535), st.integers(-140, 100), st.integers(0, 10),
+cases = st.tuples(st.integers(1, (1 << 24) - 1), st.integers(-140, 100), st.integers(0, 10),
                   st.integers(0, 7))
 
 
 def check(case):
     n, exponent, width, index = case
     word = torch.tensor([n * 2.0**exponent], dtype=torch.float32)
-    expected_root = torch.tensor([float(mp.sqrt(float(word[0])))], dtype=torch.float32)
+    # Every input is exactly representable with 24 significant bits. Round
+    # the oracle to binary32 precision before converting the result to float.
+    with mp.workprec(24):
+        expected_root = torch.tensor([float(mp.sqrt(float(word[0])))], dtype=torch.float32)
     torch.testing.assert_close(_sqrt_f32(word), expected_root, atol=0, rtol=0)
 
     # Dyadic values keep the oracle exact in both summation orders.

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -24,7 +25,8 @@ def campaign(directory, binary, mode, seed, short, long):
     # Even an unexpected worker error must not publish a reproducer.
     result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if result.returncode:
-        raise SystemExit(f"Reference campaign failed in {mode}. Reproduce privately.")
+        phase = "reported disagreement" if report.is_file() else "worker or setup failure"
+        raise SystemExit(f"Reference campaign failed in {mode} ({phase}). Investigate privately.")
     data = json.loads(report.read_text())
     for kind, expected in (("short", short), ("long", long)):
         if mode in ("all", kind):
@@ -44,9 +46,12 @@ def main():
             subprocess.run(["bash", "-euo", "pipefail", "-c", cmd], check=True)
         binary = Path(build.WORKER_BIN)
         campaign(directory, binary, "all", 20261217, 32, 3)
-        rotating = int(os.environ["GITHUB_RUN_ID"])
+        # Never derive the worker seed from a public run identifier. Only a
+        # completed pair of successful campaigns may publish its replay seed.
+        rotating = secrets.randbits(63)
         campaign(directory, binary, "short", rotating, 32, 3)
         campaign(directory, binary, "long", rotating, 32, 3)
+        print("Completed CPU campaign replay seed", rotating)
 
 
 if __name__ == "__main__":

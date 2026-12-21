@@ -40,10 +40,10 @@ jobs:
           uv build --wheel --no-sources --no-create-gitignore
           sha256sum dist/*.whl
           uv pip install --no-deps --no-index --python .venv/bin/python dist/*.whl
-          uv run --locked --no-sync python -I -c 'import torchzimtohrli as model, torch; print(model.__file__, torch.__version__)'
+          uv run --locked --no-sync python -I -c 'import sys, pathlib, torchzimtohrli as model, torch; print(model.__file__, torch.__version__); sys.exit(not pathlib.Path(model.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()))'
       - name: Check generated numerical cases and derivatives
         run: |
-          uv run --locked --no-sync --no-build --with hypothesis==6.170.29 --with sortedcontainers==2.4.0 \
+          uv run --locked --no-sync --no-build --with hypothesis==6.170.27 --with sortedcontainers==2.4.0 \
             --with jaxtyping==0.3.11 --with beartype==0.23.1 \
             python -I tools/weekly/numerics.py
       - name: Exhaust positive-sign finite binary32 words at one reference peak
@@ -58,5 +58,5 @@ jobs:
         run: |
           sudo install -d -o "$USER" /opt/pyohrli_src /opt/pyohrli_fuzz
           g++ --version
-          uv run --locked --no-sync --no-build --with hypothesis==6.170.29 --with sortedcontainers==2.4.0 \
+          uv run --locked --no-sync --no-build --with hypothesis==6.170.27 --with sortedcontainers==2.4.0 \
             --with numpy==2.5.5 python -I tools/weekly/reference.py
