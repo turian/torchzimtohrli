@@ -1,0 +1,62 @@
+name: Weekly numerical discovery
+on:
+  schedule:
+    - cron: '41 3 * * 0'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/weekly.yml
+      - tools/weekly/**
+
+permissions:
+  contents: read
+concurrency:
+  group: weekly-discovery-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+
+jobs:
+  discovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.10"
+          checksum: bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install the wheel from this checkout
+        id: wheel
+        run: |
+          uv sync --locked --extra metrics --no-install-project
+          uv build --wheel --no-sources --no-create-gitignore
+          sha256sum dist/*.whl
+          uv pip install --no-deps --no-index --python .venv/bin/python dist/*.whl
+          uv run --locked --no-sync python -I -c 'import torchzimtohrli as model, torch; print(model.__file__, torch.__version__)'
+      - name: Check generated numerical cases and derivatives
+        run: |
+          uv run --locked --no-sync --no-build --with hypothesis==6.170.29 --with sortedcontainers==2.4.0 \
+            --with jaxtyping==0.3.11 --with beartype==0.23.1 \
+            python -I tools/weekly/numerics.py
+      - name: Exhaust positive-sign finite binary32 words at one reference peak
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          OMP_NUM_THREADS: "4"
+        run: uv run --locked --no-sync python -I tools/weekly/peaks.py
+      - name: Check the installed wheel against the pinned Google CPU worker
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        timeout-minutes: 35
+        run: |
+          sudo install -d -o "$USER" /opt/pyohrli_src /opt/pyohrli_fuzz
+          g++ --version
+          uv run --locked --no-sync --no-build --with hypothesis==6.170.29 --with sortedcontainers==2.4.0 \
+            --with numpy==2.5.5 python -I tools/weekly/reference.py

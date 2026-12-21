@@ -1,0 +1,85 @@
+"""Compare a fixed corpus and a fresh reproducible sample on the installed wheel."""
+from fractions import Fraction
+import os
+from importlib.metadata import version
+
+from beartype import beartype
+from hypothesis import given, seed, settings, strategies as st
+from jaxtyping import Float64, TypeCheckError, jaxtyped
+import mpmath as mp
+import torch
+
+from torchzimtohrli._nsim import _sqrt_f32, _trailing_sum
+
+
+@jaxtyped(typechecker=beartype)
+def same_shape(source: Float64[torch.Tensor, "n"], result: Float64[torch.Tensor, "n"]):
+    return result
+
+
+def controls():
+    values = torch.ones(3, dtype=torch.float64)
+    same_shape(values, values)
+    for incorrect in (values.float(), values[:2]):
+        try:
+            same_shape(values, incorrect)
+        except TypeCheckError:
+            continue
+        raise AssertionError("Output guard accepted the planted mistake")
+
+    x = torch.tensor([2.0**40, 1., 1.], dtype=torch.float32, requires_grad=True)
+    last = _trailing_sum(x, 2, 0)[-1]
+    # Preserve the reference prefix rounding even where the direct sum differs.
+    if last.item() != 0 or last.item() == x[-2:].sum().item():
+        raise AssertionError("Lost the cancellation witness")
+    torch.testing.assert_close(torch.autograd.grad(last, x)[0], x.new_tensor([0., 1., 1.]))
+
+
+cases = st.tuples(st.integers(1, 65535), st.integers(-140, 100), st.integers(0, 10),
+                  st.integers(0, 7))
+
+
+def check(case):
+    n, exponent, width, index = case
+    word = torch.tensor([n * 2.0**exponent], dtype=torch.float32)
+    expected_root = torch.tensor([float(mp.sqrt(float(word[0])))], dtype=torch.float32)
+    torch.testing.assert_close(_sqrt_f32(word), expected_root, atol=0, rtol=0)
+
+    # Dyadic values keep the oracle exact in both summation orders.
+    values = [Fraction((n * (j + 1)) % 257 - 128, 256) for j in range(8)]
+    x = torch.tensor(list(map(float, values)), dtype=torch.float64, requires_grad=True)
+    result = same_shape(x, _trailing_sum(x, width, 0))
+    reference = [float(sum(values[max(0, j + 1 - width):j + 1])) for j in range(8)]
+    torch.testing.assert_close(result, x.new_tensor(reference), atol=0, rtol=0)
+    gradient = torch.autograd.grad(result[index], x)[0]
+    mask = [float(index - width < j <= index) for j in range(8)]
+    torch.testing.assert_close(gradient, x.new_tensor(mask), atol=0, rtol=0)
+
+
+def run(number):
+    seen = set()
+
+    @seed(number)
+    @settings(max_examples=256, database=None, deadline=None)
+    @given(cases)
+    def exercise(case):
+        check(case)
+        seen.add(case)
+
+    exercise()
+    if len(seen) < 240:
+        raise AssertionError("Too few different examples")
+    print("Seed", number, "distinct inputs", len(seen))
+    return seen
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(1)
+    mp.mp.dps = 80
+    print({name: version(name) for name in ("torch", "hypothesis", "mpmath", "jaxtyping", "beartype")})
+    controls()
+    baseline = run(20261220)
+    fresh = run(int(os.environ["GITHUB_RUN_ID"]))
+    print("Additional inputs", len(fresh - baseline))
+    if not fresh - baseline:
+        raise AssertionError("Rotating seed added no cases")
