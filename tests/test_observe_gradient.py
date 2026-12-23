@@ -11,6 +11,8 @@ import torch
 
 from tools.probe_gradients import EPS, STEPS, seeded_signs, waveform_pair
 from torchzimtohrli import zimtohrli
+from torchzimtohrli._alignment import alignment_trace
+from torchzimtohrli._nsim import STRUCTURE_FLOOR, nsim
 
 
 @pytest.fixture(scope="module")
@@ -76,11 +78,54 @@ def test_flags_keep_side_step_band_and_clamp_order(observer):
     assert observer.flags({**branch, "clamp": 1})[-1] == 2
 
 
-def test_a_tie_has_no_normalized_margin_and_large_operands_shrink_it(observer):
-    # Silence makes every entry of the estimate a maximum.
-    reference, x = waveform_pair(1137)
-    assert observer.probe.observe(reference, torch.zeros_like(x))["normalized_margin"] == 0
-    observed = observer.probe.observe(reference, x)
-    margins = observed["margins"]
-    smallest = min(v for m in margins.values() for v in (m if isinstance(m, list) else [m]))
-    assert 0 < observed["normalized_margin"] <= smallest
+def relative(a, b):
+    return abs(a - b) / max(1, abs(a), abs(b))
+
+
+def test_each_margin_is_divided_by_its_own_operands(observer):
+    """Recompute every margin one decision at a time from the unscaled operands."""
+    signs = torch.tensor(seeded_signs(5 * 564))
+    blocks = torch.arange(5 * 564) // 564
+    loud = signs * (1 + (7 * blocks + 3) % 8) / 16
+    for reference, x, larger in ((loud, loud.roll(573) / 8, 0), (loud / 8, loud.roll(573), 1)):
+        observed = observer.probe.observe(reference, x)
+        trace, _ = observer.probe._diagnose_backend(
+            reference[None, None], x[None, None], backend="torch"
+        )
+        peaks, winners, expected = [], [], {}
+        for spectrogram in (trace.reference, trace.estimate):
+            values = [abs(v) for v in spectrogram.flatten().tolist()]
+            second, first = sorted(values)[-2:]
+            peaks.append((first, relative(first, second)))
+            winners.append(values.index(first))
+        expected["maxima"] = min(gap for _, gap in peaks)
+        expected["scale"] = relative(peaks[0][0], peaks[1][0])
+        route = alignment_trace(trace.scaled_reference, trace.scaled_estimate)
+        steps = int(route.lengths[0])
+        costs = [sorted(v)[:2] for v in route.successors[0, : steps - 1].tolist()]
+        expected["walk"] = min(relative(a, b) for a, b in costs)
+        stats = {}
+        nsim(trace.scaled_reference, trace.scaled_estimate, trace.paths, trace.lengths, trace=stats)
+        base = stats["structure_base"][0, :steps].flatten().tolist()
+        expected["structure"] = min(relative(v, STRUCTURE_FLOOR) for v in base)
+        variances = torch.stack([stats[k][0, :steps] for k in ("var_a", "var_b")])
+        expected["variance"] = min(relative(v, 0) for v in variances.flatten().tolist())
+        raw = float(stats["pre_clamp"][0])
+        expected["clamp"] = min(relative(raw, 0), relative(raw, 1))
+        assert observed["normalized_margins"] == pytest.approx(expected, rel=1e-6)
+
+        # Without the division these gaps would be larger, so the check can fail.
+        for name in ("maxima", "scale", "walk"):
+            gap = observed["margins"][name]
+            assert expected[name] < 0.9 * (min(gap) if isinstance(gap, list) else gap)
+        record = observer.record(observed)
+        assert record["margin"] == min(observed["normalized_margins"].values())
+        assert record["branch"]["maxima"] == winners
+        assert winners[0] != winners[1]
+        assert record["branch"]["scale"] == ("reference_larger", "estimate_larger")[larger]
+
+
+def test_a_tied_maximum_leaves_no_margin(observer):
+    reference, _ = waveform_pair(1137)
+    observed = observer.probe.observe(reference, torch.zeros(1137))
+    assert observer.record(observed)["margin"] == observed["normalized_margins"]["maxima"] == 0

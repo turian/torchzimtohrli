@@ -45,7 +45,10 @@ of `estimate_bits`, all as binary32 words. We differentiate the public score at
 the first estimate, then score every estimate in a fresh public call.
 
 We return the samplewise gradient, input digests, distances, the alignment and
-scale decisions, and the smallest normalized margin. The `nonlinear` bytes list
+scale decisions, and the smallest normalized margin. The distance, gradient,
+path and scaled inputs come from the public call. We recompute the maxima,
+scale, `nonlinear` bytes and margin in a diagnostic replay, after requiring its
+score, path and scaled inputs to match that call exactly. The `nonlinear` bytes list
 zero reference variances, zero estimate variances and structure values below
 the floor, each by aligned step and band. The last byte is 0, 1 or 2 when the
 score before clamping is below, inside or above [0, 1]. We load

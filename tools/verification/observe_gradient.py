@@ -32,7 +32,7 @@ def _words(values):
 
 
 def flags(branch):
-    """List every threshold decision per aligned step and band, then the clamp.
+    """List the variance and structure decisions per aligned step and band, then the clamp.
 
     The order is zero reference variance, zero estimate variance, structure
     below its floor, and one byte for the final clamp (0 below, 1 inside, 2 above).
@@ -52,7 +52,7 @@ def record(observed):
     branch = observed["branch"]
     return {
         "distance_bits": struct.unpack("<I", struct.pack("<f", observed["distance"]))[0],
-        "margin": observed["normalized_margin"],
+        "margin": min(observed["normalized_margins"].values()),
         "branch": {
             "frames": branch["frames"],
             "bands": branch["bands"],
@@ -92,6 +92,9 @@ def observe(raw):
         "machine": platform.machine(),
         "cpu_dispatch": torch.backends.cpu.get_cpu_capability(),
         "settings": probe.replay_settings("cpu"),
+        # The public call supplies these. We recompute the other decisions from its operands.
+        "observed": ["distance", "gradient", "path", "scaled_inputs"],
+        "recomputed": ["maxima", "scale", "nonlinear", "margin"],
         "cases": {name: observe_case(case) for name, case in recipe["cases"].items()},
     }
 
