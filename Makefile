@@ -63,7 +63,7 @@ real-audio-timing-help:
 real-audio-timing:
 	@uv sync --locked --no-dev --no-install-project
 	@uv pip install --no-config --python .venv --no-deps --only-binary :all: --require-hashes -r experiments/real-audio/requirements.txt
-	@export PYTHONPATH=.; pids=; \
+	@export PYTHONPATH=src; pids=; \
 	for args in "controls" $(foreach k,0 1 2 3 4 5 6,"timing $(k)"); do \
 	    .venv/bin/python -W ignore experiments/real-audio/descend.py $$args & pids="$$pids $$!"; done; \
 	status=0; for pid in $$pids; do wait $$pid || status=1; done; exit $$status
