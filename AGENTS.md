@@ -21,6 +21,11 @@
   Keep independent expectations, tolerances, mutations and verdicts in the verifier.
 - **DO: Treat torchzimtohrli and torch2fmodel as sibling repositories with shared tooling.** File each issue about shared tooling (CI, packaging, release, dependencies, security or test harnesses) in both repositories, linked to each other, and port the fix to both. Keep an issue about one model alone, such as its scorer, numerics, proofs, model-specific checks or publication, in that model's repository.
 - **DO: Match release versions within each pair.** Use the same release version for the PyTorch package and its companion verifier.
+- **DO: Name the standard that makes a public feature correct, and ship the feature only when it meets that standard.**
+  - **Scores** follow a pinned reference implementation, or a published definition with reference outputs we can check. Our own reading of a paper, even with passing tests, is research and stays out of the package, including under `experimental`.
+  - **Gradients** follow mathematics. The default gradient is the derivative of the score we ship, checked against finite differences where the score is differentiable. It needs no reference implementation. A gradient altered to help training is a surrogate: name it as one, keep it off by default and show evidence on real audio.
+  - When the reference has a blind spot, report it plainly instead of inventing a replacement score.
+  - Treat merging into the package as a decision to release.
 - **DO: Compare the first differing operation.** Replay the same operands. Check frame
   coordinates, state, scaling, alignment and per-channel distances before the final reduction.
   For example, two equal-length clips can follow different alignment paths.
