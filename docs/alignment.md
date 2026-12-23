@@ -38,40 +38,31 @@ an empty window as missing. A zero distance would imply a comparison.
 
 Here we divide one second into 16 equal windows. We label frame `i` by
 sample `564 * i` on its own clock. A step can repeat one index. We count
-every valid step once and exclude padding. This development example uses
-the private `_diagnose` helper on a mono batch. The public
-[`zimtohrli_details`](api.md) result has no alignment fields.
+every valid step once and exclude padding. We request the
+[alignment](api.md#inspecting-the-alignment) along with the usual scores.
+This option requires a release after 0.9.5.
 
 ```python
 import math
 import torch
-from torchzimtohrli._api import _diagnose
-
-@torch.no_grad()
-def support(reference, degraded):
-    # [batch, samples] at 48 kHz, with equal lengths
-    d = _diagnose(reference[:, None, :], degraded[:, None, :])
-    steps = torch.arange(d.paths.size(1), device=d.paths.device)
-    valid = steps[None, :] < d.lengths[:, None]
-    lanes = torch.arange(d.paths.size(0), device=d.paths.device)
-    last = d.paths[lanes, d.lengths - 1]
-
-    def counts(frame):
-        window = frame * 564 * 16 // reference.size(-1)
-        return torch.stack([(valid & (window == i)).sum(1) for i in range(16)], 1)
-
-    return d.lengths, last, counts(d.paths[..., 0]), counts(d.paths[..., 1])
+from torchzimtohrli import zimtohrli_details
 
 t = torch.arange(48_000, dtype=torch.float64) / 48_000
 x = (0.5 * torch.sin(2 * math.pi * (300*t + 3200*t*t))).float()
 y = torch.nn.functional.pad(x[:-4096], (4096, 0))
 ref, deg = torch.stack([x, x, y]), torch.stack([x, y, x])
-lengths, last, ref_counts, deg_counts = support(ref, deg)
-missing = ref_counts == 0
-print(lengths.tolist())         # [86, 92, 92]
-print(last.tolist())            # [[85, 85], [78, 85], [85, 78]]
-print(ref_counts[:, -1].tolist())  # [6, 0, 7]
-print(deg_counts[:, -1].tolist())  # [6, 7, 0]
+details, alignment = zimtohrli_details(
+    reference=ref, degraded=deg, return_alignment=True
+)
+windows = alignment.windows(16, clock="reference")
+missing = ~windows.has_steps
+print(alignment.lengths[:, 0].tolist())       # [86, 92, 92]
+print(alignment.last_frames[:, 0].tolist())   # [[85, 85], [78, 85], [85, 78]]
+print(windows.step_counts[:, 0, -1].tolist()) # [6, 0, 7]
+print(windows.visited_frames[:, 0, -1].tolist()) # [6, 0, 6]
+print(windows.mean_similarity[1, 0, -1].item()) # nan
+later = alignment.windows(16, clock="later")
+print(later.step_counts[:, 0, -1].tolist())   # [6, 7, 7]
 ```
 
 The final window begins at sample 45,000 and contains frame labels 80–85.

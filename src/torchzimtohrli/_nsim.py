@@ -204,6 +204,7 @@ def nsim(
     step_window: int = 8,
     channel_window: int = 5,
     trace: dict[str, Tensor] | None = None,
+    step_similarity_out: Tensor | None = None,
     validate_operands: bool = False,
 ) -> Tensor:
     """Return one similarity per lane using ordered path coordinates [L,P,2].
@@ -240,6 +241,7 @@ def nsim(
             step_window=step_window,
             channel_window=channel_window,
             trace=trace,
+            step_similarity_out=step_similarity_out,
             validate_operands=validate_operands,
         )
 
@@ -258,6 +260,7 @@ def _nsim_impl(
     step_window: int,
     channel_window: int,
     trace: dict[str, Tensor] | None,
+    step_similarity_out: Tensor | None,
     validate_operands: bool,
 ) -> Tensor:
     invalid_lengths = (lengths < 0) | (lengths > steps)
@@ -338,6 +341,10 @@ def _nsim_impl(
     products = (intensity.double() * structure.double()).masked_fill(~valid, 0)
     count = lengths.clamp_min(1).to(products.dtype) * bins
     pre_clamp = (products.sum(dim=(1, 2)) / count).to(reference.dtype)
+    if step_similarity_out is not None:
+        # Observe the actual products without changing the reduction above.
+        means = products.detach().mean(dim=-1)
+        step_similarity_out.copy_(means.masked_fill(~valid_mask, float("nan")))
     if trace is not None:
         trace.update(
             valid=valid,
