@@ -266,7 +266,7 @@ metric.reset()
 | Call | What we get |
 | --- | --- |
 | `zimtohrli(preds, target)` | A tensor shaped `[...]` for inputs shaped `[..., time]`. One waveform returns a scalar. Pass `channel_dim=-2` for `[B, 2, T]` stereo batches to return `[B]` (using `channel_reduction="mean"` or `"rms"`). |
-| `zimtohrli_details(reference=..., degraded=...)` | Keyword-only helper returning `ZimtohrliDetails(distance, mos, channel_distances, sample_rate)`. With `return_alignment=True` we also get the [per-channel alignment](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#inspecting-the-alignment). |
+| `zimtohrli_details(reference=..., degraded=...)` | Keyword-only helper returning `ZimtohrliDetails(distance, mos, channel_distances, sample_rate)`. With `return_alignment=True` we also get the [per-channel alignment](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md). |
 | `zimtohrli_to_mos(distance)` | Maps non-negative dissimilarity to Google's approximate 1–5 MOS scale (`cpp/zimt/mos.h`, pinned `bca3c9cd`). |
 | `metric(preds, target)` | The current batch mean (`Zimtohrli` optional extra). The call also updates the running sum and count. |
 | `metric.compute()` | The mean over all examples since reset, weighted by example count. With no observations it returns NaN. |
