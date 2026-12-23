@@ -40,6 +40,7 @@ Here we divide one second into 16 equal windows. We label frame `i` by
 sample `564 * i` on its own clock. A step can repeat one index. We count
 every valid step once and exclude padding. We request the
 [alignment](api.md#inspecting-the-alignment) along with the usual scores.
+This option requires a release after 0.9.5.
 
 ```python
 import math

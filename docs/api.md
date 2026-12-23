@@ -51,11 +51,14 @@ assert channels.shape == (2, 1) and pooled.shape == (2,)
 
 ## Inspecting the alignment
 
-With `return_alignment=True` we receive `(details, alignment)`. The
-ordinary scores use the same alignment and reduction. The extra tensors
+Releases after 0.9.5 accept `return_alignment=True` and return
+`(details, alignment)`. Release 0.9.5 raises `TypeError` for this option.
+We have not yet included the option or its result types in the interface we
+plan to keep stable in 1.x. The ordinary scores use the same alignment and reduction. The extra tensors
 are detached and stay on the input device. For a channel score shape of
 `[..., C]` we keep `C=1` even for mono. The padded path capacity `P` can
-vary with input length.
+vary with input length. `valid_steps` and `last_frames` are properties, so
+they do not appear when we unpack the tuple.
 
 | Field | Shape | Meaning |
 | --- | --- | --- |
