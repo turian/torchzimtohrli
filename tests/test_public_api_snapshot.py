@@ -160,6 +160,10 @@ class PublicApiSnapshot(unittest.TestCase):
     def test_quiet_band_additions(self):
         # Google bca3c9cd, static SSE2, GCC 14.2, contraction off. Synthesize
         # once on CPU so both backends see exactly the same float32 samples.
+        # Native scores and build record: https://github.com/turian/torchzimtohrli/issues/404
+        # The verifier regenerates the six waves in this order. SHA-256 of
+        # their concatenated little-endian float32 bytes (quiet then loud):
+        # cf2a3c21dd4761305d9ba3b532a318a62046dd083a266b1308fc54b749e289b2
         t = torch.arange(48_000, dtype=torch.float64) / 48_000
         for hz, change in ((1000, 0.013409435749053955), (15000, 0.028046607971191406),
                            (23000, 0.01617377996444702)):
