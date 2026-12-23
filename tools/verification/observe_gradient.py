@@ -1,0 +1,101 @@
+"""Observe public gradients and decisions on waveforms supplied by the verifier."""
+
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import platform
+import struct
+import sys
+
+import torch
+
+# Isolated mode omits the script directory, so load the pinned probe by path.
+_SPEC = importlib.util.spec_from_file_location(
+    "probe_gradients", Path(__file__).resolve().parents[1] / "probe_gradients.py"
+)
+probe = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(probe)
+
+SCALES = {0: "unscaled", 1: "reference_larger", -1: "estimate_larger"}
+
+
+def _wave(words):
+    """Read exact binary32 words. A decimal round trip could move an input."""
+    raw = struct.pack(f"<{len(words)}I", *words)
+    return torch.tensor(struct.unpack(f"<{len(words)}f", raw), dtype=torch.float32)
+
+
+def _words(values):
+    raw = struct.pack(f"<{values.numel()}f", *values.tolist())
+    return list(struct.unpack(f"<{values.numel()}I", raw))
+
+
+def flags(branch):
+    """List every threshold decision per aligned step and band, then the clamp.
+
+    The order is zero reference variance, zero estimate variance, structure
+    below its floor, and one byte for the final clamp (0 below, 1 inside, 2 above).
+    """
+    steps, bands = len(branch["path"]), branch["bands"]
+    size = steps * bands
+    out = bytearray(3 * size + 1)
+    for side, step, band in branch["zero_variances"]:
+        out[side * size + step * bands + band] = 1
+    for step, band in branch["structure_floor"]:
+        out[2 * size + step * bands + band] = 1
+    out[-1] = branch["clamp"] + 1
+    return list(out)
+
+
+def record(observed):
+    branch = observed["branch"]
+    return {
+        "distance_bits": struct.unpack("<I", struct.pack("<f", observed["distance"]))[0],
+        "margin": observed["normalized_margin"],
+        "branch": {
+            "frames": branch["frames"],
+            "bands": branch["bands"],
+            "maxima": branch["winners"],
+            "scale": SCALES[branch["scale"]],
+            "path": branch["path"],
+            "nonlinear": flags(branch),
+        },
+    }
+
+
+def observe_case(case):
+    """Differentiate at the first estimate, then score every estimate afresh."""
+    reference = _wave(case["reference_bits"])
+    estimates = [_wave(words) for words in case["estimate_bits"]]
+    differentiated, gradient = probe.gradient_at(reference, estimates[0])
+    rows = []
+    for estimate in estimates:
+        observed = probe.observe(reference, estimate)
+        rows.append({"estimate_sha256": probe._digest(estimate), "observation": record(observed)})
+    return {
+        "reference_sha256": probe._digest(reference),
+        "gradient_sha256": probe._digest(gradient),
+        "gradient_bits": _words(gradient),
+        # The gradient must belong to the same score as the first forward row.
+        "gradient_call": record(differentiated),
+        "rows": rows,
+    }
+
+
+def observe(raw):
+    recipe = json.loads(raw)
+    return {
+        "input_sha256": hashlib.sha256(raw).hexdigest(),
+        "torch": torch.__version__,
+        "python": platform.python_version(),
+        "machine": platform.machine(),
+        "cpu_dispatch": torch.backends.cpu.get_cpu_capability(),
+        "settings": probe.replay_settings("cpu"),
+        "cases": {name: observe_case(case) for name, case in recipe["cases"].items()},
+    }
+
+
+if __name__ == "__main__":
+    torch.set_num_threads(1)
+    json.dump(observe(sys.stdin.buffer.read()), sys.stdout, allow_nan=False)

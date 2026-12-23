@@ -36,6 +36,22 @@ recipe. Each score matrix uses references as rows and predictions as columns.
 We also return one scalar call and a permuted batch for each matrix. We keep
 the witnesses, wheel edits and verdicts in [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/issues/399).
 
+## Observe a public gradient
+
+We use `observe_gradient.py` with `verify_wheel.py` to record what the installed
+wheel returns for waveforms chosen by [the verifier](https://github.com/turian/verifyzimtohrli/issues/195).
+The JSON recipe on stdin holds `cases`, each with `reference_bits` and a list
+of `estimate_bits`, all as binary32 words. We differentiate the public score at
+the first estimate, then score every estimate in a fresh public call.
+
+We return the samplewise gradient, input digests, distances, the alignment and
+scale decisions, and the smallest normalized margin. The `nonlinear` bytes list
+zero reference variances, zero estimate variances and structure values below
+the floor, each by aligned step and band. The last byte is 0, 1 or 2 when the
+score before clamping is below, inside or above [0, 1]. We load
+`../probe_gradients.py`, so the verifier must pin both files. We compute no
+slope, tolerance or verdict here. We measure CPU only.
+
 ## Observe the CUDA loader
 
 We install the exact wheel and its metrics dependencies in a clean environment

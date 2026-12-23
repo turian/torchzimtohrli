@@ -244,6 +244,23 @@ def observe(
     gaps = [v for vs in margins.values() for v in (vs if isinstance(vs, list) else [vs])]
     if not all(math.isfinite(v) and v >= 0 for v in gaps):
         raise RuntimeError("invalid or nonfinite decision margin")
+
+    def relative(gap: Tensor, *operands: Tensor) -> list[float]:
+        """Divide each gap by the larger of one and its operands' magnitudes."""
+        size = torch.stack([v.double().abs() for v in operands]).amax(0).clamp_min(1)
+        return (gap.double() / size).flatten().tolist()
+
+    # Each maximum and each cheapest successor bounds its own runner-up.
+    successors = route.successors[0, : n - 1]
+    normalized = [
+        *relative(scale.margins[0], maxima),
+        *relative((maxima[0] - maxima[1]).abs(), maxima[0], maxima[1]),
+        *relative(route.margins[0, : n - 1], *successors.sort(-1).values[:, :2].unbind(-1)),
+        *relative((base - STRUCTURE_FLOOR).abs(), base),
+        *relative(variances, variances),
+        # Both clamp thresholds are at most one, so only the score can exceed one.
+        margins["clamp"] / max(1.0, abs(raw)),
+    ]
     return {
         "distance": float(score),
         "backend": diag_backend,
@@ -253,6 +270,7 @@ def observe(
         ),
         "maxima": maxima.tolist(),
         "margins": margins,
+        "normalized_margin": min(normalized),
         "strict": min(gaps) > 0 and bool((maxima > 0).all()),
         "branch": {
             "frames": [a.shape[1], b.shape[1]],
