@@ -169,20 +169,27 @@ that leaves the score equal, so we compare paths directly.
 
 Closely, but not bit for bit. Google's own SSE2 and AVX2 builds round differently,
 and so does PyTorch on different CPUs. We compared our CPU scorer with Google's
-SSE2 build linked to glibc.
+SSE2 build. We compiled it with Clang (through Zig) and glibc's math functions,
+not with the verifier's pinned GCC image. It matched the paths and scores of all
+28 pairs recorded from that image.
 
 | Generated pairs | Pairs | Paths changed | Largest score difference |
 | --- | ---: | ---: | ---: |
 | Ordinary, one second | 576 | 0 | 1.2 × 10⁻⁷ |
 | Constructed so that two paths tie | 4,096 | 1 | 0.0008 |
 
-When two paths tie exactly, a last-bit difference can select the other one.
-Google's AVX2 build also left the SSE2 path on that one pair, and we matched AVX2
-there. We know of no recording that triggers this.
+When two paths tie exactly, a last-bit difference can select the other one. The
+one path changed with PyTorch's AVX2 and AVX-512 code, and none changed without
+vector code. Google's AVX2 build also left the SSE2 path on that pair, and our
+AVX2 and AVX-512 scores matched it. With contraction on, Google's AVX2 build
+changed 19 paths. We know of no recording that triggers this, but we tested none.
+The tied pairs come from `tied_recipe` in
+[a separate change](https://github.com/turian/torchzimtohrli/pull/445).
 
-The largest CPU difference we know of on an unchanged path is 3.0 × 10⁻⁷, on a
-[271-sample pair](https://github.com/turian/verifyzimtohrli/issues/518). The
-verifier's [budget notes](https://github.com/turian/verifyzimtohrli/blob/main/docs/budgets.md#frontend-simd-fma-and-glibc-trig-rounding-floor)
+On an unchanged path, the largest CPU difference we know of from Google's SSE2
+build is 3.0 × 10⁻⁷, on a
+[271-sample pair](https://github.com/turian/verifyzimtohrli/issues/518). From
+Google's AVX2 build it is 4.2 × 10⁻⁷, on an ordinary pair. The verifier's [budget notes](https://github.com/turian/verifyzimtohrli/blob/main/docs/budgets.md#frontend-simd-fma-and-glibc-trig-rounding-floor)
 list the causes. We have not measured CUDA on the tied pairs, or a Google build
 on musl or macOS.
 
