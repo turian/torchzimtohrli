@@ -20,6 +20,16 @@ sys.path.append(str(Path(__file__).resolve().parent))
 import cuda_audit as audit
 
 TIMEOUT = 900
+# The versions of tools/cuda_audit.py. The editable install needs uv-build, the Google build setuptools.
+PACKAGES = (
+    "torchmetrics==1.9.0",
+    "pytest==9.2.0",
+    "packaging==26.4",
+    "numpy==2.5.5",
+    "scipy==1.18.1",
+    "uv-build==0.13.13",
+    "setuptools==84.2.1",
+)
 
 
 def main():
@@ -51,7 +61,7 @@ def run(args, archive, extra):
             "set -eu; apt-get update && apt-get install -y --no-install-recommends "
             "g++ python3-dev curl ca-certificates && rm -rf /var/lib/apt/lists/*"
         )
-        .pip_install(*audit.PACKAGES)
+        .pip_install(*PACKAGES)
         .run_commands(audit._BUILD_PYOHRLI_CMD)
         .add_local_file(archive, remote_path="/inputs/source.tar.gz")
         .add_local_file(args.manifest, remote_path="/inputs/manifest.json")
