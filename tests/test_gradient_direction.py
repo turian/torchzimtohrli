@@ -754,3 +754,33 @@ def test_a_single_sample_is_never_read():
         assert torch.equal(trace.reference, trace.estimate)
         similarity, before = _pre_clamp(reference, estimate)
         assert similarity == 1.0 and before.item() == 0
+
+
+@pytest.mark.parametrize("family", ["gain", "noise", "lowpass", "clip", "dropout"])
+def test_gradient_matches_the_secant_over_twenty_nine_frames(family):
+    """The longest clip that autograd accepts, on a route that stays fixed."""
+    samples = 16_384
+    reference = (torch.rand(samples, generator=_rng(0)) * 2 - 1) * 0.4
+    other = torch.rand(samples, generator=_rng(3)) * 2 - 1
+    third = slice(samples // 3, samples // 2)
+    dropped = reference.clone()
+    dropped[third] = 0
+    estimate = {
+        "gain": reference * 0.5,
+        "noise": reference + 0.05 * other,
+        "lowpass": (reference + reference.roll(1) + reference.roll(2)) / 3,
+        "clip": reference.clamp(-0.15, 0.15),
+        "dropout": dropped,
+    }[family]
+    _, g = gradient(reference, estimate)
+    direction = -g / g.abs().max()
+    step = 3e-3
+    points = torch.stack(
+        (estimate, estimate - step * direction, estimate + step * direction)
+    ).clamp(-1, 1)
+    references = reference.expand(3, -1)
+    routes = _routes_batch(references, points)
+    assert routes[0] == routes[1] == routes[2]
+    _, low, high = _score_batch(references, points)
+    # Curvature and binary32 spacing stayed below 6% on the measured cases.
+    assert (high - low) / (2 * step) == pytest.approx(float(g @ direction), rel=0.15)
