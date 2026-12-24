@@ -307,14 +307,21 @@ def test_copies_in_a_batch_follow_the_same_tied_path(monkeypatch):
     assert wrong_batches() == []
     assert scores(3) == pytest.approx([0.03376489877700806] * 3, abs=1e-6)
 
-    def contiguous(square, _):
-        return square.permute(1, 2, 0).contiguous().sum(dim=-1).pow_(_alignment._POWER)
+    # Plant a pow that depends on position, like Torch's SIMD pow through 2.15.
+    # Whole groups of eight round up by one bit and leftover elements do not.
+    # Computing it here keeps the control working on every Torch version and CPU.
+    cost = _alignment._cpu_cost
 
-    monkeypatch.setattr(_alignment, "_cpu_cost", contiguous)
-    if torch.backends.cpu.get_cpu_capability() in ("AVX2", "AVX512"):
-        wrong = wrong_batches()
-        assert wrong
-        assert max(scores(wrong[0])) - min(scores(wrong[0])) > 1e-3
+    def by_position(square, totals):
+        costs = cost(square, totals).contiguous()
+        head = costs.flatten()[: costs.numel() // 8 * 8]
+        head.copy_(torch.nextafter(head, head.new_tensor(math.inf)))
+        return costs
+
+    monkeypatch.setattr(_alignment, "_cpu_cost", by_position)
+    wrong = wrong_batches()
+    assert wrong
+    assert max(scores(wrong[0])) - min(scores(wrong[0])) > 1e-3
 
 
 def test_order_of_additions_selects_googles_path(monkeypatch):
