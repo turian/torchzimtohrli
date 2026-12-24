@@ -8,6 +8,7 @@ import datetime
 import hashlib
 import importlib.metadata
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -37,6 +38,9 @@ def _outcome(call):
 
 def observe_rank(recipe, rank, store):
     first, second = (_pair(recipe, level) for level in recipe["levels"][rank])
+    # Both ranks are on this host, and its name need not resolve to an address they can reach.
+    if sys.platform.startswith("linux"):
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
     dist.init_process_group(
         "gloo", init_method=Path(store).as_uri(), rank=rank, world_size=2,
         timeout=datetime.timedelta(seconds=60),
