@@ -22,6 +22,12 @@ def pairs():
     return preds, target.expand_as(preds)
 
 
+def test_never_updated_metric_computes_nan_and_warns():
+    with pytest.warns(UserWarning, match="was called before the ``update`` method"):
+        value = Zimtohrli().compute()
+    assert value.shape == () and value.isnan()
+
+
 def test_waveform_and_all_leading_dimensions():
     preds, target = pairs()
     values = zimtohrli(preds=preds, target=target, fs=48_000)

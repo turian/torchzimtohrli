@@ -405,7 +405,7 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
     workflow_text = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
     required_by_job = release.workflow_required_steps(workflow_text)
     ref = "a" * 40
-    lock_bytes = b"reviewed-lock-contents"
+    lock_bytes = b'[[package]]\nname = "torchmetrics"\nversion = "1.9.0"\n'
     lock_sha = hashlib.sha256(lock_bytes).hexdigest()
     module_sha = "b" * 64
     sdist, = release.FILES - {release.WHEEL}
@@ -485,6 +485,7 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
                         "commit": ref, "python": python, "torch": "2.15.0+cpu",
                         "manifest_sha256": manifest_sha, "wheel_sha256": wheel_sha,
                         "installed_tests": {"test_api": 2, "test_metric": 3, "test_wav": 1},
+                        "torchmetrics": "1.9.0", "module_count": 1,
                     }
                     logs.writestr(
                         f"{job_name}/{compat_step['number']}_{release.TORCH_215}.txt",

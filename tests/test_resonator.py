@@ -283,6 +283,18 @@ def test_failed_diagnostic_keeps_verdict_and_leaves_no_partial_file(tmp_path, ca
     assert capsys.readouterr().out.splitlines() == [fail, warn, fail, warn, fail]
 
 
+def test_unsupported_temporary_file_option_is_not_a_serialization_failure(tmp_path, monkeypatch):
+    from tools import probe_resonator as probe
+
+    def unsupported(*args, **kwargs):
+        raise TypeError("unexpected keyword argument")
+
+    monkeypatch.setattr(probe.tempfile, "NamedTemporaryFile", unsupported)
+    mismatch = {"schedule": "split", "field": "drive", "mismatch": "dtype"}
+    with pytest.raises(TypeError, match="unexpected keyword argument"):
+        probe.report_failure(mismatch, tmp_path / "private.json")
+
+
 @pytest.mark.parametrize("field", ["drive", "x_after"])
 @pytest.mark.parametrize("fault", ["shape", "dtype", "type"])
 def test_wrong_candidate_output_is_a_failure(monkeypatch, capsys, field, fault):

@@ -86,6 +86,15 @@ in the primary manifest and require identical original observations for
 the sdist and wheel on each interpreter. We check the deliberate tie fault and the
 restored execution. For workflows that include the extra Torch 2.15
 step we also require that step to pass on the shared interpreter.
+That step logs one `INSTALLED_WHEEL` receipt. We require Torch 2.15.0+cpu, the
+TorchMetrics version in the commit's `uv.lock`, and the primary manifest's
+commit, interpreter, manifest and wheel digests, module count and test counts.
+One earlier revision ran the step without the receipt, and there we check only
+that the step passed. We read workflow and lock files from the local checkout,
+so we run the command inside a clone that holds the commit. A missing Git
+object blocks the check. GitHub may serve only a combined log per job. A
+missing combined log fails with `expected one job log`, whereas a failed or
+skipped step fails with `did not pass`.
 The historical log reader reports step completion separately from the
 primary manifest. It cannot recover any discarded package bytes.
 

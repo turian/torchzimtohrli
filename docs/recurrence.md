@@ -2,10 +2,7 @@
 
 A 16-sample blocked update matches the sample loop in real arithmetic but
 changes binary32 rounding, as the [measured CPU drift](#measured-cpu-drift)
-shows. We therefore keep the sample loop in the development package while
-[reference replay](https://github.com/turian/verifyzimtohrli/issues/5)
-and [accuracy and performance evidence](https://github.com/turian/torchzimtohrli/issues/16)
-remain open.
+shows. We therefore keep the sample loop in [the layout we ship](#which-layout-do-we-ship).
 
 We compare the [sample loop](../src/torchzimtohrli/_filterbank.py) and a
 [16-sample prototype](../benchmarks/recurrence.py) with the same six
@@ -36,6 +33,27 @@ to bound the inverse factors. We stop each block at the next 564-sample
 boundary to apply the [original overlap and phasor correction](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/cpp/zimt/zimtohrli.cc#L492-L514).
 These real-arithmetic identities change binary32 rounding. A different
 chunk partition can change the rounding again.
+
+## Which layout do we ship?
+
+The package computes [`frame_energy`](../src/torchzimtohrli/_filterbank.py)
+serially in sample order, vectorized across lanes and the 128 bands. We carry
+each of the three complex accumulators as `[real/imaginary, lane, band]`, each
+of the two overlaps as `[lane, band]`, one `[real/imaginary, 1, band]` phase
+shared by all lanes and the offset within the 564-sample frame. Every sample
+decays and advances the second and third accumulators from the previous
+values, injects the drive into the first, rotates the phase and then adds the
+energy to both overlaps. The same state crosses any chunk split.
+
+This is the eager path on CPU and CUDA. For ordinary reverse mode on CPU we
+record it as one graph node with a
+[hand-derived adjoint](filterbank.md#cpu-backward). Where CUDA supports it, the
+[fused kernel](api.md#automatic-execution) replaces it for eligible calls and
+[compiled kernels](filterbank.md#cuda-backward) compute eligible gradients.
+We do not ship the blocked prototype.
+
+For the full filterbank, [reference replay](https://github.com/turian/verifyzimtohrli/issues/5)
+of native states, long-run drift and peak memory remain open.
 
 ## Can we detect a one-sample window shift?
 
