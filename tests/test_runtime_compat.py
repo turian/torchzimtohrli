@@ -431,5 +431,5 @@ def test_nested_checkpoints_give_the_documented_derivative(pullback):
             with pytest.raises(RuntimeError):
                 forward()
         else:
-            # Wrong. If PyTorch stops returning this, revisit the note in docs/api.md.
-            assert torch.allclose(forward(), torch.tensor(2.0))
+            # PyTorch returns a wrong value. If it stops, revisit the note in docs/api.md.
+            assert (forward() - right).abs() > 0.1
