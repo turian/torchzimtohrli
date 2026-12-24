@@ -167,7 +167,7 @@ def test_driver_cuda_version_prefers_bindings_and_falls_back_to_ctypes(monkeypat
     (14000, (14, 0)),
     (0, None),
     (-1, None),
-    (99_990, (99, 9)),
+    (99_990, (99, 99)),
     (100_000, None),
     (2**31 - 1, None),
 ])
