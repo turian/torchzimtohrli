@@ -115,10 +115,12 @@ def test_installed_gradient_binds_the_short_cpu_probe_to_the_wheel(manifest):
     for field, value in [("slope", False), ("projection", float("nan")), ("budget", 1.0), ("h", 0.0)]:
         with pytest.raises(ValueError, match="finest"):
             check(row | {"finest": row["finest"] | {field: value}})
-    # Well-typed, finite values that break one agreement criterion each.
-    for field, value in [("projection", 0.00480), ("budget", 0.0005), ("slope", 0.0019)]:
+    # Well-typed, finite values that break one agreement criterion each:
+    # agreement, the budget formula and resolution of the slope above the budget.
+    unresolved = {"slope": 0.0019, "projection": 0.0019, "budget": 2 * 2**-12 + 0.005 * 0.0019}
+    for wrong in ({"projection": 0.00480}, {"budget": 0.0005}, unresolved):
         with pytest.raises(ValueError, match="finest"):
-            check(row | {"finest": row["finest"] | {field: value}})
+            check(row | {"finest": row["finest"] | wrong})
     with pytest.raises(ValueError, match="decrease"):
         check(row | {"decrease": 8 * 2**-23})
     assert check(required=False) is None  # Before the installed probe.

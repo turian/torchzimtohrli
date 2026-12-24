@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import re
 import shlex
 import struct
@@ -111,13 +112,37 @@ def test_broken_progress_stream_keeps_the_scores(tmp_path, pairs, monkeypatch, f
         def write(self, text):
             raise BrokenPipeError
 
-    stream = Broken()
     if fault == "closed":
+        from torchzimtohrli import functional
+
+        stream = (tmp_path / "progress.log").open("w")
         monkeypatch.setattr(stream, "isatty", lambda: tty)
-        stream.close()
+        score = functional.zimtohrli
+
+        def close_during_scoring(*args, **kwargs):
+            stream.close()
+            return score(*args, **kwargs)
+
+        monkeypatch.setattr(functional, "zimtohrli", close_during_scoring)
+    else:
+        stream = Broken()
     monkeypatch.setattr(sys, "stderr", stream)
     output = tmp_path / "private-results.json"
     odaq.main([str(tmp_path), seal(tmp_path, pairs), str(output), "--progress"])
+    assert len(json.loads(output.read_bytes())["rows"]) == 210
+
+
+def test_broken_progress_pipe_keeps_the_exit_status(tmp_path, pairs):
+    output = tmp_path / "private-results.json"
+    script = Path(odaq.__file__)
+    args = [sys.executable, "-I", script, tmp_path, seal(tmp_path, pairs), output, "--progress"]
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        done = subprocess.run(args, stderr=write, timeout=300)
+    finally:
+        os.close(write)
+    assert done.returncode == 0
     assert len(json.loads(output.read_bytes())["rows"]) == 210
 
 

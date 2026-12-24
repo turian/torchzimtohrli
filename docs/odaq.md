@@ -72,8 +72,9 @@ With redirected standard error we stay silent on success unless we add
 We update after each batch and estimate the time left from waveform
 samples scored per second. Until the first batch finishes we show `--:--`.
 Alignment cost grows quadratically with clip length, so the estimate can be
-low when the remaining clips are longer. We have not measured how far. A
-failed progress write is ignored and scoring continues.
+low when the remaining clips are longer. We have not measured how far. After a
+failed progress write we discard further standard error output, continue
+scoring and keep the exit status of the run.
 
 Both measurement modes suppress progress, even with `--progress`.
 To inspect elapsed time, we can add `--timings` to the same private replay.

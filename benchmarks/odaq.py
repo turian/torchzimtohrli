@@ -259,8 +259,13 @@ def _progress(pairs):
 
     def show(text, end="\n"):
         # Progress is advisory. A closed pipe or stream must not discard the scores.
-        with suppress(OSError, ValueError):
+        try:
             print(text, end=end, file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            # The stream keeps the unwritten text and Python exits 120 if it
+            # cannot flush it at shutdown. Send it to the null device instead.
+            with suppress(OSError, ValueError), open(os.devnull, "w") as null:
+                os.dup2(null.fileno(), sys.stderr.fileno())
 
     advance(0, 0)
     try:
