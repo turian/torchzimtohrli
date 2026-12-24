@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent))
-import cuda_audit as audit  # noqa: E402
+import cuda_audit as audit
 
 TIMEOUT = 900
 
