@@ -93,8 +93,9 @@ One earlier revision ran the step without the receipt, and there we check only
 that the step passed. We read workflow and lock files from the local checkout,
 so we run the command inside a clone that holds the commit. A missing Git
 object blocks the check. GitHub may serve only a combined log per job. A
-missing combined log fails with `expected one job log`, whereas a failed or
-skipped step fails with `did not pass`.
+missing combined log fails with `expected one job log`. A failed step fails
+the run, so the check stops first with `concluded failure`. A skipped step in
+a successful job fails with `did not pass`.
 The historical log reader reports step completion separately from the
 primary manifest. It cannot recover any discarded package bytes.
 

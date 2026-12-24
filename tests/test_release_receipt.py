@@ -111,7 +111,6 @@ class ReleaseReceiptTest(unittest.TestCase):
 
     def test_malformed_commit_and_missing_git_object(self):
         import io
-        import subprocess
         from contextlib import redirect_stderr
         from unittest.mock import patch
 
@@ -120,13 +119,20 @@ class ReleaseReceiptTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     release.main()
             self.assertIn("full lowercase commit SHA", error.getvalue())
-        missing = subprocess.CalledProcessError(128, ["git", "cat-file"])
-        with patch("sys.argv", ["release.py", "--ref", self.ref, "--run", "42"]), \
-                patch.object(release, "github", return_value=b"{}"), \
-                patch.object(release, "check_run", side_effect=missing), \
+        # A passing run at an absent commit, so check_run reaches the real Git read.
+        absent = "0" * 40
+        run = {"head_sha": absent, "head_branch": "main", "event": "push",
+               "path": ".github/workflows/ci.yml", "id": 42, "run_attempt": 1,
+               "repository": {"full_name": release.REPO}, "head_repository": {"full_name": release.REPO},
+               "html_url": "https://example.test/runs/42", "status": "completed", "conclusion": "success"}
+        jobs = {"total_count": len(release.PYTHONS), "jobs": [{"name": name} for name in release.PYTHONS]}
+        replies = [json.dumps(reply).encode() for reply in (run, jobs)]
+        with patch("sys.argv", ["release.py", "--ref", absent, "--run", "42"]), \
+                patch.object(release, "github", side_effect=replies), \
                 redirect_stderr(io.StringIO()) as error:
             self.assertEqual(release.main(), 2)
         self.assertIn("BLOCKED", error.getvalue())
+        self.assertIn(f"{absent}:uv.lock", error.getvalue())
 
     def test_run_binding_and_incomplete_matrix(self):
         from unittest.mock import patch

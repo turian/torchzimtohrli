@@ -41,9 +41,11 @@ serially in sample order, vectorized across lanes and the 128 bands. We carry
 each of the three complex accumulators as `[real/imaginary, lane, band]`, each
 of the two overlaps as `[lane, band]`, one `[real/imaginary, 1, band]` phase
 shared by all lanes and the offset within the 564-sample frame. Every sample
-decays and advances the second and third accumulators from the previous
-values, injects the drive into the first, rotates the phase and then adds the
-energy to both overlaps. The same state crosses any chunk split.
+decays the old first accumulator and adds it to the decayed old second one.
+The third then adds that new second accumulator to its own decayed old value.
+Only then do we inject the drive into the decayed first accumulator. We rotate
+the phase and add the energy of the new third accumulator to both overlaps.
+The same state crosses any chunk split.
 
 This is the eager path on CPU and CUDA. For ordinary reverse mode on CPU we
 record it as one graph node with a
