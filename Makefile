@@ -43,8 +43,9 @@ default-compiler:
 .PHONY: compiled-limit
 compiled-limit:
 	@test -n "$(TORCH)" && test -n "$(TORCH_SHA256)" || { echo "BLOCKED set TORCH and TORCH_SHA256" >&2; exit 2; }
-	set -e; export UV_PYTHON=3.13.18 UV_PROJECT_ENVIRONMENT="$$(mktemp -d)/venv"; py="$$UV_PROJECT_ENVIRONMENT/bin/python"; \
-	uv python install "$$UV_PYTHON"; \
+	@# As in box-test: a caller that sets UV_PYTHON, such as CI or a devbox, has chosen the interpreter.
+	set -e; test -n "$${UV_PYTHON:-}" || uv python install; \
+	export UV_PROJECT_ENVIRONMENT="$$(mktemp -d)/venv"; py="$$UV_PROJECT_ENVIRONMENT/bin/python"; \
 	uv sync --locked --extra metrics; \
 	uv --no-config pip install --python "$$py" --no-index --no-deps --require-hashes \
 		"torch @ https://download-r2.pytorch.org/whl/cpu/torch-$(TORCH)%2Bcpu-cp313-cp313-manylinux_2_28_x86_64.whl#sha256=$(TORCH_SHA256)"; \
