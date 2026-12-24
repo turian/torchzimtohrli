@@ -64,5 +64,7 @@ def test_observe_installed_operations(tmp_path):
     assert results["route"]["cost_requires_grad"] is False
     assert results["peaks"]["tie_grad_peak"]["kind"] == "finite"
     assert results["windows"]["isolated_vjp_prefix"][0]["kind"] == "finite"
+    for order in ("squares_jvp_of_grad", "squares_jvp_of_jvp"):
+        assert results["windows"][order]["value"] == 8
     assert results["tail"]["grad1"]["value"] != 0
     assert results["negative"]["error_type"] == "ValueError"
