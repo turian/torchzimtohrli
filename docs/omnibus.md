@@ -84,6 +84,12 @@ The bot's delay excludes security proposals. Our [uv cutoff](../pyproject.toml)
 also covers transitive packages and **does apply to security fixes**. A recent
 fix may need a manual PR before the bot can resolve it.
 
+We keep Torch out of `constraint-dependencies`, because an exact pin there makes
+every Torch proposal fail without opening a PR. `uv.lock` holds the tested
+versions, and `uv lock` keeps them until someone asks for an upgrade. The bot
+moves only the lock. Our tests name the versions they expect, so its PR fails
+until we review the new release and update them.
+
 For an urgent fix we record the advisory, exact package and version, reason and
 expiry in the PR. In `[tool.uv]` we constrain that package to the reviewed
 `name==version` in `constraint-dependencies` and set
@@ -107,7 +113,9 @@ We run `make check-deps` in CI to check weekly Dependabot coverage, the
 14-day cooldown for routine proposals and consistent GitHub Action pins.
 We also check the uv cutoff.
 
-Run `make audit` in a trusted checkout with uv and the GitHub CLI. We look
+Run `make audit` in a trusted checkout with uv. We send `GH_TOKEN` or
+`GITHUB_TOKEN` to GitHub when either is set and otherwise query without
+authentication. We withhold the token from redirected requests. We look
 up release tags for action commits and send package names, ecosystems and
 versions to [OSV](https://osv.dev/). The [audit script](../scripts/dependencies.py)
 checks registry entries in uv and Cargo locks, pinned experiment requirements,

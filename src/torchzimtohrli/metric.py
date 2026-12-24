@@ -657,7 +657,8 @@ class Zimtohrli(Metric):
             )
 
         normalized: dict[str, Any] = dict(raw_state)
-        for key in self._defaults:
+        # A subclass's own states keep their dtypes for TorchMetrics to reduce.
+        for key in ("sum_distance", "total"):
             normalized[key] = self._canonicalize_state_tensor(
                 key,
                 raw_state[key],
