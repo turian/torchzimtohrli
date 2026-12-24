@@ -7,6 +7,9 @@ on:
     paths:
       - .github/workflows/weekly.yml
       - tools/weekly/**
+      - tools/pyohrli_fuzz/**
+      - '!tools/pyohrli_fuzz/README.md'
+      - tests/test_google_replay.py
 
 permissions:
   contents: read
@@ -22,7 +25,7 @@ env:
 jobs:
   discovery:
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,6 +49,12 @@ jobs:
           uv run --locked --no-sync --no-build --with hypothesis==6.170.27 --with sortedcontainers==2.4.0 \
             --with jaxtyping==0.3.11 --with beartype==0.23.1 \
             python -I tools/weekly/numerics.py
+      - name: Run the comparison tests that pull request CI skips
+        if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          uv run --locked --no-sync --no-build --with hypothesis==6.170.27 --with sortedcontainers==2.4.0 \
+            python -m pytest -q tests/test_google_replay.py -k "short_stage or stops_early or planted_tie_defect"
       - name: Exhaust positive-sign finite binary32 words at one reference peak
         if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
         timeout-minutes: 15
@@ -54,9 +63,11 @@ jobs:
         run: uv run --locked --no-sync python -I tools/weekly/peaks.py
       - name: Check the installed wheel against the pinned Google CPU worker
         if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
-        timeout-minutes: 35
+        timeout-minutes: 45
         run: |
           sudo install -d -o "$USER" /opt/pyohrli_src /opt/pyohrli_fuzz
           g++ --version
-          uv run --locked --no-sync --no-build --with hypothesis==6.170.27 --with sortedcontainers==2.4.0 \
+          # Stop before the step's own limit, so the run can still report its counts.
+          timeout --kill-after=60s 43m \
+            uv run --locked --no-sync --no-build --with hypothesis==6.170.27 --with sortedcontainers==2.4.0 \
             --with numpy==2.5.5 python -I tools/weekly/reference.py

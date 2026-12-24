@@ -5,7 +5,7 @@
 """Run the tests of one public commit on a rented GPU, one attempt per invocation.
 
 Modal (default): one ephemeral sandbox, one A100-40GB (or ``--gpu none``),
-at most two CPU cores, 16 GiB and 300 seconds, always terminated. Hugging Face
+at most two CPU cores, 16 GiB and 600 seconds, always terminated. Hugging Face
 Jobs (``--platform hf``): one job on ``--flavor`` with a ten-minute timeout.
 Without ``--run`` we only stage and print the plan. Arguments after ``--``
 replace the default pytest selection. Run with ``uv run --script``.
@@ -25,7 +25,8 @@ IMAGE = "pytorch/pytorch@sha256:3c0b174a1339193a5bcc4b37d737c9f5ca3c4782a2293d38
 PACKAGES = ("torchmetrics==1.9.0", "pytest==9.2.0", "packaging==26.4", "numpy==2.5.5",
             "scipy==1.18.1", "uv-build==0.13.13")
 TESTS = ("tests/test_cuda_stress.py", "tests/test_cuda.py", "tests/test_cuda_alignment.py",
-         "tests/test_cuda_fused.py", "tests/test_cuda_loader.py", "tests/test_cuda_walk.py")
+         "tests/test_cuda_fused.py", "tests/test_cuda_gradient.py", "tests/test_cuda_loader.py",
+         "tests/test_cuda_walk.py")
 SOURCE = "https://codeload.github.com/turian/torchzimtohrli/tar.gz/"
 # Print the device, driver, runtime, build and the precision and determinism flags in force.
 ENVIRONMENT = r"""
@@ -77,8 +78,8 @@ def modal_run(args, archive, tests):
     app = modal.App("torchzimtohrli-cuda-stress")
     gpu = None if args.gpu == "none" else args.gpu
     with modal.enable_output(), app.run():
-        sandbox = modal.Sandbox.create("sleep", "300", app=app, image=image, gpu=gpu,
-                                       cpu=(2, 2), memory=(16384, 16384), timeout=300)
+        sandbox = modal.Sandbox.create("sleep", "600", app=app, image=image, gpu=gpu,
+                                       cpu=(2, 2), memory=(16384, 16384), timeout=600)
         try:
             print(f"app={app.app_id} sandbox={sandbox.object_id} modal={modal.__version__} "
                   f"gpu={args.gpu} image={IMAGE} commit={args.commit}", flush=True)

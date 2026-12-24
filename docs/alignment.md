@@ -245,7 +245,8 @@ the fewest balanced chunks of at most $L_c$ lanes that satisfy the same
 cap, release each grid before the next chunk, and concatenate the paths
 and lengths. The reversed copy uses $4L_c(F-1)D$ bytes per chunk. We keep
 the eager route for singleton grids, larger single-lane grids, inputs
-above 28 lanes beyond 681 frames, gradient tracking and other layouts.
+above 28 lanes beyond 681 frames, gradients that do not use the
+[CUDA gradient kernels](filterbank.md#cuda-backward), and other layouts.
 For example, at 1,030 or 1,447 frames we split 28 lanes into two 14-lane
 CUDA walks.
 

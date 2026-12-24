@@ -44,7 +44,7 @@ both `frontend.cu` and `walk.cu`, plus driver-versus-NVRTC compatibility
 checks (`cuDriverGetVersion` against `nvrtcVersion`) and negative controls.
 CPU CI skips the CUDA-only tests. [`tools/modal_cuda.py`](../tools/modal_cuda.py) runs
 the tests of any commit in one ephemeral Modal sandbox (one A100-40GB, two
-CPU cores, 16 GiB, 300 seconds) on a digest-pinned PyTorch 2.14.1+cu130
+CPU cores, 16 GiB, 600 seconds) on a digest-pinned PyTorch 2.14.1+cu130
 image. Without `--run` it only stages the commit.
 
 ```sh

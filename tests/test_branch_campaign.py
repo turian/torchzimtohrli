@@ -10,6 +10,19 @@ import pytest
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 
 
+@lru_cache(maxsize=None)
+def cached_score(score, *raw):
+    return score(*(np.frombuffer(samples, dtype=np.float32).copy() for samples in raw))
+
+
+def keep_short(patch, branches):
+    """Keep the clips short and score each distinct input once."""
+    recipe, score = branches.recipe, branches.score
+    patch.setattr(branches, "score", lambda a, b: cached_score(score, a.tobytes(), b.tobytes()))
+    patch.setattr(branches, "recipe", lambda seed, index: (
+        lambda case: {**case, "samples": min(case["samples"], 1700)})(recipe(seed, index)))
+
+
 @pytest.fixture(scope="module")
 def branches():
     with pytest.MonkeyPatch.context() as patch:
@@ -17,13 +30,7 @@ def branches():
             patch.syspath_prepend(TOOLS / name)
         import branches
 
-        # Keep the clips short and score each distinct input once.
-        recipe, score = branches.recipe, branches.score
-        cached = lru_cache(maxsize=None)(lambda a, b: score(
-            *(np.frombuffer(raw, dtype=np.float32).copy() for raw in (a, b))))
-        patch.setattr(branches, "score", lambda a, b: cached(a.tobytes(), b.tobytes()))
-        patch.setattr(branches, "recipe", lambda seed, index: (
-            lambda case: {**case, "samples": min(case["samples"], 1700)})(recipe(seed, index)))
+        keep_short(patch, branches)
         yield branches
 
 
