@@ -164,7 +164,7 @@ def _extensible(*, size=22, valid_bits=16, mask=3, subformat=1) -> bytes:
 def test_extensible_pcm16_matches_plain_pcm16_and_other_variants_are_rejected(tmp_path):
     data = _pcm16_bytes([-32768, 32767, 1000, -1000])
     path = tmp_path / "input.wav"
-    for channels, mask in ((1, 4), (2, 3), (2, 0)):
+    for channels, mask in ((1, 4), (1, 0), (2, 3), (2, 0), (2, 0x3F), (2, 4)):
         path.write_bytes(_build_wav(data, channels=channels))
         plain = read_pcm16(path)
         path.write_bytes(
@@ -273,6 +273,12 @@ def test_malformed_and_unsupported_riff_containers_fail_closed(tmp_path):
         extra_after=((b"fmt ", struct.pack("<HHIIHH", 1, 1, 48_000, 96_000, 2, 16)),),
     )
 
+    conflicting_fmt_after_data = _build_wav(
+        _pcm16_bytes([1, 2]),
+        channels=1,
+        extra_after=((b"fmt ", struct.pack("<HHIIHH", 1, 2, 48_000, 192_000, 4, 16)),),
+    )
+
     duplicate_data = _build_wav(
         _pcm16_bytes([1, 2]),
         channels=1,
@@ -296,6 +302,7 @@ def test_malformed_and_unsupported_riff_containers_fail_closed(tmp_path):
         ("riff_sentinel_u32max", bytes(riff_sentinel), r"0xFFFFFFFF sentinel"),
         ("data_sentinel_u32max", bytes(data_sentinel), r"0xFFFFFFFF sentinel"),
         ("trailing_garbage", valid + b"TRAILING", r"RIFF size mismatch"),
+        ("empty_chunk_after_riff_size", valid + _chunk(b"JUNK", b""), r"RIFF size mismatch"),
         ("truncated_file_outer", valid[:-2], r"RIFF size mismatch"),
         ("truncated_chunk_header", truncated_chunk_header, r"truncated chunk header"),
         ("truncated_data", bytes(truncated_data), r"truncated data chunk"),
@@ -303,6 +310,7 @@ def test_malformed_and_unsupported_riff_containers_fail_closed(tmp_path):
         ("missing_data", missing_data, r"missing data chunk"),
         ("data_before_fmt", data_before_fmt, r"data chunk appeared before fmt"),
         ("duplicate_fmt", duplicate_fmt, r"duplicate fmt chunk"),
+        ("conflicting_fmt_after_data", conflicting_fmt_after_data, r"duplicate fmt chunk"),
         ("duplicate_data", duplicate_data, r"duplicate data chunk"),
         ("duplicate_fact", duplicate_fact, r"duplicate fact chunk"),
         ("truncated_fact", truncated_fact, r"truncated fact chunk"),
@@ -312,6 +320,7 @@ def test_malformed_and_unsupported_riff_containers_fail_closed(tmp_path):
         ("long_fmt_20", _build_wav(_pcm16_bytes([0, 0]), channels=1, fmt_extra=b"\x00" * 4), r"invalid fmt chunk size 20"),
         ("nonzero_cbsize", _build_wav(_pcm16_bytes([0, 0]), channels=1, fmt_extra=b"\x02\x00"), r"non-zero cbSize"),
         ("unsupported_float32", _build_wav(b"\x00" * 8, channels=1, format_tag=3, bits_per_sample=32), r"expected uncompressed mono or stereo PCM16"),
+        ("format_tag_3_with_16_bits", _build_wav(_pcm16_bytes([0, 0]), channels=1, format_tag=3), r"expected uncompressed mono or stereo PCM16"),
         ("unsupported_sr_44100", _build_wav(_pcm16_bytes([0, 0]), channels=1, sample_rate=44_100), r"expected 48000 Hz"),
         ("unsupported_ch_3", _build_wav(_pcm16_bytes([0, 0, 0]), channels=3), r"expected uncompressed mono or stereo PCM16"),
         ("unsupported_pcm24", _build_wav(b"\x00" * 6, channels=1, bits_per_sample=24), r"expected uncompressed mono or stereo PCM16"),
