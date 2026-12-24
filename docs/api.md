@@ -472,10 +472,12 @@ every rank enters the collective even when only a subset of ranks called
 
 With `dist_sync_on_step=True`, every `forward()` call synchronizes too, so every
 rank must make the same `forward()` and `compute()` calls in the same order. Before
-each synchronization the ranks compare how many `forward()` calls they have made.
-If `forward()` rejects a batch on one rank and that rank carries on, every rank
-raises `RuntimeError` at the next synchronization, and the metric refuses every
-later one. The comparison has limits. It cannot see a batch that a rank skips
+each synchronization the ranks compare how many `forward()` calls they have made
+and whether each is inside one. If `forward()` rejects a batch on one rank and that
+rank carries on, to another `forward()` or to `compute()`, every rank raises
+`RuntimeError` at the next synchronization. The metric refuses every later one,
+and `reset()` does not clear this, so continuing needs a newly constructed metric.
+The comparison has limits. It cannot see a batch that a rank skips
 before calling `forward()`: step means can then be wrong without an error until the
 counts differ at a later synchronization. It does not run with a custom
 `dist_sync_fn`. A rank that stops calling the metric still leaves the others waiting
