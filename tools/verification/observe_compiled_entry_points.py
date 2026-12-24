@@ -12,10 +12,14 @@ from torchzimtohrli import _api
 
 def _entry_points(reference, estimate):
     return {
-        "zimtohrli": (torchzimtohrli.zimtohrli, (estimate, reference)),
-        "zimtohrli_details": (torchzimtohrli.zimtohrli_details, (estimate, reference)),
-        "distance": (_api.distance, (reference, estimate)),
-        "distance_batch": (_api.distance_batch, (reference[None, None], estimate[None, None])),
+        "zimtohrli": (torchzimtohrli.zimtohrli, (estimate, reference), {}),
+        "zimtohrli_details": (
+            torchzimtohrli.zimtohrli_details,
+            (),
+            {"reference": reference, "degraded": estimate},
+        ),
+        "distance": (_api.distance, (reference, estimate), {}),
+        "distance_batch": (_api.distance_batch, (reference[None, None], estimate[None, None]), {}),
     }
 
 
@@ -30,16 +34,18 @@ def _outcome(call):
 
 def _case(name, waveforms, dynamic):
     reference, estimate = (torch.tensor(x, dtype=torch.float32) for x in waveforms)
-    fn, args = _entry_points(reference, estimate)[name]
+    fn, args, kwargs = _entry_points(reference, estimate)[name]
     graphs = []
 
     def backend(graph_module, example_inputs):
         graphs.append(graph_module)
         return graph_module.forward
 
-    eager = _outcome(lambda: fn(*args))
+    eager = _outcome(lambda: fn(*args, **kwargs))
     torch._dynamo.reset()
-    compiled = _outcome(lambda: torch.compile(fn, backend=backend, dynamic=dynamic)(*args))
+    compiled = _outcome(
+        lambda: torch.compile(fn, backend=backend, dynamic=dynamic)(*args, **kwargs)
+    )
     return {"dynamic": dynamic, "eager": eager, "compiled": compiled, "graphs": len(graphs)}
 
 
