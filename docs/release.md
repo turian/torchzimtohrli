@@ -139,7 +139,7 @@ execution, we run four standalone GPU checks and record their run IDs and
 environments alongside the qualification receipts:
 
 1. **Multi-architecture SASS/CUBIN sweep.** We run
-   `tools/modal_cuda.py --gpu <T4|A100|A10G|L40S|H100|B200|RTX_PRO_6000>`
+   `tools/modal_cuda.py --gpu <T4|A10|A100-40GB|L40S|H200|B200|RTX-PRO-6000>`
    across the target architectures (`sm_75` through `sm_120`), verifying
    `\x7fELF` CUBIN module loads and fused-versus-eager parity across
    `tests/test_cuda_*.py`.
@@ -151,7 +151,7 @@ environments alongside the qualification receipts:
    `initcheck` and `synccheck`) with `PYTORCH_NO_CUDA_MEMORY_CACHING=1` and a
    fail-closed out-of-bounds negative control.
 4. **Multi-GPU device and stream isolation.** We run `tests/test_cuda_multigpu.py`
-   on a multi-GPU host (`2×L40S` via `--gpu L40S:2`) with CUPTI device and
+   on a multi-GPU host (`2×L40S` via `--gpu L40S:2 -- tests/test_cuda_multigpu.py`) with CUPTI device and
    stream-ID assertions. Our recorded pairs (L4 and L40S) have no NVLink, so NVLink
    pairs with peer access enabled are untested.
 
