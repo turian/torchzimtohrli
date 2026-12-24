@@ -954,7 +954,8 @@ def _invalid():
 def test_device_rejects_invalid_input_like_cpu(kind):
     # Same exception type and message for both argument roles.
     bad, good = _invalid()[kind], torch.linspace(-0.5, 0.5, N)
-    good = good[: bad.shape[-1]] if bad.ndim else good
+    good = good[: bad.shape[-1]] if bad.ndim and bad.numel() else good
+    assert good.numel()  # Trimmed to empty, both argument roles would be the same call.
     for args in ((bad, good), (good, bad)):
         errors = []
         for device in ("cpu", DEVICE):
