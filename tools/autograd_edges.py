@@ -150,6 +150,10 @@ def trailing(c):
     def quadratic(z):
         return f(z).square().sum()
 
+    def of_squares(z):
+        # The squares give the window sum a tangent that depends on z.
+        return f(z.square()).dot(upstream)
+
     x, v, upstream = tensor(c["x"]), tensor(c["v"]), tensor(c["g_out"])
     y, pullback = torch.func.vjp(f, x)
     poisoned = upstream.clone()
@@ -164,6 +168,9 @@ def trailing(c):
         quad_hvp=vector(hvp(quadratic, x, v)[1]),
         quad_vhp=vector(vhp(quadratic, x, v)[1]),
         quad_jvp_of_grad=vector(torch.func.jvp(torch.func.grad(quadratic), (x,), (v,))[1]),
+        squares_jvp_of_grad=number(torch.func.jvp(torch.func.grad(of_squares), (x,), (v,))[1].dot(v)),
+        squares_jvp_of_jvp=number(torch.func.jvp(
+            lambda z: torch.func.jvp(of_squares, (z,), (v,))[1], (x,), (v,))[1]),
     )
 
 

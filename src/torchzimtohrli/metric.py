@@ -22,7 +22,7 @@ except ModuleNotFoundError as exc:
     raise
 
 from ._api import _compiler_disable
-from ._inputs import _autocast_disabled, _cuda_device_guard
+from ._inputs import _autocast_disabled, _cuda_device_guard, _is_functorch_wrapped
 from .functional import (
     _check_backend,
     _check_channel_dim_arg,
@@ -49,13 +49,6 @@ def _in_autograd_backward() -> bool:
     skips persistent state accumulation while still returning the batch mean.
     """
     return torch._C._current_graph_task_id() != -1
-
-
-def _is_functorch_wrapped(value: Any) -> bool:
-    if not isinstance(value, Tensor):
-        return False
-    check = getattr(torch._C._functorch, "is_functorch_wrapped_tensor", None)
-    return bool(check(value)) if check is not None else False
 
 
 _INTEGER_STATE_DTYPES = (
