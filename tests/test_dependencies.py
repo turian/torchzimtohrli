@@ -934,3 +934,81 @@ def test_inventory_audits_remote_launcher_packages_and_rejects_unaudited_or_drif
     drifted_uv_launcher = good_launcher.replace('"uv==0.13.10"', '"uv==0.13.9"')
     with pytest.raises(SystemExit, match="Align the installed uv and setup-uv versions"):
         dependencies.inventory(make_repo(drifted_uv_launcher))
+
+
+def test_missing_loose_or_duplicated_build_backend_pin_fails(tmp_path):
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=REPO_ROOT).decode().split("\0")
+    files = [name for name in tracked
+             if name.startswith((".github/", "tools/")) or name in ("pyproject.toml", "uv.lock")]
+    for name in files:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes((REPO_ROOT / name).read_bytes())
+    pin, project, lock = '"uv-build==0.13.13"', "pyproject.toml", "uv.lock"
+    package, launcher = dependencies.PACKAGE_BUILD, "tools/cuda_audit.py"
+    locked = 'name = "uv-build"\nversion = "0.13.13"'
+    cases = [
+        (project, '"uv_build==0.13.13"', "", "exactly one uv_build pin"),
+        (project, '"uv_build==0.13.13"', '"uv_build"', "exact pinned package"),
+        (project, '"uv_build==0.13.13"', '"uv_build == 0.13.13"', "exact pinned package"),
+        (project, '"uv_build==0.13.13"', '"uv_build>=0.13.13"', "exact pinned package"),
+        (project, '"uv_build==0.13.13"', f'"uv_build==0.13.13", {pin}', "exactly one uv_build pin"),
+        (project, '"uv_build==0.13.13"', '"uv_build==0.13.12"', "build group"),
+        (project, 'build-backend = "uv_build"', 'build-backend = "uv_build"\nbackend-path = ["."]', "build-system"),
+        (project, 'requires = ["uv_build==0.13.13"]\n', "", "build-system"),
+        (project, f"build = [{pin}]", "build = []", "build group"),
+        (project, f"build = [{pin}]", f"build = [{pin}, {pin}]", "build group"),
+        (lock, locked, locked.replace("0.13.13", "0.13.12"), "in uv.lock"),
+        (lock, locked, locked.replace("uv-build", "other"), "in uv.lock"),
+        (lock, locked, f"{locked}\n\n[[package]]\n{locked}", "in uv.lock"),
+        (lock, f'{locked}\nsource = {{ registry = "https://pypi.org/simple" }}',
+         f'{locked}\nsource = {{ registry = "https://example.invalid/simple" }}', "from PyPI"),
+        (lock, 'hash = "sha256:215416892214', 'hash = "md5:215416892214', "Expected SHA-256 hashes"),
+        *((name, pin, new, message)
+          for name in (launcher, "tools/modal_cuda.py", "tools/multigpu_audit.py", "tools/pyohrli_fuzz/modal_fuzz.py")
+          for new, message in (('"uv-build"', "exact pinned package"),
+                               ('"uv-build==0.13.12"', f"in {name}"), (f"{pin}, {pin}", f"in {name}"))),
+        *((name, pin + end, new, f"in {name}")
+          for name, end in ((launcher, ","), ("tools/modal_cuda.py", ")"), ("tools/multigpu_audit.py", ","),
+                            ("tools/pyohrli_fuzz/modal_fuzz.py", ","))
+          for new in (end.strip(","), f"# {pin}\n{end.strip(',')}")),
+        (package, "test -z", "uv run --with uv_build==0.13.12 test -z", "Align uv-build"),
+        (package, "test -z", "uv run --with uv-build test -z", "exact pinned package"),
+    ]
+    dependencies.check_build_backend(tmp_path, files)
+    for name, old, new, message in cases:
+        original = (tmp_path / name).read_text()
+        assert old in original, (name, old)
+        (tmp_path / name).write_text(original.replace(old, new))
+        with pytest.raises(SystemExit, match=message):
+            dependencies.check_build_backend(tmp_path, files)
+        (tmp_path / name).write_text(original)
+    dependencies.check_build_backend(tmp_path, files)
+
+
+def test_package_build_without_the_locked_backend_fails():
+    def workflow(run, extra=None, **conditions):
+        jobs = {dependencies.PACKAGE_JOB: {**conditions, "steps": [{"uses": "x"}, {"run": run}]}}
+        return {"jobs": jobs | (extra or {})}
+
+    sync, sdist, wheel = dependencies.PACKAGE_COMMANDS
+    good = f"test -z ''  # comment\n{sync}\n{sdist}\n{wheel}"
+    install = 'uv pip install --python "$build_env/bin/python" uv-build==0.13.13'
+    plain = good.replace(" --no-build-isolation", "")
+    dependencies.check_package_build(workflow(good))
+    dependencies.check_package_build(workflow(good.replace(" --wheel", " \\\n  --wheel")))
+    for case, bad in {
+        "option removed": workflow(plain),
+        "option in a comment": workflow(plain.replace(" --sdist", " --sdist  # --no-build-isolation")),
+        "sync only in a comment": workflow(good.replace(sync, f"# {sync}\n{install}")),
+        "backend replaced after the sync": workflow(good.replace(sync, f"{sync}\n{install}")),
+        "sync without the lock": workflow(good.replace(" --locked", "")),
+        "another build with a global option": workflow(good + "\nuv --no-config build"),
+        "right commands only in an unused job": workflow(
+            "python -m build", {"unused": {"if": False, "steps": [{"run": good}]}}),
+        "skipped job": workflow(good, **{"if": False}),
+        "skipped step": {"jobs": {dependencies.PACKAGE_JOB: {"steps": [{"if": False, "run": good}]}}},
+        "unhashed build in another job": workflow(good, {"other": {"steps": [{"run": plain}]}}),
+    }.items():
+        with pytest.raises(SystemExit, match="hash-checked"):
+            dependencies.check_package_build(bad)
+            pytest.fail(case)

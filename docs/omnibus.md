@@ -99,6 +99,9 @@ check its version before running the maintenance commands. Dependabot uses
 its own uv to propose changes. A direct `uv lock` skips the Makefile version
 check. We check the resulting lock with the pinned installer in CI.
 We use `uv_build` 0.13.13 to build the package in CI and on GPU workers.
+CI's package build installs the backend from `uv.lock`, which checks its SHA-256
+hash. Update the lock, the build group and the GPU launchers with the pin in
+`pyproject.toml`, or `make check-deps` fails.
 
 We run `make check-deps` in CI to check weekly Dependabot coverage, the
 14-day cooldown for routine proposals and consistent GitHub Action pins.
