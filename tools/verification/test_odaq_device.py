@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import stat
 import struct
 import subprocess
 import sys
@@ -36,9 +37,19 @@ def score(rows=14, samples=32):
     return functional.zimtohrli(x, -x, fs=48_000)
 
 
+def interleaved_digest(pcm):
+    """Hash channel-major stereo binary32 bytes as if they had been transposed."""
+    half = len(pcm) // 2
+    frames = b"".join(pcm[i : i + 4] + pcm[half + i : half + i + 4] for i in range(0, half, 4))
+    return hashlib.sha256(frames).hexdigest()
+
+
 def launcher_fixture(root, *, distinct=False):
     def store(n, sample):
-        pcm = struct.pack("<f", sample) + bytes(8 * n - 4)
+        # Channel-major, with the channels differing after sample zero.
+        channels = [0.0] * (2 * n)
+        channels[1], channels[n + 2] = sample, -sample / 2
+        pcm = struct.pack(f"<{2 * n}f", *channels)
         key = hashlib.sha256(pcm).hexdigest()
         (root / f"{key}.f32le").write_bytes(pcm)
         return key
@@ -54,8 +65,9 @@ def launcher_fixture(root, *, distinct=False):
     (root / "manifest.json").write_bytes(raw)
     pin = hashlib.sha256(raw).hexdigest()
     launcher = Path(__file__).with_name("verify-wheel.py")
-    command = [sys.executable, "-IB", launcher, "/odaq.py", root, pin, root / "scores",
-               "--device", "cpu"]
+    # The verifier mounts the scorer at /odaq.py. Our distribution check names its own copy.
+    command = [sys.executable, "-IB", launcher, os.environ.get("ZIMT_ODAQ_SCRIPT", "/odaq.py"),
+               root, pin, root / "scores", "--device", "cpu"]
     return command, pin, pairs
 
 
@@ -140,7 +152,9 @@ class DeviceTest(unittest.TestCase):
 
             command, _, pairs = launcher_fixture(root, distinct=True)
             env = dict(os.environ, ZIMT_ODAQ_DEVICE="cpu", ZIMT_OBSERVE_CALLS="1")
-            subprocess.run(command, env=env, check=True)
+            # With no umask, the launcher's own mode decides who can read the calls.
+            subprocess.run(command, env=env, check=True, umask=0)
+            self.assertEqual(stat.S_IMODE((root / "scores.calls.json").stat().st_mode), 0o600)
             calls = json.loads((root / "scores.calls.json").read_bytes())
             rows = json.loads((root / "scores").read_bytes())["rows"]
             # Compare the two exports from this run in public-call order.
@@ -155,6 +169,11 @@ class DeviceTest(unittest.TestCase):
                     "target": [pairs[i]["reference_sha256"] for i in batch],
                     "distances": [rows[i]["distances"] for i in batch],
                 })
+                # A hash over interleaved channels must not pass for the channel-major one.
+                for role in ("preds", "target"):
+                    for recorded in call[role]:
+                        pcm = (root / f"{recorded}.f32le").read_bytes()
+                        self.assertNotEqual(interleaved_digest(pcm), recorded)
                 for left, right in call["distances"]:
                     self.assertIsInstance(left, float)
                     self.assertIsInstance(right, float)
