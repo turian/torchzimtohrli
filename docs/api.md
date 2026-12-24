@@ -346,6 +346,15 @@ batch sum (including `NaN`) with `ValueError`. Cross-rank reductions in `sync()`
 and synchronized `compute()` also raise `OverflowError` on count or sum overflow
 and restore the local state.
 
+While a metric is synced, `update()`, `forward()`, `merge_state()` and
+`load_state_dict()` raise an error, because `unsync()` restores the earlier
+local totals and would drop the change. With `sync_on_compute=False`,
+`compute()` returns the global mean for as long as the metric is synced, and
+the local mean again after `unsync()` or `sync_context()`. This differs from
+TorchMetrics' own metrics such as `MeanMetric`. They can return a mean cached
+before the sync, end the sync when `compute()` returns, and accept an
+`update()` that is then lost.
+
 A new forward call returns its batch mean with its
 own gradient path attached and stores a detached copy in `_forward_cache`.
 Dropping the returned tensor therefore releases the batch's autograd graph and
@@ -393,9 +402,13 @@ We can group `Zimtohrli` inside `torchmetrics.MetricCollection` (for example
 same `float64` and `int64` state dtypes. `Zimtohrli` instances with different
 settings, such as `channel_dim` or `channel_reduction`, keep separate totals
 in one collection. Only instances with the same settings share updates under
-TorchMetrics' default `compute_groups=True`. Through 0.9.5, metrics whose states
+TorchMetrics' default `compute_groups=True`. Instances that differ only in
+`compute_with_cache` or `dist_sync_fn` still share updates, and each returns the
+right result. Through 0.9.5, metrics whose states
 matched on the first batch (for example, mono `[B, 1, T]` audio) were merged
-whatever their settings, so those versions need `compute_groups=False`.
+whatever their settings, so those versions need `compute_groups=False`. A
+collection that one of them pickled after its first batch stays merged after
+loading, so we build a new collection instead.
 
 In distributed training we keep `Zimtohrli` outside
 `torch.nn.parallel.DistributedDataParallel` (DDP) as a separate per-rank metric

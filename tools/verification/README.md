@@ -38,7 +38,8 @@ the witnesses, wheel edits and verdicts in [verifyzimtohrli](https://github.com/
 
 We use `observe_metric_sync_reset.py` with `verify_wheel.py` to record the means
 that `Zimtohrli` returns around a manual `sync()`, its totals after an
-interrupted `reset()`, and what `update()` does while the metric is synced.
+interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
+`load_state_dict()` do while the metric is synced.
 
 ## Replay controls from inputs alone
 

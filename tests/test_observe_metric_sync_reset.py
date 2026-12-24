@@ -24,5 +24,9 @@ def test_observer_reports_each_sequence():
         "local_first": {"local": 10.0, "synced": 30.0},
         "synced_first": {"synced": [30.0, 30.0], "unsync_error": None, "local": 10.0},
         "interrupted_reset": {"interrupted": True, "sum": 20.0, "total": 2},
-        "update_while_synced": {"error": "TorchMetricsUserError", "sum": 20.0, "total": 2},
+        "interrupted_unsync": {"interrupted": True, "sum": 90.0, "total": 3},
+        "while_synced": {
+            name: {"error": "TorchMetricsUserError", "sum": 20.0, "total": 2}
+            for name in ("update", "merge_state", "load_state_dict")
+        },
     }

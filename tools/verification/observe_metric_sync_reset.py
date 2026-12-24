@@ -1,4 +1,4 @@
-"""Observe Zimtohrli around a manual sync and an interrupted reset, without verdicts.
+"""Observe Zimtohrli around manual syncs and interrupted resets, without verdicts.
 
 One process stands in for two ranks: the recipe supplies the other rank's totals.
 """
@@ -19,6 +19,12 @@ class _Interrupting(torch.Tensor):
         raise KeyboardInterrupt
 
 
+class _InterruptingItems(dict):
+    def items(self):
+        yield next(iter(super().items()))
+        raise KeyboardInterrupt
+
+
 def observe(recipe):
     if recipe["schema"] != "metric-sync-reset-recipe-v1":
         raise ValueError("unsupported metric-sync-reset schema")
@@ -27,13 +33,16 @@ def observe(recipe):
         other = recipe["other"]["sum" if value.is_floating_point() else "total"]
         return [value, torch.tensor(other, dtype=value.dtype)]
 
+    def state(spec):
+        return {
+            "sum_distance": torch.tensor(spec["sum"], dtype=torch.float64),
+            "total": torch.tensor(spec["total"], dtype=torch.int64),
+        }
+
     def fresh(**options):
         metric = Zimtohrli(distributed_available_fn=lambda: True, dist_sync_fn=gather, **options)
         metric.persistent(True)
-        metric.load_state_dict({
-            "sum_distance": torch.tensor(recipe["local"]["sum"], dtype=torch.float64),
-            "total": torch.tensor(recipe["local"]["total"], dtype=torch.int64),
-        })
+        metric.load_state_dict(state(recipe["local"]))
         return metric
 
     def totals(metric):
@@ -67,22 +76,43 @@ def observe(recipe):
     reset = {"interrupted": interrupted, **totals(metric)}
 
     metric = fresh()
-    clip = torch.linspace(-0.5, 0.5, recipe["samples"])
     metric.sync(dist_sync_fn=gather)
+    # TorchMetrics restores the sum, then the count.
+    metric._cache = _InterruptingItems(metric._cache)
     try:
-        metric.update(clip, clip)
-        error = None
-    except Exception as exc:
-        error = type(exc).__name__
-    metric.unsync()
-    update = {"error": error, **totals(metric)}
+        metric.unsync()
+        interrupted = False
+    except KeyboardInterrupt:
+        interrupted = True
+    unsync = {"interrupted": interrupted, **totals(metric)}
+
+    clip = torch.linspace(-0.5, 0.5, recipe["samples"])
+    donor = fresh()
+    donor.load_state_dict(state(recipe["other"]))
+    changes = {
+        "update": lambda metric: metric.update(clip, clip),
+        "merge_state": lambda metric: metric.merge_state(donor),
+        "load_state_dict": lambda metric: metric.load_state_dict(state(recipe["other"])),
+    }
+    while_synced = {}
+    for name, change in changes.items():
+        metric = fresh()
+        metric.sync(dist_sync_fn=gather)
+        try:
+            change(metric)
+            error = None
+        except Exception as exc:
+            error = type(exc).__name__
+        metric.unsync()
+        while_synced[name] = {"error": error, **totals(metric)}
 
     return {
         "automatic": automatic,
         "local_first": local_first,
         "synced_first": synced_first,
         "interrupted_reset": reset,
-        "update_while_synced": update,
+        "interrupted_unsync": unsync,
+        "while_synced": while_synced,
     }
 
 

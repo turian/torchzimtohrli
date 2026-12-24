@@ -797,6 +797,13 @@ def test_update_while_synced_raises_instead_of_losing_the_batch(on_step):
     for call in (metric.update, metric):
         with pytest.raises(TorchMetricsUserError, match="unsync"):
             call(preds, target)
+    other = Zimtohrli()
+    other.persistent(True)
+    other.update(preds, target)
+    # TorchMetrics already refuses merge_state() with dist_sync_on_step.
+    for call in (metric.load_state_dict,) if on_step else (metric.load_state_dict, metric.merge_state):
+        with pytest.raises(TorchMetricsUserError, match="unsync"):
+            call(other.state_dict())
     assert (metric.total.item(), metric.update_count) == (6, 1)
     metric.unsync()
     metric.update(preds, target)
@@ -824,6 +831,26 @@ def test_compute_leaves_a_manual_sync_in_place(cached):
     assert metric._should_unsync
 
 
+def test_interrupted_unsync_can_be_repeated():
+    class Interrupting(dict):
+        def items(self):
+            yield next(iter(super().items()))
+            raise KeyboardInterrupt
+
+    preds, target = _mono_pairs()
+    metric = Zimtohrli(sync_on_compute=False)
+    metric.update(preds, target)
+    local, count = metric.sum_distance.item(), metric.total.item()
+    metric.sync(dist_sync_fn=lambda value, group=None: [value, value], distributed_available=lambda: True)
+    metric._cache = Interrupting(metric._cache)
+    with pytest.raises(KeyboardInterrupt):
+        metric.unsync()
+    assert (metric.sum_distance.item(), metric.total.item()) == (2 * local, 2 * count)
+    metric._cache = dict(dict.items(metric._cache))
+    metric.unsync()
+    assert (metric.sum_distance.item(), metric.total.item()) == (local, count)
+
+
 def test_interrupted_reset_keeps_the_sum_and_count_together():
     class Interrupting(torch.Tensor):
         def detach(self):
@@ -839,6 +866,27 @@ def test_interrupted_reset_keeps_the_sum_and_count_together():
         metric.reset()
     metric.update(preds, target)
     assert metric.compute().item() == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.parametrize("setting", [{"backend": "torch"}, {"sync_on_compute": False}, {"dist_sync_on_step": True}],
+                         ids=lambda setting: next(iter(setting)))
+def test_each_setting_separates_metrics_with_equal_totals(setting):
+    collection = MetricCollection({"plain": Zimtohrli(), "other": Zimtohrli(**setting)})
+    collection.update(*_mono_pairs())
+    assert len(collection.compute_groups) == 2
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_metrics_pickled_by_old_releases_stay_apart(rebuilt):
+    collection = MetricCollection({"mono": Zimtohrli(), "stereo": Zimtohrli(channel_dim=-2)})
+    for metric in collection.values():
+        metric._defaults = dict(metric._defaults)  # Releases through 0.9.5 pickled this.
+    collection = pickle.loads(pickle.dumps(collection))
+    if rebuilt:
+        collection = MetricCollection(dict(collection.items()))
+    preds, target = _mono_pairs()
+    collection.update(preds[:2, None, :], target[:2, None, :])
+    assert len(collection.compute_groups) == 2
 
 
 @pytest.mark.parametrize("copied", [lambda m: m, copy.deepcopy, lambda m: pickle.loads(pickle.dumps(m))],

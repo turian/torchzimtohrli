@@ -257,18 +257,22 @@ def _run_wrapped_compute(
             return result
 
 
+def _refuse_while_synced(metric: "Zimtohrli", call: str) -> None:
+    # unsync() restores the earlier local totals, so it would silently drop this change.
+    if metric._is_synced:
+        raise TorchMetricsUserError(
+            f"The Metric shouldn't be synced when performing ``{call}``. "
+            "HINT: Did you forget to call ``unsync``?"
+        )
+
+
 @_compiler_disable
 def _run_wrapped_update(
     metric: "Zimtohrli", counted: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> None:
     if not metric._enable_grad and _in_autograd_backward():
         return
-    if metric._is_synced:
-        # unsync() would restore the earlier local totals and drop this batch.
-        raise TorchMetricsUserError(
-            "The Metric shouldn't be synced when performing ``update``. "
-            "HINT: Did you forget to call ``unsync``?"
-        )
+    _refuse_while_synced(metric, "update")
     # An interrupt can arrive after update has replaced the totals,
     # so we restore the totals together with the count and cache.
     with metric._device_guard(), metric._restore_on_error():
@@ -327,18 +331,7 @@ class Zimtohrli(Metric):
                 "sum_distance", default=torch.tensor(0.0, dtype=torch.float64), dist_reduce_fx="sum"
             )
             self.add_state("total", default=torch.tensor(0, dtype=torch.int64), dist_reduce_fx="sum")
-        self._defaults = _ScopedDefaults(
-            (
-                type(self),
-                self.fs,
-                self.channel_dim,
-                self.channel_reduction,
-                self.backend,
-                self.sync_on_compute,
-                self.dist_sync_on_step,
-            ),
-            self._defaults,
-        )
+        self._scope_defaults()
         self._dtype = torch.float64
 
     def _apply(self, fn: Callable, *args: Any, **kwargs: Any) -> Any:
@@ -360,6 +353,17 @@ class Zimtohrli(Metric):
         if isinstance(state, Tensor):
             return _cuda_device_guard(state.device)
         return nullcontext()
+
+    def _scope_defaults(self) -> None:
+        # Metrics pickled by old releases can lack some of these settings.
+        settings = ("fs", "channel_dim", "channel_reduction", "backend", "sync_on_compute", "dist_sync_on_step")
+        scope = (type(self), *(getattr(self, name, None) for name in settings))
+        self._defaults = _ScopedDefaults(scope, self._defaults)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        # Metrics pickled by 0.9.5 or earlier have plain defaults.
+        self._scope_defaults()
 
     def _copy_state_dict(self) -> dict[str, Any]:
         with self._device_guard(), _exit_inference():
@@ -445,6 +449,11 @@ class Zimtohrli(Metric):
                 raise OverflowError("Accumulated 'total' overflows int64 during sync")
             if not math.isfinite(_scalar_float(self.sum_distance)):
                 raise OverflowError("Accumulated 'sum_distance' overflows float64 during sync")
+
+    def unsync(self, should_unsync: bool = True) -> None:
+        """Return to the local totals, or stay synced if interrupted."""
+        with self._device_guard(), self._restore_on_error():
+            super().unsync(should_unsync)
 
     def _restore_on_error(self) -> _RestoreOnError:
         return _RestoreOnError(self)
@@ -586,6 +595,8 @@ class Zimtohrli(Metric):
                     key, state_dict[name], assign=assign
                 )
 
+        if canonical:
+            _refuse_while_synced(self, "load_state_dict")
         next_sum = canonical.get(prefix + "sum_distance", self.sum_distance)
         next_total = canonical.get(prefix + "total", self.total)
         _validate_state_pair(next_sum, next_total, context="loaded")
@@ -683,6 +694,7 @@ class Zimtohrli(Metric):
 
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
         """Merge incoming running totals onto this metric's device without mutating the source."""
+        _refuse_while_synced(self, "merge_state")
         # TorchMetrics adds one state at a time, and PyTorch promotes 0-D CPU + CUDA
         # sums onto CUDA. Validate and normalize incoming state tensors onto self's
         # device first, inside _restore_on_error so any invalid input, overflow,
