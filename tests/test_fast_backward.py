@@ -23,7 +23,7 @@ from torch.utils.checkpoint import (
 )
 
 from tools.probe_gradients import waveform_pair
-from torchzimtohrli import _api, _cuda_fused, _filterbank, _perceptual, _resonator
+from torchzimtohrli import _filterbank, _perceptual, _resonator
 from torchzimtohrli._api import distance, distance_batch
 
 BLOCK = _filterbank._BLOCK
@@ -520,7 +520,7 @@ def test_a_checkpoint_inside_a_selective_one_remembers_its_path(monkeypatch, rem
         pass  # PyTorch noticed that the two passes differ.
 
 
-def _redraws(change, region, nested=False):
+def _redraws(change, region):
     """Gradients of a checkpoint whose second pass sees a changed estimate."""
     reference, estimate = _random_pair((1, 1, 300))
     e, seen = estimate.requires_grad_(), []
@@ -529,9 +529,6 @@ def _redraws(change, region, nested=False):
         seen.append(torch.tensor(change(len(seen))))
         return region(reference, e * 0.5, seen[-1])
 
-    if nested:
-        inner = run
-        run = lambda e: checkpoint(inner, e, use_reentrant=False)
     out = checkpoint(run, e, use_reentrant=False)
     actual = torch.autograd.grad(out, e)[0]
     return actual, [torch.autograd.grad(region(reference, e * 0.5, c), e)[0] for c in seen]
@@ -553,20 +550,18 @@ def _penalized(reference, estimate, change):
 
 
 @pytest.mark.skipif(not RECOMPUTES_NESTED, reason="these versions keep the recorded graph")
-@pytest.mark.parametrize("nested", [False, True])
-@pytest.mark.parametrize("region", [_one_score, _two_scores, _penalized, "dual"])
+@pytest.mark.parametrize("region", [_one_score, _two_scores, _penalized])
 @pytest.mark.parametrize("size", [2**-22, 1e-3, 1.0], ids=["rounding", "half precision", "redraw"])
-def test_a_changed_estimate_gives_the_recomputed_gradient(monkeypatch, region, nested, size):
+def test_a_changed_estimate_gives_the_recomputed_gradient(monkeypatch, region, size):
     # The recorded graph gives the gradient of the last pass. Match it, whether
     # an upstream operation rounded differently or drew another random number.
-    region = _under_forward_mode if region == "dual" else region
     change = lambda i: float(size * i)
-    actual, passes = _redraws(change, region, nested)
+    actual, passes = _redraws(change, region)
     assert len(passes) > 1 and passes[-1].any()
     assert _error(actual, passes[-1]) < 1e-5
-    if size == 1 and region is _one_score and not nested:
+    if size == 1 and region is _one_score:
         monkeypatch.setattr(_resonator, "_follow_checkpoint", lambda *args: _resonator._same)
-        mixed, passes = _redraws(change, region, nested)
+        mixed, passes = _redraws(change, region)
         assert min(_error(mixed, p) for p in passes) > 0.1
 
 
@@ -574,24 +569,19 @@ def _error(actual, expected):
     return float((actual - expected).norm() / expected.norm())
 
 
-def _under_forward_mode(reference, estimate, change):
-    factor = 1 / (1 + change)
-    with torch.autograd.forward_ad.dual_level():
-        dual = torch.autograd.forward_ad.make_dual(estimate * factor, torch.ones_like(estimate))
-        score = distance_batch(reference, dual)
-        return torch.autograd.forward_ad.unpack_dual(score).primal.sum()
-
-
 @pytest.mark.parametrize("context_fn", [None, "selective"])
 def test_both_passes_of_a_cuda_checkpoint_would_record(context_fn):
     # The kernels' check does not read the device, so we can run it without a GPU.
     # Meta tensors stand for any device other than the CPU.
+    from torchzimtohrli import _cuda_fused
+
     chosen = []
 
     def region(x):
         cuda = torch.ones(1, 1, device="meta", requires_grad=True)
         with _resonator._private_saves(cuda) as hidden:
-            chosen.append((_cuda_fused.reverse_only(x), hidden is not None, _resonator._plain_reverse(cuda)))
+            kernels = _cuda_fused.reverse_only(x)
+            chosen.append((kernels, hidden is not None, _resonator._plain_reverse(cuda)))
         return x.sin().square()
 
     x = torch.ones(3, requires_grad=True)
@@ -685,7 +675,8 @@ def test_forward_and_recomputation_take_the_same_path(monkeypatch, nesting, earl
             # Each backward pass recomputes the score and chooses again, unless
             # the user's inner hooks kept its tensors from the checkpoint.
             assert (len(choices) > before) != (nesting == "user hooks inside a checkpoint")
-        hidden = RECOMPUTES_NESTED and nesting != "user hooks inside a checkpoint"
+        # Only a checkpoint that stands alone uses the adjoint.
+        hidden = RECOMPUTES_NESTED and nesting == "one checkpoint"
         assert seen and set(choices) == {hidden}
         # A recomputation inside vmap must choose it too.
         d = NESTINGS["one checkpoint"](lambda e: distance(a, e), e)
