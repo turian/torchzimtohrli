@@ -1836,3 +1836,18 @@ def test_forward_differentiates_the_target_alone():
     zimtohrli(preds[2:], direct).mean().backward()
     assert reference.grad.count_nonzero()
     torch.testing.assert_close(reference.grad, direct.grad)
+
+
+@pytest.mark.parametrize("assign", [False, True])
+def test_loading_keeps_a_tensor_subclass_and_promotes_its_value(assign):
+    class Tagged(torch.Tensor):
+        pass
+
+    metric = Zimtohrli()
+    metric.load_state_dict({
+        "sum_distance": torch.tensor(0.5, dtype=torch.float32).as_subclass(Tagged),
+        "total": torch.tensor(2, dtype=torch.int32).as_subclass(Tagged),
+    }, assign=assign)
+    assert type(metric.sum_distance) is Tagged and type(metric.total) is Tagged
+    assert metric.sum_distance.dtype == torch.float64 and metric.total.dtype == torch.int64
+    assert metric.compute().item() == 0.25

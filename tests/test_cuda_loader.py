@@ -1802,3 +1802,39 @@ def test_cached_walk_failure_in_fused_chunks_respects_auto_strict_explicit_and_i
     finally:
         fused._available_cache_clear()
         fused._kernels_cache_clear()
+
+
+@pytest.mark.parametrize("error", [None, OSError("libcudart.so")])
+def test_missing_pathfinder_is_named_on_request_and_silent_in_auto(monkeypatch, error):
+    from torchzimtohrli import _api
+
+    device = torch.device("cuda:0")
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    if error is None:
+        monkeypatch.setitem(sys.modules, "cuda.pathfinder", None)
+    else:
+        class Unloadable:
+            def __getattr__(self, name):
+                raise error
+        monkeypatch.setitem(sys.modules, "cuda.pathfinder", Unloadable())
+    fused.available.cache_clear()
+    try:
+        reason = fused._unavailable_reason(device)
+        assert "could not import cuda.pathfinder" in reason
+        assert reason.startswith(fused._UNAVAILABLE)
+        # An explicit request raises the named reason.
+        pcm = torch.zeros(2, 8)
+        monkeypatch.setattr(fused, "needs_grad", lambda pcm: False)
+        monkeypatch.setattr(fused, "available", lambda device: False)
+        monkeypatch.setattr(fused, "_unavailable_reason", lambda device: reason)
+        with pytest.raises(RuntimeError, match="could not import cuda.pathfinder") as raised:
+            fused.frontend(pcm)
+        assert type(raised.value) is RuntimeError
+        # Automatic dispatch takes the portable path without a warning.
+        monkeypatch.setattr(_api, "_MIN_GRADIENT_SAMPLES", 0)
+        monkeypatch.setattr(fused, "_strict_cuda_fused", lambda: False)
+        monkeypatch.setattr(fused, "_warn_fallback_once", pytest.fail)
+        cuda = SimpleNamespace(is_cuda=True, shape=(2, 8192), device=device)
+        assert _api._forward_backend(cuda, None) == "torch"
+    finally:
+        fused.available.cache_clear()
