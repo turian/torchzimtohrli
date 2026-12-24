@@ -12,7 +12,7 @@ import torch
 
 import test_cuda_stress
 from test_constants_parity import bitwise_diff
-from tools import cuda_audit, probe_gradients
+from tools import cuda_audit, modal_cuda, probe_gradients
 from torchzimtohrli import _api, _cuda_fused, zimtohrli
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -440,3 +440,46 @@ def test_cuda_stress_gradient_helper_observes_live_route_and_rejects_fused_launc
         patch.setattr(test_cuda_stress, "distance", distance_with_fused_side_effect)
         with pytest.raises(AssertionError, match="unexpectedly executed fused kernels"):
             test_cuda_stress._gradient(a, x, "cpu")
+
+
+def test_default_gpu_run_accounts_for_every_cuda_test_file():
+    """A new CUDA test file must join the default run or be named as outside it."""
+    found = {f"tests/{path.name}" for path in (REPO_ROOT / "tests").glob("test_cuda*.py")}
+    assert not set(modal_cuda.TESTS) & set(modal_cuda.NOT_DEFAULT)
+    assert found == set(modal_cuda.TESTS) | set(modal_cuda.NOT_DEFAULT)
+
+
+@pytest.mark.parametrize("flags", (["--gpu", "H100"], ["--timeout", "901"], ["--timeout", "0"]))
+def test_cuda_audit_refuses_unbounded_spend(flags, monkeypatch):
+    monkeypatch.setattr(cuda_audit, "stage", lambda *_: pytest.fail("staged"))
+    with pytest.raises(SystemExit) as refusal:
+        cuda_audit.main(["--commit", "0" * 40, *flags])
+    assert refusal.value.code == 2
+
+
+def test_modal_launcher_refuses_other_gpus(monkeypatch):
+    monkeypatch.setattr(modal_cuda, "stage", lambda *_: pytest.fail("staged"))
+    monkeypatch.setattr("sys.argv", ["modal_cuda.py", "--commit", "0" * 40, "--gpu", "H100"])
+    with pytest.raises(SystemExit) as refusal:
+        modal_cuda.main()
+    assert refusal.value.code == 2
+
+
+@pytest.mark.parametrize("launcher", ("modal_cuda", "cuda_audit"))
+def test_launchers_refuse_an_unpublished_commit_before_allocating(launcher, monkeypatch):
+    import sys
+    import urllib.error
+    import urllib.request
+
+    def missing(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", None, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", missing)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    argv = ["--commit", "0" * 40, "--run"]
+    monkeypatch.setattr(sys, "argv", [f"{launcher}.py", *argv])
+    module = {"modal_cuda": modal_cuda, "cuda_audit": cuda_audit}[launcher]
+    monkeypatch.setattr(module, "stage", lambda *_: pytest.fail("staged"))
+    monkeypatch.setattr(module, "modal_run", lambda *_: pytest.fail("allocated"))
+    with pytest.raises(SystemExit, match="not downloadable from public GitHub"):
+        module.main() if launcher == "modal_cuda" else module.main(argv)

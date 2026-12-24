@@ -42,19 +42,34 @@ threads and validation. Each check prints one `CUDA_STRESS` JSON line.
 SASS/CUBIN compilation (`--gpu-architecture=sm_XY` via `nvrtcGetCUBIN`) for
 both `frontend.cu` and `walk.cu`, plus driver-versus-NVRTC compatibility
 checks (`cuDriverGetVersion` against `nvrtcVersion`) and negative controls.
+[`tests/test_cuda_streams.py`](../tests/test_cuda_streams.py) checks that the
+fused kernels follow the current stream,
+[`tests/test_cuda_walk_chunking.py`](../tests/test_cuda_walk_chunking.py) checks
+split walks and
+[`tests/test_cuda_invariants.py`](../tests/test_cuda_invariants.py) checks index
+bounds, compile output and walk edge cases. The stress battery compares CPU and
+CUDA distances within `1e-4`, far above the gaps measured so far. Its
+sensitivity to small numerical errors therefore rests on the exact alignment
+decisions.
+
 CPU CI skips the CUDA-only tests. [`tools/modal_cuda.py`](../tools/modal_cuda.py) runs
-the tests of any commit in one ephemeral Modal sandbox (one A100-40GB, two
+the tests of a public commit in one ephemeral Modal sandbox (one A100-40GB, two
 CPU cores, 16 GiB, 300 seconds) on a digest-pinned PyTorch 2.14.1+cu130
 image. Without `--run` it only stages the commit.
 
 ```sh
-git fetch origin pull/219/head   # any commit present locally
+git fetch origin pull/219/head   # --run needs a commit public on GitHub
 uv run --script tools/modal_cuda.py --commit "$(git rev-parse FETCH_HEAD)" --run
 uv run --script tools/modal_cuda.py --commit "$sha" --gpu none --run   # CPU dry run
 uv run --script tools/modal_cuda.py --commit "$sha" --platform hf --flavor t4-small --run
 ```
 
-Arguments after `--` replace the default selection of CUDA test files.
+Arguments after `--` replace the default selection of CUDA test files. The
+default leaves out the CPU guards, the execution contracts and the two
+multi-GPU files. The only Modal GPU accepted is `A100-40GB`, or `none`. We have
+not timed the default selection since the stream, chunking and invariant files
+joined it, so it may not fit the 300-second sandbox.
+
 `--env TORCHZIMTOHRLI_FULL_CUDA=1` passes an opt-in switch. The script
 header pins the Modal client to 1.7.0, and `make check-deps` scans it. Each
 invocation is one metered attempt, so we record its app or job ID, exit
@@ -68,11 +83,22 @@ holds the measured receipts.
 [`tests/test_constants_parity.py`](../tests/test_constants_parity.py) walks every
 module-level numeric table, registered module buffer, metric state tensor, and
 device-computed coefficient table in torchzimtohrli to check determinism on CPU
-and zero-ULP bitwise parity between CPU and CUDA when a GPU is available.
+and zero-ULP bitwise parity between CPU and CUDA when a GPU is available. Its
+CPU negative controls (one ULP and signed zero) exercise the comparison
+function on synthetic tensors. On CPU alone the file checks inventory
+completeness and determinism, so a constant that changes identically on every
+device goes unnoticed. Most collected tensors are host values copied to the
+device, whose parity holds by construction. The filterbank coefficients and the
+initial phase are computed there. Integer constants are skipped, and a new
+table computed inside a function must be added to `collect_device_constants` by
+hand.
 
 [`tools/cuda_audit.py`](../tools/cuda_audit.py) runs a compact GPU qualification
 pass outside the installed package on a Modal L4 sandbox, or locally via
-`--worker` on a CUDA host. It runs under `PYTORCH_NO_CUDA_MEMORY_CACHING=1` and
+`--worker` on a CUDA host. This is self-qualification: the script holds its own
+tolerances and verdicts inside this repository, and paired-verification claims
+belong to [verifyzimtohrli](https://github.com/turian/verifyzimtohrli). It runs
+under `PYTORCH_NO_CUDA_MEMORY_CACHING=1` and
 NVRTC `-lineinfo` and performs these checks.
 
 - It verifies four planted `compute-sanitizer` positive controls. They are a
@@ -90,7 +116,8 @@ NVRTC `-lineinfo` and performs these checks.
   `_alignment._WALK_SOURCE`, and checks planted `--fmad=true` and off-by-one
   `_FIR` stride controls.
 - It compares fused and unfused CUDA (`0 ULP`), CPU and CUDA
-  energy/distance, six non-contiguous or special views, eight-lane heterogeneous
+  drive, energy and paths exactly and CPU and CUDA distances within `1e-6`
+  absolute (measured runs have shown `0 ULP`), six non-contiguous or special views, eight-lane heterogeneous
   batch isolation, backward finiteness, and pinned Google C++ `Pyohrli` scores.
 
 To check a published wheel on the CUDA worker we install it in a clean
@@ -126,3 +153,7 @@ CUDA Inductor outer-loop smoke checks.
 ```sh
 uv run --script tools/cuda_audit.py --commit "$(git rev-parse HEAD)" --run
 ```
+
+With `--run` the commit must be public on GitHub. The launcher accepts only an
+L4 and a timeout of at most 900 seconds. We post a receipt for each GPU run on
+the [CUDA stress catalog](https://github.com/turian/torchzimtohrli/issues/229).

@@ -7,7 +7,8 @@
 Modal (default): one ephemeral sandbox, one A100-40GB (or ``--gpu none``),
 at most two CPU cores, 16 GiB and 300 seconds, always terminated. Hugging Face
 Jobs (``--platform hf``): one job on ``--flavor`` with a ten-minute timeout.
-Without ``--run`` we only stage and print the plan. Arguments after ``--``
+Without ``--run`` we only stage and print the plan. With it, the commit must be
+downloadable from public GitHub. Arguments after ``--``
 replace the default pytest selection. Run with ``uv run --script``.
 See docs/cuda-alignment.md.
 """
@@ -18,6 +19,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 
 # pytorch/pytorch:2.14.1-cuda13.0-cudnn9-runtime, Python 3.12, CUDA 13.0.3.
@@ -25,7 +27,12 @@ IMAGE = "pytorch/pytorch@sha256:3c0b174a1339193a5bcc4b37d737c9f5ca3c4782a2293d38
 PACKAGES = ("torchmetrics==1.9.0", "pytest==9.2.0", "packaging==26.4", "numpy==2.5.5",
             "scipy==1.18.1", "uv-build==0.13.13")
 TESTS = ("tests/test_cuda_stress.py", "tests/test_cuda.py", "tests/test_cuda_alignment.py",
-         "tests/test_cuda_fused.py", "tests/test_cuda_loader.py", "tests/test_cuda_walk.py")
+         "tests/test_cuda_fused.py", "tests/test_cuda_loader.py", "tests/test_cuda_walk.py",
+         "tests/test_cuda_streams.py", "tests/test_cuda_walk_chunking.py", "tests/test_cuda_invariants.py")
+# CUDA test files outside the default run: the guards run on CPU, the multi-GPU files
+# need two devices, and the execution contracts are selected after "--".
+NOT_DEFAULT = ("tests/test_cuda_audit_guards.py", "tests/test_cuda_exec_contracts.py",
+               "tests/test_cuda_multigpu.py", "tests/test_cuda_multigpu_audit.py")
 SOURCE = "https://codeload.github.com/turian/torchzimtohrli/tar.gz/"
 # Print the device, driver, runtime, build and the precision and determinism flags in force.
 ENVIRONMENT = r"""
@@ -65,6 +72,15 @@ def stage(commit, directory):
     subprocess.run(["git", "archive", "--format=tar.gz", "-o", str(archive), commit],
                    cwd=Path(__file__).resolve().parents[1], check=True)
     return archive
+
+
+def require_public_commit(commit):
+    """Stop unless anyone can download the commit from GitHub."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(SOURCE + commit, method="HEAD"), timeout=30):
+            pass
+    except OSError as error:
+        raise SystemExit(f"{commit} is not downloadable from public GitHub ({error}); push it first")
 
 
 def modal_run(args, archive, tests):
@@ -108,7 +124,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--platform", choices=("modal", "hf"), default="modal")
-    parser.add_argument("--gpu", default="A100-40GB", help="Modal GPU, or none for CPU only")
+    parser.add_argument("--gpu", choices=("A100-40GB", "none"), default="A100-40GB",
+                        help="Modal GPU, or none for CPU only")
     parser.add_argument("--flavor", default="t4-small", help="Hugging Face Jobs flavor")
     parser.add_argument("--env", action="append", default=[], metavar="TORCHZIMTOHRLI_X=1",
                         help="Opt-in test switch; repeatable. No other variables are passed.")
@@ -125,6 +142,8 @@ def main():
     if gpu and any(e.startswith("TORCHZIMTOHRLI_STRESS_DEVICE=") for e in args.env):
         parser.error("a GPU run needs no TORCHZIMTOHRLI_STRESS_DEVICE; use --gpu none for a dry run")
     args.exports = "".join(f"export {e}; " for e in args.env)
+    if args.run:
+        require_public_commit(args.commit)
     tests = tests or list(TESTS)
     if args.platform == "hf":
         command = hf_command(args, tests)

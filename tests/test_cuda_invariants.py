@@ -297,6 +297,7 @@ def test_nvrtc_all_supported_archs_compile_frontend_and_walk():
 
 
 def test_sass_disassembly_forbids_unintended_fma_with_negative_control():
+    """Check the flags copied here; test_cuda_loader.py pins the ones the product passes."""
     nvrtc, archs = _load_nvrtc_or_skip()
     if not _has_cubin_api(nvrtc):
         pytest.skip("NVRTC CUBIN API unavailable")
@@ -371,6 +372,7 @@ def _deterministic_audio(batch: int, samples: int, seed: int) -> torch.Tensor:
 
 def _silence_and_padding_cases():
     # (target_cpu [B, 1, T], preds_cpu [B, 1, T])
+    # The two all-zero cases are the only ones here that exercise walk ties.
     zeros_4096 = torch.zeros((2, 1, 4096), dtype=torch.float32)
     zeros_4513 = torch.zeros((2, 1, 4513), dtype=torch.float32)
 
@@ -489,7 +491,9 @@ def test_silence_and_zero_padding_fused_walk_parity(
 
 @cuda
 @torch.no_grad()
-def test_cuda_walk_nan_divergence_negative_control():
+def test_cuda_walk_nan_divergence_characterization():
+    # Characterizes behaviour outside the walk's finite-input contract, raised in
+    # https://github.com/turian/torchzimtohrli/issues/275. It is not a requirement.
     # Document the finite interior-delta precondition of _cuda_walk: on a (1, 2, 2)
     # zero grid with local[0, 1, 1] = NaN, _cuda_walk takes (0, 0) -> (1, 0) because
     # `diag <= down && diag <= right` is false while `down <= right` (DBL_MAX <= DBL_MAX)
@@ -671,7 +675,7 @@ def test_frontend_fir_boundary_guard_negative_control():
 
     # Production fir keeps lane 0 identically zero.
     prod_fir, _, _ = _cuda_fused._kernels(device)
-    prod_filtered = pcm.new_empty(2, lanes, samples)
+    prod_filtered = pcm.new_full((2, lanes, samples), float("nan"))
     prod_fir(
         grid=((pcm.numel() + 127) // 128, 1, 1),
         block=(128, 1, 1),
@@ -694,7 +698,7 @@ def test_frontend_fir_boundary_guard_negative_control():
         "fir",
         [b"--fmad=false"],
     )
-    mutated_filtered = pcm.new_empty(2, lanes, samples)
+    mutated_filtered = pcm.new_full((2, lanes, samples), float("nan"))
     mutated_fir(
         grid=((pcm.numel() + 127) // 128, 1, 1),
         block=(128, 1, 1),
@@ -714,7 +718,7 @@ def test_fir_subnormal_sentinel_with_ftz_negative_control():
 
     # Production fir preserves subnormal 2^-127 (0x00400000).
     prod_fir, _, _ = _cuda_fused._kernels(device)
-    out = torch.empty((2, 1, 1), dtype=torch.float32, device=device)
+    out = torch.full((2, 1, 1), float("nan"), device=device)
     prod_fir(grid=(1, 1, 1), block=(128, 1, 1), args=[pcm, taps, out, 1, 1])
     assert out[0, 0, 0].view(torch.int32).item() == 0x00400000
     assert out[1, 0, 0].view(torch.int32).item() == 0x00400000
@@ -727,7 +731,7 @@ def test_fir_subnormal_sentinel_with_ftz_negative_control():
         "fir",
         [b"--fmad=false", b"--ftz=true"],
     )
-    out_ftz = torch.empty((2, 1, 1), dtype=torch.float32, device=device)
+    out_ftz = torch.full((2, 1, 1), float("nan"), device=device)
     ftz_fir(grid=(1, 1, 1), block=(128, 1, 1), args=[pcm, taps, out_ftz, 1, 1])
     assert out_ftz[0, 0, 0].view(torch.int32).item() == 0x00000000
     assert out_ftz[1, 0, 0].view(torch.int32).item() == 0x00000000
