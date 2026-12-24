@@ -32,7 +32,7 @@ Because this harness drives Google's C++ code with adversarial inputs, any refer
 - [`branches.py`](../weekly/branches.py): Steers short inputs toward exact alignment ties, silence, onsets at frame edges, gains down to the smallest subnormal and single frames. We fail if a named branch is never reached, a path differs or a score differs by more than the triage threshold. We otherwise shorten the worst case and save it. We run it in the [weekly workflow](../../.github/workflows/weekly.yml), where GitHub's runner supplies the compiler and Google's source.
 - [`saved_cases.py`](saved_cases.py): Saves comparisons as recipes that rebuild their inputs, and counts the comparisons that ran.
 - [`replay.py`](../weekly/replay.py): Rebuilds saved comparisons and scores them again. The weekly job also uses it to plant a wrong tie-break, find it, replay it in a new process and confirm that the real scorer passes.
-- [`modal_fuzz.py`](modal_fuzz.py): Modal launcher (`uv run --script tools/pyohrli_fuzz/modal_fuzz.py`). Dry-runs staging unless `--run` is passed.
+- [`modal_fuzz.py`](modal_fuzz.py): Modal launcher (`uv run --script tools/pyohrli_fuzz/modal_fuzz.py`). Dry-runs staging unless `--run` is passed. Modal uploads what a file link points to, so we exit with code 2 on a staged link that points outside the hashed files of its tree. A sandbox's private witness report is discarded when the sandbox is terminated, so we reproduce a failing case outside it to keep its witness.
 
 ## Tie-flip classification
 
@@ -40,8 +40,8 @@ Whenever `|torch - cpp|` exceeds the triage threshold (`--abs-tol`), we compare 
 
 - If any `±1 ULP` probe reaches an agreeing DTW path yet still exceeds the triage threshold or produces a non-finite distance, we classify the case as `same_path_divergence`.
 - If any `±1 ULP` probe produces a non-finite distance on disagreeing paths, we reject it unconditionally as `path_divergence`.
-- Otherwise, if at least one `±1 ULP` probe reaches positive same-path agreement within the triage threshold and either side's perturbed path matches the other's baseline path, we classify the case as a discrete `dtw_tie_flip`.
-- Otherwise, if either side's path flips under `±1 ULP` without reaching positive same-path agreement onto the other side's baseline path, we classify the case as `unresolved_path_sensitive` (never excused as a tie flip).
+- Otherwise, if at least one `±1 ULP` probe reaches same-path agreement within the triage threshold and that same probe's path is one of the two baseline paths, we classify the case as a discrete `dtw_tie_flip`.
+- Otherwise, if either side's path flips under `±1 ULP`, or the sides agree only on a third path, we classify the case as `unresolved_path_sensitive` (never excused as a tie flip).
 - Otherwise, both paths are locally stable under `±1 ULP` perturbation and we classify the case as a `path_divergence`.
 
 ## Saved comparisons

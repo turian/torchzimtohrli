@@ -96,6 +96,16 @@ such as `cuda:0` selects a GPU. The checkpoint stands alone, with no other hook 
 it. The node names show whether it used the recorded graph, as on `main`, or the
 hand-written pass from the `checkpoint-adjoint` branch, which is not on `main` yet. The verifier derives the expected gradient itself.
 
+## Observe the memory that the CUDA adjoint hands its kernels
+
+We use `observe_negated_cotangent.py` with `verify_wheel.py` to check
+[negated cotangents](https://github.com/turian/torchzimtohrli/issues/459). PyTorch can
+mark a tensor as negated without changing its memory, and a kernel reads the memory.
+The JSON recipe on stdin holds `cases`, each with `lanes`, `samples`, `negated` and
+the `drive` and `energy` cotangents. We replace the compiled kernels with stand-ins
+on CPU and return the memory that each cotangent's kernel would read. No kernel
+arithmetic runs, so this says nothing about the gradient that a GPU computes.
+
 ## Observe the CUDA loader
 
 We install the exact wheel and its metrics dependencies in a clean environment
@@ -140,9 +150,14 @@ vectors of 48,000 samples.
 python -I tools/verification/observe_gpu_sweep.py "$WHEEL" < quiet.f32 > "$SKU.json"
 ```
 
+To run it outside a checkout, we copy `gpu_loader.py` into the same directory
+as `observe_gpu_sweep.py`, which finds it there. The environment also needs
+NumPy and the CUDA bindings.
+
 We run the [loader probe](gpu_loader.py) first. In the same process we
 record the public distances for each pair alone and in reversed batch
 order on CPU, eager CUDA, automatic CUDA and explicit fused CUDA. We keep
 the channel axis in the batch record. The loader counts refer to its own
-probe. We use [the independent reader](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md)
+probe. They show which kernels ran on the loader's inputs, and do not show
+which kernels ran on the quiet inputs. We use [the independent reader](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md)
 for the waveform digest, device checks and comparison with Google.

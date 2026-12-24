@@ -242,7 +242,10 @@ grid of local costs one diagonal at a time. One CUDA block per lane then
 computes the prefixes and walks forward, keeping three diagonals in
 34,728 bytes of shared memory per block. We disable multiply-add contraction
 so the discounted product rounds before the addition. We retain the same
-tie order and stop at the first edge.
+tie order and stop at the first edge. These rules assume finite costs. The
+kernel takes the smaller cost with `fmin`, which ignores a NaN operand,
+while the rolling PyTorch walk takes it with `torch.minimum`, which keeps
+it. A NaN cost could therefore send the two walks along different paths.
 
 For $F$ frames we limit each walk grid to $L_c F^2 \leq 64 \times 681^2$
 cells before allocation. When a legal batch of $L$ lanes exceeds that
