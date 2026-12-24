@@ -156,6 +156,34 @@ def test_clean_mono_stereo_ancillary_chunks_and_fact_round_trip(tmp_path):
     assert "Channel mean" in stdout.getvalue()
 
 
+def _extensible(*, size=22, valid_bits=16, mask=3, subformat=1) -> bytes:
+    guid = struct.pack("<I", subformat) + bytes.fromhex("00001000800000aa00389b71")
+    return struct.pack("<HHI", size, valid_bits, mask) + guid
+
+
+def test_extensible_pcm16_matches_plain_pcm16_and_other_variants_are_rejected(tmp_path):
+    data = _pcm16_bytes([-32768, 32767, 1000, -1000])
+    path = tmp_path / "input.wav"
+    for channels, mask in ((1, 4), (2, 3), (2, 0)):
+        path.write_bytes(_build_wav(data, channels=channels))
+        plain = read_pcm16(path)
+        path.write_bytes(
+            _build_wav(data, channels=channels, format_tag=0xFFFE, fmt_extra=_extensible(mask=mask))
+        )
+        assert torch.equal(read_pcm16(path), plain)
+    for extra, message in (
+        (_extensible(subformat=3), "expected uncompressed mono or stereo PCM16"),
+        (_extensible()[:-1] + b"\x00", "expected uncompressed mono or stereo PCM16"),
+        (_extensible(valid_bits=12), "valid bits differ"),
+        (_extensible(size=0), "invalid extensible fmt chunk"),
+        (b"", "invalid extensible fmt chunk"),
+        (_extensible() + b"\x00\x00", "invalid extensible fmt chunk"),
+    ):
+        path.write_bytes(_build_wav(data, format_tag=0xFFFE, fmt_extra=extra))
+        with pytest.raises(ValueError, match=message):
+            read_pcm16(path)
+
+
 def test_zero_frame_wav_is_rejected_but_one_silent_frame_scores(tmp_path):
     empty, silent = tmp_path / "empty.wav", tmp_path / "silent.wav"
     for path, frames in ((empty, 0), (silent, 1)):
