@@ -115,7 +115,7 @@ jobs:
           PYTHON
           "$torch_only/bin/python" -m pytest -q --durations=15
       - name: Test the source tree
-        run: uv run --locked --offline --no-sync python -m pytest -q --durations=15
+        run: make box-test PYTEST_ARGS="-q --durations=15"
       - name: Record CPU recurrence drift on the pinned diagnostic inputs
         if: matrix.python == '3.13.18'
         env:
@@ -186,6 +186,9 @@ jobs:
               --verify-manifest "$GITHUB_WORKSPACE/dist/manifest.json" \
               --expected-sha256 "$MANIFEST" --check-installed-wheel
           "$py" -m pytest -q "$GITHUB_WORKSPACE/tests/test_observe_edges.py" -k final_clamp
+          # vmap detection uses private functorch helpers, so a new PyTorch can drop it.
+          PYTHONPATH="$GITHUB_WORKSPACE" \
+            "$py" -m pytest -q "$GITHUB_WORKSPACE/tests/test_gradient_paths.py" -k vmap_is_rejected
       - name: Exercise the inclusive clamp boundary on Torch 2.13 CPU
         if: matrix.python == '3.13.18'
         env:

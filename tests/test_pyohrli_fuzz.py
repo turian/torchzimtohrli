@@ -118,6 +118,20 @@ for raw in sys.stdin:
 """)
 
 
+class ArrayPerturbationTests(unittest.TestCase):
+    def test_driver_array_step_matches_the_tested_scalar_step(self):
+        # The driver perturbs NumPy arrays; its step must be the one the protocol helpers make.
+        import numpy as np
+
+        words = (0x00000000, 0x80000000, 0x00000001, 0x80000001, 0x007FFFFF, 0x00800000,
+                 0x3E800000, 0xBE800000, 0x3F7FFFFF, 0xBF7FFFFF, 0x3F800000, 0xBF800000)
+        values = np.array(words, dtype=np.uint32).view(np.float32)
+        for direction in (-1, 1):
+            stepped = fuzz_driver._perturb_array_1ulp(values, direction)
+            expected = np.array(protocol.perturb_f32_ulp(values.tolist(), direction), dtype=np.float32)
+            self.assertEqual(stepped.view(np.uint32).tolist(), expected.view(np.uint32).tolist())
+
+
 class ClassifierSoundnessTests(unittest.TestCase):
     def setUp(self) -> None:
         self.p_a = "1" * 64
