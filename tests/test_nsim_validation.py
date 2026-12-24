@@ -189,12 +189,54 @@ def test_nsim_vmap_under_grad_masks_out_of_range_lengths():
     assert expected.any()
     assert torch.equal(torch.func.vmap(grad)(a_v, b_v, p_v, l_v), expected)
 
-    bad_lengths = l_v.clone()
-    bad_lengths[0] = 99
-    value = torch.func.vmap(torch.func.grad_and_value(lambda x, y, p, n: nsim(x, y, p, n).sum()))
-    _, similarity = value(a_v, b_v, p_v, bad_lengths)
-    assert torch.isnan(similarity[0])
-    assert torch.equal(similarity[1], nsim(a_v[1], b_v[1], p_v[1], l_v[1])[0])
+
+@pytest.mark.parametrize("fault", ["length", "path"])
+def test_nsim_mapped_gradient_of_a_bad_lane_is_nan_not_zero(fault):
+    # The second pair of lanes shares one batch with a bad lane. A zero gradient
+    # for the bad lane would be silent: torch.func.grad returns no value to check.
+    a, b, paths, lengths = _valid_operands()
+    a_v, b_v, p_v, l_v = (x.unsqueeze(1).clone() for x in (a, b, paths, lengths))
+    total = lambda x, y, p, n: nsim(x, y, p, n).sum()
+    grad = torch.func.grad(total, argnums=(0, 1))
+    expected = [grad(a_v[i], b_v[i], p_v[i], l_v[i]) for i in range(2)]
+    if fault == "length":
+        l_v[0] = 99
+    else:
+        p_v[0, 0, 1, 0] = 99
+
+    for transform in (grad, torch.func.jacrev(total, argnums=(0, 1))):
+        got = torch.func.vmap(transform)(a_v, b_v, p_v, l_v)
+        for operand in range(2):
+            assert torch.isnan(got[operand][0]).all()
+            assert torch.equal(got[operand][1], expected[1][operand])
+    forward = torch.func.vmap(torch.func.jacfwd(nsim))(a_v, b_v, p_v, l_v)
+    assert torch.isnan(forward[0]).all() and torch.isfinite(forward[1]).all()
+
+
+@pytest.mark.parametrize("fault", ["length", "path"])
+def test_nsim_compiles_as_one_graph_and_marks_a_bad_lane(fault):
+    a, b, paths, lengths = _valid_operands()
+    expected = nsim(a, b, paths, lengths)
+    reference = a.clone().requires_grad_()
+    (expected_grad,) = torch.autograd.grad(nsim(reference, b, paths, lengths).sum(), reference)
+
+    torch._dynamo.reset()
+    compiled = torch.compile(nsim, backend="aot_eager", fullgraph=True)
+    assert torch.equal(compiled(a, b, paths, lengths), expected)
+
+    if fault == "length":
+        lengths[0] = 99
+    else:
+        paths[0, 1, 0] = 99
+    similarity = compiled(a, b, paths, lengths)
+    assert torch.isnan(similarity[0]) and torch.equal(similarity[1], expected[1])
+    # _TrailingSum has a custom jvp, which Dynamo cannot trace with gradients on,
+    # so the compiled backward runs without fullgraph.
+    similarity = torch.compile(nsim, backend="aot_eager")(reference, b, paths, lengths)
+    assert torch.isnan(similarity[0]) and torch.equal(similarity[1], expected[1])
+    (grad,) = torch.autograd.grad(similarity.sum(), reference)
+    assert torch.isnan(grad[0]).all()
+    assert torch.equal(grad[1], expected_grad[1])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")

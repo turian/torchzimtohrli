@@ -28,15 +28,30 @@ and approximately 0.35355.
 
 ## What happens to an out-of-range operand?
 
-The internal `nsim` function takes a length per lane and path coordinates.
-An eager CPU call raises `ValueError` when a length or an active coordinate is
-out of range. A CUDA call, a call under `torch.func.vmap` (also around
-`torch.func.grad`) and a call under `torch.compile` cannot read these values
-without a device-to-host transfer or data-dependent control flow. They return
-NaN for that lane and leave the other lanes unchanged, so the caller must check
-for it. With `validate_operands=True`, an eager call raises `ValueError` on any
-device, and a call under either transform raises `RuntimeError`. The public
-scorer builds its own lengths and paths and refuses `vmap` over waveforms.
+The internal `nsim` function takes a length per lane and path coordinates. An
+eager CPU call raises `ValueError` when a length or an active coordinate is out
+of range. Reading these values takes a device-to-host transfer on CUDA and
+data-dependent control flow under `torch.func.vmap` or `torch.compile`, so
+`nsim` does not read them on a CUDA call, under `torch.compile`, or under `vmap`
+over `lengths` (also around `torch.func.grad`). A bad lane then has a NaN
+similarity and a NaN derivative with respect to every element of its `reference`
+and `estimate`, and the other lanes are unchanged. We make the derivative NaN
+because `torch.func.grad` returns no similarity to inspect, and a zero gradient
+would pass for a real one. The derivative stays NaN when a caller drops the bad
+lane's similarity after the call, so we filter bad lanes out of the operands
+instead.
+
+`nsim` recognizes `vmap` from `lengths` alone. On CPU, a `vmap` over `paths`
+with a shared `lengths` therefore raises PyTorch's data-dependent control-flow
+error, even for valid operands. On CPU, a `vmap` that shares both `paths` and
+`lengths` behaves like an eager call and raises `ValueError` for a bad one.
+
+With `validate_operands=True`, an eager call raises `ValueError` on any device,
+and a call under `vmap` over `lengths` raises `RuntimeError`. `torch.compile`
+with `fullgraph=True` cannot compile such a call. Without `fullgraph`, PyTorch
+runs the check eagerly, so valid operands return the score and bad ones raise
+`ValueError`. The public scorer builds its own lengths and paths and refuses
+`vmap` over waveforms.
 
 ## Checking the operands
 
