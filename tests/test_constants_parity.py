@@ -5,7 +5,9 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import pkgutil
+import re
 import struct
+import sys
 from typing import Any
 
 import pytest
@@ -13,7 +15,7 @@ import torch
 from torch import Tensor
 
 import torchzimtohrli
-from torchzimtohrli import _filterbank, _resonator
+from torchzimtohrli import _alignment, _filterbank, _resonator
 
 _FLOAT64_SCALAR_MODULES = frozenset({"torchzimtohrli._alignment"})
 
@@ -285,3 +287,26 @@ def test_cuda_constants_and_buffers_match_cpu_bitwise():
     _, mismatches = compare_device_constants(cpu, cuda)
     if mismatches:
         pytest.fail(f"CPU-vs-CUDA constant/buffer mismatches: {mismatches}")
+
+
+def _walk_literals(source: str) -> set[str]:
+    """Hex words of every floating literal in the CUDA walk source."""
+    literals = re.findall(r"(?<![\w.])\d+\.\d+(?:[eE][+-]?\d+)?", source)
+    return {float(text).hex() for text in literals}
+
+
+def test_cuda_walk_literals_match_independent_authorities():
+    """The walk has no tables to compare at run time, so check its literals here."""
+    expected = {
+        (0.0).hex(),  # the origin of the cumulative grid
+        # std::numeric_limits<double>::max(), the border cost of Google's DTW.
+        sys.float_info.max.hex(),
+        # `static const double kMul00 = 0.90394786214451761;` in cpp/zimt/zimtohrli.cc at
+        # google/zimtohrli bca3c9cd, written here as its binary64 value.
+        "0x1.ced24112664ecp-1",
+    }
+    assert _walk_literals(_alignment._WALK_SOURCE) == expected
+    # One changed digit of the discount must not pass.
+    planted = _alignment._WALK_SOURCE.replace("0.90394786214451761", "0.90394786214451772")
+    assert planted != _alignment._WALK_SOURCE
+    assert _walk_literals(planted) != expected
