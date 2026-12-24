@@ -6,12 +6,13 @@
 """Rotate the combined FIR and resonator drive into overlapping energy frames."""
 
 import math
+from itertools import chain
 from typing import NamedTuple
 
 import torch
 from torch import Tensor
 
-from ._resonator import _plain_reverse
+from ._resonator import _plain_reverse, _private_saves, _refuse_inner_graph
 
 _BLOCK = 564
 # Samples per group in the adjoint. Whole frames made temporaries large enough
@@ -236,9 +237,34 @@ class _FrameEnergy(torch.autograd.Function):
                 _run(drive, ctx.coeff, ctx.chunk_size), drive, grad, create_graph=True
             )
         else:
+            if not tape:
+                pairs: list[tuple[Tensor, Tensor]] = []
+                _run(drive, ctx.coeff, ctx.chunk_size, pairs)
+                tape = [*chain(*zip(*pairs))]
             samples = drive.shape[1]
             result = _adjoint(grad, tape[:samples], tape[samples:], ctx.coeff)
         return result, None, None
+
+
+class _UntapedFrameEnergy(_FrameEnergy):
+    """Save only the drive, and run the recurrence again during backward.
+
+    A checkpoint exists to save memory, so inside one we do not keep the tape.
+    """
+
+    @staticmethod
+    def forward(drive, coeff, chunk_size):
+        return _run(drive, coeff, chunk_size)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        drive, ctx.coeff, ctx.chunk_size = inputs
+        ctx.save_for_backward(drive)
+
+    @staticmethod
+    def vmap(info, in_dims, *operands):
+        # PyTorch skips this rule when vmap wraps none of the operands.
+        raise RuntimeError("a mapped drive must use the recorded graph")
 
 
 def frame_energy(drive: Tensor, *, chunk_size: int | None = None) -> Tensor:
@@ -250,7 +276,12 @@ def frame_energy(drive: Tensor, *, chunk_size: int | None = None) -> Tensor:
     if type(chunk_size) is not int or chunk_size < 1:
         raise ValueError("chunk_size must be a positive integer")
     coeff = _coefficients(drive.device)
-    # The adjoint holds the coefficients constant.
-    if _plain_reverse(drive) and not any(c.requires_grad for c in coeff):
-        return _FrameEnergy.apply(drive, coeff, chunk_size)
-    return _run(drive, coeff, chunk_size)
+    with _private_saves(drive) as hooked:
+        # The adjoint holds the coefficients constant.
+        if _plain_reverse(drive) and not any(c.requires_grad for c in coeff):
+            node = _UntapedFrameEnergy if hooked else _FrameEnergy
+            return node.apply(drive, coeff, chunk_size)
+        energy = _run(drive, coeff, chunk_size)
+        if hooked:
+            _refuse_inner_graph(energy, drive)
+        return energy

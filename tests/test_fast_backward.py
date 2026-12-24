@@ -213,7 +213,7 @@ def _offloaded(reference, estimate, v):
 
 @pytest.mark.parametrize("transform,adjoints", [
     (_forward_mode, 0), (_forward_over_reverse, 0), (_closed_over, 0),
-    (_batched_rows, 1), (_dual_cotangent, 1), (_twice, 2), (_recomputed, 0), (_offloaded, 0),
+    (_batched_rows, 1), (_dual_cotangent, 1), (_twice, 2), (_recomputed, 1), (_offloaded, 1),
 ])
 def test_other_derivatives_match_and_use_the_expected_path(monkeypatch, transform, adjoints):
     a, x = waveform_pair(BLOCK + 40)
@@ -241,10 +241,20 @@ def _by_batch(out, wrt, seeds):
     return torch.autograd.grad(out, wrt, seeds, is_grads_batched=True)[0]
 
 
+def _by_jacfwd(out, wrt, seeds):
+    row = torch.func.jacfwd(lambda c: torch.autograd.grad(out, wrt, c)[0])(torch.tensor(1.0))
+    return torch.stack([c * row for c in seeds])
+
+
 def _random_pair(shape):
     gen = torch.Generator().manual_seed(3)
     reference = torch.rand(shape, generator=gen) * 1.6 - 0.8
     return reference, reference * 0.5 + 0.1 * torch.rand(shape, generator=gen)
+
+
+def _penalty(reference, estimate):
+    d = distance_batch(reference, estimate).sum()
+    return torch.autograd.grad(d, estimate, create_graph=True)[0].square().sum()
 
 
 # Function of the reference, estimate and a weight, the weight's shape, and the
@@ -257,6 +267,7 @@ REGIONS = {
     "second loss after": (
         lambda a, e, w: distance_batch(a, e).sum() + (e - a).square().mean(), (), "e"),
     "weight before": (lambda a, e, w: w.sin() + distance_batch(a, e).sum(), (), "w"),
+    "gradient penalty": (lambda a, e, w: _penalty(a, e) + w.sin(), (), "w"),
 }
 
 
@@ -288,12 +299,90 @@ def test_checkpointed_regions_match_inside_vmap(monkeypatch, region, shape, earl
         assert expected.any() and torch.equal(actual, expected), pullback.__name__
 
 
-def test_a_checkpoint_that_changes_path_gives_a_wrong_gradient(monkeypatch):
-    # Without the hook test, the recomputation inside vmap uses the recorded
-    # graph and the forward does not. This region then fails silently.
+@pytest.mark.parametrize("pullback", [_by_vmap, _by_jacfwd])
+def test_a_checkpoint_that_sees_two_paths_gives_a_wrong_gradient(monkeypatch, pullback):
+    call = lambda: _region_gradients(monkeypatch, "scalar weight after", (1, 1, 300), pullback)
+    actual, expected = call()
+    assert torch.equal(actual, expected)
+    # Without the hook test, the checkpoint sees what we save. A recomputation
+    # inside a transform uses the recorded graph and the forward does not, so
+    # this region fails silently.
     monkeypatch.setattr(_resonator, "_saved_tensors_hooks_active", lambda: False)
-    actual, expected = _region_gradients(monkeypatch, "scalar weight after", (1, 1, 300), _by_vmap)
-    assert (actual - expected).abs().amax() > 1
+    actual, expected = call()
+    assert (actual - expected).abs().amax() > 1e-2
+
+
+def _penalty_gradients(pullback):
+    reference, estimate = _random_pair((1, 1, 300))
+    e = estimate.requires_grad_()
+    out = _penalty(reference, e)
+    seeds = torch.tensor([1.0, -2.0])
+    rows = torch.stack([torch.autograd.grad(out, e, c, retain_graph=True)[0] for c in seeds])
+    out = checkpoint(
+        lambda e: _penalty(reference, e), e, use_reentrant=False, determinism_check="none")
+    return pullback(out, e, seeds), rows
+
+
+def test_gradient_penalty_in_a_checkpoint_needs_one_path(monkeypatch):
+    # The inner backward saves tensors that the checkpoint does see.
+    for pullback in (_by_vmap, _by_nested_vmap, _by_batch):
+        actual, expected = _penalty_gradients(pullback)
+        assert (actual - expected).norm() < 1e-5 * expected.norm() and expected.any()
+    _plant(monkeypatch, _resonator, "_plain_reverse", " or _saved_tensors_hooks_active()", "")
+    monkeypatch.setattr(_filterbank, "_plain_reverse", _resonator._plain_reverse)
+    try:
+        actual, expected = _penalty_gradients(_by_vmap)
+    except (RuntimeError, AssertionError):
+        return  # The checkpoint noticed that the two passes differ.
+    assert (actual - expected).norm() > 1e-2 * expected.norm()
+
+
+def test_gradient_penalty_refuses_two_paths_under_forward_mode():
+    # Forward mode wraps the score when it recomputes nested checkpoints, but
+    # the forward pass used the adjoint.
+    reference, estimate = _random_pair((1, 1, 300))
+    e, w = estimate.requires_grad_(), torch.tensor(0.2, requires_grad=True)
+    nested = lambda region: checkpoint(
+        lambda e, w: checkpoint(region, e, w, use_reentrant=False, determinism_check="none"),
+        e, w, use_reentrant=False, determinism_check="none")
+    # Older versions of PyTorch cannot recompute nested checkpoints there at all.
+    unsupported = "_NoopSaveInputs"
+    out = nested(lambda e, w: _penalty(reference, e) + w.sin())
+    with pytest.raises(RuntimeError, match=f"create_graph=True inside a checkpoint|{unsupported}"):
+        _by_jacfwd(out, w, torch.ones(1))
+    # Without the inner backward, the two paths still give the right gradient.
+    out = nested(lambda e, w: distance_batch(reference, e).sum() + w.sin())
+    try:
+        actual = _by_jacfwd(out, w, torch.ones(1))
+    except RuntimeError as error:
+        if unsupported not in str(error):
+            raise
+        pytest.skip("this PyTorch cannot recompute nested checkpoints in forward mode")
+    assert torch.equal(actual, w.detach().cos()[None])
+
+
+def _private_bytes(monkeypatch, samples):
+    """Bytes that a checkpointed forward keeps for the front end."""
+    a, x = waveform_pair(samples)
+    kept = {}
+
+    def pack(t):
+        kept[t.untyped_storage().data_ptr()] = t.untyped_storage().nbytes()
+        return t
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_resonator, "_same", pack)
+        _checkpoint(lambda e: distance(a, e), x.requires_grad_())
+    return sum(kept.values())
+
+
+def test_checkpointed_forward_keeps_only_the_filter_inputs(monkeypatch):
+    samples = 2 * BLOCK
+    # Observed 32 bytes per sample: the drive, the excitation and both resonator
+    # outputs, which the carries point into, as float32 in two lanes.
+    assert 0 < _private_bytes(monkeypatch, samples) < 48 * samples
+    monkeypatch.setattr(_filterbank, "_UntapedFrameEnergy", _filterbank._FrameEnergy)
+    assert _private_bytes(monkeypatch, samples) > 1000 * samples
 
 
 @pytest.mark.parametrize("samples", [1, 2, 5, 17, 40])
@@ -353,7 +442,12 @@ def test_forward_and_recomputation_take_the_same_path(monkeypatch, nesting, earl
             # Each backward pass recomputes the score and chooses again, unless
             # the user's inner hooks kept its tensors from the checkpoint.
             assert (len(choices) > before) != (nesting == "user hooks inside a checkpoint")
-    assert seen and not any(choices)
+        # A recomputation inside vmap must choose it too.
+        d = NESTINGS["one checkpoint"](lambda e: distance(a, e), e)
+        before = len(choices)
+        rows = _by_vmap(d, e, torch.tensor([1.0, -2.0]))
+        assert len(choices) > before and torch.equal(rows[0], expected)
+    assert seen and all(choices)
 
 
 def test_disabled_hooks_do_not_disable_the_adjoint(monkeypatch):

@@ -6,6 +6,7 @@
 """Build the scalar drive for each independent lane of the rotator bank."""
 
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from itertools import chain
 from typing import NamedTuple
 
@@ -57,6 +58,10 @@ _transforms_active = getattr(torch._C, "_are_functorch_transforms_active", lambd
 _is_functorch_wrapped = getattr(torch._C._functorch, "is_functorch_wrapped_tensor", lambda _: True)
 
 
+# Without this helper we record every call, so both passes of a checkpoint agree.
+_DETECTS_WRAPPERS = hasattr(torch._C._functorch, "is_functorch_wrapped_tensor")
+
+
 class DriveTrace(NamedTuple):
     """[lane, physical sample] values, with accumulators after each update."""
 
@@ -83,8 +88,7 @@ def _saved_tensors_hooks_active() -> bool:
     """Whether a saved-tensor hook, such as a checkpoint's, is on PyTorch's stack.
 
     PyTorch refuses to disable hooks while one is active, and restores the
-    caller's setting either way. Any other refusal also counts as active, which
-    selects the slower recorded graph.
+    caller's setting either way. Any other refusal also counts as active.
     """
     try:
         with torch.autograd.graph.disable_saved_tensors_hooks("checking for active hooks"):
@@ -93,22 +97,64 @@ def _saved_tensors_hooks_active() -> bool:
         return True
 
 
+@contextmanager
+def _private_saves(tensor: Tensor) -> Iterator[bool]:
+    """Keep what a CPU recurrence saves away from the caller's saved-tensor hooks.
+
+    A non-reentrant checkpoint matches saved tensors by position. If its forward
+    and its recomputation save different tensors, it can return a wrong gradient
+    silently, even for work after the score. Inside this context it sees none of
+    ours, so its positions cannot depend on the path that either pass takes.
+
+    We yield whether hooks are active. Code that yields values one at a time
+    must finish inside the context. CUDA tensors always use the recorded graph,
+    so their saves stay visible and a checkpoint can still free them.
+    """
+    if tensor.device.type == "cpu" and _saved_tensors_hooks_active():
+        with torch.autograd.graph.saved_tensors_hooks(_same, _same):
+            yield True
+    else:
+        yield False
+
+
+def _same(tensor: Tensor) -> Tensor:
+    return tensor
+
+
+def _refuse_inner_graph(recorded: Tensor, source: Tensor) -> None:
+    """Refuse create_graph=True under hooks through a score that a transform wraps.
+
+    A checkpoint can wrap our input in only one of its passes, for example when
+    forward mode recomputes nested checkpoints. The other pass then uses the
+    adjoint. An inner backward that records its own graph would save different
+    tensors in each, so we raise instead of trusting the checkpoint to notice.
+    """
+    if _DETECTS_WRAPPERS and _is_functorch_wrapped(source) and recorded.requires_grad:
+        recorded.register_hook(_check_inner_graph)
+
+
+def _check_inner_graph(grad: Tensor) -> None:
+    if torch.is_grad_enabled() and _saved_tensors_hooks_active():
+        raise RuntimeError(
+            "create_graph=True inside a checkpoint or other saved-tensor hook does not "
+            "support a torch.func transform of the score; move one of them outside"
+        )
+
+
 def _plain_reverse(*tensors: Tensor) -> bool:
     """Whether only CPU reverse mode can differentiate this call.
 
-    Forward-mode duals, torch.func transforms and saved-tensor hooks keep the
-    recorded operations. An active transform matters even when it wraps none
-    of these tensors.
+    Forward-mode duals and torch.func transforms keep the recorded operations.
+    An active transform matters even when it wraps none of these tensors.
 
-    A non-reentrant checkpoint matches saved tensors by position. Its forward
-    and its recomputation both run under hooks, so the hook test sends both to
-    the recorded graph. Without it they can differ, and the checkpoint can
-    return a wrong gradient silently.
+    Under hooks we ignore a transform that wraps none of them. A checkpoint can
+    run its forward normally and its recomputation inside torch.func.vmap. If
+    the region itself calls backward with create_graph=True, that inner backward
+    saves tensors too, and they match only if both passes use the same node.
     """
     return (
         torch.is_grad_enabled()
-        and not _saved_tensors_hooks_active()
-        and not _transforms_active()
+        and (not _transforms_active() or _saved_tensors_hooks_active())
         and any(t.requires_grad for t in tensors)
         and all(
             t.device.type == "cpu"
@@ -140,9 +186,17 @@ class _Resonate(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, excitation, x, y):
-        ctx.save_for_backward(excitation, x, y)
+    def forward(excitation, x, y):
         return _replay_stacked(excitation, x, y)
+
+    @staticmethod
+    def setup_context(ctx, inputs, outputs):
+        ctx.save_for_backward(*inputs)
+
+    @staticmethod
+    def vmap(info, in_dims, *operands):
+        # PyTorch skips this rule when vmap wraps none of the operands.
+        raise RuntimeError("a mapped excitation must use the recorded graph")
 
     @staticmethod
     def backward(ctx, grad_x, grad_y):
@@ -169,9 +223,11 @@ class _Resonate(torch.autograd.Function):
 
 def _resonate(excitation: Tensor, x: Tensor, y: Tensor) -> Iterable[tuple[Tensor, Tensor]]:
     """Replay a supplied resonator FIR output, returning each post-update state."""
-    if not _plain_reverse(excitation, x, y):
-        return _replay(excitation, x, y)
-    xs, ys = _Resonate.apply(excitation, x, y)
+    with _private_saves(excitation) as hooked:
+        if not _plain_reverse(excitation, x, y):
+            replayed = _replay(excitation, x, y)
+            return list(replayed) if hooked else replayed
+        xs, ys = _Resonate.apply(excitation, x, y)
     return zip(xs.unbind(dim=1), ys.unbind(dim=1))
 
 

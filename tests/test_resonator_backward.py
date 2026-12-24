@@ -96,8 +96,9 @@ def test_hook_detection_leaves_every_setting_alone():
 
 @pytest.mark.parametrize("fault", [False, True])
 def test_checkpointed_work_after_the_score_keeps_its_gradient(monkeypatch, fault):
-    # Without hook detection the recomputation inside vmap saves different
-    # tensors from the forward, and w silently receives a wrong gradient.
+    # Without hook detection the checkpoint sees what the front end saves. Its
+    # recomputation inside vmap then saves different tensors from the forward,
+    # and w silently receives a wrong gradient.
     if fault:
         monkeypatch.setattr(_resonator, "_saved_tensors_hooks_active", lambda: False)
     target, preds = waveform_pair(300)

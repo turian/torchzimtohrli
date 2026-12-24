@@ -256,11 +256,16 @@ channel lanes are independent to the bit, we compute per-example gradients in
 one backward pass through `zimtohrli(preds, target).sum()` (or
 `zimtohrli(preds, target, channel_dim=-2).sum()`).
 
-Inside any saved-tensor hook, including non-reentrant
-`torch.utils.checkpoint.checkpoint` and `torch.autograd.graph.save_on_cpu`, we
-use the graph that PyTorch records. A checkpoint therefore takes the same path
-in its forward pass and its recomputation. These calls do not get the speed or
-memory savings of the [CPU adjoint](filterbank.md#cpu-backward).
+Saved-tensor hooks, including non-reentrant `torch.utils.checkpoint.checkpoint`
+and `torch.autograd.graph.save_on_cpu`, do not see the tensors that the CPU
+resonator and filterbank save. A checkpoint therefore matches its other saved
+tensors correctly whichever path its two passes take, and checkpointed scores
+use the [CPU adjoint](filterbank.md#cpu-backward). They keep only the filter
+inputs until backward. A gradient penalty (`create_graph=True`) inside a
+checkpoint raises `RuntimeError` if forward mode then transforms the score, as
+`torch.func.jacfwd` does when it recomputes nested checkpoints. A checkpointed
+forward that carries forward-mode tangents keeps its recorded CPU graph until
+backward. On CUDA the hooks see every saved tensor.
 
 The `B*C*T <= 16,384` autograd cap bounds only **primal input elements** for a
 single first-order forward or reverse pass. Dense transforms (`jacrev`,

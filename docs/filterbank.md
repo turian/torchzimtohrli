@@ -94,11 +94,8 @@ autograd's order, and on our signals the first derivatives agree
 tests plant a dropped carry, a lost overlap, a missing decay and reversed
 operands in the adjoint, and reject each one.
 
-With `create_graph=True`, forward-mode tangents, `torch.func` transforms,
-saved-tensor hooks or CUDA inputs we differentiate the original operations.
-Checkpointed scores therefore gain nothing: a non-reentrant checkpoint matches
-saved tensors by position, so its two passes must record the same operations.
-We also use the recorded graph for every call if PyTorch drops either private
+With `create_graph=True`, forward-mode tangents, `torch.func` transforms or
+CUDA inputs we differentiate the original operations. We also use the recorded graph for every call if PyTorch drops either private
 function that we use to detect transforms, so gradients stay right but slower.
 The outer pass of a Hessian product also crosses the adjoint. It sums in a
 different order and agreed with the recorded graph to 1.2e-6 relative error.
@@ -127,6 +124,39 @@ machines. Across five boxes, the long mono pair gave 2.0 to 2.9.
 For the long mono pair only, resident memory grew by a median of 272 MiB before
 backward with the recorded graph and 73 MiB with the adjoint. The serial
 forward loop is now the largest cost for long lanes.
+
+### Checkpoints
+
+A non-reentrant checkpoint matches saved tensors by position. If its forward and
+its recomputation take different paths, it can return a wrong gradient silently,
+even for work after the score. Under saved-tensor hooks on CPU we therefore keep
+both filters' saved tensors away from the caller's hooks. We save only the filter
+inputs and run the filterbank again during backward, so a checkpoint still frees
+the per-sample state. Under hooks we also use the adjoint when an active
+`torch.func.vmap` maps none of our inputs. Otherwise a gradient penalty inside the
+region would save different tensors when its recomputation runs inside `vmap`.
+[Tests](../tests/test_fast_backward.py) remove each rule and show the failure.
+
+A `torch.func` transform can still wrap the score in one pass only, for example
+when forward mode recomputes nested checkpoints. First derivatives stay right
+because the checkpoint sees none of our tensors. A gradient penalty in that region
+raises `RuntimeError`.
+
+We timed forward plus backward inside one non-reentrant checkpoint, on one thread
+with PyTorch 2.14.1 and an Intel Xeon. We report medians of 12 calls from three
+processes, and the growth in peak resident memory on the first call:
+
+| Batch, channels, samples | Recorded ms | Adjoint ms | Ratio | Recorded MiB | Adjoint MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1, 1, 16,384 | 4,598 | 1,591 | 2.89 | 586 | 69 |
+| 1, 2, 8,192 | 2,316 | 870 | 2.66 | 317 | 55 |
+| 2, 2, 4,096 | 1,156 | 458 | 2.53 | 255 | 55 |
+| 4, 2, 2,048 | 643 | 274 | 2.35 | 242 | 55 |
+| 8, 2, 1,024 | 298 | 166 | 1.79 | 187 | 57 |
+| 16, 1, 1,024 | 295 | 173 | 1.70 | 185 | 57 |
+| 32, 1, 512 | 168 | 125 | 1.34 | 126 | 62 |
+
+Reentrant checkpoints already used the adjoint, and their times did not change.
 
 ## Subnormal decay on Intel CPUs
 
