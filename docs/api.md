@@ -313,7 +313,7 @@ These calls use the slower recorded graph, and hooks see every saved tensor:
 - every CUDA checkpoint, which therefore does not use the faster
   [CUDA gradient kernels](filterbank.md#cuda-backward).
 
-One error in PyTorch itself remains here. On every version we tested, from 2.5 to
+An error in PyTorch itself remains with hooks around a checkpoint. On every version we tested, from 2.5 to
 2.16, a non-reentrant checkpoint with `determinism_check="none"` can give a wrong
 gradient without a warning if it is wrapped in `save_on_cpu`, or in hooks whose
 unpack function returns a view, and `torch.func.jacfwd` or `torch.func.jvp` is
