@@ -1,7 +1,8 @@
 """Direction and liveness of the waveform gradient on short seeded clips.
 
 The direction, route, tail and clamp cases are mono 4,096-sample clips at
-48 kHz (eight frames); the short-input cases use 1 to 565 samples. Every case
+48 kHz (eight frames); the short-input cases use 1 to 565 samples, and the
+long-clip cases 16,384 samples (thirty frames). Every case
 is inside the 16,384-sample autograd limit. We compare the gradient with the
 distance itself, never with a second gradient implementation.
 """
@@ -13,7 +14,7 @@ import torch
 from torch.autograd import forward_ad
 
 from tools.probe_gradients import clamp_boundary_zero
-from torchzimtohrli import _api, _perceptual
+from torchzimtohrli import _api, _filterbank, _perceptual
 from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import nsim
@@ -756,15 +757,13 @@ def test_a_single_sample_is_never_read():
         assert similarity == 1.0 and before.item() == 0
 
 
-@pytest.mark.parametrize("family", ["gain", "noise", "lowpass", "clip", "dropout"])
-def test_gradient_matches_the_secant_over_twenty_nine_frames(family):
-    """The longest clip that autograd accepts, on a route that stays fixed."""
+def _long_pair(family: str) -> tuple[torch.Tensor, torch.Tensor]:
+    """The longest clip that autograd accepts: thirty frames, the last partial."""
     samples = 16_384
     reference = (torch.rand(samples, generator=_rng(0)) * 2 - 1) * 0.4
     other = torch.rand(samples, generator=_rng(3)) * 2 - 1
-    third = slice(samples // 3, samples // 2)
     dropped = reference.clone()
-    dropped[third] = 0
+    dropped[samples // 3 : samples // 2] = 0
     estimate = {
         "gain": reference * 0.5,
         "noise": reference + 0.05 * other,
@@ -772,15 +771,49 @@ def test_gradient_matches_the_secant_over_twenty_nine_frames(family):
         "clip": reference.clamp(-0.15, 0.15),
         "dropout": dropped,
     }[family]
-    _, g = gradient(reference, estimate)
-    direction = -g / g.abs().max()
+    return reference, estimate
+
+
+def _secant_and_slope(
+    reference: torch.Tensor, estimate: torch.Tensor, g: torch.Tensor, direction: torch.Tensor
+) -> tuple[float, float]:
     step = 3e-3
-    points = torch.stack(
-        (estimate, estimate - step * direction, estimate + step * direction)
-    ).clamp(-1, 1)
+    direction = direction / direction.abs().max()
+    points = torch.stack((estimate, estimate - step * direction, estimate + step * direction))
     references = reference.expand(3, -1)
     routes = _routes_batch(references, points)
     assert routes[0] == routes[1] == routes[2]
     _, low, high = _score_batch(references, points)
-    # Curvature and binary32 spacing stayed below 6% on the measured cases.
-    assert (high - low) / (2 * step) == pytest.approx(float(g @ direction), rel=0.15)
+    return (high - low) / (2 * step), float(g @ direction)
+
+
+@pytest.mark.parametrize("family", ["gain", "noise", "lowpass", "clip", "dropout"])
+def test_gradient_matches_the_secant_over_thirty_frames(family):
+    """On a route that stays fixed, along the gradient and toward the reference."""
+    reference, estimate = _long_pair(family)
+    _, g = gradient(reference, estimate)
+    assert g.any()
+    # A step along the gradient alone never probes samples where it is zero.
+    for direction in (-g, reference - estimate):
+        secant, slope = _secant_and_slope(reference, estimate, g, direction)
+        # Curvature and binary32 spacing, on Linux CPU.
+        assert secant == pytest.approx(slope, rel=0.15)
+
+
+@pytest.mark.parametrize("family", ["gain", "noise"])
+def test_a_gradient_erased_from_the_ninth_frame_is_detected(monkeypatch, family):
+    reference, estimate = _long_pair(family)
+    adjoint = _filterbank._adjoint
+    start = 8 * _filterbank._BLOCK
+
+    def erased(*args):
+        result = adjoint(*args)
+        result[:, start:] = 0
+        return result
+
+    monkeypatch.setattr(_filterbank, "_adjoint", erased)
+    _, g = gradient(reference, estimate)
+    # The resonator's lookahead carries a few live samples past the cut.
+    assert g[: start - 64].any() and not g[start + 64 :].any()
+    secant, slope = _secant_and_slope(reference, estimate, g, reference - estimate)
+    assert secant != pytest.approx(slope, rel=0.5)
