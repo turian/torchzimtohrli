@@ -278,6 +278,130 @@ def sweep(pyohrli_dir, pairs=400, gradients=60):
     emit("gradients", pairs=gradients, max_relative_l2_cuda_vs_cpu=worst_relative, max_abs=worst_abs)
 
 
+# --- follow-up ---------------------------------------------------------------
+
+def ftz_variants():
+    """Which spelling and order of the option reaches the SASS through these bindings?"""
+    from cuda.bindings import nvrtc
+
+    check, tool = _cuda_fused._checked, nvdisasm()
+    source = _cuda_fused._FIR + _cuda_fused._RESONATE + _cuda_fused._BANK
+    working = None
+    for flags in ([b"--fmad=false"], [b"--fmad=false", b"--ftz=true"], [b"--ftz=true", b"--fmad=false"],
+                  [b"--fmad=false", b"-ftz=true"], [b"--fmad=false", b"--use_fast_math"]):
+        program = check(nvrtc.nvrtcCreateProgram(source.encode(), b"frontend.cu", 0, [], []))
+        _cuda_fused._compile(nvrtc, program, [b"--gpu-architecture=sm_89", *flags])
+        cubin = bytearray(check(nvrtc.nvrtcGetCUBINSize(program)))
+        check(nvrtc.nvrtcGetCUBIN(program, cubin))
+        check(nvrtc.nvrtcDestroyProgram(program))
+        with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+            f.write(bytes(cubin))
+            f.flush()
+            text = subprocess.run([tool, f.name], capture_output=True, text=True, check=True).stdout
+        found = dict(collections.Counter(re.findall(r"\b(F(?:ADD|MUL|FMA)(?:32I)?(?:\.FTZ)?)\b", text)))
+        names = [x.decode() for x in flags]
+        emit("ftz_variant", flags=names, ops=found)
+        if working is None and b"--use_fast_math" not in flags and found.get("FMUL.FTZ", 0) > 20:
+            working = list(flags)
+    emit("ftz_working", flags=working and [x.decode() for x in working])
+    if working is None:
+        return
+    original = _cuda_fused._compile
+    _cuda_fused._compile = lambda n, p, f: original(n, p, [f[0], *working])
+    _cuda_fused._kernels.cache_clear()
+    for samples in (565, 4097):
+        pcm = subnormal_signals(samples)
+        drive = _resonator.drive(pcm)
+        gpu_drive, gpu_energy = _cuda_fused.frontend(pcm.cuda())
+        emit("subnormal", build="control_ftz_effective", samples=samples,
+             drive_bits_differing=differing(gpu_drive, drive),
+             energy_bits_differing=differing(gpu_energy, _filterbank.frame_energy(drive)))
+    _cuda_fused._compile = original
+    _cuda_fused._kernels.cache_clear()
+
+
+def unequal_scores():
+    from torchzimtohrli._api import _diagnose
+
+    generator = torch.Generator().manual_seed(20261224)
+    lengths = (1, 32, 563, 564, 565, 1128, 4097, 8192, 16000, 48000)
+    with torch.no_grad():
+        for i in range(400):
+            samples = lengths[i % len(lengths)]
+            a = signal(i % 5, samples, generator)
+            b = (a + 10.0 ** (-1 - i % 4) * (torch.rand(samples, generator=generator) - 0.5)).clamp(-1, 1)
+            if i % 7 == 0:
+                b = signal((i + 1) % 5, samples, generator)
+            cpu = float(zimtohrli(b, a, backend="torch"))
+            fused = float(zimtohrli(b.cuda(), a.cuda(), backend="cuda_fused"))
+            if cpu == fused:
+                continue
+            eager = float(zimtohrli(b.cuda(), a.cuda(), backend="torch"))
+            x = _diagnose(a[None, None], b[None, None])
+            y = _diagnose(a[None, None].cuda(), b[None, None].cuda())
+            fields = {}
+            for name in ("drive", "energy", "reference", "estimate", "scaled_reference",
+                         "scaled_estimate", "lengths", "similarity", "distances"):
+                left, right = getattr(x, name), getattr(y, name).cpu()
+                if left.is_floating_point() and left.dtype == torch.float32:
+                    fields[name] = differing(left, right)
+                else:
+                    fields[name] = int((left != right).sum())
+            steps = int(x.lengths.max())
+            fields["paths"] = int((x.paths[:, :steps] != y.paths.cpu()[:, :steps]).sum())
+            emit("unequal_score", case=i, samples=samples, cpu=cpu, cuda_fused=fused, cuda_torch=eager,
+                 differing_elements_cpu_vs_cuda=fields)
+
+
+def gradient_gaps():
+    generator = torch.Generator().manual_seed(20261224)
+    # Skip the draws of the score sweep so the cases match the first gradient pass.
+    lengths = (1, 32, 563, 564, 565, 1128, 4097, 8192, 16000, 48000)
+    for i in range(400):
+        samples = lengths[i % len(lengths)]
+        signal(i % 5, samples, generator)
+        torch.rand(samples, generator=generator)
+        if i % 7 == 0:
+            signal((i + 1) % 5, samples, generator)
+    worst = {}
+    for i in range(60):
+        samples = (33, 564, 565, 1700, 4097, 8192)[i % 6]
+        a = signal(i % 5, samples, generator)
+        b = (a + 0.01 * (torch.rand(samples, generator=generator) - 0.5)).clamp(-1, 1)
+        cpu = gradient(a, b, "torch")
+        kernel = gradient(a.cuda(), b.cuda(), "auto")
+        eager = gradient(a.cuda(), b.cuda(), "torch")
+        for name, x, y in (("kernel_vs_cpu", kernel, cpu), ("eager_cuda_vs_cpu", eager, cpu),
+                           ("kernel_vs_eager_cuda", kernel, eager)):
+            for side, g, e in zip(("reference", "estimate"), x[1:], y[1:]):
+                relative = float((g - e).norm() / e.norm()) if e.norm() > 0 else 0.0
+                if relative >= worst.get(name, {}).get("relative", -1):
+                    worst[name] = dict(relative=relative, case=i, samples=samples, kind=i % 5, side=side,
+                                       norm=float(e.norm()), score=float(y[0]))
+    emit("gradient_gaps", worst=worst)
+
+
+def remaining_mutants():
+    for name in ("bank_always_folds", "no_resolve_neg", "resonate_reordered"):
+        for test in ("tests/test_cuda_fused.py", "tests/test_cuda_gradient.py", "tests/test_cuda.py"):
+            try:
+                run = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q", "-x", "--tb=line", "-p", "no:cacheprovider",
+                     "-p", "tools.verification.probe_cuda_claims", test],
+                    cwd=ROOT, env={**os.environ, "PROBE_MUTANT": name}, capture_output=True, text=True,
+                    timeout=100)
+            except subprocess.TimeoutExpired:
+                emit("mutant", name=name, test=test, outcome="TIMEOUT")
+                continue
+            lines = run.stdout.splitlines()
+            emit("mutant", name=name, test=test,
+                 outcome="survived" if run.returncode == 0 else f"exit {run.returncode}",
+                 failed=[x[:300] for x in lines if x.startswith("FAILED")][:2],
+                 tail=lines[-1][:200] if lines else "")
+            if run.returncode:
+                break
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pyohrli-dir", required=True)
@@ -286,7 +410,7 @@ def main():
     deadline = time.monotonic() + args.budget
     emit("environment", gpu=torch.cuda.get_device_name(0), torch=torch.__version__)
     failed = 0
-    for stage in (sass, subnormals, lambda: sweep(args.pyohrli_dir), lambda: mutants(deadline)):
+    for stage in (ftz_variants, unequal_scores, gradient_gaps, remaining_mutants):
         try:
             stage()
         except Exception as error:
