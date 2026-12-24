@@ -533,6 +533,7 @@ def _uneven_ddp_worker(rank: int, world_size: int, port: int, backend: str, samp
         "init_method": f"tcp://127.0.0.1:{port}",
         "rank": rank,
         "world_size": world_size,
+        "timeout": datetime.timedelta(seconds=60),
     }
     if backend == "nccl":
         init_kwargs["device_id"] = device
@@ -571,7 +572,8 @@ def _uneven_ddp_worker(rank: int, world_size: int, port: int, backend: str, samp
         assert metric.total.item() == (6 if rank == 0 else 3)
 
         _check_uneven_gradient(rank, mono_p[5:8], mono_t[5:8])
-        _check_training_paths(rank, mono_p[5:8], mono_t[5:8])
+        clips = [5, 4, 7]  # Losing any one of them moves every gradient past its tolerance.
+        _check_training_paths(rank, mono_p[clips], mono_t[clips])
         _check_rank_overflow(rank, device)
         computed_mono = metric.compute()
         assert computed_mono.dtype == torch.float32
