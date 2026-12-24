@@ -981,3 +981,83 @@ def test_identical_metrics_still_share_a_compute_group():
     collection.update(preds[1:], target[1:])
     for value in collection.compute().values():
         torch.testing.assert_close(value, zimtohrli(preds, target).double().mean().float(), rtol=1e-6, atol=1e-7)
+
+
+def _out_of_step_worker(rank: int, store: str) -> None:
+    torch.set_num_threads(1)
+    if "GLOO_SOCKET_IFNAME" not in os.environ:
+        if sys.platform == "darwin":
+            os.environ["GLOO_SOCKET_IFNAME"] = "lo0"
+        elif sys.platform.startswith("linux"):
+            os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    preds, target = _mono_pairs()
+    preds, target = preds[:1], target[:1]
+    bad = preds.clone()
+    bad[..., 0] = float("nan")
+
+    def assert_refused(metric, call):
+        total, calls = metric.total.item(), metric.update_count
+        with pytest.raises(RuntimeError, match="out of step"):
+            call()
+        assert (metric.total.item(), metric.update_count, metric._is_synced) == (total, calls, False)
+
+    # A call before the process group exists is not one that the ranks must share.
+    early = Zimtohrli(dist_sync_on_step=True)
+    if rank == 0:
+        early(preds, target)
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{store}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        # Matching calls, with reset() between, raise nothing.
+        for matching in (early, Zimtohrli(dist_sync_on_step=True)):
+            matching(preds, target)
+            matching.compute()
+            matching.reset()
+            matching(preds, target)
+            matching.compute()
+
+        # forward() rejects a batch on rank 1 alone: both ranks raise at the next step.
+        rejected = Zimtohrli(dist_sync_on_step=True)
+        rejected(preds, target)
+        if rank == 1:
+            with pytest.raises(ValueError, match="finite"):
+                rejected(bad, target)
+        assert_refused(rejected, lambda: rejected(preds, target))
+        # The counts can agree again, but the refusal stays on both ranks.
+        assert_refused(rejected, (lambda: rejected(preds, target)) if rank == 0 else rejected.compute)
+
+        # Known miss: rank 1 skips a batch without calling forward(), so one step
+        # pairs wrongly before the counts differ.
+        skipped = Zimtohrli(dist_sync_on_step=True)
+        skipped(preds, target)
+        skipped(preds, target)
+        assert_refused(skipped, (lambda: skipped(preds, target)) if rank == 0 else skipped.compute)
+
+        # Without step synchronization a rank may skip a batch.
+        default = Zimtohrli()
+        if rank == 1:
+            with pytest.raises(ValueError, match="finite"):
+                default(bad, target)
+        default(preds, target)
+        default.compute()
+        assert default.total.item() == 1
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_gloo_refuses_forward_calls_out_of_step(tmp_path):
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("torch.distributed gloo backend unavailable")
+    _spawn_with_strict_timeout(
+        _out_of_step_worker,
+        args=(str(tmp_path / "store"),),
+        nprocs=2,
+        wall_timeout_seconds=60.0,
+    )
