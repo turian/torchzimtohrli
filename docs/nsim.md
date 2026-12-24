@@ -19,7 +19,11 @@ We compute the trailing mean $M$ with sequential float32 prefix sums along
 time and then frequency. For aligned input $x$, the variance term is
 $M((x-M(x))^2)$. Each cell uses its own mean before we apply the window
 again. Covariance uses the product of the two corresponding residuals.
-We apply the native structure floor, widen the two nonlinear factors to
+We raise the intensity and structure factors to powers with Google's binary32
+exponents, which we pass to Torch as tensors. A Python float exponent is
+binary64, and Torch versions narrow it at different points: 2.14.1 does so in
+its vector kernel and 2.16.0 does not, so their scores could differ by one
+float32 step. We apply the native structure floor, widen the two nonlinear factors to
 float64 before multiplying, average over valid cells and apply Google's
 final float32 similarity clamp. Each channel distance is one minus this
 similarity. We expose the individual distances, their arithmetic mean or

@@ -117,7 +117,7 @@ jobs:
           # The next step prints its log and fails with its exit status.
           (
             status=0
-            uv run --locked --offline --no-sync python -m pytest -q --durations=15 || status=$?
+            make box-test PYTEST_ARGS="-q --durations=15" || status=$?
             echo "$status" > "$RUNNER_TEMP/metrics-suite.status"
           ) > "$RUNNER_TEMP/metrics-suite.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/metrics-suite.pid"
@@ -198,6 +198,9 @@ jobs:
               --verify-manifest "$GITHUB_WORKSPACE/dist/manifest.json" \
               --expected-sha256 "$MANIFEST" --check-installed-wheel
           "$py" -m pytest -q "$GITHUB_WORKSPACE/tests/test_observe_edges.py" -k final_clamp
+          # vmap detection uses private functorch helpers, so a new PyTorch can drop it.
+          PYTHONPATH="$GITHUB_WORKSPACE" \
+            "$py" -m pytest -q "$GITHUB_WORKSPACE/tests/test_gradient_paths.py" -k vmap_is_rejected
       - name: Exercise the inclusive clamp boundary on Torch 2.13 CPU
         if: matrix.python == '3.13.18'
         env:
