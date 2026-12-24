@@ -548,20 +548,23 @@ def mutant_names(mutants: Path | None) -> list[str]:
 
 
 def build_shrink_script(args: argparse.Namespace, scorer_commit: str, mutants: list[str]) -> str:
-    """Run the shrinking search on the scorer, then on each changed copy of it."""
+    """Run the shrinking search on the scorer and on each changed copy of it."""
     command = shlex.join([
         "/opt/python/bin/python3.13", "-u", f"/inputs/harness/{HARNESS_DIR}/shrink.py",
         "--worker-bin", WORKER_BIN, "--scorer-commit", scorer_commit,
         "--examples", str(args.shrink_examples), "--seed", str(args.seed),
         "--threshold", str(args.abs_tol),
     ])
-    return "; ".join([
-        f"mkdir -m 700 {SHRINK_DIR}",
-        f"{command} --output {SHRINK_DIR}/scorer.jsonl",
-        # PYTHONPATH precedes the installed scorer. Each file names the package it loaded.
-        *(f"echo Changed copy {name}; env PYTHONPATH=/inputs/mutants/{name} {command} "
-          f"--output {SHRINK_DIR}/{name}.jsonl" for name in mutants),
-    ])
+    # PYTHONPATH precedes the installed scorer. Each file names the package it loaded.
+    searches = [f"{command} --output {SHRINK_DIR}/scorer.jsonl"] + [
+        f"env PYTHONPATH=/inputs/mutants/{name} {command} --output {SHRINK_DIR}/{name}.jsonl" for name in mutants
+    ]
+    # Each search uses one CPU thread, so they run side by side.
+    return (
+        f"mkdir -m 700 {SHRINK_DIR}; pids=; "
+        + " ".join(f"{search} & pids=\"$pids $!\";" for search in searches)
+        + " status=0; for pid in $pids; do wait $pid || status=1; done; exit $status"
+    )
 
 
 def fetch_observations(sandbox, output: Path, names: list[str]) -> None:

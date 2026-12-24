@@ -317,7 +317,7 @@ def main():
             before = observer.cases
             found = search(observer, surface, every[surface], examples=args.examples, seed=args.seed,
                            threshold=args.threshold)
-            print(f"Observed {surface}: {observer.cases - before} inputs, "
+            print(f"{args.output.stem}: observed {surface}, {observer.cases - before} inputs, "
                   f"{'found a difference' if found else 'no difference'}", flush=True)
         observer.write({"complete": True, "cases": observer.cases,
                         "worker_restarts": worker.unexpected_restart_count})

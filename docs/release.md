@@ -155,6 +155,12 @@ environments alongside the qualification receipts:
    stream-ID assertions. Our recorded pairs (L4 and L40S) have no NVLink, so NVLink
    pairs with peer access enabled are untested.
 
+### Search for differences from Google
+
+Before a release, and whenever we change the pinned Google revision, we run the
+[shrinking search](../tools/pyohrli_fuzz/README.md#shorten-a-difference) on the
+commit to be released and record its verdict, Modal run and cost.
+
 We keep restricted inputs, predictions and private worker details out of public artifacts.
 
 ## Decide
