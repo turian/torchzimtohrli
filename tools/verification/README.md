@@ -92,6 +92,16 @@ such as `cuda:0` selects a GPU. The checkpoint stands alone, with no other hook 
 it. The node names show whether it used the recorded graph, as on `main`, or the
 hand-written pass from the `checkpoint-adjoint` branch, which is not on `main` yet. The verifier derives the expected gradient itself.
 
+## Observe the memory that the CUDA adjoint hands its kernels
+
+We use `observe_negated_cotangent.py` with `verify_wheel.py` to check
+[negated cotangents](https://github.com/turian/torchzimtohrli/issues/459). PyTorch can
+mark a tensor as negated without changing its memory, and a kernel reads the memory.
+The JSON recipe on stdin holds `cases`, each with `lanes`, `samples`, `negated` and
+the `drive` and `energy` cotangents. We replace the compiled kernels with stand-ins
+on CPU and return the memory that each cotangent's kernel would read. No kernel
+arithmetic runs, so this says nothing about the gradient that a GPU computes.
+
 ## Observe the CUDA loader
 
 We install the exact wheel and its metrics dependencies in a clean environment
