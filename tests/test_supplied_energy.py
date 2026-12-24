@@ -260,6 +260,7 @@ def test_unavailable_environment_blocks_before_scoring(tmp_path, capsys, monkeyp
         assert probe.main([str(tmp_path), *outputs]) == 2
     assert capsys.readouterr().out == blocked
 
+    # Deep nesting is a bad stage on every Python, whether or not it parses.
     smoke.write_text("[" * 100_000 + "]" * 100_000)
     assert probe.main([str(tmp_path)]) == 2
-    assert capsys.readouterr().out == blocked
+    assert capsys.readouterr().out == "BLOCKED: invalid native filter stage or operands\n"
