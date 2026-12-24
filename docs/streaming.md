@@ -70,6 +70,13 @@ public calls. We label this record `observation_origin: executed_public_call`.
 We check the selector for automatic dispatch and the invoked frontend
 for explicit dispatch. Missing, extra or changing dispatches fail the
 measurement. We leave missing origins in older records unknown.
+
+Each record keeps the `first` call, its `warm` repeat on the same inputs and
+three `trials` on new batches, with SHA-256 digests of the inputs and scores.
+The repeat must agree within `atol=1e-6` and `rtol=1e-5`, so
+`score_replay_exact` says whether the score bytes matched and
+`score_replay_max_abs` gives the largest difference. A training record also
+carries `gradient_sha256`, which must be identical on the repeat.
 The following historical results use eager PyTorch.
 
 ## Eight-second forward throughput
