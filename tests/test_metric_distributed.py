@@ -989,7 +989,7 @@ def test_merge_counts_once_when_full_state_update_is_merely_falsy():
         full_state_update = 0
 
     preds, target = _mono_pairs()
-    source = Zimtohrli()
+    source = FalsyZimtohrli()
     source.update(preds, target)
     metric = FalsyZimtohrli()
     metric.merge_state(source)
