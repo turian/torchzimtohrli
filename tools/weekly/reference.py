@@ -1,4 +1,5 @@
 """Build and run the pinned CPU worker without printing failure inputs."""
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,12 @@ HARNESS = Path(__file__).resolve().parents[1] / "pyohrli_fuzz"
 sys.path[:0] = [str(HARNESS), str(Path(__file__).resolve().parent)]
 import modal_fuzz as build
 import branches
+import replay
+import saved_cases
 from fuzz_driver import DEFAULT_RLIMIT_AS_MB, PersistentPyohrliWorker, build_worker_command
+
+# The stages that must report comparisons, in the order main() runs them.
+STAGES = ("adversarial", "tied", "short", "long", "tied", "short", "long", "branches", "branches")
 
 
 def campaign(directory, binary, mode, seed, short, long):
@@ -26,8 +32,17 @@ def campaign(directory, binary, mode, seed, short, long):
     ]
     print("Checking", mode, "on CPU", flush=True)
     # Even an unexpected worker error must not publish a reproducer.
-    result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if result.returncode:
+    with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+        try:
+            child.wait()
+        except BaseException:
+            # The campaign writes its counts before it stops.
+            child.terminate()
+            with suppress(subprocess.TimeoutExpired):
+                child.wait(20)
+            child.kill()
+            raise
+    if child.returncode:
         phase = "reported disagreement" if report.is_file() else "worker or setup failure"
         raise SystemExit(f"Reference campaign failed in {mode} ({phase}). Investigate privately.")
     data = json.loads(report.read_text())
@@ -61,8 +76,11 @@ def main():
                 branches.campaign(google, seed, 200)
             if worker.unexpected_restart_count:
                 raise SystemExit("The reference worker restarted unexpectedly")
+        replay.control(binary)
+        saved_cases.require_stages(STAGES)
         print("Completed CPU campaign replay seed", rotating)
 
 
 if __name__ == "__main__":
-    main()
+    with saved_cases.published():
+        main()
