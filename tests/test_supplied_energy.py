@@ -1,5 +1,6 @@
 """Reader and supplied-drive controls. Native measurements need the staged probe."""
 
+import builtins
 import hashlib
 import json
 import stat
@@ -224,3 +225,41 @@ def test_private_energy_words_cli(tmp_path, capsys, monkeypatch):
             for i, case in enumerate(probe.CASES)
         ],
     }
+
+
+def test_unavailable_environment_blocks_before_scoring(tmp_path, capsys, monkeypatch):
+    stage, _ = _reader_stage()
+    raw = json.dumps(stage).encode()
+    (tmp_path / "v07-v08.json").write_bytes(raw)
+    smoke = tmp_path / "smoke.json"
+    smoke.write_text(json.dumps({
+        "schema": "native-smoke-v1", "build": {"google_dispatch": "Highway static SSE2"},
+        "filter_sha256": hashlib.sha256(raw).hexdigest(),
+    }))
+    blocked = "BLOCKED: native stage or Torch environment unavailable\n"
+    real_import = builtins.__import__
+    # A missing shared library makes `import torch` raise OSError.
+    for kind in (ImportError, OSError, RuntimeError):
+        def broken(name, *args, **kwargs):
+            if name == "torch":
+                raise kind("private library path")
+            return real_import(name, *args, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(builtins, "__import__", broken)
+            assert probe.main([str(tmp_path)]) == 2
+        assert capsys.readouterr().out == blocked
+
+    # Python 3.11 reports a symlink loop from resolve() as RuntimeError.
+    def loop(self, *args, **kwargs):
+        raise RuntimeError(f"Symlink loop from {self}")
+
+    outputs = ["--difference", str(tmp_path / "a"), "--energy-words", str(tmp_path / "b")]
+    with monkeypatch.context() as fault:
+        fault.setattr(probe.Path, "resolve", loop)
+        assert probe.main([str(tmp_path), *outputs]) == 2
+    assert capsys.readouterr().out == blocked
+
+    smoke.write_text("[" * 100_000 + "]" * 100_000)
+    assert probe.main([str(tmp_path)]) == 2
+    assert capsys.readouterr().out == blocked

@@ -38,13 +38,16 @@ def test_gate_gives_no_successor_hint_in_path_padding():
     trace = _ties()
     expected = trace.paths, trace.lengths, trace.costs
     lane = trace.lengths.argmin().item()
-    step = trace.lengths[lane].item()
-    assert step < trace.paths.size(1)
-    wrong = trace.paths.clone()
-    wrong[lane, step] = 1
-    with pytest.raises(RuntimeError, match=rf"path mismatch at \({lane}, {step}, 0\)") as error:
-        _check(expected, (wrong, trace.lengths, trace.costs))
-    assert "successors" not in str(error.value)
+    length = trace.lengths[lane].item()
+    assert length + 1 < trace.paths.size(1)
+    # The first padding cell follows the last corner, which has no successors anyway.
+    # Later padding cells follow a zero cell, so they would invite a misleading hint.
+    for step in range(length, trace.paths.size(1)):
+        wrong = trace.paths.clone()
+        wrong[lane, step] = 1
+        with pytest.raises(RuntimeError, match=rf"path mismatch at \({lane}, {step}, 0\)") as error:
+            _check(expected, (wrong, trace.lengths, trace.costs))
+        assert "successors" not in str(error.value)
 
 
 def test_walk_caps_grid_before_materializing_any_broadcast_view():

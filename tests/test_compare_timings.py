@@ -1,13 +1,16 @@
 """Two-report controls with an independent cross-check of the NumPy recipe."""
 
 import hashlib
+import io
 import json
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stdout
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from benchmarks import compare_timings as timing
 from benchmarks import measure
@@ -106,11 +109,38 @@ class CompareTimings(unittest.TestCase):
             self.assertEqual(result["resolved_backend"], "UNRECORDED")
 
     def test_google_report_rejects_torch_only_fields(self):
-        for key in sorted(timing.TORCH_ONLY):
-            google, functional = reports()
-            google[key] = functional.get(key, "planted")
-            with self.assertRaisesRegex(ValueError, "Torch-only fields"):
+        # Every name measure.py writes in a Torch run and never in a Google run.
+        names = """
+            ambient_autocast api autocast_dtype backend baseline_allocated_bytes
+            baseline_reserved_bytes call_shape cuda cuda_matmul_fp32_precision
+            cuda_runtime_version cudnn_benchmark cudnn_deterministic cudnn_fp32_precision
+            cudnn_version default_dtype deterministic_algorithms deterministic_warn_only
+            fp32_precision gpu gpu_capability gpu_free_after_bytes gpu_total_bytes
+            inference_mode interop intraop nvidia_driver operand_order peak_allocated_bytes
+            peak_reserved_bytes resolved_backend scorer_sha256 torch torch_build_sha256
+            torch_cuda_build torch_git_version torchzimtohrli
+        """.split()
+        for key in names:
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "Google report fields"):
+                google, functional = reports()
+                google[key] = functional.get(key, "planted")
                 timing.compare(google, functional)
+
+    def test_accepts_every_field_of_a_google_run(self):
+        args = "google --batch 2 --channels 2 --warmup 1 --repeats 2".split()
+        _, functional = reports()
+        output = io.StringIO()
+        # Stand in for the native extension. The harness writes the report itself.
+        pins = Path("_pyohrli.so"), "a" * 64
+        with (
+            patch.object(measure, "native_pins", return_value=pins),
+            patch.object(measure, "load_native"),
+            patch.object(measure, "native_pair", return_value=[0.0, 0.25]),
+            redirect_stdout(output),
+        ):
+            self.assertEqual(measure.main(args), 0)
+        result = timing.compare(json.loads(output.getvalue()), functional)
+        self.assertEqual(result["status"], "DESCRIPTIVE")
 
     def test_only_a_supported_long_call_can_report_automatic_fusion(self):
         google, functional = reports()

@@ -1016,10 +1016,13 @@ def main(argv=None):
             args.difference = None
         decoded, trace, filter_sha256 = load_stage(args.stage)
         observations = energy_observations(trace)
+        # A broken installation must block here rather than read as a scoring failure.
+        import torch  # noqa: F401
+        from torchzimtohrli import _filterbank, _resonator  # noqa: F401
     except (ValueError, TypeError, KeyError, IndexError, struct.error):
         print("BLOCKED: invalid native filter stage or operands")
         return 2
-    except OSError:
+    except (OSError, RuntimeError, ImportError):
         print("BLOCKED: native stage or Torch environment unavailable")
         return 2
     # The stage is valid from here on, so an exception comes from scoring it.

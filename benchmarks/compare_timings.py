@@ -30,12 +30,16 @@ BATCHES_BY_HARNESS = {
 }
 WRAPPER = "60e5b898692db1a81c3167b8f79fc83dd1493d71638571beec390f8d3cc57c27"
 CHALLENGE = "12ff9334b8ea5685fd058411a198263cfad5c7220ff56eb7e35646f955e27dfd"
-# Fields measure.py writes for the Torch scorer and never for a native one.
-TORCH_ONLY = frozenset((
-    "torch", "torch_git_version", "torch_build_sha256", "torch_cuda_build", "torchzimtohrli",
-    "scorer_sha256", "api", "operand_order", "inference_mode", "ambient_autocast", "call_shape",
-    "backend", "resolved_backend",
-))
+# Every field measure.py can write in a Google run, plus the optional mode.
+# An allowed list also rejects Torch fields that the harness gains later.
+GOOGLE_FIELDS = frozenset("""
+    affinity audio_seconds_per_second case cgroup_peak_bytes channel_distances device dtype
+    extension first_call_seconds harness_sha256 largest_child_peak_rss_bytes median_seconds mode
+    numerical_parity numpy output_dtype p95_seconds pair_sha256 pair_sha256_order
+    parent_peak_rss_bytes platform processor profile python recipe repeated_distances repeats
+    sample_rate schema scope seconds setup_seconds sha256 shape speedup staging_seconds status
+    synchronization thread_env timer unmeasured_profiles warmup workers wrapper_sha256
+""".split())
 SAMPLES = {"latency": 512, "checkpoint": 384_000, "stress": 480_000}
 
 
@@ -119,7 +123,7 @@ def _validate(row, *, google):
     _require(isinstance(case, str) and samples == SAMPLES.get(case), "case length")
     _require(samples <= 384_000 or batch * channels <= 28, "stress extent")
     if google:
-        _require(TORCH_ONLY.isdisjoint(row), "Torch-only fields")
+        _require(GOOGLE_FIELDS.issuperset(row), "Google report fields")
     if not google and harness in DISPATCH_HARNESSES:
         fixed["backend"] = "auto"
         # The reviewed automatic selector always uses eager Torch for short inputs.
