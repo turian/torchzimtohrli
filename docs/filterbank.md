@@ -101,7 +101,8 @@ agreed with the recorded graph to 1.2e-6 relative error.
 
 We timed forward plus backward on an eight-vCPU Intel Xeon Linux box with
 PyTorch 2.14.1 and one thread, differentiating the estimate. Each entry is the
-median of 15 calls from three processes.
+median of 15 calls from three processes, except that the last row uses 1,000
+calls from ten processes on another box because short calls were noisy.
 
 | Batch, channels, samples | Recorded graph ms | Adjoint ms | Ratio |
 | --- | ---: | ---: | ---: |
@@ -113,7 +114,7 @@ median of 15 calls from three processes.
 | 8, 2, 1,024 | 218 | 151 | 1.44 |
 | 16, 2, 512 | 156 | 124 | 1.25 |
 | 32, 2, 256 | 113 | 116 | 0.98 |
-| 1, 1, 512 | 97 | 38 | 2.55 |
+| 1, 1, 512 | 100 | 54 | 1.86 |
 
 The gain is largest for a few long lanes and vanishes for the widest batch,
 where arithmetic outweighs the cost of recording. Times and ratios vary between

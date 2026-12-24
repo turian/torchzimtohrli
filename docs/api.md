@@ -256,10 +256,13 @@ channel lanes are independent to the bit, we compute per-example gradients in
 one backward pass through `zimtohrli(preds, target).sum()` (or
 `zimtohrli(preds, target, channel_dim=-2).sum()`).
 
-On CPU, `torch.func.vmap` over the backward pass of a score computed under
-`torch.utils.checkpoint.checkpoint(..., use_reentrant=False)` raises a
-`CheckpointError`. The recomputation inside the transform records different
-operations from the [original forward pass](filterbank.md#cpu-backward).
+On CPU, a score under `torch.utils.checkpoint.checkpoint(..., use_reentrant=False)`
+needs its forward and backward passes on the same side of `torch.func.vmap`.
+With only one of them inside, the recomputation records different operations
+from the [original forward pass](filterbank.md#cpu-backward), and backward raises
+a `CheckpointError` or another `RuntimeError`. In the mono and stereo cases we
+tried, backward either raised or matched the recorded graph, even with
+`determinism_check="none"` and with early stopping on or off.
 `torch.autograd.grad(..., is_grads_batched=True)` or one backward pass per
 cotangent works.
 

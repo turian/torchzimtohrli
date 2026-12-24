@@ -12,7 +12,7 @@ import math
 
 import pytest
 import torch
-from torch.utils.checkpoint import checkpoint
+from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
 from tools.probe_gradients import waveform_pair
 from torchzimtohrli import _filterbank, _perceptual, _resonator
@@ -219,3 +219,47 @@ def test_other_derivatives_match_and_use_the_expected_path(monkeypatch, transfor
     assert len(calls) == adjoints
     for left, right in zip(fast, recorded, strict=True):
         assert right.any() and torch.equal(left, right)
+
+
+def _vmap_pullback(score, estimate, seeds):
+    return torch.func.vmap(lambda c: torch.autograd.grad(score, estimate, c)[0])(seeds)
+
+
+def _batched_pullback(score, estimate, seeds):
+    return torch.autograd.grad(score, estimate, seeds, is_grads_batched=True)[0]
+
+
+def _checkpointed_outcome(monkeypatch, pullback, shape, check, early_stop):
+    """Compare batched gradients through a checkpoint with the recorded rows."""
+    gen = torch.Generator().manual_seed(3)
+    reference = torch.rand(shape, generator=gen) * 1.6 - 0.8
+    e = (reference * 0.5 + 0.1 * torch.rand(shape, generator=gen)).requires_grad_()
+    seeds = (torch.arange(2.0 * shape[0] * shape[1]) - 1.25).reshape(2, *shape[:2])
+    score = lambda e: distance_batch(reference, e, reduction="none")
+    with monkeypatch.context() as patch:
+        _recorded(patch)
+        recorded = score(e)
+        rows = [torch.autograd.grad(recorded, e, c, retain_graph=True)[0] for c in seeds]
+    with set_checkpoint_early_stop(early_stop):
+        checkpointed = checkpoint(score, e, use_reentrant=False, determinism_check=check)
+        try:
+            actual = pullback(checkpointed, e, seeds)
+        except RuntimeError:  # CheckpointError is a subclass.
+            return "raised"
+    return "equal" if torch.equal(actual, torch.stack(rows)) else "different"
+
+
+@pytest.mark.parametrize("early_stop", [True, False])
+@pytest.mark.parametrize("check", ["default", "none"])
+@pytest.mark.parametrize("shape", [(1, 1, 300), (2, 2, BLOCK + 40)])
+def test_batched_backward_through_a_checkpoint_is_equal_or_raises(
+    monkeypatch, shape, check, early_stop
+):
+    # Under torch.func.vmap the recomputation records other operations, and
+    # determinism_check="none" stops PyTorch from comparing the saved tensors.
+    settings = shape, check, early_stop
+    assert _checkpointed_outcome(monkeypatch, _vmap_pullback, *settings) in ("equal", "raised")
+    assert _checkpointed_outcome(monkeypatch, _batched_pullback, *settings) == "equal"
+    # A wrong gradient that raises nothing must be reported as different.
+    _plant(monkeypatch, *MISTAKES["decay detached from one accumulator"])
+    assert _checkpointed_outcome(monkeypatch, _batched_pullback, *settings) == "different"
