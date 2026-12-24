@@ -165,6 +165,34 @@ one binary32 step in a spectral peak moved the score from 0.0136 to 0.0096.
 We fixed both causes. A tolerance on the score alone would miss a path change
 that leaves the score equal, so we compare paths directly.
 
+### How closely do we match Google?
+
+Closely, but not bit for bit. Google's own SSE2 and AVX2 builds round differently,
+and so does PyTorch on different CPUs. We compared our CPU scorer with Google's
+SSE2 build. We compiled it with Clang (through Zig) and glibc's math functions,
+not with the verifier's pinned GCC image. It matched the paths and scores of all
+28 pairs recorded from that image.
+
+| Generated pairs | Pairs | Paths changed | Largest score difference |
+| --- | ---: | ---: | ---: |
+| Ordinary, one second | 576 | 0 | 1.2 × 10⁻⁷ |
+| Constructed so that two paths tie | 4,096 | 1 | 0.0008 |
+
+When two paths tie exactly, a last-bit difference can select the other one. The
+one path changed with PyTorch's AVX2 and AVX-512 code, and none changed without
+vector code. Google's AVX2 build also left the SSE2 path on that pair, and our
+AVX2 and AVX-512 scores matched it. With contraction on, Google's AVX2 build
+changed 19 paths. We know of no recording that triggers this, but we tested none.
+The tied pairs come from `tied_recipe` in
+[a separate change](https://github.com/turian/torchzimtohrli/pull/445).
+
+On an unchanged path, the largest CPU difference we know of from Google's SSE2
+build is 3.0 × 10⁻⁷, on a
+[271-sample pair](https://github.com/turian/verifyzimtohrli/issues/518). From
+Google's AVX2 build it is 4.2 × 10⁻⁷, on an ordinary pair. The verifier's [budget notes](https://github.com/turian/verifyzimtohrli/blob/main/docs/budgets.md#frontend-simd-fma-and-glibc-trig-rounding-floor)
+list the causes. We have not measured CUDA on the tied pairs, or a Google build
+on musl or macOS.
+
 ### What this means in use
 
 From these results we expect path changes from rounding to matter little when
@@ -174,8 +202,8 @@ clip exactly across devices or versions, compare the
 keep the device and version fixed. Both real examples above use sparse or
 periodic impulses.
 
-These rates describe generated audio on one CPU build. We did not run a GPU or
-Google's scorer here. In a [separate weekly check](https://github.com/turian/torchzimtohrli/actions/runs/50873204009)
+The path-change rates in the first table describe generated audio on one CPU
+build. We did not run a GPU or Google's scorer for them. In a [separate weekly check](https://github.com/turian/torchzimtohrli/actions/runs/50873204009)
 all 99 channel paths matched Google's on generated pairs, although ten of the
 scores were not bit-identical. On a Linux devbox we repeat
 the measurement with `make decision-margins`, adding
