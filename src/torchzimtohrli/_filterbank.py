@@ -14,6 +14,9 @@ from torch import Tensor
 from ._resonator import _plain_reverse
 
 _BLOCK = 564
+# Samples per group in the adjoint. Whole frames made temporaries large enough
+# to slow wide batches below the recorded graph.
+_ADJOINT_STEP = 16
 # Freq(i) uses entry i+1. The outside entries define the two edge bandwidths.
 FREQUENCIES_HZ = (
     17.858,  24.349,  33.199,  42.359,  51.839,  61.651,  71.805,  82.315,
@@ -189,24 +192,26 @@ def _adjoint(
     # each already multiplied by the decay that carries it one sample back.
     first = second = third = torch.zeros_like(grad[:, 0]).expand(2, -1, -1)
     blocks = []
-    for start in reversed(range(0, samples, _BLOCK)):
-        stop = min(start + _BLOCK, samples)
-        frame = start // _BLOCK
-        weight, complement = (w[: stop - start, None, None] for w in (coeff.weight, coeff.complement))
-        energy = weight * grad[:, frame] + complement * following[:, frame]
-        # Energy is the squared magnitude of the third accumulator.
-        injected = 2 * torch.stack(thirds[start:stop]) * energy[:, None]
-        firsts = []
-        for row in reversed(injected.unbind()):
-            third = row + third
-            second = third + second
-            firsts.append(first)
-            first = (second + first) * decay
-            second = second * decay
-            third = third * decay
-        # Both stacks are [sample, real/imaginary, lane or 1, band].
-        products = torch.stack(firsts[::-1]) * torch.stack(phases[start:stop])
-        blocks.append(products.sum(dim=(1, 3)).T)
+    for base in reversed(range(0, samples, _BLOCK)):
+        end, frame = min(base + _BLOCK, samples), base // _BLOCK
+        for start in reversed(range(base, end, _ADJOINT_STEP)):
+            stop = min(start + _ADJOINT_STEP, end)
+            offsets = slice(start - base, stop - base)
+            weight, complement = (w[offsets, None, None] for w in (coeff.weight, coeff.complement))
+            energy = weight * grad[:, frame] + complement * following[:, frame]
+            # Energy is the squared magnitude of the third accumulator.
+            injected = 2 * torch.stack(thirds[start:stop]) * energy[:, None]
+            firsts = []
+            for row in reversed(injected.unbind()):
+                third = row + third
+                second = third + second
+                firsts.append(first)
+                first = (second + first) * decay
+                second = second * decay
+                third = third * decay
+            # Both stacks are [sample, real/imaginary, lane or 1, band].
+            products = torch.stack(firsts[::-1]) * torch.stack(phases[start:stop])
+            blocks.append(products.sum(dim=(1, 3)).T)
     return torch.cat(blocks[::-1], dim=1)
 
 

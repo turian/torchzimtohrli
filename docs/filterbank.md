@@ -87,7 +87,8 @@ Recording every small tensor operation dominated the cost of a CPU gradient.
 For ordinary reverse mode on CPU we now record each filter as one graph node.
 The forward operations are unchanged. We keep only the injected phase and the
 third accumulator at each sample, then run the transposed recurrence backward
-in time. The resonator is linear and needs no saved state. We accumulate in
+in time. The resonator is linear, so its adjoint reads no saved state. We save
+its inputs only to rebuild the graph for `create_graph=True`. We accumulate in
 autograd's order, and on our signals the first derivatives agree
 [bit for bit](../tests/test_fast_backward.py) with the recorded graph. The
 tests plant a dropped carry, a lost overlap, a missing decay and reversed
@@ -98,19 +99,30 @@ CUDA inputs we differentiate the original operations. The outer pass of a
 Hessian product also crosses the adjoint. It sums in a different order and
 agreed with the recorded graph to 1.2e-6 relative error.
 
-We timed one 16,384-sample mono pair on an eight-vCPU AVX-512 Linux box with
+We timed forward plus backward on an eight-vCPU Intel Xeon Linux box with
 PyTorch 2.14.1 and one thread, differentiating the estimate. Each entry is the
-median of three calls. Memory is the growth in resident size after the third
-forward call.
+median of 15 calls from three processes.
 
-| Path | Forward s | Backward s | Total s | Memory before backward MiB |
-| --- | ---: | ---: | ---: | ---: |
-| Recorded graph | 0.83 | 1.47 | 2.31 | 425 |
-| Adjoint | 0.50 | 0.31 | 0.81 | 78 |
-| No gradient | 0.39 | | 0.39 | |
+| Batch, channels, samples | Recorded graph ms | Adjoint ms | Ratio |
+| --- | ---: | ---: | ---: |
+| 1, 1, 16,384 | 2,597 | 1,145 | 2.27 |
+| 1, 2, 8,192 | 1,419 | 635 | 2.24 |
+| 2, 2, 4,096 | 709 | 363 | 1.95 |
+| 4, 2, 2,048 | 379 | 214 | 1.77 |
+| 7, 2, 1,137 | 268 | 183 | 1.47 |
+| 8, 2, 1,024 | 218 | 151 | 1.44 |
+| 16, 2, 512 | 156 | 124 | 1.25 |
+| 32, 2, 256 | 113 | 116 | 0.98 |
+| 1, 1, 512 | 97 | 38 | 2.55 |
 
-The serial forward loop is now the largest cost. Even a free backward pass
-could not take the total below the last row without a faster forward loop.
+The gain is largest for a few long lanes and vanishes for the widest batch,
+where arithmetic outweighs the cost of recording. Times and ratios vary between
+machines: three measurements of the long mono pair on other boxes, before we
+grouped the adjoint in 16-sample steps, gave 2.1 to 2.9.
+
+For the long mono pair only, resident memory grew by a median of 272 MiB before
+backward with the recorded graph and 73 MiB with the adjoint. The serial
+forward loop is now the largest cost for long lanes.
 
 ## Subnormal decay on Intel CPUs
 

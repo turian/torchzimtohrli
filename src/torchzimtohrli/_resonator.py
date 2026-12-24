@@ -78,9 +78,11 @@ def _plain_reverse(*tensors: Tensor) -> bool:
     """Whether only CPU reverse mode can differentiate this call.
 
     Forward-mode duals and torch.func transforms keep the recorded operations.
+    An active transform matters even when it wraps none of these tensors.
     """
     return (
         torch.is_grad_enabled()
+        and not torch._C._are_functorch_transforms_active()
         and any(t.requires_grad for t in tensors)
         and all(
             t.device.type == "cpu"
@@ -107,7 +109,8 @@ def _replay_stacked(excitation: Tensor, x: Tensor, y: Tensor) -> tuple[Tensor, T
 class _Resonate(torch.autograd.Function):
     """Run _replay as one graph node with a hand-derived adjoint.
 
-    The recurrence is linear, so its adjoint needs no intermediate state.
+    The recurrence is linear, so its adjoint reads no intermediate state. We
+    save the inputs only to rebuild the graph for create_graph=True.
     """
 
     @staticmethod

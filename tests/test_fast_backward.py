@@ -86,7 +86,7 @@ def _plant(patch, module, name, correct, mistake):
 MISTAKES = {
     "resonator carry dropped": (
         _resonator, "_Resonate", "carry_x = _MUL0 * adjoint_x", "carry_x = 0 * adjoint_x"),
-    "filter carry dropped at each frame": (
+    "filter carry dropped between groups": (
         _filterbank, "_adjoint", "firsts = []",
         "firsts = []; first, second, third = (0 * c for c in (first, second, third))"),
     "overlap into the next frame dropped": (
@@ -185,6 +185,13 @@ def _forward_over_reverse(reference, estimate, v):
     return torch.func.jvp(torch.func.grad(lambda e: distance(reference, e)), (estimate,), (v,))
 
 
+def _closed_over(reference, estimate, v):
+    # The transform is active but wraps neither waveform.
+    e = estimate.clone().requires_grad_()
+    rows = torch.func.vmap(lambda c: c * distance(reference, e))(torch.tensor([1.0, -2.0]))
+    return rows.detach(), torch.autograd.grad(rows.sum(), e)[0]
+
+
 def _twice(reference, estimate, v):
     e = estimate.clone().requires_grad_()
     d = distance(reference, e)
@@ -198,7 +205,7 @@ def _recomputed(reference, estimate, v):
 
 
 @pytest.mark.parametrize("transform,adjoints", [
-    (_forward_mode, 0), (_forward_over_reverse, 0),
+    (_forward_mode, 0), (_forward_over_reverse, 0), (_closed_over, 0),
     (_batched_rows, 1), (_dual_cotangent, 1), (_twice, 2), (_recomputed, 1),
 ])
 def test_other_derivatives_match_and_use_the_expected_path(monkeypatch, transform, adjoints):

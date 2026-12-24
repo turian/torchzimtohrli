@@ -251,6 +251,13 @@ channel lanes are independent to the bit, we compute per-example gradients in
 one backward pass through `zimtohrli(preds, target).sum()` (or
 `zimtohrli(preds, target, channel_dim=-2).sum()`).
 
+On CPU, `torch.func.vmap` over the backward pass of a score computed under
+`torch.utils.checkpoint.checkpoint(..., use_reentrant=False)` raises a
+`CheckpointError`. The recomputation inside the transform records different
+operations from the [original forward pass](filterbank.md#cpu-backward).
+`torch.autograd.grad(..., is_grads_batched=True)` or one backward pass per
+cotangent works.
+
 The `B*C*T <= 16,384` autograd cap bounds only **primal input elements** for a
 single first-order forward or reverse pass. Dense transforms (`jacrev`,
 `jacfwd`, `hessian`) can cost much more. For `N = B*C*T` primal variables,
