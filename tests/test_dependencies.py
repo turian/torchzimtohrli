@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from email.message import Message
 import importlib.util
+import io
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 import types
+from urllib.request import HTTPSHandler, build_opener
+from urllib.response import addinfourl
 
 import pytest
 
@@ -1028,3 +1032,91 @@ def test_package_build_without_the_locked_backend_fails():
         with pytest.raises(SystemExit, match="enable-cache: false"):
             dependencies.check_package_build(workflow(good, before=before))
             pytest.fail(case)
+
+
+def _fake_github(monkeypatch, pages):
+    """Serve canned responses through urllib's real opener and record the headers sent to each URL."""
+    sent = []
+
+    class Canned(HTTPSHandler):
+        def https_open(self, request):
+            status, headers, body = pages[request.full_url]
+            sent.append((request.full_url, dict(request.header_items())))
+            message = Message()
+            for name, value in headers:
+                message[name] = value
+            response = addinfourl(io.BytesIO(body), message, request.full_url, status)
+            response.msg = "canned"
+            return response
+
+    monkeypatch.setattr(dependencies, "urlopen", build_opener(Canned).open)
+    return sent
+
+
+FIRST_TAGS = "https://api.github.com/repos/org/action/tags?per_page=100"
+
+
+@pytest.mark.parametrize("target", ["https://api.github.com/repositories/1/tags", "https://elsewhere.invalid/tags"])
+def test_redirected_requests_do_not_carry_the_token(monkeypatch, target):
+    monkeypatch.setenv("GH_TOKEN", "placeholder")
+    sent = _fake_github(monkeypatch, {
+        FIRST_TAGS: (302, [("Location", target)], b""),
+        target: (200, [], b"[]"),
+    })
+    assert dependencies._github_tags("org/action") == []
+    assert [url for url, _ in sent] == [FIRST_TAGS, target]
+    assert sent[0][1]["Authorization"] == "Bearer placeholder"
+    assert "Authorization" not in sent[1][1]
+
+
+def _tags_page(name, link=None):
+    links = [("Link", f'<{link}>; rel="next"')] if link else []
+    return 200, links, json.dumps([{"name": name}]).encode()
+
+
+def test_tag_pages_are_followed_with_the_token(monkeypatch):
+    second = "https://api.github.com/repositories/1/tags?per_page=100&page=2"
+    monkeypatch.setenv("GH_TOKEN", "placeholder")
+    sent = _fake_github(monkeypatch, {FIRST_TAGS: _tags_page("v2", second), second: _tags_page("v1")})
+    assert dependencies._github_tags("org/action") == [{"name": "v2"}, {"name": "v1"}]
+    assert [(url, headers["Authorization"]) for url, headers in sent] == [
+        (FIRST_TAGS, "Bearer placeholder"), (second, "Bearer placeholder")]
+
+
+@pytest.mark.parametrize("link,message", [
+    ("https://elsewhere.invalid/tags", "Unexpected GitHub pagination URL"),
+    (FIRST_TAGS, "Repeated GitHub pagination URL"),
+])
+def test_tag_pagination_rejects_other_hosts_and_loops(monkeypatch, link, message):
+    sent = _fake_github(monkeypatch, {FIRST_TAGS: _tags_page("v2", link)})
+    with pytest.raises(SystemExit, match=message):
+        dependencies._github_tags("org/action")
+    assert [url for url, _ in sent] == [FIRST_TAGS]
+
+
+_LAUNCHER = '# /// script\n# dependencies = ["modal==1.7.0"]\n# ///\nimport modal\nPACKAGES = ("tool==1",)\n'
+
+
+@pytest.mark.parametrize("command", [
+    """cmd = "pip3.12 --version; " + "pip-3.12 install " + " ".join(PACKAGES) + "; echo " + state""",
+    """cmd = ["/usr/bin/pip3.12"] + ["--version"]""",
+])
+def test_declared_versioned_and_concatenated_pip_commands_pass(command):
+    dependencies.extract_script_packages(_LAUNCHER + command, "launcher.py")
+
+
+@pytest.mark.parametrize("command,message", [
+    ('cmd = "pip3.12 install extra==2"', "inline pip-install package"),
+    ('cmd = "/usr/bin/pip-3.12 install extra==2"', "inline pip-install package"),
+    ('cmd = ["/usr/bin/pip3.12", "install", extra]', "pip-install argv"),
+    ('cmd = ["python", "-m", "pip"] + ["install", extra]', "pip-install argv"),
+    ('cmd = [sys.executable, "-m", "pip"] + verb + ["install", extra]', "pip-install argv"),
+    ('cmd = "pip " + "install extra==2"', "inline pip-install package"),
+    ('cmd = "set -e; " + "pip install " + extra', "inline pip-install package"),
+    ('cmd = f"pip install " + extra', "inline pip-install package"),
+    ('cmd = "pip install " + " ".join(PACKAGES) + " extra"', "inline pip-install package"),
+    ('cmd = "pip install " + " ".join(PACKAGES) + extra', "inline pip-install package"),
+])
+def test_versioned_and_concatenated_pip_commands_fail(command, message):
+    with pytest.raises(SystemExit, match=message):
+        dependencies.extract_script_packages(_LAUNCHER + command, "launcher.py")
