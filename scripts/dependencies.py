@@ -417,6 +417,9 @@ def inventory(root):
     current = subprocess.check_output(["uv", "--version"], text=True).split()[1]
     require({v for e, n, v in packages if (e, n) == ("PyPI", "uv")} == {current},
             "Align the installed uv and setup-uv versions")
+    # Dependabot updates pyproject.toml and uv.lock but not the GPU launchers.
+    require(len({v for e, n, v in packages if (e, n) == ("PyPI", "uv-build")}) <= 1,
+            "Align uv-build across pyproject.toml, uv.lock and the launchers")
     updates = config["updates"]
     actual = {(entry["package-ecosystem"], entry["directory"]) for entry in updates}
     require(actual == expected and len(actual) == len(updates), f"Expected update coverage {sorted(expected)}")
