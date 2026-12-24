@@ -74,6 +74,7 @@ def test_shifted_vjp_against_native_finite_differences(device, monkeypatch):
 
     branch = record["branch"]
     assert record["strict"] and record["live_nsim_verified"]
+    assert record["backend"] == ("cuda_fused" if target.is_cuda else "torch")
     assert record["distance"] == pytest.approx(0.0007315874099731445, abs=2**-24, rel=0)
     assert branch["frames"] == [10, 10] and branch["scale"] == 1
     assert branch["winners"] == [732, 860]
