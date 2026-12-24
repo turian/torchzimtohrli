@@ -213,7 +213,8 @@ def _offloaded(reference, estimate, v):
 
 @pytest.mark.parametrize("transform,adjoints", [
     (_forward_mode, 0), (_forward_over_reverse, 0), (_closed_over, 0),
-    (_batched_rows, 1), (_dual_cotangent, 1), (_twice, 2), (_recomputed, 1), (_offloaded, 1),
+    (_batched_rows, 1), (_dual_cotangent, 1), (_twice, 2),
+    (_recomputed, int(_resonator._HIDES_SAVES)), (_offloaded, int(_resonator._HIDES_SAVES)),
 ])
 def test_other_derivatives_match_and_use_the_expected_path(monkeypatch, transform, adjoints):
     a, x = waveform_pair(BLOCK + 40)
@@ -328,7 +329,7 @@ def test_gradient_penalty_in_a_checkpoint_needs_one_path(monkeypatch):
     for pullback in (_by_vmap, _by_nested_vmap, _by_batch):
         actual, expected = _penalty_gradients(pullback)
         assert (actual - expected).norm() < 1e-5 * expected.norm() and expected.any()
-    _plant(monkeypatch, _resonator, "_plain_reverse", " or _saved_tensors_hooks_active()", "")
+    _plant(monkeypatch, _resonator, "_plain_reverse", "_HIDES_SAVES if _saved_tensors_hooks_active() else ", "")
     monkeypatch.setattr(_filterbank, "_plain_reverse", _resonator._plain_reverse)
     try:
         actual, expected = _penalty_gradients(_by_vmap)
@@ -376,6 +377,7 @@ def _private_bytes(monkeypatch, samples):
     return sum(kept.values())
 
 
+@pytest.mark.skipif(not _resonator._HIDES_SAVES, reason="this PyTorch keeps the recorded graph")
 def test_checkpointed_forward_keeps_only_the_filter_inputs(monkeypatch):
     samples = 2 * BLOCK
     # Observed 32 bytes per sample: the drive, the excitation and both resonator
@@ -447,7 +449,7 @@ def test_forward_and_recomputation_take_the_same_path(monkeypatch, nesting, earl
         before = len(choices)
         rows = _by_vmap(d, e, torch.tensor([1.0, -2.0]))
         assert len(choices) > before and torch.equal(rows[0], expected)
-    assert seen and all(choices)
+    assert seen and set(choices) == {_resonator._HIDES_SAVES}
 
 
 def test_disabled_hooks_do_not_disable_the_adjoint(monkeypatch):

@@ -256,7 +256,7 @@ channel lanes are independent to the bit, we compute per-example gradients in
 one backward pass through `zimtohrli(preds, target).sum()` (or
 `zimtohrli(preds, target, channel_dim=-2).sum()`).
 
-Saved-tensor hooks, including non-reentrant `torch.utils.checkpoint.checkpoint`
+On PyTorch 2.12 and later, saved-tensor hooks, including non-reentrant `torch.utils.checkpoint.checkpoint`
 and `torch.autograd.graph.save_on_cpu`, do not see the tensors that the CPU
 resonator and filterbank save. A checkpoint therefore matches its other saved
 tensors correctly whichever path its two passes take, and checkpointed scores
@@ -265,7 +265,18 @@ inputs until backward. A gradient penalty (`create_graph=True`) inside a
 checkpoint raises `RuntimeError` if forward mode then transforms the score, as
 `torch.func.jacfwd` does when it recomputes nested checkpoints. A checkpointed
 forward that carries forward-mode tangents keeps its recorded CPU graph until
-backward. On CUDA the hooks see every saved tensor.
+backward. On CUDA, and on PyTorch before 2.12, the hooks see every saved tensor
+and these calls use the slower recorded graph.
+
+This leaves two errors in PyTorch itself, which can give a wrong gradient without
+a warning when a checkpoint uses `determinism_check="none"`:
+
+- On every version we tested, from 2.5 to 2.15, avoid wrapping a non-reentrant
+  checkpoint in `save_on_cpu` and then applying `torch.func.jacfwd` or
+  `torch.func.jvp` to its backward pass.
+- Before 2.12, avoid applying them to the backward pass of nested checkpoints.
+
+The default `determinism_check` reported an error in each such case we tried.
 
 The `B*C*T <= 16,384` autograd cap bounds only **primal input elements** for a
 single first-order forward or reverse pass. Dense transforms (`jacrev`,

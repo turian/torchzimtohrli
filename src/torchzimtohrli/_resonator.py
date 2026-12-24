@@ -61,6 +61,12 @@ _is_functorch_wrapped = getattr(torch._C._functorch, "is_functorch_wrapped_tenso
 # Without this helper we record every call, so both passes of a checkpoint agree.
 _DETECTS_WRAPPERS = hasattr(torch._C._functorch, "is_functorch_wrapped_tensor")
 
+# Before this release, forward mode recomputes nested checkpoints with the wrong
+# saved tensors, in PyTorch alone too. Most such calls raise by chance. Hiding our
+# tensors turned one of those errors into a wrong gradient, so there we keep the
+# recorded graph under hooks and let them see it.
+_HIDES_SAVES = tuple(map(int, torch.__version__.split(".")[:2])) >= (2, 12)
+
 
 class DriveTrace(NamedTuple):
     """[lane, physical sample] values, with accumulators after each update."""
@@ -106,11 +112,11 @@ def _private_saves(tensor: Tensor) -> Iterator[bool]:
     silently, even for work after the score. Inside this context it sees none of
     ours, so its positions cannot depend on the path that either pass takes.
 
-    We yield whether hooks are active. Code that yields values one at a time
+    We yield whether we hide anything. Code that yields values one at a time
     must finish inside the context. CUDA tensors always use the recorded graph,
     so their saves stay visible and a checkpoint can still free them.
     """
-    if tensor.device.type == "cpu" and _saved_tensors_hooks_active():
+    if _HIDES_SAVES and tensor.device.type == "cpu" and _saved_tensors_hooks_active():
         with torch.autograd.graph.saved_tensors_hooks(_same, _same):
             yield True
     else:
@@ -151,10 +157,11 @@ def _plain_reverse(*tensors: Tensor) -> bool:
     run its forward normally and its recomputation inside torch.func.vmap. If
     the region itself calls backward with create_graph=True, that inner backward
     saves tensors too, and they match only if both passes use the same node.
+    Where we cannot hide our tensors, both passes use the recorded graph.
     """
     return (
         torch.is_grad_enabled()
-        and (not _transforms_active() or _saved_tensors_hooks_active())
+        and (_HIDES_SAVES if _saved_tensors_hooks_active() else not _transforms_active())
         and any(t.requires_grad for t in tensors)
         and all(
             t.device.type == "cpu"

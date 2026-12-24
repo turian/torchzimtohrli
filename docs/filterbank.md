@@ -129,18 +129,26 @@ forward loop is now the largest cost for long lanes.
 
 A non-reentrant checkpoint matches saved tensors by position. If its forward and
 its recomputation take different paths, it can return a wrong gradient silently,
-even for work after the score. Under saved-tensor hooks on CPU we therefore keep
-both filters' saved tensors away from the caller's hooks. We save only the filter
-inputs and run the filterbank again during backward, so a checkpoint still frees
-the per-sample state. Under hooks we also use the adjoint when an active
-`torch.func.vmap` maps none of our inputs. Otherwise a gradient penalty inside the
-region would save different tensors when its recomputation runs inside `vmap`.
-[Tests](../tests/test_fast_backward.py) remove each rule and show the failure.
+even for work after the score. Under saved-tensor hooks on CPU, with PyTorch 2.12
+or later, we therefore keep both filters' saved tensors away from the caller's
+hooks. We save only the filter inputs and run the filterbank again during
+backward, so a checkpoint still frees the per-sample state. Under hooks we also
+use the adjoint when an active `torch.func.vmap` maps none of our inputs.
+Otherwise a gradient penalty inside the region would save different tensors when
+its recomputation runs inside `vmap`. [Tests](../tests/test_fast_backward.py)
+remove each rule and show the failure.
+
+Before 2.12, forward mode recomputes nested checkpoints with the wrong saved
+tensors, in PyTorch alone too. Most of our calls there raise by chance, and hiding
+our tensors turned one of those errors into a wrong gradient. We therefore keep
+the recorded graph under hooks on those versions.
 
 A `torch.func` transform can still wrap the score in one pass only, for example
 when forward mode recomputes nested checkpoints. First derivatives stay right
-because the checkpoint sees none of our tensors. A gradient penalty in that region
-raises `RuntimeError`.
+because the checkpoint sees none of our tensors. A gradient penalty
+(`create_graph=True`) in that region would record a different backward in each
+pass, so it raises `RuntimeError`. This refuses some calls that would work with
+the recorded graph in both passes.
 
 We timed forward plus backward inside one non-reentrant checkpoint, on one thread
 with PyTorch 2.14.1 and an Intel Xeon. We report medians of 12 calls from three
