@@ -438,7 +438,7 @@ def test_cuda_stress_gradient_helper_observes_live_route_and_rejects_fused_launc
     with monkeypatch.context() as patch:
         patch.setattr(_cuda_fused, "frontend", lambda pcm: None)
         patch.setattr(test_cuda_stress, "distance", distance_with_fused_side_effect)
-        with pytest.raises(AssertionError, match="unexpectedly executed fused kernels"):
+        with pytest.raises(AssertionError, match="fused front-end and walk launches"):
             test_cuda_stress._gradient(a, x, "cpu")
 
 
