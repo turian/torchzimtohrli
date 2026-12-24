@@ -15,12 +15,8 @@ import warnings
 
 import pytest
 import torch
-from torch.utils.checkpoint import (
-    CheckpointPolicy,
-    checkpoint,
-    create_selective_checkpoint_contexts,
-    set_checkpoint_early_stop,
-)
+from torch.utils import checkpoint as checkpointing
+from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
 from tools.probe_gradients import waveform_pair
 from torchzimtohrli import _filterbank, _perceptual, _resonator
@@ -479,8 +475,9 @@ def _keep(region, *args, saved=None):
     options = {}
     if saved is not None:
         policy = lambda ctx, op, *_, **__: (
-            CheckpointPolicy.MUST_SAVE if op is saved else CheckpointPolicy.PREFER_RECOMPUTE)
-        options["context_fn"] = lambda: create_selective_checkpoint_contexts(policy)
+            checkpointing.CheckpointPolicy.MUST_SAVE if op is saved
+            else checkpointing.CheckpointPolicy.PREFER_RECOMPUTE)
+        options["context_fn"] = lambda: checkpointing.create_selective_checkpoint_contexts(policy)
     return checkpoint(
         region, *args, use_reentrant=False, determinism_check="none", **options)
 
@@ -605,8 +602,8 @@ def test_both_passes_of_a_cuda_checkpoint_would_record(context_fn):
     x = torch.ones(3, requires_grad=True)
     region(x)
     assert chosen.pop()[0]
-    save = lambda ctx, op, *args, **kwargs: CheckpointPolicy.PREFER_RECOMPUTE
-    kwargs = {"context_fn": lambda: create_selective_checkpoint_contexts(save)} if context_fn else {}
+    save = lambda ctx, op, *args, **kwargs: checkpointing.CheckpointPolicy.PREFER_RECOMPUTE
+    kwargs = {"context_fn": lambda: checkpointing.create_selective_checkpoint_contexts(save)} if context_fn else {}
     checkpoint(region, x, use_reentrant=False, **kwargs).sum().backward()
     assert chosen == [(False, False, False)] * 2
 
