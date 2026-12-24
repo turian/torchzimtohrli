@@ -986,8 +986,11 @@ def test_missing_loose_or_duplicated_build_backend_pin_fails(tmp_path):
 
 
 def test_package_build_without_the_locked_backend_fails():
-    def workflow(run, extra=None, **conditions):
-        jobs = {dependencies.PACKAGE_JOB: {**conditions, "steps": [{"uses": "x"}, {"run": run}]}}
+    setup = "astral-sh/setup-uv@" + "a" * 40
+    off = {"uses": setup, "with": {"enable-cache": False}}
+
+    def workflow(run, extra=None, before=(off,), **conditions):
+        jobs = {dependencies.PACKAGE_JOB: {**conditions, "steps": [*before, {"run": run}]}}
         return {"jobs": jobs | (extra or {})}
 
     sync, sdist, wheel = dependencies.PACKAGE_COMMANDS
@@ -996,6 +999,7 @@ def test_package_build_without_the_locked_backend_fails():
     plain = good.replace(" --no-build-isolation", "")
     dependencies.check_package_build(workflow(good))
     dependencies.check_package_build(workflow(good.replace(" --wheel", " \\\n  --wheel")))
+    dependencies.check_package_build(workflow(good, before=[{"uses": setup, "with": {"enable-cache": "false"}}]))
     for case, bad in {
         "option removed": workflow(plain),
         "option in a comment": workflow(plain.replace(" --sdist", " --sdist  # --no-build-isolation")),
@@ -1003,6 +1007,8 @@ def test_package_build_without_the_locked_backend_fails():
         "backend replaced after the sync": workflow(good.replace(sync, f"{sync}\n{install}")),
         "sync without the lock": workflow(good.replace(" --locked", "")),
         "another build with a global option": workflow(good + "\nuv --no-config build"),
+        "build with a separate option value": workflow(good + "\nuv --directory . build"),
+        "build with a quoted option value": workflow(good + '\nuv --quiet --project "$PWD/a b" build'),
         "right commands only in an unused job": workflow(
             "python -m build", {"unused": {"if": False, "steps": [{"run": good}]}}),
         "skipped job": workflow(good, **{"if": False}),
@@ -1011,4 +1017,14 @@ def test_package_build_without_the_locked_backend_fails():
     }.items():
         with pytest.raises(SystemExit, match="hash-checked"):
             dependencies.check_package_build(bad)
+            pytest.fail(case)
+    for case, before in {
+        "cache on": [{"uses": setup, "with": {"enable-cache": True}}],
+        "setting removed": [{"uses": setup, "with": {"version": "0.13.10"}}],
+        "no inputs": [{"uses": setup}],
+        "no setup step": [],
+        "second setup with its default cache": [off, {"uses": setup}],
+    }.items():
+        with pytest.raises(SystemExit, match="enable-cache: false"):
+            dependencies.check_package_build(workflow(good, before=before))
             pytest.fail(case)

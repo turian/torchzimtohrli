@@ -29,7 +29,10 @@ def _format_chunk_id(chunk_id: bytes) -> str:
 
 
 def _read_regular_bytes(path: Path) -> bytes:
-    """Read raw bytes from a regular, non-symlink file without following a final symlink."""
+    """Read raw bytes from a regular, non-symlink file without following a final symlink.
+
+    Windows lacks O_NOFOLLOW, so only os.lstat rejects a symlink there.
+    """
     lstat = os.lstat(path)
     if stat.S_ISLNK(lstat.st_mode):
         raise ValueError(f"{path}: symlinked WAV input is not allowed")
