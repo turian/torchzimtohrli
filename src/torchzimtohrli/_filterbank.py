@@ -13,6 +13,7 @@ import torch
 from torch import Tensor
 
 from . import _resonator
+from ._nsim import _sqrt_f32
 from ._resonator import _plain_reverse, _private_saves, _refuse_inner_graph
 
 _BLOCK = 564
@@ -48,12 +49,6 @@ class _Coefficients(NamedTuple):
     negative_sine: Tensor
     weight: Tensor
     complement: Tensor
-
-
-def _sqrt_f32(value: Tensor) -> Tensor:
-    # Some CPU vector kernels miss the SSE2 square root by one float32 step.
-    # Keep the input arithmetic in float32 and round back before the next op.
-    return value.double().sqrt().float()
 
 
 def _exp_f32(value: Tensor) -> Tensor:
@@ -117,9 +112,11 @@ def _process(
     """
     phase, first, second, third, current, pending, offset = state
     decay, gain, cosine, negative_sine, weight, complement = coeff
-    # Both signs are fixed for this chunk. Insert the broadcast dimension
-    # once so unbinding yields the same [lane, 1] view at every step.
-    sine = -negative_sine
+    # The phase rotates once per sample. Swapping its two rows gives both
+    # cross terms in one product: [sine * imag, negative_sine * real]. The
+    # signs and window weights are fixed, so prepare them once per chunk.
+    cross = torch.stack((-negative_sine, negative_sine)).unsqueeze(1)
+    weights, complements = weight.unbind(), complement.unbind()
     frames = []
     for sample in chunk.unsqueeze(-1).unbind(dim=1):
         # Only the *decayed* old first accumulator feeds the second. Inject
@@ -131,23 +128,21 @@ def _process(
         if tape is not None:
             tape.append((phase, third))
 
-        real, imag = phase.unbind()
         # Match SSE2 rounding throughout the shared phase recurrence, including
         # its norm. Contracting a product with the add can break a peak tie.
-        new_real = cosine * real + sine * imag
-        new_imag = cosine * imag + negative_sine * real
-        phase = torch.stack((new_real, new_imag))
+        phase = cosine * phase + cross * phase.flip(0)
 
         x, y = third.unbind()
         energy = torch.addcmul(y * y, x, x)
-        current = torch.addcmul(current, weight[offset], energy)
-        pending = torch.addcmul(pending, complement[offset], energy)
+        current = torch.addcmul(current, weights[offset], energy)
+        pending = torch.addcmul(pending, complements[offset], energy)
         offset += 1
         if offset == _BLOCK:
             frames.append(current)
             current, pending = pending, torch.zeros_like(pending)
             offset = 0
-            norm = _sqrt_f32(new_real.square() + new_imag.square())
+            real, imag = phase.unbind()
+            norm = _sqrt_f32(real.square() + imag.square())
             phase = phase * (gain / norm)
 
     return frames, _State(phase, first, second, third, current, pending, offset)

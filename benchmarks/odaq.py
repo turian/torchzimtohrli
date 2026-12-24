@@ -328,12 +328,17 @@ def score(stage, pairs, device, *, timings=None, resources=None, advance=None):
 def _replay(stage, manifest_sha256, device, *, timings, measure, progress):
     start = perf_counter_ns()
     pairs = inventory(stage, manifest_sha256)
+    # A first import can dominate preflight, so report it separately.
+    import_start = perf_counter_ns()
+    import torchzimtohrli.functional  # noqa: F401
+    import_ns = perf_counter_ns() - import_start
     _checked_batches(pairs, device)
     scan_ns = preflight(stage, pairs)
     report = None
     if timings:
         report = {
             "preflight_ns": perf_counter_ns() - start,
+            "import_ns": import_ns,
             "range_scan_ns": scan_ns,
             "forward_ns": 0,
         }

@@ -103,7 +103,8 @@ the substitution, one by the public scorer and one by the diagnostic
 replay. We check each active lane against the partial frame obtained by
 processing one sample at a time. The drive and the single-position path
 must stay fixed. After restoring the generator we require the original
-coefficients, phase history, frame energy and score trace.
+coefficients, phase history, frame energy and score trace. The test prints its
+record only after these restoration checks pass.
 
 We match the two `COEFFICIENT_SENSITIVITY` JSON records to `CPU_WITNESS`
 by revision, settings and unmodified coefficient digest. We read

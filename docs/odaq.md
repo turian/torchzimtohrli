@@ -10,7 +10,9 @@ and the [offline command](benchmark.md#replay-googles-odaq-listening-test-pairs)
 We supply the frozen manifest SHA-256 independently. We keep recordings,
 ratings and per-pair results outside the checkout and public logs. We
 run the study only with explicit authorization for a use permitted by
-all source terms, including the noncommercial restrictions.
+all source terms, including the noncommercial restrictions. The terms are
+stated on the [ODAQ release](https://zenodo.org/records/10405774) and the
+[additional ratings release](https://zenodo.org/records/13377284).
 
 Before the first forward call, we check the entire study.
 
@@ -81,11 +83,12 @@ uv run --locked --offline --no-sync python -I benchmarks/odaq.py \
 ```
 
 After the result file is complete, we write one JSON object to standard
-error. All three durations are wall-clock nanoseconds.
+error. All four durations are wall-clock nanoseconds.
 
 | Field | Work measured |
 | --- | --- |
 | `preflight_ns` | Manifest checks, scorer import, device and batch checks, input reads, hashes and sample validation |
+| `import_ns` | The part of preflight spent importing PyTorch and the scorer, near zero when already imported |
 | `range_scan_ns` | The part of preflight spent checking finite samples and range, once per distinct payload |
 | `forward_ns` | The sum of calls to the functional API including input validation, synchronized on CUDA |
 

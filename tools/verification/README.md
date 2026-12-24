@@ -1,5 +1,9 @@
 # Installed-wheel observations
 
+A few observers live one level up in `tools/`, among them
+[the metric state observer](../observe_metric_state.py), so a verifier that uses one
+pins that file too.
+
 These scripts record what an installed wheel actually did during a
 verification run. We keep them outside the wheel and source distribution.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) pins this directory
