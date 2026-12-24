@@ -89,6 +89,11 @@ score before clamping is below, inside or above [0, 1]. We load
 `../probe_gradients.py`, so the verifier must pin both files. We compute no
 slope, tolerance or verdict here. We measure CPU only.
 
+The recipe may also hold `batches`, each with `reference_bits` and `estimate_bits`
+as `[B][C][T]` words. We return one public batched call's scores, the gradient of
+each score over the whole batch, and each lane's score and gradient alone. These
+come from plain public calls, without decision evidence.
+
 ## Observe the front-end gradient
 
 We use `observe_front_end_gradient.py` with `verify_wheel.py` to record the waveform
