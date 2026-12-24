@@ -460,6 +460,32 @@ def test_nsim_and_rms_sqrt_match_ieee_binary32_with_planted_control(monkeypatch)
     assert word(reduce_channels(pair, "rms").item()) == 0x3E4A62C2
 
 
+# One lane takes Torch's scalar loop for leftover elements and 128 lanes take its
+# vector kernel. Google narrows both NSIM exponents to binary32. A binary64
+# exponent gives the neighboring float32 word for each value below.
+@pytest.mark.parametrize("lanes", [1, 128])
+@pytest.mark.parametrize(
+    ("factor", "frames_a", "frames_b", "value", "gradient"),
+    [
+        ("intensity", (15.0, 35.5), (1.5625, 11.375), "0x1.c737c0p-1", None),
+        ("structure", (27.25, 31.5625), (17.1875, 45.4375), "0x1.caa584p-1",
+         ("0x1.6a2f1cp-7", "-0x1.14fd18p-8")),
+    ],
+)
+def test_nsim_powers_use_binary32_exponents(lanes, factor, frames_a, frames_b, value, gradient):
+    a = torch.tensor(frames_a).reshape(1, 2, 1).repeat(lanes, 1, 1)
+    b = torch.tensor(frames_b).reshape(1, 2, 1).repeat(lanes, 1, 1).requires_grad_()
+    paths = torch.tensor([[[0, 0], [1, 1]]]).repeat(lanes, 1, 1)
+    trace = {}
+    nsim(a, b, paths, torch.full((lanes,), 2), step_window=2, channel_window=1, trace=trace)
+    cells = trace[factor][:, 1, 0]
+    assert torch.equal(cells, torch.full_like(cells, float.fromhex(value)))
+    if gradient is not None:
+        (grad,) = torch.autograd.grad(cells.sum(), b)
+        expected = torch.tensor([float.fromhex(word) for word in gradient]).reshape(1, 2, 1)
+        assert torch.equal(grad, expected.expand_as(grad))
+
+
 def _f32_scalar(value: float) -> float:
     return struct.unpack("<f", struct.pack("<f", float(value)))[0]
 

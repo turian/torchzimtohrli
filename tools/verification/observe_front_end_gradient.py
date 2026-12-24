@@ -7,6 +7,9 @@ mode and again under a non-reentrant checkpoint, and the names of the graph node
 That checkpoint stands alone: no other hook surrounds it. On main it uses PyTorch's
 recorded graph. The checkpoint-adjoint branch, which is not on main yet, gives such a
 checkpoint the hand-written backward pass. The node names show which one ran.
+
+The CUDA front end takes lanes in pairs. On CUDA we send each case as the first of
+two lanes and report only that lane. On CPU we send the case alone.
 """
 
 import hashlib
@@ -46,15 +49,26 @@ def _nodes(outputs):
     return sorted(name for name in names if "torch::autograd" not in name)
 
 
+def _takes_pairs(device):
+    """Whether the front end on this device refuses an odd number of lanes."""
+    return torch.device(device).type == "cuda"
+
+
+def _lanes(values, device):
+    """Return the case's lane, followed where needed by its reversal in time."""
+    lane = _tensor(values, device)
+    return torch.stack((lane, lane.flip(0))) if _takes_pairs(device) else lane[None]
+
+
 def _case(case, device):
-    waveform = _tensor(case["waveform"], device)[None]
-    cotangents = (_tensor(case["drive"], device)[None], _tensor(case["energy"], device)[None])
+    waveforms = _lanes(case["waveform"], device)
+    cotangents = (_lanes(case["drive"], device), _lanes(case["energy"], device))
     record = {}
     for name, run in (
         ("plain", _front_end),
         ("checkpointed", lambda x: checkpoint(_front_end, x, use_reentrant=False)),
     ):
-        leaf = waveform.clone().requires_grad_()
+        leaf = waveforms.clone().requires_grad_()
         outputs = run(leaf)
         nodes = _nodes(outputs)
         (gradient,) = torch.autograd.grad(outputs, leaf, cotangents)

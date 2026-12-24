@@ -96,6 +96,13 @@ def _needs_grad(signal: Tensor) -> bool:
 
 def _check_pair(reference: Tensor, estimate: Tensor) -> tuple[int, int]:
     """Validate vmap, dtype, device, extent, grad budget and sample bounds without reshaping."""
+    # A trace keeps tensor operations only. It would check the example audio
+    # once and then score NaN, Inf or out-of-range audio without an error.
+    if torch.jit.is_tracing():
+        raise RuntimeError(
+            "torch.jit.trace is not supported because a traced program skips the "
+            "input range and finiteness checks; call the scorer eagerly"
+        )
     _check_vmap(reference, estimate)
     for name, signal in (("reference", reference), ("estimate", estimate)):
         if signal.dtype != torch.float32:

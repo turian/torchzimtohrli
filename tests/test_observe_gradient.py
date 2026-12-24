@@ -129,3 +129,34 @@ def test_a_tied_maximum_leaves_no_margin(observer):
     reference, _ = waveform_pair(1137)
     observed = observer.probe.observe(reference, torch.zeros(1137))
     assert observer.record(observed)["margin"] == observed["normalized_margins"]["maxima"] == 0
+
+
+def test_records_each_batched_gradient_row_and_each_lane_alone(observer):
+    reference, x = waveform_pair(1137)
+    references = [[reference, -reference], [reference / 2, -reference / 2]]
+    estimates = [[x, -x], [x / 2, -x / 4]]
+    raw = json.dumps({"cases": {}, "batches": {"lanes": {
+        "reference_bits": [[words(v) for v in row] for row in references],
+        "estimate_bits": [[words(v) for v in row] for row in estimates],
+    }}}).encode()
+    batch = json.loads(json.dumps(observer.observe(raw), allow_nan=False))["batches"]["lanes"]
+    assert batch["shape"] == [2, 2, 1137]
+    assert batch["score_shape"] == [2, 2]
+    lanes = [v for row in estimates for v in row]
+    flat = torch.cat(lanes)
+    assert batch["estimate_sha256"] == hashlib.sha256(
+        struct.pack(f"<{flat.numel()}f", *flat.tolist())
+    ).hexdigest()
+
+    leaf = torch.stack([torch.stack(row) for row in estimates]).requires_grad_()
+    scores = zimtohrli(leaf, torch.stack([torch.stack(row) for row in references])).flatten()
+    assert batch["distance_bits"] == words(scores.detach())
+    for k, (score, row) in enumerate(zip(scores, batch["gradient_bits"])):
+        (expected,) = torch.autograd.grad(score, leaf, retain_graph=True)
+        assert row == words(expected.flatten())
+        x_k, reference_k = lanes[k].clone().requires_grad_(), references[k // 2][k % 2]
+        score_k = zimtohrli(x_k, reference_k)
+        (alone,) = torch.autograd.grad(score_k, x_k)
+        assert batch["alone"][k] == {
+            "distance_bits": words(score_k.detach()[None])[0], "gradient_bits": words(alone),
+        }

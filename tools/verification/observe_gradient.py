@@ -83,6 +83,36 @@ def observe_case(case):
     }
 
 
+def observe_batch(batch):
+    """Differentiate each lane of one public [B, C, T] call, and each lane alone."""
+    reference, estimate = (
+        torch.stack([torch.stack([_wave(words) for words in example]) for example in batch[key]])
+        for key in ("reference_bits", "estimate_bits")
+    )
+    alone = []
+    for x, target in zip(estimate.flatten(0, 1), reference.flatten(0, 1)):
+        leaf = x.clone().requires_grad_()
+        score = probe.zimtohrli(leaf, target)
+        (gradient,) = torch.autograd.grad(score, leaf)
+        alone.append({"distance_bits": _words(score.detach().reshape(1))[0],
+                      "gradient_bits": _words(gradient)})
+    leaf = estimate.clone().requires_grad_()
+    scores = probe.zimtohrli(leaf, reference)
+    gradients = [
+        torch.autograd.grad(score, leaf, retain_graph=True)[0] for score in scores.flatten()
+    ]
+    return {
+        "reference_sha256": probe._digest(reference.flatten()),
+        "estimate_sha256": probe._digest(estimate.flatten()),
+        "shape": list(estimate.shape),
+        "score_shape": list(scores.shape),
+        "distance_bits": _words(scores.detach().flatten()),
+        # One row per score, over the whole flattened estimate.
+        "gradient_bits": [_words(g.flatten()) for g in gradients],
+        "alone": alone,
+    }
+
+
 def observe(raw):
     recipe = json.loads(raw)
     return {
@@ -96,6 +126,9 @@ def observe(raw):
         "observed": ["distance", "gradient", "path", "scaled_inputs"],
         "recomputed": ["maxima", "scale", "nonlinear", "margin"],
         "cases": {name: observe_case(case) for name, case in recipe["cases"].items()},
+        "batches": {
+            name: observe_batch(batch) for name, batch in recipe.get("batches", {}).items()
+        },
     }
 
 
