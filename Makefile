@@ -59,3 +59,34 @@ audit:
 .PHONY: lock
 lock: check-uv
 	@uv lock
+
+REAL_AUDIO := export PYTHONPATH=src:.; .venv/bin/python -W ignore experiments/real-audio
+.PHONY: real-audio-setup real-audio-check real-audio-timing real-audio
+help: real-audio-help
+.PHONY: real-audio-help
+real-audio-help:
+	@echo "make real-audio-check rehearses the real-audio gradient test on synthetic audio, on a Python devbox."
+	@echo "make real-audio-timing times each arm on synthetic audio, on a Python devbox."
+	@echo "make real-audio fetches ODAQ and runs the test, on a devbox that can read Hugging Face. It takes hours."
+
+real-audio-setup:
+	@uv sync --locked --no-dev --no-install-project
+	@uv pip install --no-config --python .venv --no-deps --only-binary :all: --require-hashes -r experiments/real-audio/requirements.txt
+
+real-audio-check: real-audio-setup
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; pids=; \
+	($(REAL_AUDIO)/study.py check) & pids="$$pids $$!"; \
+	($(REAL_AUDIO)/descend.py controls) & pids="$$pids $$!"; \
+	(($(REAL_AUDIO)/study.py fake "$$tmp/clips.npz") && ($(REAL_AUDIO)/study.py rehearse "$$tmp/clips.npz" "$$tmp/rows.jsonl")) & pids="$$pids $$!"; \
+	status=0; for pid in $$pids; do wait $$pid || status=1; done; exit $$status
+
+real-audio-timing: real-audio-setup
+	@pids=; for k in 0 1 2 3 4 5 6; do \
+	    ($(REAL_AUDIO)/descend.py timing $$k) & pids="$$pids $$!"; done; \
+	status=0; for pid in $$pids; do wait $$pid || status=1; done; exit $$status
+
+# The recordings and per-item results stay on the box and are deleted with it. We print only averages.
+real-audio: real-audio-setup
+	@$(REAL_AUDIO)/study.py check
+	@umask 077; private=$$(mktemp -d); \
+	($(REAL_AUDIO)/stage.py "$$private/odaq") && ($(REAL_AUDIO)/study.py run "$$private/odaq/clips.npz" "$$private/rows.jsonl")
