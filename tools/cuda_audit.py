@@ -30,8 +30,16 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-# pytorch/pytorch:2.14.1-cuda13.0-cudnn9-runtime, Python 3.12, CUDA 13.0.3.
-IMAGE = "pytorch/pytorch@sha256:3c0b174a1339193a5bcc4b37d737c9f5ca3c4782a2293d3888e4271367eddf44"
+if __package__:
+    from . import modal_cuda
+else:
+    # The documented worker runs with -I, which drops the script's directory.
+    sys.path.append(str(Path(__file__).resolve().parent))
+    import modal_cuda
+
+IMAGE, stage = modal_cuda.IMAGE, modal_cuda.stage
+# modal_cuda.PACKAGES plus setuptools for the Pyohrli build. The dependency
+# inventory needs a literal list in each launcher.
 PACKAGES = (
     "torchmetrics==1.9.0",
     "pytest==9.2.0",
@@ -51,6 +59,27 @@ HIGHWAY_URL = f"https://codeload.github.com/google/highway/tar.gz/{HIGHWAY_COMMI
 HIGHWAY_SHA256 = "609c611e6445bb7bf80a6c426a771ecb34b91fbc9cc207b21f81df31af93cc56"
 PYOHRLI_CXXFLAGS = "-O3 -march=x86-64 -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC"
 PYOHRLI_DIR = "/opt/pyohrli"
+# NVIDIA's repository key package and Compute Sanitizer, checked by digest so
+# an image rebuild cannot change either silently.
+_CUDA_REPO = "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64"
+CUDA_KEYRING_SHA256 = "d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba"
+SANITIZER_VERSION = "13.0.85-1"
+SANITIZER_SHA256 = "5913520009ecc86be1c62b5793b032f81fdffdfcd4493da6212e14c3dc1f35a4"
+_SANITIZER_DEB = f"cuda-sanitizer-13-0_{SANITIZER_VERSION}_amd64.deb"
+_SANITIZER_CMD = (
+    "set -eu; "
+    "apt-get update && apt-get install -y --no-install-recommends "
+    "g++ python3-dev curl ca-certificates && "
+    f"curl -fsSL --proto =https -o /tmp/cuda-keyring.deb {_CUDA_REPO}/cuda-keyring_1.1-1_all.deb && "
+    f"echo '{CUDA_KEYRING_SHA256}  /tmp/cuda-keyring.deb' | sha256sum -c - && "
+    "dpkg -i /tmp/cuda-keyring.deb && rm -f /tmp/cuda-keyring.deb && "
+    "apt-get update && cd /tmp && "
+    f"apt-get download cuda-sanitizer-13-0={SANITIZER_VERSION} && "
+    f"echo '{SANITIZER_SHA256}  {_SANITIZER_DEB}' | sha256sum -c - && "
+    f"apt-get install -y --no-install-recommends ./{_SANITIZER_DEB} && rm -f {_SANITIZER_DEB} && "
+    "ln -sf /usr/local/cuda-13.0/bin/compute-sanitizer /usr/local/bin/compute-sanitizer && "
+    "rm -rf /var/lib/apt/lists/*"
+)
 # Spend bounds for one Modal allocation.
 GPUS = ("L4",)
 MAX_TIMEOUT = 900
@@ -138,73 +167,32 @@ extern "C" __global__ void planted_divergent_syncthreads(float* dst) {
 """
 
 
-def stage(commit: str, directory: Path) -> Path:
-    if not re.fullmatch("[0-9a-f]{40}", commit):
-        raise ValueError("Supply a full 40-character lowercase commit")
-    archive = directory / "source.tar.gz"
-    subprocess.run(
-        ["git", "archive", "--format=tar.gz", "-o", str(archive), commit],
-        cwd=Path(__file__).resolve().parents[1],
-        check=True,
-    )
-    return archive
-
-
 def modal_run(args: argparse.Namespace, archive: Path) -> int:
     import modal
 
     image = (
         modal.Image.from_registry(IMAGE)
         .env({"PIP_BREAK_SYSTEM_PACKAGES": "1", "DEBIAN_FRONTEND": "noninteractive"})
-        .run_commands(
-            "set -eu; "
-            "apt-get update && apt-get install -y --no-install-recommends "
-            "g++ python3-dev curl ca-certificates && "
-            "curl -fsSL --proto =https -o /tmp/cuda-keyring.deb "
-            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb && "
-            "dpkg -i /tmp/cuda-keyring.deb && rm -f /tmp/cuda-keyring.deb && "
-            "apt-get update && apt-get install -y --no-install-recommends cuda-sanitizer-13-0 && "
-            "ln -sf /usr/local/cuda-13.0/bin/compute-sanitizer /usr/local/bin/compute-sanitizer && "
-            "rm -rf /var/lib/apt/lists/*"
-        )
+        .run_commands(_SANITIZER_CMD)
         .pip_install(*PACKAGES)
         .run_commands(_BUILD_PYOHRLI_CMD)
         .add_local_file(archive, remote_path="/inputs/source.tar.gz")
     )
-    app = modal.App("torchzimtohrli-cuda-audit")
     worker_flags = ["--worker", "--pyohrli-dir", PYOHRLI_DIR]
     if args.skip_cpp:
         worker_flags.append("--skip-cpp")
 
-    with modal.enable_output(), app.run():
-        sandbox = modal.Sandbox.create(
-            "sleep",
-            str(args.timeout),
-            app=app,
-            image=image,
-            gpu=args.gpu,
-            cpu=(4, 4),
-            memory=(16384, 16384),
-            timeout=args.timeout,
-        )
-        try:
-            print(
-                f"CUDA_AUDIT_MODAL app={app.app_id} sandbox={sandbox.object_id} "
-                f"modal={modal.__version__} gpu={args.gpu} image={IMAGE} commit={args.commit}",
-                flush=True,
-            )
-            script = (
-                "set -eu; exec 2>&1; "
-                "mkdir -p /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
-                "python -m pip install -q --no-deps --no-build-isolation --no-index -e .; "
-                f"exec python -u tools/cuda_audit.py {' '.join(shlex.quote(f) for f in worker_flags)}"
-            )
-            process = sandbox.exec("sh", "-c", script)
-            for line in process.stdout:
-                print(line, end="", flush=True)
-            return process.wait()
-        finally:
-            sandbox.terminate()
+    script = (
+        "set -eu; exec 2>&1; "
+        "mkdir -p /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
+        "python -m pip install -q --no-deps --no-build-isolation --no-index -e .; "
+        f"exec python -u tools/cuda_audit.py {' '.join(shlex.quote(f) for f in worker_flags)}"
+    )
+    return modal_cuda.run_in_sandbox(
+        modal, "torchzimtohrli-cuda-audit", image, gpu=args.gpu, cpus=4, seconds=args.timeout,
+        banner="CUDA_AUDIT_MODAL ", detail=f"gpu={args.gpu} image={IMAGE} commit={args.commit}",
+        command=("sh", "-c", script),
+    )
 
 
 def _nvrtc_compile_module(source: str, filename: bytes, names: list[str], extra_flags: list[bytes]):
@@ -1575,10 +1563,7 @@ def main(argv: list[str] | None = None) -> int:
     if not 0 < args.timeout <= MAX_TIMEOUT:
         parser.error(f"--timeout must be between 1 and {MAX_TIMEOUT} seconds")
     if args.run:
-        sys.path.append(str(Path(__file__).resolve().parent))
-        from modal_cuda import require_public_commit
-
-        require_public_commit(args.commit)
+        modal_cuda.require_public_commit(args.commit)
 
     with tempfile.TemporaryDirectory() as tmp:
         archive = stage(args.commit, Path(tmp))

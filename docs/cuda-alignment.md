@@ -155,6 +155,12 @@ CUDA Inductor outer-loop smoke checks.
 uv run --script tools/cuda_audit.py --commit "$(git rev-parse HEAD)" --run
 ```
 
+The audit image checks NVIDIA's repository key package and the
+`cuda-sanitizer-13-0` package, at one pinned version, against recorded SHA-256
+digests. We read both digests from NVIDIA's package index and have not built
+the image with these checks. Both launchers share the base image, commit
+staging and sandbox lifetime in `tools/modal_cuda.py`.
+
 With `--run` the commit must be public on GitHub. The launcher accepts only an
 L4 and a timeout of at most 900 seconds. We post a receipt for each GPU run on
 the [CUDA stress catalog](https://github.com/turian/torchzimtohrli/issues/229).

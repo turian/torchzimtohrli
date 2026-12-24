@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 from dataclasses import replace
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -494,3 +496,61 @@ def test_hugging_face_route_refuses_gpu_instead_of_renting_one(gpu, monkeypatch)
     with pytest.raises(SystemExit) as refusal:
         modal_cuda.main()
     assert refusal.value.code == 2
+
+
+def test_launchers_share_one_image_and_package_list():
+    assert cuda_audit.IMAGE is modal_cuda.IMAGE and cuda_audit.stage is modal_cuda.stage
+    assert cuda_audit.PACKAGES == (*modal_cuda.PACKAGES, "setuptools==84.2.1")
+
+
+def test_audit_image_checks_both_cuda_downloads_before_installing():
+    steps = [step.strip() for step in cuda_audit._SANITIZER_CMD.split("&&")]
+    version = cuda_audit.SANITIZER_VERSION
+    for digest, install in (
+        (cuda_audit.CUDA_KEYRING_SHA256, "dpkg -i /tmp/cuda-keyring.deb"),
+        (cuda_audit.SANITIZER_SHA256, f"apt-get install -y --no-install-recommends ./cuda-sanitizer-13-0_{version}"),
+    ):
+        assert len(digest) == 64
+        check = next(i for i, s in enumerate(steps) if digest in s and s.endswith("sha256sum -c -"))
+        assert check < next(i for i, s in enumerate(steps) if s.startswith(install))
+    assert f"apt-get download cuda-sanitizer-13-0={version}" in steps
+
+
+@pytest.mark.parametrize("fails", (False, True))
+def test_shared_sandbox_is_bounded_and_always_terminated(fails, capsys):
+    events = []
+
+    class Sandbox:
+        object_id = "box"
+
+        @staticmethod
+        def create(*command, **options):
+            events.append((command, options["gpu"], options["cpu"], options["timeout"]))
+            return Sandbox()
+
+        def exec(self, *command):
+            if fails:
+                raise OSError("lost")
+            return SimpleNamespace(stdout=["ran\n"], wait=lambda: 3)
+
+        def terminate(self):
+            events.append("terminated")
+
+    app = SimpleNamespace(app_id="app", run=nullcontext)
+    modal = SimpleNamespace(
+        App=lambda name: app, Sandbox=Sandbox, enable_output=nullcontext, __version__="0"
+    )
+
+    def run():
+        return modal_cuda.run_in_sandbox(
+            modal, "name", "image", gpu="L4", cpus=4, seconds=900,
+            banner="B ", detail="d", command=("sh",),
+        )
+
+    if fails:
+        with pytest.raises(OSError, match="lost"):
+            run()
+    else:
+        assert run() == 3
+        assert capsys.readouterr().out == "B app=app sandbox=box modal=0 d\nran\n"
+    assert events == [(("sleep", "900"), "L4", (4, 4), 900), "terminated"]
