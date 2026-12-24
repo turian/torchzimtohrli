@@ -33,6 +33,20 @@ We check the manifest, both archives and their module hashes before and
 after copying. We copy only these three files and ignore the checksum
 sidecar. Copy mode rejects existing destinations and symbolic links.
 We proceed to [qualification](release.md#qualify-the-exact-artifacts)
-only after exit 0. On failure or interruption we inspect the inputs and
-use a fresh destination. The command provides no storage service or
-distribution permission.
+only after exit 0. Exit 1 means the input or the copy failed a check, such
+as a digest mismatch or a link in place of a file. Exit 2 means the copy was
+blocked, for example by a missing file, denied access, an existing
+destination or a bad command line. The message names only the error type.
+On failure or interruption we inspect the inputs and use a fresh destination.
+
+Before reporting success we call `fsync` on each copied file, on the new
+directory and on its parent. Rereading a file only shows what the operating
+system returns, which may still be cached. `fsync` asks it to write the data
+to the device, and its guarantee depends on the filesystem and hardware.
+We reject links in the source directory, the destination's parent and all of
+their ancestors, and at the three file names. These checks are not atomic,
+which is why we require exclusive control of both trees.
+
+A qualification applies to the exact bytes. A change to the package bytes,
+the scoring code or the required reference policy invalidates it. The command
+provides no storage service or distribution permission.

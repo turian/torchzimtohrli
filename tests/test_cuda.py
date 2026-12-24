@@ -4,9 +4,9 @@ from itertools import zip_longest
 
 import pytest
 import torch
-from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 
+from test_nsim_validation import _ScalarReadCounter
 from tools.probe_gradients import waveform_pair
 from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._api import _diagnose
@@ -17,18 +17,15 @@ from torchzimtohrli.functional import zimtohrli
 _DISTANCE_ATOL = 1e-4
 
 
-class _DeviceWatch(TorchDispatchMode):
+class _DeviceWatch(_ScalarReadCounter):
     """Detect host tensor results and count scalar reads in public scoring."""
 
     def __init__(self, device):
         super().__init__()
         self.device = device
-        self.scalar_reads = 0
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        if func is torch.ops.aten._local_scalar_dense.default:
-            self.scalar_reads += 1
-        result = func(*args, **(kwargs or {}))
+        result = super().__torch_dispatch__(func, types, args, kwargs)
         # torch.tensor may lift a constant on the host before copying it
         # onto the requested device. No waveform operand has been read.
         if func is torch.ops.aten.lift_fresh.default:

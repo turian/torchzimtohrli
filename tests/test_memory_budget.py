@@ -48,13 +48,14 @@ MIB = float(2**20)
 # Note: _score currently concatenates reference and estimate before drive and
 # frame_energy, so a future split that evaluates reference under torch.no_grad()
 # will lower live storage well below this ceiling while the negative control
-# still exceeds 125.0 MiB/ch-s.
+# still exceeds 125.0 MiB/ch-s. Derive the ceiling again if that happens: the
+# live count would roughly halve and leave the ceiling about twice the measured value.
 MAX_SAVED_MIB_PER_CHANNEL_SECOND = 125.0
 
 
 def _stereo_batch_fixture() -> tuple[torch.Tensor, torch.Tensor]:
     """Build a deterministic [2, 2, 4_096] stereo pair with interior distances."""
-    assert BATCH_SIZE * CHANNELS * SAMPLES == _MAX_GRAD_LANE_SAMPLES
+    assert BATCH_SIZE * CHANNELS * SAMPLES <= _MAX_GRAD_LANE_SAMPLES
     g = torch.Generator().manual_seed(251)
     t = torch.arange(SAMPLES, dtype=torch.float32) / RATE
     freqs = torch.tensor(

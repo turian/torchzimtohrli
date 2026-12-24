@@ -241,6 +241,14 @@ def test_intra_op_thread_count_leaves_the_score_bitwise_unchanged(
     assert _bits(scores) == baseline
 
 
+def test_host_default_thread_count_matches_an_explicit_count():
+    # The cases above name both counts, so a host default such as 16 needs its own.
+    default = torch.get_num_threads()
+    baseline = _bits(_score())
+    with _threads(1 if default != 1 else 2):
+        assert _bits(_score()) == baseline
+
+
 def test_flush_denormal_reaches_the_drive_but_not_the_score():
     # Show that the setting is active on this CPU and changes an operand.
     # The flag is per thread, so we score on the calling thread only.

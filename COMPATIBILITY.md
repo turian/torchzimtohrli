@@ -101,6 +101,23 @@ never overwrites a caller's `__version__`):
 | `Zimtohrli(fs=48_000, *, channel_dim=None, channel_reduction="mean", backend="auto", **kwargs)` | `torchmetrics.Metric` | Stateful metric subclass (`higher_is_better=False`, `is_differentiable=True`, `full_state_update=False`) using `(preds, target)` order in `forward` and `update`. Lazily imported; requires the optional `torchzimtohrli[metrics]` extra. |
 | `__version__` | `str` | Installed package version string. |
 
+Without the `metrics` extra, `from torchzimtohrli import *`,
+`hasattr(torchzimtohrli, "Zimtohrli")` and `inspect.getmembers(torchzimtohrli)`
+raise `ModuleNotFoundError`, because `Zimtohrli` stays in `__all__`. We import
+the functional names explicitly in Torch-only installations.
+
+### Alignment results after 0.9.5
+
+`zimtohrli_details(..., return_alignment=True)` returns result types named
+`ZimtohrliAlignment` and `AlignmentWindows`. We do not yet call these types or
+their fields stable. Neither is a top-level name, and we do not support
+importing them from `torchzimtohrli.functional`. We read their
+[fields by name](docs/api.md#inspecting-the-alignment) on the returned objects.
+
+`AlignmentWindows.total_frames` is a broadcast view. All examples and channels
+share one row in memory, so an in-place write to one changes all of them. We
+call `windows.total_frames.clone()` before writing.
+
 We maintain internal submodules under `torchzimtohrli.*` (including `torchzimtohrli._api`,
 `torchzimtohrli._alignment`, `torchzimtohrli._cuda_fused`,
 `torchzimtohrli._filterbank`, `torchzimtohrli._inputs`, `torchzimtohrli._nsim`,

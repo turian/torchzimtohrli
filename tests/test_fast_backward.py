@@ -7,6 +7,7 @@ adjoint itself and require the comparison to reject it. Hessian products sum
 in a different order and agree within a stated rounding bound.
 """
 
+from contextlib import nullcontext
 import inspect
 import math
 
@@ -15,7 +16,7 @@ import torch
 from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
 from tools.probe_gradients import waveform_pair
-from torchzimtohrli import _filterbank, _perceptual, _resonator
+from torchzimtohrli import _cuda_fused, _filterbank, _perceptual, _resonator
 from torchzimtohrli._api import distance, distance_batch
 
 BLOCK = _filterbank._BLOCK
@@ -391,3 +392,27 @@ def test_checkpointed_forward_inside_vmap_matches(monkeypatch):
     assert expected.any()
     for check in ("default", "none"):
         assert torch.equal(checkpointed(check), expected)
+
+
+def test_cuda_adjoint_hands_the_kernel_resolved_cotangents(monkeypatch):
+    # A kernel reads memory, so a lazy negation mark would flip the sign. This
+    # checks the arguments on CPU. tests/test_cuda_gradient.py runs the kernels.
+    seen = []
+
+    def bank_adjoint(*, args, **launch):
+        seen.append(args[1])
+        args[2].zero_()
+
+    def resonate_adjoint(*, args, **launch):
+        args[1].zero_()
+
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(
+        _cuda_fused, "_kernels", lambda device, **kind: (resonate_adjoint, bank_adjoint)
+    )
+    cotangent = torch.arange(1.0, 257.0).reshape(2, 1, 128)
+    negated = torch._neg_view(cotangent)
+    assert negated.is_neg() and negated.is_contiguous()
+    _cuda_fused._frontend_adjoint(torch.zeros(2, 4), torch.zeros(2, 4), negated)
+    (energy,) = seen
+    assert not energy.is_neg() and torch.equal(energy, -cotangent)

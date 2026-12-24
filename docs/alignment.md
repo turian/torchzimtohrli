@@ -86,6 +86,12 @@ timestamps puts seven steps in the last window, all paired with reference
 frames 73–78. That convention describes progress along the joint path.
 It cannot establish reference coverage. We keep the whole-clip distance.
 
+Scoring a pair alone or in a batch gives the same path, lengths and distance
+bit for bit on the witness above, and we check them for exact equality. We
+compare `step_similarity` with an absolute tolerance of 10⁻⁶ and do not
+promise identical bits for it. On CPU with Torch 2.14.1 we did get identical
+bits on 60 generated lanes. We did not run that comparison on CUDA.
+
 These labels only locate aligned contributions. Filters overlap, peaks
 depend on the whole clip and [NSIM](nsim.md) uses trailing context. For
 physical changes in a specific interval we can also measure the mean
@@ -236,7 +242,10 @@ grid of local costs one diagonal at a time. One CUDA block per lane then
 computes the prefixes and walks forward, keeping three diagonals in
 34,728 bytes of shared memory per block. We disable multiply-add contraction
 so the discounted product rounds before the addition. We retain the same
-tie order and stop at the first edge.
+tie order and stop at the first edge. These rules assume finite costs. The
+kernel takes the smaller cost with `fmin`, which ignores a NaN operand,
+while the rolling PyTorch walk takes it with `torch.minimum`, which keeps
+it. A NaN cost could therefore send the two walks along different paths.
 
 For $F$ frames we limit each walk grid to $L_c F^2 \leq 64 \times 681^2$
 cells before allocation. When a legal batch of $L$ lanes exceeds that

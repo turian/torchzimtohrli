@@ -42,6 +42,41 @@ class _NoReshape(torch.Tensor):
 
 # 1. Pre-validation .reshape() allocation blowup (functional.py)
 
+# Materializing a (32, 2, 384000) float32 view takes 98 MB.
+_REJECTION_BYTES = 1 << 20
+
+
+def _allocated_bytes(call):
+    """Sum the CPU tensor memory that call allocates, freed or not."""
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU], profile_memory=True
+    ) as profile:
+        call()
+    # self_cpu_memory_usage counts each allocation once, under the op that made it.
+    return sum(max(event.self_cpu_memory_usage, 0) for event in profile.events())
+
+
+def test_allocation_when_rejecting_expanded_views():
+    plain = torch.zeros(1).expand(32, 2, 384_000)
+    grad = torch.zeros(1).expand(32, 2, 384_000).requires_grad_()
+    nan = torch.tensor(float("nan")).expand(32, 2, 384_000)
+    wide = torch.zeros(1, dtype=torch.float64).expand(32, 2, 384_000)
+
+    def rejected(preds, target, error, match):
+        def call():
+            with pytest.raises(error, match=match):
+                zimtohrli(preds, target)
+        return _allocated_bytes(call)
+
+    full = 32 * 2 * 384_000 * 4
+    # The control: a copy of the view must be measured.
+    assert _allocated_bytes(plain.contiguous) >= full
+    assert rejected(grad, plain, ValueError, "autograd requires") < _REJECTION_BYTES
+    assert rejected(wide, wide, TypeError, "dtype torch.float32") < _REJECTION_BYTES
+    # Reading sample values copies an expanded view (measured: two copies on torch's
+    # CPU aminmax). Only the metadata rejections above allocate next to nothing.
+    assert rejected(nan, plain, ValueError, "finite samples") <= 2 * full + _REJECTION_BYTES
+
 
 def test_functional_rejects_expanded_views_without_reshape():
     grad_preds = torch.zeros(1).expand(32, 2, 384_000).as_subclass(_NoReshape).requires_grad_()
@@ -521,6 +556,26 @@ def test_verify_wheel_provenance_checks_and_dynamic_version(tmp_path):
     linked = tmp_path / "linked.whl"
     linked.symlink_to(wheel_path)
     assert not verify_wheel._recorded_sha256_matches({}, pin, url=linked.as_uri(), wheel=linked)
+
+    # The wheel is hashed once, although uv's empty archive_info names it again.
+    count = (
+        "import hashlib, runpy, sys; real = hashlib.file_digest; "
+        "hashlib.file_digest = lambda *a: (print('hashed'), real(*a))[1]; "
+        "sys.argv = [sys.argv[1], '--check-only']; runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    direct_url.write_text(json.dumps({"url": wheel_path.as_uri(), "archive_info": {}}))
+    res = subprocess.run(
+        [str(python), "-IB", "-c", count, str(script)],
+        env={"PATH": os.environ.get("PATH", ""), "VIRTUAL_ENV": str(env_dir), "ZIMT_WHEEL_SHA256": pin},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "hashed\n"
+    assert not verify_wheel._recorded_sha256_matches(
+        {}, pin, url=wheel_path.as_uri(), wheel=wheel_path, digest="0" * 64
+    )
 
     # Reject wheels whose METADATA omits Provides-Extra: metrics or requires torchmetrics unconditionally.
     torch_reqs = (
