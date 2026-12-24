@@ -521,8 +521,8 @@ profile are witnessed deterministically in
   `0.0`. Through 0.9.5 with PyTorch `2.14+`, the final `torch.clamp(0, 1)` then
   zeroed the whole gradient without a warning. Exact NSIM never exceeds 1, so
   later releases keep the clamped score and differentiate the unclamped
-  similarity. RMS channel pooling still has a zero gradient when every channel
-  scores exactly zero.
+  similarity. With RMS channel pooling, a channel that scores exactly zero
+  still gets a zero gradient.
 - **Zero gradient at exact silence:** the filterbank squares the signal, so an
   estimate channel that is exactly silent is a stationary point with a zero
   first derivative. Gradient descent cannot leave it, so we start from a
