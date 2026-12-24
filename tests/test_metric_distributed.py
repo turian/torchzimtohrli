@@ -1,5 +1,6 @@
 """Mixed-precision cast hardening, MetricCollection, and two-rank gloo sync for Zimtohrli."""
 
+import contextlib
 import copy
 import datetime
 import itertools
@@ -433,6 +434,56 @@ def _check_uneven_gradient(rank, preds, target):
     torch.testing.assert_close(metric.compute(), scores.detach().mean(), rtol=1e-6, atol=1e-7)
 
 
+def _check_training_paths(rank, preds, target):
+    """Accumulation, a rank without clips and join() keep the single-process gradient."""
+    device = preds.device
+    shard = range(0, 1) if rank == 0 else range(1, 3)
+
+    def wrapped():
+        return torch.nn.parallel.DistributedDataParallel(
+            _Gain(device), device_ids=[rank] if device.type == "cuda" else None
+        )
+
+    def total(model, clips):
+        return zimtohrli(model(preds[clips]), target[clips]).sum()
+
+    def direct(*weights):
+        model = _Gain(device)
+        scores = zimtohrli(model(preds), target)
+        (scores * scores.new_tensor(weights)).sum().backward()
+        assert model.gain.grad.abs() > 1e-7
+        return model.gain.grad
+
+    def check(model, *weights):
+        torch.testing.assert_close(model.module.gain.grad, direct(*weights), rtol=1e-4, atol=1e-7)
+
+    third = (1 / 3, 1 / 3, 1 / 3)
+    model = wrapped()
+    for i in shard:  # DDP averages over two ranks, hence the factor 2.
+        with contextlib.nullcontext() if i == shard[-1] else model.no_sync():
+            (total(model, slice(i, i + 1)) * 2 / 3).backward()
+    check(model, *third)
+
+    model = wrapped()
+    (total(model, slice(0, 3)) * 2 / 3 if rank else model(preds[:0]).sum()).backward()
+    check(model, *third)
+
+    model = wrapped()
+    with model.join():  # Rank 1 takes its second step alone, and DDP still divides by two.
+        for i in shard:
+            model.zero_grad()
+            total(model, slice(i, i + 1)).backward()
+            check(model, *((0, 0, 0.5) if i == 2 else (0.5, 0.5, 0)))
+
+    # A step-synchronized mean carries only this rank's share of the gradient, and DDP then averages.
+    # Multiplying by the world size restores the full-batch gradient.
+    for own, weights in ((slice(shard[0], shard[-1] + 1), third), (slice(rank, rank + 1), (0.5, 0.5, 0))):
+        model = wrapped()
+        metric = Zimtohrli(dist_sync_on_step=True).to(device)
+        (metric(model(preds[own]), target[own]) * dist.get_world_size()).backward()
+        check(model, *weights)
+
+
 def _check_rank_overflow(rank, device):
     limit = torch.iinfo(torch.int64).max
     metric = Zimtohrli().to(device)
@@ -482,6 +533,7 @@ def _uneven_ddp_worker(rank: int, world_size: int, port: int, backend: str, samp
         "init_method": f"tcp://127.0.0.1:{port}",
         "rank": rank,
         "world_size": world_size,
+        "timeout": datetime.timedelta(seconds=60),
     }
     if backend == "nccl":
         init_kwargs["device_id"] = device
@@ -520,6 +572,8 @@ def _uneven_ddp_worker(rank: int, world_size: int, port: int, backend: str, samp
         assert metric.total.item() == (6 if rank == 0 else 3)
 
         _check_uneven_gradient(rank, mono_p[5:8], mono_t[5:8])
+        clips = [5, 4, 7]  # Losing any one of them moves every gradient past its tolerance.
+        _check_training_paths(rank, mono_p[clips], mono_t[clips])
         _check_rank_overflow(rank, device)
         computed_mono = metric.compute()
         assert computed_mono.dtype == torch.float32

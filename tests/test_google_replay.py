@@ -1,5 +1,6 @@
 """Check that a saved Google comparison replays exactly, with a stand-in for Google's program."""
 from dataclasses import replace
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -409,6 +410,26 @@ with reference.saved_cases.published():
     output, _ = run.communicate(timeout=40)
     assert run.returncode
     assert '"stage": "tied", "compared": 2' in output and '"withheld": 0, "interrupted": 1' in output
+
+
+@pytest.mark.parametrize("before,code,line", [
+    ("score = lambda *_: (0.5, 1, '0' * 64, None)", 1, "FAIL numerical difference in branches, fixed seed"),
+    ("if count == 2: os._exit(1)", 2, "NOT MEASURED worker error in branches, fixed seed"),
+    ("if count == 2: import time; time.sleep(60)", 2, "NOT MEASURED timeout in branches, fixed seed"),
+    ("pass", 2, "NOT MEASURED incomplete coverage in branches, fixed seed"),
+    (None, 2, "NOT MEASURED setup failure in branches, worker startup or shutdown"),
+], ids=["difference", "crash", "hang", "too few", "no worker"])
+def test_the_weekly_job_names_a_failed_branch_campaign(tools, tmp_path, monkeypatch, capsys, before, code, line):
+    import reference
+
+    worker = tmp_path / "missing" if before is None else stand_in_worker(tmp_path, before=before)
+    monkeypatch.setattr(tools.driver, "PersistentPyohrliWorker",
+                        partial(tools.driver.PersistentPyohrliWorker, eval_timeout_s=10))
+    monkeypatch.setenv("GITHUB_SHA", "local")
+    with pytest.raises(SystemExit) as stopped, tools.saved.published():
+        reference.branch_campaigns(worker, tmp_path, {"fixed": 20261224}, count=3)
+    assert stopped.value.code == code
+    assert capsys.readouterr().err.splitlines()[-1] == line
 
 
 def test_a_planted_tie_defect_is_found_replayed_and_gone_after_repair(tools, tmp_path, capsys):
