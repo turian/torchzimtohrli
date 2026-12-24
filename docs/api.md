@@ -111,6 +111,7 @@ Linux `x86_64` PyTorch 2.14.1+cu130 environment and its private module loader.
 We compile the three front-end kernels together and the
 [alignment walk](alignment.md) separately, each on first use per device.
 The first gradient call also compiles the two gradient kernels.
+PyTorch's Linux wheels include the CUDA bindings from 2.10.0. On older versions scores and gradients use the slower PyTorch operations.
 All three modules target device SASS (CUBIN, `--gpu-architecture=sm_XY` via `nvrtcGetCUBIN`),
 so a host driver older than the bundled NVRTC within the same CUDA major
 release needs no PTX JIT step.
