@@ -6,6 +6,7 @@ import importlib.util
 import statistics
 import subprocess
 import sys
+import warnings
 
 import pytest
 import torch
@@ -291,6 +292,33 @@ for label, expected_fn, fn in [
     else:
         raise AssertionError(f"Zimtohrli.{label}: expected Unsupported under fullgraph=True")
 """
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 14), reason="torch.jit.trace is not supported on Python 3.14+")
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_jit_trace_is_refused(device):
+    # A trace skips the input checks, and it does not record the CUDA kernels.
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    samples = 1692 if device == "cpu" else 8192
+    generator = torch.Generator().manual_seed(0)
+    reference, degraded, other = (0.1 * torch.randn(3, samples, generator=generator)).to(device)
+    for entry in (zimtohrli, lambda p, t: distance(t, p)):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            try:
+                traced = torch.jit.trace(entry, (degraded, reference), check_trace=False)
+            except RuntimeError as error:
+                assert "does not support torch.jit.trace" in str(error)
+                continue
+            observed = [traced(p, reference).item() for p in (degraded, other)]
+            expected = [entry(p, reference).item() for p in (degraded, other)]
+        with pytest.raises(ValueError):
+            entry(10 * other, reference)
+        pytest.fail(
+            f"traced without error: eager {expected}, traced {observed}, "
+            f"traced on out-of-range samples {traced(10 * other, reference).item()}"
+        )
 
 
 def test_import_and_eager_calls_do_not_load_dynamo_or_mutate_warnings():
