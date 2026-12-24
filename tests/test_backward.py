@@ -47,7 +47,7 @@ def test_centered_slope_hides_a_kink_or_a_wrong_unperturbed_score():
 
     original = point(0, 0)
     for kink in (0, 0.125, 0):
-        rows = [difference(h, point(-h, kink), point(h, kink), 1.0) for h in STEPS]
+        rows = [difference(h, point(-h, kink), point(h, kink), 1.0, True) for h in STEPS]
         assert all(r["slope"] == r["projection"] == 1 for r in rows)
         check = one_sided_check(original, rows)
         assert check["extrapolated"] == 2 * kink
@@ -76,8 +76,10 @@ def test_rounded_steps_cannot_certify_a_sweep():
     for exact, expected in ((True, "AGREEMENT"), (False, "INEXACT_DISPLACEMENT")):
         rows = [difference(h, point(-h), point(h), 1.0, exact) for h in STEPS]
         assert verdict(center, rows) == expected
-    # A wrong gradient stays a mismatch, and a kink is never agreement.
-    assert verdict(center, [dict(r, projection=2.0) for r in rows]) == "MISMATCH"
+    # On rounded steps a disagreeing projection is no mismatch either.
+    wrong = [dict(r, projection=2.0) for r in rows]
+    assert verdict(center, wrong) == "INEXACT_DISPLACEMENT"
+    assert verdict(center, [dict(r, exact=True) for r in wrong]) == "MISMATCH"
 
     h = STEPS[-1]
     x = torch.tensor([0.5, 2.0**-100])
@@ -90,13 +92,31 @@ def test_rounded_steps_cannot_certify_a_sweep():
         assert all(exact_step(x, s, d, x + s * d) for s in (-h, h)) is expected
 
 
+def test_difference_rows_reports_a_rounded_step(monkeypatch):
+    x = torch.tensor([0.25, 0.5])
+
+    def linear(reference, moved, backend):
+        distance = 0.5 + float((moved.double() - x.double()).sum())
+        return {"distance": distance, "branch": 0, "strict": True}
+
+    monkeypatch.setattr(probe_gradients, "observe", linear)
+    # Above 1/2 the second entry's smallest step rounds away.
+    for small, exact, expected in (
+        (0.0, [True] * 4, "AGREEMENT"),
+        (2.0**-14, [True, True, True, False], "INEXACT_DISPLACEMENT"),
+    ):
+        rows = difference_rows(x, x, torch.tensor([1.0, small]), torch.ones(2))
+        assert [row["exact"] for row in rows] == exact
+        assert verdict(linear(x, x, "torch"), rows) == expected
+
+
 def test_sweep_reports_each_bad_step_without_promoting_an_unresolved_mismatch():
     center = {"distance": 0.5, "branch": {"scale": 1}, "strict": True}
 
     def point(t):
         return dict(center, distance=0.5 + t)
 
-    flat = [difference(h, center, center, 0) for h in STEPS]
+    flat = [difference(h, center, center, 0, True) for h in STEPS]
     report = assess_sweep(center, flat)
     assert report["directional_verdict"] == "UNRESOLVED"
     assert report["directional_reasons"] == [
@@ -104,10 +124,10 @@ def test_sweep_reports_each_bad_step_without_promoting_an_unresolved_mismatch():
         for r in flat[-2:]
     ]
 
-    rows = [difference(h, point(-h), point(h), 1) for h in STEPS]
+    rows = [difference(h, point(-h), point(h), 1, True) for h in STEPS]
     assert assess_sweep(center, rows)["directional_reasons"] == []
     # Replace both endpoints at the finest step with the same off-center score.
-    bad = [*rows[:-1], difference(STEPS[-1], point(-2**-15), point(-2**-15), 1)]
+    bad = [*rows[:-1], difference(STEPS[-1], point(-2**-15), point(-2**-15), 1, True)]
     report = assess_sweep(center, bad)
     assert report["directional_verdict"] == "UNRESOLVED"
     reasons = report["directional_reasons"]

@@ -330,7 +330,7 @@ def exact_step(x: Tensor, step: float, direction: Tensor, moved: Tensor) -> bool
     return bool(((moved - x == change) & (moved - change == x)).all())
 
 
-def difference(h: float, minus: dict, plus: dict, projection: float, exact: bool = True) -> dict:
+def difference(h: float, minus: dict, plus: dict, projection: float, exact: bool) -> dict:
     slope = (plus["distance"] - minus["distance"]) / (2 * h)
     return {
         "h": h, "minus": minus, "plus": plus, "exact": exact,
@@ -432,9 +432,10 @@ def assess_sweep(original: dict, rows: list[dict]) -> dict:
                 "gate": "projection", "h": row["h"], "residual": error, "budget": row["budget"],
             })
     status = "UNRESOLVED" if unresolved else "MISMATCH" if reasons else "AGREEMENT"
-    # Rounded steps add a linear term to the gap that can cancel a real kink.
+    # Rounded steps add a linear term to the gap that can cancel a real kink, so
+    # neither agreement nor a mismatch means anything.
     rounded = [row["h"] for row in (coarse, fine) if not row["exact"]]
-    if rounded and status != "MISMATCH":
+    if rounded:
         reasons.extend({"gate": "inexact_step", "h": h} for h in rounded)
         status = "INEXACT_DISPLACEMENT"
     return result(status)
