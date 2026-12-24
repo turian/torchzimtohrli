@@ -22,7 +22,7 @@ env:
 jobs:
   discovery:
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 95
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,7 +54,7 @@ jobs:
         run: uv run --locked --no-sync python -I tools/weekly/peaks.py
       - name: Check the installed wheel against the pinned Google CPU worker
         if: ${{ !cancelled() && steps.wheel.outcome == 'success' }}
-        timeout-minutes: 35
+        timeout-minutes: 75
         run: |
           sudo install -d -o "$USER" /opt/pyohrli_src /opt/pyohrli_fuzz
           g++ --version

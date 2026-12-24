@@ -1,6 +1,23 @@
 """Exhaust one input of the peak scaler at the measured ten-frame anchor."""
 import torch
-from torchzimtohrli._perceptual import _factors
+from torchzimtohrli._perceptual import _DOWN, _UP, _factors
+
+
+def valid_block(x, anchor, scale=_factors):
+    peaks = torch.stack((x, torch.full_like(x, anchor)), dim=1)
+    factors = scale(peaks)
+    scaled = peaks * factors
+    identity = ((x == 0) | (x == anchor))[:, None]
+    low = torch.minimum(x, peaks[:, 1])[:, None]
+    high = torch.maximum(x, peaks[:, 1])[:, None]
+    return bool((torch.isfinite(factors) & (factors > 0) & (~identity | (factors == 1))
+                 & (scaled >= low) & (scaled <= high)).all())
+
+
+def narrowed(peaks):
+    """Divide in binary32, which overflows for the smallest peak."""
+    other = peaks.flip(1)
+    return torch.pow(other / peaks, torch.where(peaks > other, _DOWN, _UP))
 
 
 def main():
@@ -10,20 +27,12 @@ def main():
     # https://github.com/turian/verifyzimtohrli/issues/303#issuecomment-7890682815
     anchor = 54.322349548339844
     smallest = torch.tensor([1], dtype=torch.int32).view(torch.float32)
-    if smallest.item() <= 0 or torch.isfinite(anchor / smallest).any():
-        raise AssertionError("Expected the narrowed division control to overflow")
+    if not valid_block(smallest, anchor) or valid_block(smallest, anchor, narrowed):
+        raise AssertionError("Expected only the narrowed division to fail")
     count = 0
     for start in range(0, stop, block):
         x = torch.arange(start, min(start + block, stop), dtype=torch.int32).view(torch.float32)
-        peaks = torch.stack((x, torch.full_like(x, anchor)), dim=1)
-        factors = _factors(peaks)
-        scaled = peaks * factors
-        identity = ((x == 0) | (x == anchor))[:, None]
-        low = torch.minimum(x, peaks[:, 1])[:, None]
-        high = torch.maximum(x, peaks[:, 1])[:, None]
-        valid = (torch.isfinite(factors) & (factors > 0) & (~identity | (factors == 1))
-                 & (scaled >= low) & (scaled <= high))
-        if not valid.all():
+        if not valid_block(x, anchor):
             raise AssertionError(f"Scaling invariant failed in block {start}")
         count += x.numel()
         if count % (256 * block) == 0:
