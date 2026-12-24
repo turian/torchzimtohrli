@@ -9,7 +9,8 @@ branches fixed—and follows the selected ordered frame pairs, including repeats
 We retain the continuous path through the filter state, both channel maxima and
 the two scaling factors. A changed alignment path, maximum winner, or clamp
 branch can change the derivative. We make no inference about listener
-preferences or training performance.
+preferences or training performance. A [separate test on real audio](../experiments/real-audio/README.md)
+found that adding this gradient to a spectral loss made SNR and band error worse.
 
 ## Reproduce a development probe
 
