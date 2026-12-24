@@ -266,6 +266,9 @@ def _private_saves(*tensors: Tensor) -> Iterator[Callable[[Tensor], Tensor] | No
         _HIDES_SAVES
         and tensors[0].device.type == "cpu"
         and _saved_tensors_hooks_active()
+        # A call without gradients saves nothing, so we do not match it. The
+        # recomputation can skip such a call, as our metric does with its totals.
+        and torch.is_grad_enabled()
         and _checkpoint_hides_saves()
     ):
         latest = _follow_checkpoint(_only_reverse(*tensors), tensors[0])
