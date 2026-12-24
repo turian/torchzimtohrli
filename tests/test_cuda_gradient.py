@@ -104,6 +104,20 @@ def test_cotangents_of_both_outputs_reach_the_waveform(adjoints):
         assert error(*(c * (i != dropped) for i, c in enumerate(cotangents))) > 0.1
 
 
+def test_a_negated_energy_cotangent_keeps_its_sign(adjoints):
+    pcm = _signals(SHORT)[:4].requires_grad_()
+    energy = _cuda_fused._filterbank.frame_energy(_cuda_fused._resonator.drive(pcm))
+    cotangent = torch.rand(energy.shape, generator=torch.Generator().manual_seed(459)).cuda()
+    negated = torch._neg_view(cotangent)
+    assert negated.is_neg()
+    (expected,) = torch.autograd.grad(energy, pcm, negated)
+    outputs = _cuda_fused.differentiable_frontend(pcm)
+    # The drive takes no cotangent here, so only the energy's part is compared.
+    (actual,) = torch.autograd.grad(outputs[1], pcm, negated)
+    assert len(adjoints) == 1
+    assert _error(actual, expected) < RELATIVE
+
+
 def test_a_lane_does_not_depend_on_its_batch(adjoints):
     preds, target = _pair(SHORT)
     _, together, _ = _score(preds, target)

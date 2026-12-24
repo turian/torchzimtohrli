@@ -136,9 +136,14 @@ vectors of 48,000 samples.
 python -I tools/verification/observe_gpu_sweep.py "$WHEEL" < quiet.f32 > "$SKU.json"
 ```
 
+To run it outside a checkout, we copy `gpu_loader.py` into the same directory
+as `observe_gpu_sweep.py`, which finds it there. The environment also needs
+NumPy and the CUDA bindings.
+
 We run the [loader probe](gpu_loader.py) first. In the same process we
 record the public distances for each pair alone and in reversed batch
 order on CPU, eager CUDA, automatic CUDA and explicit fused CUDA. We keep
 the channel axis in the batch record. The loader counts refer to its own
-probe. We use [the independent reader](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md)
+probe. They show which kernels ran on the loader's inputs, and do not show
+which kernels ran on the quiet inputs. We use [the independent reader](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md)
 for the waveform digest, device checks and comparison with Google.

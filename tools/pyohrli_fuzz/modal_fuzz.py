@@ -18,6 +18,7 @@ import argparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
+import os
 import importlib.util
 import json
 from pathlib import Path
@@ -238,18 +239,25 @@ def compute_tree_sha256(
     *,
     exclude_names: tuple[str, ...] = (".git", "__pycache__"),
 ) -> str:
-    """Compute a deterministic SHA-256 over sorted relative file paths and contents."""
+    """Hash sorted relative paths, contents, executable bits and symlink targets."""
     hasher = hashlib.sha256()
     files: list[tuple[str, Path]] = []
     for path in root.rglob("*"):
         rel_parts = path.relative_to(root).parts
         if any(part in exclude_names for part in rel_parts):
             continue
-        if path.is_file() and not path.name.endswith(".pyc"):
+        if (path.is_symlink() or path.is_file()) and not path.name.endswith(".pyc"):
             files.append((path.relative_to(root).as_posix(), path))
     files.sort(key=lambda item: item[0])
     for rel, path in files:
-        data = path.read_bytes()
+        # Git records only the executable bit, so archive and checkout staging agree.
+        if path.is_symlink():
+            kind, data = b"link", os.fsencode(os.readlink(path))
+        else:
+            kind = b"exec" if path.stat().st_mode & 0o100 else b"file"
+            data = path.read_bytes()
+        hasher.update(kind)
+        hasher.update(b"\0")
         hasher.update(rel.encode("utf-8"))
         hasher.update(b"\0")
         hasher.update(str(len(data)).encode("ascii"))
@@ -263,7 +271,6 @@ def resolve_commit(revision: str, repo_root: Path = ROOT) -> str:
     sha = subprocess.run(
         ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"],
         cwd=repo_root,
-        check=True,
         capture_output=True,
         text=True,
     ).stdout.strip()
@@ -315,8 +322,15 @@ def validate_cli_args(args: argparse.Namespace, *, repo_root: Path = ROOT) -> st
     return scorer_commit
 
 
+# ANSI control sequences and OSC strings, then any other C0 or C1 control but tab and newline.
+_TERMINAL_CONTROLS = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
+)
+
+
 def sanitize_modal_output_line(line: str, *, max_line_chars: int = 4096) -> str:
-    """Bound streamed Modal stdout lines so unbounded output cannot flood host logs."""
+    """Bound streamed Modal stdout lines and drop terminal control sequences."""
+    line = _TERMINAL_CONTROLS.sub("", line)
     if len(line) <= max_line_chars:
         return line
     suffix = "\n" if line.endswith("\n") else ""
@@ -410,11 +424,14 @@ def stage_inputs(
         for rel in dirty_paths:
             src = repo_root / rel
             dst = repo_dir / rel
-            if src.is_file():
+            if src.is_symlink() or src.is_file():
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
+                # Never write through a link, and never copy what a link points to.
+                if dst.is_symlink() or dst.is_file():
+                    dst.unlink()
+                shutil.copy2(src, dst, follow_symlinks=False)
                 overlaid.append(rel)
-            elif not src.exists() and dst.exists():
+            elif not src.exists() and (dst.is_symlink() or dst.exists()):
                 dst.unlink()
                 overlaid.append(f"deleted:{rel}")
 
@@ -423,6 +440,7 @@ def stage_inputs(
             repo_root / HARNESS_DIR,
             harness_dir / HARNESS_DIR,
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            symlinks=True,
         )
     else:
         harness_archive = subprocess.run(

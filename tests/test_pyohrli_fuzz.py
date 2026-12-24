@@ -179,6 +179,29 @@ class ClassifierSoundnessTests(unittest.TestCase):
         self.assertFalse(cls.torch_1ulp_matched_cpp_path)
         self.assertIsNone(cls.agreeing_probe_max_diff)
 
+    def test_agreement_and_a_baseline_path_must_come_from_one_probe(self):
+        # One probe agrees on a third path. Another lands on Torch's baseline without agreeing.
+        cls = protocol.classify_divergence(
+            protocol.EvalSnapshot(0.25, 10, self.p_a),
+            protocol.EvalSnapshot(0.31, 11, self.p_b),
+            [
+                protocol.UlpProbeOutcome(
+                    "ref+1ulp",
+                    protocol.EvalSnapshot(0.28, 10, self.p_c),
+                    protocol.EvalSnapshot(0.28, 10, self.p_c),
+                ),
+                protocol.UlpProbeOutcome(
+                    "est+1ulp",
+                    protocol.EvalSnapshot(0.31, 11, self.p_b),
+                    protocol.EvalSnapshot(0.50, 12, self.p_d),
+                ),
+            ],
+            abs_tol=1e-6,
+        )
+        self.assertTrue(cls.cpp_1ulp_matched_torch_path)
+        self.assertEqual(cls.agreeing_probe_max_diff, 0.0)
+        self.assertEqual(cls.classification, "unresolved_path_sensitive")
+
     def test_planted_negative_control_torch_flipped_or_no_same_probe_agreement_is_unresolved(self):
         # Torch flips B -> C while C++ stays A -> A.
         cls_torch_flip = protocol.classify_divergence(
@@ -924,6 +947,9 @@ class WitnessConfidentialityBoundaryTests(unittest.TestCase):
         self.assertTrue(sanitized.endswith("\n"))
         self.assertIn("truncated 10001 chars", sanitized)
 
+        hostile = "\x1b[31mred\x1b[0m\x1b]0;title\x07\x1b]8;;u\x1b\\\r\x08\x9b\ta\n"
+        self.assertEqual(modal_fuzz.sanitize_modal_output_line(hostile), "red\ta\n")
+
 
 class ModalStagingProvenanceAndCliValidationTests(unittest.TestCase):
     def _init_temp_git_repo(self, repo: Path) -> tuple[str, str]:
@@ -988,6 +1014,33 @@ class ModalStagingProvenanceAndCliValidationTests(unittest.TestCase):
             # Restore clean working tree; valid --local-repo at HEAD succeeds.
             (repo / "src" / "scorer.py").write_text("VERSION = 2\n", encoding="utf-8")
             self.assertEqual(modal_fuzz.validate_cli_args(args_local, repo_root=repo), c2)
+
+    def test_unresolvable_scorer_commit_exits_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._init_temp_git_repo(repo)
+            args = modal_fuzz.parse_args(["--scorer-commit", "no-such-revision"])
+            with self.assertRaisesRegex(ValueError, "Cannot resolve commit"):
+                modal_fuzz.validate_cli_args(args, repo_root=repo)
+
+    def test_tree_digest_covers_modes_and_does_not_follow_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tree, outside = base / "tree", base / "outside"
+            tree.mkdir()
+            outside.write_text("one\n", encoding="utf-8")
+            (tree / "run").write_text("one\n", encoding="utf-8")
+            (tree / "link").symlink_to(outside)
+            digest = modal_fuzz.compute_tree_sha256(tree)
+            outside.write_text("two\n", encoding="utf-8")
+            self.assertEqual(modal_fuzz.compute_tree_sha256(tree), digest)
+            (tree / "run").chmod(0o755)
+            self.assertNotEqual(modal_fuzz.compute_tree_sha256(tree), digest)
+            (tree / "run").chmod(0o644)
+            self.assertEqual(modal_fuzz.compute_tree_sha256(tree), digest)
+            (tree / "link").unlink()
+            (tree / "link").write_text("one\n", encoding="utf-8")
+            self.assertNotEqual(modal_fuzz.compute_tree_sha256(tree), digest)
 
     def test_stage_inputs_binds_to_scorer_commit_and_records_deterministic_digest(self):
         with tempfile.TemporaryDirectory() as tmp:

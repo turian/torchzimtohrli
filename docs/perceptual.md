@@ -49,6 +49,12 @@ We derived the test operands with a scalar evaluation of the table and loop,
 rounding each arithmetic result to binary32. A literal zero-filled row
 therefore means something different from a silent frame.
 
+The largest of these 128 values is at zero-based band 92, the 93rd bin. Each
+value is the band's gain times the logarithm of its floor. The floors stay
+close to one another, so their logarithms lie between about 13.520 and 13.549.
+The gains differ far more, and the pinned table's largest gain, 1.7663,
+belongs to band 92.
+
 ## What can we reuse across pairs?
 
 We can reuse unscaled bins. For each channel pair we find the two absolute
