@@ -80,7 +80,7 @@ def test_path_can_change_without_the_score():
     a, b = torch.full((1, 6, 128), 30.0), torch.full((1, 6, 128), 40.0)
     trace = alignment_trace(a, b)
     path = [tuple(p) for p in trace.paths[0, : trace.lengths[0]].tolist()]
-    other = force_runner_up(trace.costs[0].tolist(), path, 1)
+    other = force_runner_up(trace.costs[0].tolist(), path, 4)
     assert other != path and len(other) == len(path)
     first, second = score_routes(a, b, [path, other])
     assert first == second > 0

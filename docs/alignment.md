@@ -77,6 +77,96 @@ physical changes in a specific interval we can also measure the mean
 squared difference of the original aligned samples there. Scoring each
 crop independently changes the model context.
 
+## Can rounding change the path, and does the score move?
+
+Yes. On generated audio it was rare, and most changes barely moved the score.
+A few moved it by several percent or more. Two builds can compute slightly different
+prefix costs. If the two cheapest successors are close enough, they can choose
+different steps. We compare the gap between them with **twice** a bound on the
+cost difference, because one cost can rise while the other falls. A larger gap
+guarantees the step. A smaller one is inconclusive: the step may still agree.
+This is the condition in the verifier's
+[stability theorem](https://github.com/turian/verifyzimtohrli/blob/v0.9.5/VerifyZimtohrli.lean#L1426-L1438),
+which models costs as whole numbers, assumes one bound for the grid and leaves
+that bound to us. We apply it step by step, with the largest bound among the
+three successors.
+
+We scored 162 generated two-second pairs on CPU. They combine six kinds of
+sound with nine changes such as noise, delay, filtering and dropouts. We then
+recomputed their features with a small numerical change and compared the 35,655
+steps. For the proven column we measure how far each feature frame moved and
+carry that through the recurrence. For the last column we use the largest cost
+difference we observed on that pair.
+
+| What we changed | Paths changed | Pairs we cannot guarantee, proven bound | Same, observed difference |
+| --- | ---: | ---: | ---: |
+| Nothing. We allow only for rounding in the costs | not applicable | 3 | 3 |
+| One rotation cosine, by one binary32 step | 0 | 66 | 6 |
+| Sine and cosine computed in binary32 (15 coefficients) | 0 | 92 | 10 |
+| Every feature, randomly by up to 2⁻²³ of its value | 3 | 40 | 15 |
+| The same, up to 2⁻¹⁶ | 4 | 145 | 95 |
+| The same, up to 2⁻¹² | 22 | 162 | 143 |
+
+- **If two devices compute the same features,** we can guarantee every path
+  except on three pairs. There the dropouts fell in digital silence, so both
+  waveforms are identical. All 107 open choices are exact ties and either choice
+  scores zero.
+- **Slightly different features.** The proven bound is too loose to be useful for
+  most pairs. It reached 0.75 where the costs differed by at most 0.0014.
+  An inconclusive result here mostly describes the bound.
+- **The three changes at 2⁻²³** are those same identical pairs. We perturbed
+  equal frames independently, which a deterministic scorer does not do.
+  The scores stayed at zero.
+
+**Longer clips leave more choices open.** On ten-second versions of the same
+162 recipes (174,976 steps) the coefficient changes still changed no path.
+With binary32 sine and cosine we could not guarantee 140 pairs with the proven
+bound, or 58 with the observed difference. Jitter of 2⁻¹⁶ changed 10 paths and
+2⁻¹² changed 49.
+
+### How far does the score move?
+
+On the two-second pairs we forced the second-cheapest step at each pair's five
+smallest gaps and then followed the usual rule. The score usually barely moves,
+with occasional large exceptions.
+
+| | Median | 90th percentile | Largest |
+| --- | ---: | ---: | ---: |
+| Absolute change | 0.000012 | 0.000072 | 0.0068 (0.0508 to 0.0440) |
+| Relative change | 0.3% | 9% | 7.5 times, from a score near zero |
+
+On the ten-second pairs the median was 0.000002 and the largest change 0.00097.
+Forcing every inconclusive step, one at a time, gave a largest change of 0.0069
+(0.0381 to 0.0450).
+
+Two earlier builds changed a path on real numerical differences. On
+[an offset pulse train](https://github.com/turian/verifyzimtohrli/issues/199)
+an old A100 build took one extra step and returned 0.000492 instead of 0.000521.
+The gap there was 0.000038, and forcing that step on CPU reproduces the A100
+score. On [a pair of sparse impulses](https://github.com/turian/torchzimtohrli/issues/180)
+one binary32 step in a spectral peak moved the score from 0.0136 to 0.0096.
+We fixed both causes. A tolerance on the score alone would miss a path change
+that leaves the score equal, so we compare paths directly.
+
+### What this means in use
+
+From these results we expect path changes from rounding to matter little when
+averaging many clips. We have not tested that on recorded audio. To compare one
+clip exactly across devices or versions, compare the
+[returned alignment](api.md#inspecting-the-alignment) along with the score, or
+keep the device and version fixed. Both real examples above use sparse or
+periodic impulses.
+
+These rates describe generated audio on one CPU build. We did not run a GPU or
+Google's scorer here. In a [separate weekly check](https://github.com/turian/torchzimtohrli/actions/runs/50873204009)
+all 99 channel paths matched Google's on generated pairs, although ten of the
+scores were not bit-identical. The rounding bound assumes each binary64
+power is accurate to four units in the last place. On a Linux devbox we repeat
+the measurement with `make decision-margins`, adding
+`MARGIN_ARGS=--samples=480000` for the longer clips. The
+[regression checks](../tests/test_decision_margins.py) cover ties, equality at
+twice the bound, a planted flip and an unchanged score on a changed path.
+
 ## Rolling storage
 
 On anti-diagonal $k=i+j$ we need only $k-1$ and $k-2$ for the recurrence.

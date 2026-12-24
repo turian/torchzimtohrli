@@ -19,6 +19,7 @@ from torchzimtohrli._perceptual import perceptual, scale_pair
 from torchzimtohrli._resonator import drive
 
 RATE = 48_000
+SAME = "same features, cost rounding only"
 SOURCES = ("music", "speech", "noise", "chord", "pulses", "clicks")
 CHANGES = ("noise40", "noise15", "lowpass", "sixbit", "delay", "warp", "gain", "dropout", "clip")
 # This relative allowance exceeds the binary64 error in a 128-term sum of squares
@@ -265,9 +266,6 @@ def summarize(names, records):
         "largest_bound": max(r["bound"] for r in records),
         "largest_observed_cost_difference": max(r["observed"] for r in records),
         "changed_paths": len(changed),
-        "changed_path_names": [
-            n for n, r in zip(names, records, strict=True) if r["changed_at"] is not None
-        ],
         "score_change": quantiles([abs(r["score_change"]) for r in changed]),
         "relative_score_change": quantiles(
             [abs(r["score_change"]) / r["score"] for r in changed if r["score"] > 0]
@@ -276,27 +274,33 @@ def summarize(names, records):
 
 
 def near_flips(a, b, trace, records, count):
-    """Force the runner-up at each lane's smallest gaps and inconclusive choices."""
-    closest, unresolved = [], []
+    """Force the runner-up at each lane's smallest gaps and inconclusive choices.
+
+    Each row holds the original score, the changed score and two labels.
+    """
+    rows = []
     for lane, length in enumerate(trace.lengths.tolist()):
         costs = trace.costs[lane].tolist()
         path = list(map(tuple, trace.paths[lane, :length].tolist()))
-        steps = trace.margins[lane, : length - 1].argsort()[:count].tolist()
-        steps += [k for k in records[lane]["open"] if k not in steps]
+        closest = trace.margins[lane, : length - 1].argsort()[:count].tolist()
+        steps = sorted({*closest, *records[lane]["open"]})
         routes = [path] + [force_runner_up(costs, path, k) for k in steps]
         base, *scores = score_routes(a[lane : lane + 1], b[lane : lane + 1], routes)
-        for k, score in zip(steps, scores, strict=True):
-            row = (abs(score - base), abs(score - base) / base if base > 0 else 0.0)
-            if k in steps[:count]:
-                closest.append(row)
-            if k in records[lane]["open"]:
-                unresolved.append(row)
+        rows += [
+            (base, score, k in closest, k in records[lane]["open"])
+            for k, score in zip(steps, scores, strict=True)
+        ]
+    return rows
+
+
+def flip_summary(rows):
+    if not rows:
+        return None
+    largest = max(rows, key=lambda r: abs(r[1] - r[0]))
     return {
-        label: {
-            "score_change": quantiles([r[0] for r in rows]),
-            "relative_score_change": quantiles([r[1] for r in rows]),
-        }
-        for label, rows in (("closest", closest), ("inconclusive", unresolved))
+        "score_change": quantiles([abs(r[1] - r[0]) for r in rows]),
+        "relative_score_change": quantiles([abs(r[1] - r[0]) / r[0] for r in rows if r[0] > 0]),
+        "largest_change_from_to": largest[:2],
     }
 
 
@@ -322,7 +326,7 @@ def main():
         return (v.double() * (1 + scale * (2 * torch.rand(v.shape, generator=g).double() - 1))).float()
 
     variants = {
-        "same features, cost rounding only": (a, b),
+        SAME: (a, b),
         "one cosine moved one step": features(x, y, coeff._replace(cosine=cosine)),
         "binary32 sine and cosine": features(x, y, single),
         **{f"features jittered by 2^-{k}": (jitter(a, 2.0**-k), jitter(b, 2.0**-k))
@@ -332,14 +336,29 @@ def main():
         "torch": torch.__version__, "samples": args.samples, "frames": a.shape[1],
         "changed_binary32_words": words, "comparisons": {},
     }
+    gaps, base_scores = [], []
     for label, other in variants.items():
-        records, trace = compare(a, b, *other)
+        records, rows = [], []
+        # Limit the full diagnostic grids held in memory.
+        for start in range(0, len(names), 18):
+            part = slice(start, start + 18)
+            group, trace = compare(a[part], b[part], other[0][part], other[1][part])
+            records += group
+            if label in (SAME, "binary32 sine and cosine"):
+                rows += near_flips(a[part], b[part], trace, group, 5)
+            if label == SAME:
+                gaps += [trace.margins[k, : n - 1] for k, n in enumerate(trace.lengths.tolist())]
+                base_scores += (1 - nsim(a[part], b[part], trace.paths, trace.lengths)).tolist()
         report["comparisons"][label] = summarize(names, records)
-        if label in ("same features, cost rounding only", "binary32 sine and cosine"):
-            report["comparisons"][label]["forced"] = near_flips(a, b, trace, records, 5)
-    gaps = [trace.margins[k, : n - 1] for k, n in enumerate(trace.lengths.tolist())]
+        if rows:
+            report["comparisons"][label]["forced"] = {
+                "closest": flip_summary([r for r in rows if r[2]]),
+                "inconclusive": flip_summary([r for r in rows if r[3]]),
+            }
     flat = torch.cat(gaps)
+    report["scores"] = quantiles(base_scores)
     report["exact_ties"] = int((flat == 0).sum())
+    report["pairs_with_exact_ties"] = sum(bool((v == 0).any()) for v in gaps)
     report["gap_quantiles"] = {
         str(q): flat.quantile(q).item() for q in (0.001, 0.01, 0.1, 0.5)
     }
