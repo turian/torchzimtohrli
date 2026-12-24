@@ -4,9 +4,9 @@ import contextlib
 import copy
 import datetime
 import itertools
+import math
 import os
 import pickle
-import socket
 import sys
 import time
 
@@ -21,6 +21,7 @@ from torchmetrics import MetricCollection
 from torchmetrics.utilities.exceptions import TorchMetricsUserError
 
 from torchzimtohrli import Zimtohrli
+import torchzimtohrli.metric as metric_module
 from torchzimtohrli.functional import zimtohrli
 
 
@@ -54,15 +55,7 @@ def _stereo_pairs() -> tuple[torch.Tensor, torch.Tensor]:
     return preds, target
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _dist_worker(rank: int, world_size: int, port: int) -> None:
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
+def _dist_worker(rank: int, world_size: int, store: str) -> None:
     if "GLOO_SOCKET_IFNAME" not in os.environ:
         if sys.platform == "darwin":
             os.environ["GLOO_SOCKET_IFNAME"] = "lo0"
@@ -70,7 +63,7 @@ def _dist_worker(rank: int, world_size: int, port: int) -> None:
             os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     dist.init_process_group(
         backend="gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{store}",
         rank=rank,
         world_size=world_size,
     )
@@ -133,13 +126,12 @@ def _dist_worker(rank: int, world_size: int, port: int) -> None:
         dist.destroy_process_group()
 
 
-def test_two_rank_gloo_unequal_batches_and_stereo_reset():
+def test_two_rank_gloo_unequal_batches_and_stereo_reset(tmp_path):
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("torch.distributed gloo backend unavailable")
-    port = _free_port()
     mp.spawn(
         _dist_worker,
-        args=(2, port),
+        args=(2, str(tmp_path / "store")),
         nprocs=2,
         join=True,
     )
@@ -150,6 +142,7 @@ def test_metric_collection_lifecycle_and_casts():
     scores = zimtohrli(preds, targets)
 
     collection = MetricCollection({"zimtohrli": Zimtohrli()})
+    assert list(collection.named_buffers()) == []  # docs/api.md relies on this for DDP.
     batch = collection(preds[:2], targets[:2])
     assert set(batch) == {"zimtohrli"}
     assert batch["zimtohrli"].dtype == torch.float32
@@ -216,6 +209,8 @@ def test_reset_followed_by_nonidentity_stereo_batch():
 @pytest.mark.parametrize(
     "cast",
     [
+        # TorchMetrics already ignores the next three on the metric itself. They
+        # exercise our override only through a parent module.
         lambda m: m.half(),
         lambda m: m.bfloat16(),
         lambda m: m.type(torch.float16),
@@ -514,9 +509,7 @@ def _check_rank_overflow(rank, device):
     assert metric.total.item() == (limit - 1 if rank == 0 else 1)
 
 
-def _uneven_ddp_worker(rank: int, world_size: int, port: int, backend: str, samples: int) -> None:
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
+def _uneven_ddp_worker(rank: int, world_size: int, store: str, backend: str, samples: int) -> None:
     if backend == "gloo" and "GLOO_SOCKET_IFNAME" not in os.environ:
         if sys.platform == "darwin":
             os.environ["GLOO_SOCKET_IFNAME"] = "lo0"
@@ -530,7 +523,7 @@ def _uneven_ddp_worker(rank: int, world_size: int, port: int, backend: str, samp
 
     init_kwargs: dict[str, object] = {
         "backend": backend,
-        "init_method": f"tcp://127.0.0.1:{port}",
+        "init_method": f"file://{store}",
         "rank": rank,
         "world_size": world_size,
         "timeout": datetime.timedelta(seconds=60),
@@ -644,13 +637,12 @@ def test_rank_total_can_overflow_to_a_positive_number():
     assert not metric._is_synced and metric._cache is None
 
 
-def test_two_rank_gloo_uneven_multi_batch_and_partial_final_batches():
+def test_two_rank_gloo_uneven_multi_batch_and_partial_final_batches(tmp_path):
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("torch.distributed gloo backend unavailable")
-    port = _free_port()
     mp.spawn(
         _uneven_ddp_worker,
-        args=(2, port, "gloo", 96),
+        args=(2, str(tmp_path / "store"), "gloo", 96),
         nprocs=2,
         join=True,
     )
@@ -665,11 +657,10 @@ def test_two_rank_gloo_uneven_multi_batch_and_partial_final_batches():
     ),
     reason="requires >= 2 CUDA GPUs and NCCL",
 )
-def test_two_rank_nccl_uneven_multi_batch_and_partial_final_batches():
-    port = _free_port()
+def test_two_rank_nccl_uneven_multi_batch_and_partial_final_batches(tmp_path):
     mp.spawn(
         _uneven_ddp_worker,
-        args=(2, port, "nccl", 4096),
+        args=(2, str(tmp_path / "store"), "nccl", 4096),
         nprocs=2,
         join=True,
     )
@@ -693,13 +684,11 @@ def _four_distinct_mono_pairs(samples: int) -> tuple[torch.Tensor, torch.Tensor]
 def _uneven_compute_cache_worker(
     rank: int,
     world_size: int,
-    port: int,
+    store: str,
     backend: str,
     samples: int,
     pg_timeout_seconds: int,
 ) -> None:
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
     if backend == "gloo" and "GLOO_SOCKET_IFNAME" not in os.environ:
         if sys.platform == "darwin":
             os.environ["GLOO_SOCKET_IFNAME"] = "lo0"
@@ -713,7 +702,7 @@ def _uneven_compute_cache_worker(
 
     init_kwargs: dict[str, object] = {
         "backend": backend,
-        "init_method": f"tcp://127.0.0.1:{port}",
+        "init_method": f"file://{store}",
         "rank": rank,
         "world_size": world_size,
         "timeout": datetime.timedelta(seconds=pg_timeout_seconds),
@@ -807,13 +796,12 @@ def _spawn_with_strict_timeout(
             )
 
 
-def test_two_rank_gloo_uneven_update_repeated_compute_no_deadlock_or_stale_cache():
+def test_two_rank_gloo_uneven_update_repeated_compute_no_deadlock_or_stale_cache(tmp_path):
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("torch.distributed gloo backend unavailable")
-    port = _free_port()
     _spawn_with_strict_timeout(
         _uneven_compute_cache_worker,
-        args=(2, port, "gloo", 96, 20),
+        args=(2, str(tmp_path / "store"), "gloo", 96, 20),
         nprocs=2,
         wall_timeout_seconds=30.0,
     )
@@ -828,11 +816,10 @@ def test_two_rank_gloo_uneven_update_repeated_compute_no_deadlock_or_stale_cache
     ),
     reason="requires >= 2 CUDA GPUs and NCCL",
 )
-def test_two_rank_nccl_uneven_update_repeated_compute_no_deadlock_or_stale_cache():
-    port = _free_port()
+def test_two_rank_nccl_uneven_update_repeated_compute_no_deadlock_or_stale_cache(tmp_path):
     _spawn_with_strict_timeout(
         _uneven_compute_cache_worker,
-        args=(2, port, "nccl", 4096, 20),
+        args=(2, str(tmp_path / "store"), "nccl", 4096, 20),
         nprocs=2,
         wall_timeout_seconds=45.0,
     )
@@ -981,3 +968,83 @@ def test_identical_metrics_still_share_a_compute_group():
     collection.update(preds[1:], target[1:])
     for value in collection.compute().values():
         torch.testing.assert_close(value, zimtohrli(preds, target).double().mean().float(), rtol=1e-6, atol=1e-7)
+
+
+class _FullStateZimtohrli(Zimtohrli):
+    full_state_update = True
+
+
+@pytest.mark.parametrize("make", [lambda: Zimtohrli(dist_sync_on_step=True), _FullStateZimtohrli],
+                         ids=["dist_sync_on_step", "full_state_update"])
+def test_unmergeable_settings_are_refused_before_incoming_state_is_read(make):
+    metric = make()
+    # A meta state is what our own checks would reject first.
+    incoming = {name: value.to("meta") for name, value in Zimtohrli().metric_state.items()}
+    with pytest.raises(RuntimeError, match="merge_state.*not supported"):
+        metric.merge_state(incoming)
+
+
+def test_merge_counts_once_when_full_state_update_is_merely_falsy():
+    class FalsyZimtohrli(Zimtohrli):
+        full_state_update = 0
+
+    preds, target = _mono_pairs()
+    source = FalsyZimtohrli()
+    source.update(preds, target)
+    metric = FalsyZimtohrli()
+    metric.merge_state(source)
+    assert metric.total.item() == source.total.item()
+
+
+def test_default_float64_still_returns_float32():
+    preds, target = _mono_pairs()
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        metric = Zimtohrli()
+        batch = metric(preds, target)
+        assert batch.dtype == metric.compute().dtype == torch.float32
+        assert metric.sum_distance.dtype == torch.float64
+    finally:
+        torch.set_default_dtype(previous)
+
+
+def test_compute_keeps_the_last_bits_of_a_sum_above_one(monkeypatch):
+    # Distances are multiples of 2**-24. Their float32 sum is exact only below 1.
+    values = (torch.arange(101) + round(0.011 * 2**24)).to(torch.float32) / 2**24
+    monkeypatch.setattr(metric_module, "zimtohrli", lambda preds, *args, **kwargs: preds[:, 0])
+    metric = Zimtohrli()
+    in_float32 = torch.tensor(0.0, dtype=torch.float32)
+    for batch in values.split(64):
+        metric.update(batch[:, None], batch[:, None])
+        in_float32 += batch.sum()
+    exact = torch.tensor(math.fsum(values.tolist()) / values.numel(), dtype=torch.float32)
+    assert metric.sum_distance.item() > 1.0
+    assert torch.equal(metric.compute(), exact)
+    assert not torch.equal(in_float32 / values.numel(), exact)
+
+
+@pytest.mark.parametrize(
+    ("missing", "narrow_sum"),
+    [(("channel_dim", "channel_reduction", "backend"), True), (("channel_dim", "channel_reduction"), False)],
+    ids=["0.9.0", "0.9.1-to-0.9.3"],
+)
+def test_metric_pickled_by_an_old_release(missing, narrow_sum):
+    preds, target = _mono_pairs()
+    old = Zimtohrli()
+    old.update(preds, target)
+    mean = old.compute()
+    for name in missing:
+        delattr(old, name)
+    if narrow_sum:
+        old.sum_distance = old.sum_distance.float()
+        old._defaults["sum_distance"] = old._defaults["sum_distance"].float()
+    loaded = pickle.loads(pickle.dumps(old))
+    assert loaded.channel_dim is None
+    assert (loaded.channel_reduction, loaded.backend) == ("mean", "auto")
+    assert loaded.sum_distance.dtype == torch.float64
+    loaded.update(preds, target)
+    loaded(preds, target)
+    torch.testing.assert_close(loaded.compute(), mean)
+    loaded.reset()
+    assert loaded.sum_distance.dtype == torch.float64
