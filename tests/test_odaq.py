@@ -102,6 +102,16 @@ def test_scoring_progress(tmp_path, pairs, monkeypatch, capsys, tty):
     assert len(json.loads(output.read_bytes())["rows"]) == 210
 
 
+def test_timings_keep_progress_off_stderr_without_a_resource_report(tmp_path, pairs, capsys):
+    output = tmp_path / "private-results.json"
+    odaq.main([str(tmp_path), seal(tmp_path, pairs), str(output), "--timings", "--progress"])
+    stdout, stderr = capsys.readouterr()
+    assert not stdout
+    # Any progress line would stop stderr from parsing as the one timing record.
+    assert set(json.loads(stderr)) == {"preflight_ns", "import_ns", "range_scan_ns", "forward_ns"}
+    assert len(json.loads(output.read_bytes())["rows"]) == 210
+
+
 @pytest.mark.parametrize("fault", ["broken pipe", "closed"])
 @pytest.mark.parametrize("tty", [True, False])
 def test_broken_progress_stream_keeps_the_scores(tmp_path, pairs, monkeypatch, fault, tty):

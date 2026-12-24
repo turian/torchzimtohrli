@@ -51,6 +51,28 @@ def test_waveform_and_all_leading_dimensions():
     )
 
 
+def test_torchmetrics_keeps_the_private_names_we_use():
+    """Fail by name when a newer TorchMetrics renames something metric.py reaches into."""
+
+    class Plain(Metric):  # none of our overrides
+        def update(self):
+            pass
+
+        def compute(self):
+            pass
+
+    names = (
+        "_apply", "_cache", "_computed", "_copy_state_dict", "_device", "_dtype",
+        "_defaults", "_enable_grad", "_forward_cache", "_is_synced",
+        "_load_from_state_dict", "_persistent", "_reduce_states", "_should_unsync",
+        "_to_sync", "_update_count", "_wrap_compute", "_wrap_update", "compute_on_cpu",
+    )
+    plain = Plain()
+    assert [name for name in names if not hasattr(plain, name)] == []
+    source = inspect.getsource(sys.modules[Zimtohrli.__module__])
+    assert [name for name in names if name not in source] == []
+
+
 def test_streamed_mean_weights_samples_and_resets():
     preds, target = pairs()
     values = zimtohrli(preds, target)
