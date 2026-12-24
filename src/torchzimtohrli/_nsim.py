@@ -11,9 +11,15 @@ import torch
 from torch import Tensor
 from torch.autograd import forward_ad
 
-from ._inputs import _cuda_device_guard, _is_batched
+from ._inputs import _cuda_device_guard, _is_batched, _is_vmap_tensor
 
 STRUCTURE_FLOOR = 0.6325126087671703
+
+
+def _is_mapped(tensor: Tensor) -> bool:
+    # _is_vmap_tensor also finds a batch under an outer grad. _is_batched still
+    # works if a PyTorch release drops the wrapper helpers it needs.
+    return _is_batched(tensor) or _is_vmap_tensor(tensor)
 
 
 def _window_sum(values: Tensor, width: int, dim: int, *, leading: bool) -> Tensor:
@@ -184,7 +190,7 @@ def validate_nsim_operands(
         return
     with _cuda_device_guard(reference.device):
         invalid_lengths = (lengths < 0) | (lengths > steps)
-        if _is_batched(invalid_lengths) or torch.compiler.is_compiling():
+        if _is_mapped(invalid_lengths) or torch.compiler.is_compiling():
             raise RuntimeError(
                 "validate_nsim_operands(check_bounds=True) is not supported under vmap or torch.compile"
             )
@@ -267,7 +273,7 @@ def _nsim_impl(
     validate_operands: bool,
 ) -> Tensor:
     invalid_lengths = (lengths < 0) | (lengths > steps)
-    is_transformed = _is_batched(invalid_lengths) or torch.compiler.is_compiling()
+    is_transformed = _is_mapped(invalid_lengths) or torch.compiler.is_compiling()
     if validate_operands and is_transformed:
         raise RuntimeError(
             "nsim(..., validate_operands=True) is not supported under vmap or torch.compile"

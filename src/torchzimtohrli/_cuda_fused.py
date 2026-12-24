@@ -494,6 +494,19 @@ def needs_grad(pcm: Tensor) -> bool:
     return _needs_grad(pcm)
 
 
+def _bind_context(device: torch.device) -> None:
+    """Bind the device's primary CUDA context to the calling thread.
+
+    cuModuleLoadData needs it on a fresh OS thread.
+    """
+    if (
+        torch.cuda.is_available()
+        and device.index is not None
+        and 0 <= device.index < torch.cuda.device_count()
+    ):
+        torch.cuda.Event().record(torch.cuda.current_stream(device))
+
+
 def _compile_kernels(device: torch.device, *, walk: bool = False):
     # The CUDA wheel supplies NVRTC. These kernels need no CUDA toolkit
     # headers, filesystem lookup, external compiler or build directory.
@@ -552,16 +565,7 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
                 f"NVRTC {_format_version(nvrtc_ver)}): {exc}"
             ) from exc
 
-        if (
-            isinstance(torch.cuda.device, type)
-            and torch.cuda.is_available()
-            and device.index is not None
-            and 0 <= device.index < torch.cuda.device_count()
-        ):
-            # Ensure the target device's primary CUDA context is bound to the
-            # calling thread before cuModuleLoadData runs on a fresh OS thread.
-            torch.cuda.Event().record(torch.cuda.current_stream(device))
-
+        _bind_context(device)
         try:
             module = _cuda_load_module(bytes(binary), names)
             return tuple(module[name] for name in names)
@@ -582,6 +586,13 @@ def _check_not_capturing(device: torch.device) -> None:
                 raise RuntimeError(_GRAPH_CAPTURE_UNSUPPORTED)
 
 
+# Lock invariants for the kernel cache:
+# - The lock for one (device, walk) key is not reentrant and is held across
+#   _compile_kernels, so nothing under it may call _kernels for the same key.
+# - _kernel_hits and _kernel_misses change only under _kernel_locks_guard, so
+#   no update is lost on free-threaded Python.
+# - A key lock may be held while taking a guard. No code takes a key lock while
+#   holding a guard, or holds both guards at once.
 _kernel_cache: dict[tuple[torch.device, bool], tuple] = {}
 _kernel_locks_guard = threading.Lock()
 _kernel_locks: dict[tuple[torch.device, bool], threading.Lock] = {}

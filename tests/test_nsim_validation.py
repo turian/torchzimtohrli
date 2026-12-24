@@ -9,6 +9,8 @@ from torchzimtohrli._nsim import nsim, validate_nsim_operands
 
 
 class _ScalarReadCounter(TorchDispatchMode):
+    """Count device-to-host scalar reads. Other test modules import it from here."""
+
     def __init__(self) -> None:
         super().__init__()
         self.scalar_reads = 0
@@ -176,6 +178,23 @@ def test_nsim_vmap_masks_out_of_bounds_coords_with_zero_scalar_reads():
         torch.func.vmap(lambda x, y, p, l: nsim(x, y, p, l, validate_operands=True))(
             a_v, b_v, p_v, l_v
         )
+
+
+def test_nsim_vmap_under_grad_masks_out_of_range_lengths():
+    a, b, paths, lengths = _valid_operands()
+    a_v, b_v, p_v, l_v = (x.unsqueeze(1) for x in (a, b, paths, lengths))
+    grad = torch.func.grad(lambda x, y, p, n: nsim(x, y, p, n).sum())
+
+    expected = torch.stack([grad(a_v[i], b_v[i], p_v[i], l_v[i]) for i in range(2)])
+    assert expected.any()
+    assert torch.equal(torch.func.vmap(grad)(a_v, b_v, p_v, l_v), expected)
+
+    bad_lengths = l_v.clone()
+    bad_lengths[0] = 99
+    value = torch.func.vmap(torch.func.grad_and_value(lambda x, y, p, n: nsim(x, y, p, n).sum()))
+    _, similarity = value(a_v, b_v, p_v, bad_lengths)
+    assert torch.isnan(similarity[0])
+    assert torch.equal(similarity[1], nsim(a_v[1], b_v[1], p_v[1], l_v[1])[0])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")

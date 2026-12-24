@@ -26,6 +26,18 @@ similarity. We expose the individual distances, their arithmetic mean or
 their root mean square. For distances 0.3 and 0.4 the latter two are 0.35
 and approximately 0.35355.
 
+## What happens to an out-of-range operand?
+
+The internal `nsim` function takes a length per lane and path coordinates.
+An eager CPU call raises `ValueError` when a length or an active coordinate is
+out of range. A CUDA call, a call under `torch.func.vmap` (also around
+`torch.func.grad`) and a call under `torch.compile` cannot read these values
+without a device-to-host transfer or data-dependent control flow. They return
+NaN for that lane and leave the other lanes unchanged, so the caller must check
+for it. With `validate_operands=True`, an eager call raises `ValueError` on any
+device, and a call under either transform raises `RuntimeError`. The public
+scorer builds its own lengths and paths and refuses `vmap` over waveforms.
+
 ## Checking the operands
 
 In a checkout with the locked dependencies, we run
