@@ -54,7 +54,8 @@ interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
 
 We use `observe_compiled_jacobian.py` with `verify_wheel.py` to record what a
 compiled `torch.func.jacrev` returns for a function of the score, and for `a**2`
-before and after it. PyTorch before 2.12 returns zeros without an error.
+before and after it. PyTorch before 2.12 can return zeros without an error, so
+there it reports the error that our scorer raises instead.
 
 We use `observe_metric_transforms.py` with `verify_wheel.py` to record whether
 `Zimtohrli` state written inside `torch.func.grad` or `jvp` still holds
