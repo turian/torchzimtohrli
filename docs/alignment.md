@@ -33,9 +33,10 @@ a tie. On CPU we add in the order of Google’s SSE2 build: every fourth square
 goes to one of four totals $t_0,\ldots,t_3$, then we form
 $(t_0+t_2)+(t_1+t_3)$. Google’s other builds can differ. SSE4 and 128-bit NEON
 use the same order, AVX2 keeps eight totals and AVX-512 keeps sixteen. CUDA
-keeps Torch’s own sum. We have not measured whether CPU and CUDA agree on
-such ties. We only know constructed frames that trigger a difference, not a
-recording.
+adds in the same order: a small kernel on the fused route and ordinary Torch
+additions elsewhere. The CUDA power can still differ from the CPU power in the
+last bit of an equal sum, so CPU and CUDA can take different paths through a
+[tie](https://github.com/turian/torchzimtohrli/issues/491).
 
 For example, take one-bin frames $a=(0,0,8)$ and $b=(0,0,0)$, already
 scaled. From $(1,1)$ we choose $(1,2)$ at zero cost and stop. Tracing back

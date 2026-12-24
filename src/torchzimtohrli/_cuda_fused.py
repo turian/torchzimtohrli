@@ -623,9 +623,10 @@ def _compile_kernels(device: torch.device, *, walk: bool = False, gradient: bool
             nvrtc, (major, minor), driver_ver, nvrtc_ver, use_cubin=use_cubin,
         )
         if walk:
-            from ._alignment import _WALK_SOURCE
+            from ._alignment import _SUM_SOURCE, _WALK_SOURCE
 
-            source, filename, names = _WALK_SOURCE, b"walk.cu", ["walk"]
+            source, filename = _WALK_SOURCE + _SUM_SOURCE, b"walk.cu"
+            names = ["walk", "local_sum"]
         elif gradient:
             source, filename = _RESONATE_ADJOINT + _BANK_ADJOINT, b"gradient.cu"
             names = ["resonate_adjoint", "bank_adjoint"]
