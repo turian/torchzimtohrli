@@ -497,7 +497,7 @@ def batch_order():
     def by_batch(diff):
         # Planted mistake: batches add the squares in another order than one pair does.
         if diff.shape[0] > 1:
-            diff = diff.flip(-1)
+            diff = diff.roll(1, -1)
         return local_cost(diff)
 
     with torch.no_grad():
@@ -512,6 +512,8 @@ def batch_order():
             emit("batch_order", case=label, differing_alone_vs_batched=compare(a, b),
                  cpu_cuda_local_costs_differing=int((alone["delta_pass_local"].cpu()[interior] != cpu_local[interior]).sum()),
                  local_cells=int(interior.sum()),
+                 cpu_path=cpu_paths[0, :cpu_lengths[0]].tolist() if a.shape[1] < 8 else None,
+                 cuda_path=alone[route + "_paths"][0, :alone[route + "_lengths"][0]].tolist() if a.shape[1] < 8 else None,
                  cuda_path_equals_cpu=bool(torch.equal(alone[route + "_paths"].cpu(), cpu_paths)
                                            and torch.equal(alone[route + "_lengths"].cpu(), cpu_lengths)))
         _alignment._local_cost = by_batch
@@ -529,7 +531,7 @@ def batch_order():
     cpu = float(zimtohrli(estimate, reference, backend="torch"))
     for route, backend, grad in (("fused", "cuda_fused", False), ("gradient", "auto", True)):
         scores = {}
-        for size in (1, 3, 28):
+        for size in (1,) if grad else (1, 3, 28):  # autograd takes 16,384 samples a call
             x = estimate.cuda().expand(size, -1).clone().requires_grad_(grad)
             y = reference.cuda().expand(size, -1).clone()
             scores[size] = sorted(set(zimtohrli(x, y, backend=backend).detach().reshape(-1).tolist()))
