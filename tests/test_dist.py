@@ -17,6 +17,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from metrics_requirement_cases import ACCEPTED, REJECTED
 from tools.check_dist import (
     ARCHIVES, INFO, LICENSES, MODULES, NAME, PACKAGE_DATA, PREFIX, PROBE, ROOT, SCHEMA, VERSION,
     _change_tie, _check_reviewed_modules, _direction_receipt, _executed_tests, _module_hashes, _probe_reason,
@@ -82,6 +83,22 @@ class DistributionChecks(unittest.TestCase):
                 no_extra = original.replace(b"Provides-Extra: metrics\n", b"")
                 with self.assertRaisesRegex(ValueError, "invalid optional extras"):
                     _package_fields({name: no_extra}, wheel=wheel)
+
+    def test_shared_metrics_requirement_cases(self):
+        def metadata(requirement):
+            return (
+                "Provides-Extra: metrics\n"
+                "Requires-Dist: torch>=2.4.0 ; python_full_version < '3.15'\n"
+                "Requires-Dist: torch>=2.15 ; python_full_version >= '3.15'\n"
+                f"Requires-Dist: {requirement}\n\n"
+            ).encode()
+
+        for line in ACCEPTED:
+            with self.subTest(accepted=line):
+                _package_fields({"PKG-INFO": metadata(line)}, wheel=False)
+        for line in REJECTED:
+            with self.subTest(rejected=line), self.assertRaises(ValueError):
+                _package_fields({"PKG-INFO": metadata(line)}, wheel=False)
 
     def test_validate_rejects_wrong_archive_version(self):
         self.assertEqual(VERSION, "0.9.5")

@@ -21,6 +21,7 @@ import torch
 from torch.autograd import forward_ad
 
 from examples.batched_backward import backward_batch
+from metrics_requirement_cases import ACCEPTED, REJECTED
 from torchzimtohrli import _alignment, _api, _cuda_fused, _filterbank
 from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli.functional import zimtohrli
@@ -456,7 +457,12 @@ def _record_line(path: str, data: bytes) -> str:
 
 
 def _make_fake_venv(
-    tmp_path: Path, version: str, archive_info: dict, *, meta_extra: str | None = None
+    tmp_path: Path,
+    version: str,
+    archive_info: dict,
+    *,
+    meta_extra: str | None = None,
+    wheel_has_metadata: bool = True,
 ):
     env_dir = tmp_path / "venv"
     venv.EnvBuilder(symlinks=True, with_pip=False).create(env_dir)
@@ -477,6 +483,8 @@ def _make_fake_venv(
         f"{dist_info}/METADATA": meta_bytes,
         f"{dist_info}/WHEEL": wheel_meta,
     }
+    if not wheel_has_metadata:  # The installed copy stays, so only the archive lacks it.
+        del entries[f"{dist_info}/METADATA"]
     record_path = f"{dist_info}/RECORD"
     record_text = "".join(_record_line(k, v) for k, v in entries.items()) + f"{record_path},,\n"
     entries[record_path] = record_text.encode()
@@ -494,6 +502,8 @@ def _make_fake_venv(
         target = purelib / member
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(payload)
+    if not wheel_has_metadata:
+        (purelib / dist_info / "METADATA").write_bytes(meta_bytes)
     direct_url = purelib / dist_info / "direct_url.json"
     direct_url.write_text(json.dumps({"url": wheel_path.as_uri(), "archive_info": archive_info}))
     return env_dir, pin, direct_url, wheel_path
@@ -602,6 +612,42 @@ def test_verify_wheel_provenance_checks_and_dynamic_version(tmp_path):
         )
         assert res.returncode == 2, f"expected METADATA rejection for {case}"
         assert res.stderr == "wrong wheel METADATA requirements\n"
+
+
+def _check_fake_wheel(tmp_path: Path, **wheel) -> subprocess.CompletedProcess:
+    script = Path(__file__).resolve().parents[1] / "tools/verification/verify_wheel.py"
+    env_dir, pin, _, _ = _make_fake_venv(tmp_path, "9.9.9", {}, **wheel)
+    return subprocess.run(
+        [str(env_dir / "bin/python"), "-IB", str(script), "--check-only"],
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "VIRTUAL_ENV": str(env_dir),
+            "ZIMT_WHEEL_SHA256": pin,
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
+def test_verify_wheel_rejects_a_wheel_without_metadata(tmp_path):
+    res = _check_fake_wheel(tmp_path, wheel_has_metadata=False)
+    assert (res.returncode, res.stderr) == (2, "wrong wheel METADATA requirements\n")
+
+
+@pytest.mark.parametrize(
+    "requirement,accepted",
+    [*((line, True) for line in ACCEPTED), *((line, False) for line in REJECTED)],
+)
+def test_verify_wheel_shared_metrics_requirement_cases(tmp_path, requirement, accepted):
+    res = _check_fake_wheel(tmp_path, meta_extra=(
+        "Provides-Extra: metrics\n"
+        "Requires-Dist: torch>=2.4.0 ; python_full_version < '3.15'\n"
+        "Requires-Dist: torch>=2.15 ; python_full_version >= '3.15'\n"
+        f"Requires-Dist: {requirement}\n"
+    ))
+    expected = (0, "") if accepted else (2, "wrong wheel METADATA requirements\n")
+    assert (res.returncode, res.stderr) == expected
 
 
 # 6b. Public scoring guards
