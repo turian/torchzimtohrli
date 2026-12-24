@@ -139,4 +139,7 @@ jobs:
             tests/test_batch.py \
             tests/test_wav.py \
             tests/test_resonator_backward.py \
+            tests/test_alignment.py::test_equal_costs_stay_equal_at_every_position \
+            tests/test_alignment.py::test_costs_add_squares_in_googles_order \
+            tests/test_alignment.py::test_order_of_additions_selects_googles_path \
             tests/test_ambient_state.py::test_inference_tensors_and_parameters_score_like_plain_inputs

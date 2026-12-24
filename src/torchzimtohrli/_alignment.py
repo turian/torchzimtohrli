@@ -177,18 +177,36 @@ def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, T
     return paths, lengths, grid if audit else None
 
 
-def _local_cost(diff: Tensor) -> Tensor:
-    """Overwrite binary64 frame differences and return their powered norms."""
-    total = diff.square_().sum(dim=-1)
-    if total.is_cuda:
-        return total.pow_(_POWER)
+def _every_fourth(bins: int, device: torch.device) -> Tensor:
+    """Return which of four running totals takes each bin after the first four."""
+    return torch.arange(4, bins, device=device) % 4
+
+
+def _cpu_cost(square: Tensor, totals: Tensor) -> Tensor:
+    """Overwrite [bins, lanes, cells] squares and return their powered sums."""
+    # Google's SSE2 build adds every fourth square to one of four totals.
+    # index_add_ keeps that order. Torch's sum uses another order, which can
+    # change the last bit and break a path tie.
+    a, b, c, d = square[:4].index_add_(0, totals, square[4:])
     # Torch uses a SIMD pow on contiguous CPU memory and std::pow for leftover
     # elements. They can differ in the last bit, so equal costs would differ by
-    # position and break a path tie. On strided memory Torch uses std::pow
-    # throughout, like the pinned Google code.
-    spaced = total.new_empty((*total.shape, 2))
-    spaced[..., 0] = total
-    return spaced[..., 0].pow_(_POWER)
+    # position. On strided memory Torch uses std::pow throughout, like Google.
+    total = square.new_empty((*a.shape, 2))[..., 0]
+    total[:] = a.add_(c).add_(b.add_(d))
+    return total.pow_(_POWER)
+
+
+def _bins_first(frames: Tensor) -> Tensor:
+    """Return contiguous [bins, lanes, frames], with zero bins up to a multiple of four."""
+    return torch.nn.functional.pad(frames, (0, -frames.size(-1) % 4)).permute(2, 0, 1).contiguous()
+
+
+def _local_cost(diff: Tensor) -> Tensor:
+    """Return the powered norms of binary64 frame differences. May overwrite them."""
+    if diff.is_cuda:
+        return diff.square_().sum(dim=-1).pow_(_POWER)
+    square = _bins_first(diff).square_()
+    return _cpu_cost(square, _every_fourth(len(square), square.device))
 
 
 def _reverse_start(n: int, k: int, lo: int) -> int:
@@ -266,15 +284,22 @@ def _rolling(
     lane = torch.arange(lanes, device=device)
     i = torch.zeros_like(lane)
     j = torch.zeros_like(lane)
+    if not reference.is_cuda:
+        rows_first, cols_first = _bins_first(reference), _bins_first(estimate.flip(1))
+        totals = _every_fourth(len(rows_first), device)
 
     for k in range(2, rows + cols - 1):
         # Interior cells (r, k-r), lo <= r < hi. Subtract in float32
         # before widening. Never materialize [lanes, rows, cols, features].
         lo, hi = max(1, k - cols + 1), min(rows, k)
-        b = estimate[:, k - hi + 1 : k - lo + 1].flip(1)
-        diff = (reference[:, lo:hi] - b).double()
-        local = _local_cost(diff)
-        del diff, b
+        if reference.is_cuda:
+            b = estimate[:, k - hi + 1 : k - lo + 1].flip(1)
+            local = _local_cost((reference[:, lo:hi] - b).double())
+            del b
+        else:
+            start = cols - 1 - k + lo
+            b = cols_first[..., start : start + hi - lo]
+            local = _cpu_cost((rows_first[..., lo:hi] - b).double().square_(), totals)
         sync = older[:, lo - 1 : hi - 1] + _DISCOUNT * local
         axial = torch.minimum(previous[:, lo - 1 : hi - 1], previous[:, lo:hi])
         current = torch.full_like(older, _BORDER)
