@@ -56,6 +56,10 @@ We use `observe_metric_transforms.py` with `verify_wheel.py` to record whether
 `Zimtohrli` state written inside `torch.func.grad` or `jvp` still holds
 transform wrappers, and whether the metric can then be copied and pickled.
 
+We use `observe_jit_trace.py` with `verify_wheel.py` to record what eager calls
+and `torch.jit.trace` programs return for the valid and invalid estimates that
+the recipe describes, or what tracing itself raises.
+
 ## Replay controls from inputs alone
 
 We use `observe_controls.py` and `observe_resonator.py` with `verify_wheel.py`
