@@ -238,8 +238,8 @@ temporaries, allocator overhead and the rest of the scorer.
 ## CUDA inference
 
 For [fused scoring](api.md#automatic-execution) with equal lengths and
-128 bins, we reverse the active estimate frames once. We fill a binary64
-grid of local costs one diagonal at a time. One CUDA block per lane then
+128 bins, one kernel fills a binary64 grid of local costs from the float32
+frames, one thread per cell. One CUDA block per lane then
 computes the prefixes and walks forward, keeping three diagonals in
 34,728 bytes of shared memory per block. We disable multiply-add contraction
 so the discounted product rounds before the addition. We retain the same

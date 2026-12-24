@@ -67,14 +67,14 @@ def _expect_walks(expected):
         kernels = load(device, walk=walk)
         if not walk:
             return kernels
-        kernel, local_sum = kernels
+        kernel, local_grid = kernels
 
         def launch(**kwargs):
             nonlocal launches
             kernel(**kwargs)
             launches += 1
 
-        return (launch, local_sum)
+        return (launch, local_grid)
 
     with patch.object(_cuda_fused, "_kernels", observe):
         yield

@@ -534,7 +534,7 @@ def test_concurrent_cold_kernel_load_deduplicates_with_negative_control(monkeypa
 
 @pytest.mark.parametrize("walk,expected_file,expected_names", [
     (False, b"frontend.cu", ["fir", "resonate", "bank"]),
-    (True, b"walk.cu", ["walk", "local_sum"]),
+    (True, b"walk.cu", ["walk", "local_grid"]),
 ])
 def test_kernels_compile_sass_cubin_even_with_older_minor_driver(
     monkeypatch, walk, expected_file, expected_names
@@ -808,13 +808,13 @@ def test_real_cuda_loads_sass_cubin_for_frontend_and_walk(monkeypatch):
     assert len(frontend_kernels) == 3 and len(walk_kernels) == 2
     assert len(seen) == 2
     for binary, expected_names in zip(
-        (seen[0][0], seen[1][0]), (["fir", "resonate", "bank"], ["walk", "local_sum"]), strict=True
+        (seen[0][0], seen[1][0]), (["fir", "resonate", "bank"], ["walk", "local_grid"]), strict=True
     ):
         assert isinstance(binary, bytes)
         assert binary.startswith(b"\x7fELF"), "expected ELF SASS CUBIN, not PTX"
         assert b"\x00" in binary, "expected binary ELF CUBIN with embedded NUL bytes"
     assert seen[0][1] == ["fir", "resonate", "bank"]
-    assert seen[1][1] == ["walk", "local_sum"]
+    assert seen[1][1] == ["walk", "local_grid"]
     print(
         "CUDA_CUBIN_LOADER "
         + json.dumps({
