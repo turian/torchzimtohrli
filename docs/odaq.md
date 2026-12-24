@@ -124,6 +124,15 @@ links that still identify our temporary files. An interrupt returns exit
 130. The two links are separate operations, so after a crash we require
 both files and a successful exit before using either result.
 
+We leave `SIGTERM` at its default action, so orderly termination by a
+scheduler or `timeout` does not undo anything the way Ctrl-C does. The
+process dies at once. Its private temporary files, named `tmp*`, stay in
+the destination directories and can hold results. A signal between the
+two links also leaves the report without the score file. We treat this
+like a crash: we require both files and a successful exit, and we remove
+the leftovers before a rerun. We have tested the symbolic link refusals
+on Linux only.
+
 The command stays silent on success.
 We read the raw channel distances from `OUTPUT`. The separate `REPORT`
 contains the three aggregate `timings` and the `resources` object below.

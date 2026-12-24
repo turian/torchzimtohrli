@@ -392,7 +392,7 @@ on the same host. A single Google CPU worker was 3.8× faster at batch size 1
 (0.254 s vs. 0.967 s), and four Google CPU workers had the lower batch time at
 14 and 16 pairs.
 
-| Stereo pairs | Google CPU workers | Google CPU | PyTorch L4 | L4 audio seconds per second |
+| Stereo pairs | Google CPU workers | Google CPU time | PyTorch L4 time | L4 audio seconds per second |
 | ---: | ---: | ---: | ---: | ---: |
 | 1 | 1 | 0.254 s | 0.967 s | 8.3 |
 | 14 | 4 | 1.047 s | 1.204 s | 93.0 |

@@ -4,6 +4,7 @@ import os
 
 import pytest
 import torch
+from test_cuda import _DeviceWatch
 
 from torchzimtohrli._api import _score
 from torchzimtohrli._perceptual import scale_fingerprint
@@ -132,8 +133,6 @@ def test_automatic_dispatch_preserves_gradients_and_explicit_controls(monkeypatc
     baseline = zimtohrli(preds, target, backend="torch")
     zimtohrli(preds[..., :-1], target[..., :-1])
     assert not calls and not grids
-    from test_cuda import _DeviceWatch
-
     # This call must use the fused front end. The device monitor catches
     # host tensors and counts the four validation reads and final check.
     before = preds.clone(), target.clone()
@@ -170,7 +169,13 @@ def test_complete_long_clip_keeps_the_partial_final_frame():
     _, trace = _score(a, b, diagnostics=True, backend="cuda_fused")
     assert trace.energy.shape == (2, first // 564 + 1, 128)
     assert trace.energy[:, :-1].count_nonzero() == 0
+    # The reference stays silent through the final partial frame.
+    assert trace.energy[0].count_nonzero() == 0
     assert trace.energy[1, -1].amax() > 0
+    # Replay the same tail-only operands through the eager CPU stages.
+    _, eager = _score(a.cpu(), b.cpu(), diagnostics=True, backend="torch")
+    _close(trace.energy.cpu(), eager.energy)
+    _close(trace.distances.cpu(), eager.distances)
     changed = zimtohrli(preds, target)
     assert changed.isfinite() and changed > 0
     dropped = zimtohrli(preds[:first], target[:first])

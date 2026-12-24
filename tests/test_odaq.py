@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import struct
 import subprocess
 import sys
@@ -727,6 +728,35 @@ def test_interrupted_publication_then_both_reports(tmp_path, pairs, monkeypatch,
     assert sum(batch["forward_ns"] for batch in batches) == private["timings"]["forward_ns"]
     assert len(json.loads(output.read_bytes())["rows"]) == 210
     assert set(tmp_path.iterdir()) == original | {output, report}
+
+
+def test_sigterm_between_links_leaves_the_report_and_scratch_files(tmp_path, pairs):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    for file in tmp_path.glob("*.f32le"):
+        file.rename(stage / file.name)
+    digest = seal(stage, pairs)
+    results = tmp_path / "results"
+    results.mkdir()
+    code = (
+        "import os, signal, sys\n"
+        "from benchmarks import odaq\n"
+        "link = os.link\n"
+        "def terminate_after_link(src, dst):\n"
+        "    link(src, dst)\n"
+        "    os.kill(os.getpid(), signal.SIGTERM)\n"
+        "os.link = terminate_after_link\n"
+        "odaq.main(sys.argv[1:])\n"
+    )
+    child = subprocess.run(
+        [sys.executable, "-c", code, str(stage), digest, str(results / "scores.json"),
+         "--resource-report", str(results / "report.json")],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=300,
+    )
+    assert child.returncode == -signal.SIGTERM, child.stderr
+    left = sorted(path.name for path in results.iterdir())
+    assert "report.json" in left and "scores.json" not in left
+    assert sum(name.startswith("tmp") for name in left) == 2
 
 
 def test_no_follow_is_required(tmp_path, pairs, monkeypatch):
