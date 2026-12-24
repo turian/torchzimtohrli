@@ -4,6 +4,7 @@ Each case is a small JSON recipe. We save the first failing cases, or the worst
 case after minimization, as `saved_cases.py` describes. `replay.py` scores them again.
 """
 from collections import Counter
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -102,8 +103,10 @@ GENERATOR = {"name": "branch", "sha256": saved_cases.source_sha256(make, repr((H
 def compare(google, case, cases=None):
     """Return (absolute score difference, same path, branches reached)."""
     ref, est = make(case)
-    value, length, path, hit = score(ref, est)
-    expected = google(ref, est)
+    # A stand-in for Google's program has no worker to check.
+    with nullcontext() if cases is None else cases.scoring(getattr(google, "worker", None), ref[None], est[None]):
+        value, length, path, hit = score(ref, est)
+        expected = google(ref, est)
     difference, same_path = abs(value - expected.distance), (length, path) == (expected.path_len, expected.path_sha256)
     if cases is not None:
         cases.add(GENERATOR, case, ref[None], est[None], [{
@@ -123,7 +126,7 @@ def minimize(google, case, difference, cases):
             smaller = {**case, key: value}
             found, same_path, _ = compare(google, smaller, cases)
             # A nonfinite difference also fails.
-            if not same_path or not found <= DEFAULT_ABS_TOL:
+            if cases.withheld or not same_path or not found <= DEFAULT_ABS_TOL:
                 raise SystemExit("Branch campaign failed while shortening. Saved comparisons replay finite failures.")
             if found >= difference:
                 case, difference = smaller, found
@@ -147,8 +150,9 @@ def campaign(google, seed, count):
             failed["score"] += not difference <= DEFAULT_ABS_TOL
             if difference > largest:
                 worst, largest = case, difference
-        if failed.total():
-            raise SystemExit(f"Branch campaign failed ({failed['path']} paths, {failed['score']} scores). "
+        if failed.total() or cases.withheld:
+            raise SystemExit(f"Branch campaign failed ({failed['path']} paths, {failed['score']} scores, "
+                             f"{cases.withheld} withheld). "
                              "Saved comparisons replay finite failures. Investigate the rest privately.")
         missing = [name for name in BRANCHES if not reached[name]]
         if missing:
@@ -169,5 +173,5 @@ def native(worker, directory):
     def google(ref, est):
         return _eval_cpp_channel(worker, Path(directory), ref, est)
 
-    google.compiler = worker.ready_info.compiler_version
+    google.compiler, google.worker = worker.ready_info.compiler_version, worker
     return google

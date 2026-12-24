@@ -21,7 +21,7 @@ CASES = {
     "numerical difference": (1, STAGE + "print('STAGE_DONE short cases=3 above_thresh=2')\nsys.exit(1)"),
     "timeout": (2, STAGE + "time.sleep(60)"),
     "setup failure": (2, "raise ValueError(sys.argv)"),
-    "worker crash": (2, STAGE + CRASH + "raise ProtocolError(sys.argv)"),
+    "worker error": (2, STAGE + CRASH + "raise ProtocolError(sys.argv)"),
     "driver killed by a signal": (2, STAGE + "os.kill(os.getpid(), 9)"),
     "failed control or internal check": (2, STAGE + "raise AssertionError(sys.argv)"),
     "driver error": (2, STAGE + "raise KeyError(str(sys.argv))"),
@@ -59,13 +59,14 @@ class WeeklyReference(unittest.TestCase):
         code, output = self.run_driver(
             STAGE + f"print('STAGE_DONE short cases=32 above_thresh=0')\njson.dump({report!r}, open(sys.argv[-1], 'w'))\nsys.exit(1)")
         self.assertEqual(code, 2, output)
-        self.assertIn("worker crash in short, stage short", output)
+        self.assertIn("worker error in short, stage short", output)
 
     def test_saved_failure_outranks_a_later_hang(self):
         saved = "open(os.environ['GOOGLE_CASES'], 'a').write('Saved comparison {\"failed\": %s}\\n')\n"
         for failed, expected in (("true", 1), ("false", 2)):
             code, output = self.run_driver(STAGE + saved % failed + "time.sleep(60)")
             self.assertEqual(code, expected, output)
+            self.assertEqual("Difference found in short" in output, failed == "true", output)
 
     def test_driver_still_prints_what_we_read(self):
         source = (ROOT / "tools/pyohrli_fuzz/fuzz_driver.py").read_text()

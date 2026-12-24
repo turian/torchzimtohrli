@@ -77,6 +77,7 @@ def planted_mistakes():
         except AssertionError:
             continue
         raise RuntimeError(f"The oracle accepted the planted {name} mistake")
+    print("Caught the planted root and gradient window mistakes")
 
 
 def run(number):

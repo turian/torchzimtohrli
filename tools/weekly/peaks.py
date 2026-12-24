@@ -29,6 +29,7 @@ def main():
     smallest = torch.tensor([1], dtype=torch.int32).view(torch.float32)
     if not valid_block(smallest, anchor) or valid_block(smallest, anchor, narrowed):
         raise AssertionError("Expected only the narrowed division to fail")
+    print("Caught the planted binary32 division", flush=True)
     count = 0
     for start in range(0, stop, block):
         x = torch.arange(start, min(start + block, stop), dtype=torch.int32).view(torch.float32)

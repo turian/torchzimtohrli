@@ -46,7 +46,7 @@ Whenever `|torch - cpp|` exceeds the triage threshold (`--abs-tol`), we compare 
 
 ## Saved comparisons
 
-The weekly log keeps the first five failing inputs of each stage and the largest difference of every stage, including stages that pass. Each `Saved comparison` line holds the recipe with the input's own seed, a hash of the generator's source, SHA-256 hashes of the samples, both scores and paths, and the versions used. We save no samples and no campaign seed. We withhold an input if any of its scores is nonfinite, because it may be security-relevant. We only count it, as `withheld`.
+The weekly log keeps the first five failing inputs of each stage and the largest difference of every stage, including stages that pass. Each `Saved comparison` line holds the recipe with the input's own seed, a hash of the generator's source, SHA-256 hashes of the samples, both scores and paths, and the versions used. We save no samples and no campaign seed. We withhold an input if any of its scores is nonfinite or its comparison did not end normally, because it may be security-relevant. We only count it, as `withheld`, and the run then fails.
 
 To score the saved inputs again with the scorer in this checkout, save the job log to a file and run:
 
@@ -56,9 +56,9 @@ make google-replay CASE=weekly.log
 
 We print one line per record: `PASS`, `FAIL` or `NOT MEASURED`. An input passes only if it follows Google's path and its score is within the triage threshold, so a replay never excuses a tie flip. `replay.py` exits 0 if all pass, 1 if one fails and 2 if one could not be measured. `make` turns 1 into 2, so read the printed lines. We first rebuild the samples and skip the record if any hash differs, it cannot be read or it asks for more samples than the scorer accepts. We compare with the saved Google scores, so the replay needs no C++ compiler. To run Google's program again too, build the worker and pass `--worker` to `replay.py`.
 
-Each stage also prints a `Comparisons` line with the number of scores compared, distinct inputs, exactly tied inputs and excused tie flips, also when the stage fails. The weekly job fails unless all nine stages compared something.
+Each stage also prints a `Comparisons` line with the number of scores compared, distinct inputs, exactly tied inputs and excused tie flips, also when the stage fails or the run is asked to terminate. The weekly job fails unless all nine stages compared something and withheld nothing.
 
-When a campaign of [`reference.py`](../weekly/reference.py) fails, the job prints one line. `FAIL numerical difference` (exit 1) means the engines disagreed. `NOT MEASURED` (exit 2) names a setup failure, timeout, worker crash, failed control or incomplete coverage. The line never repeats an error message, because one could describe a private input. We save no recipe for an input that crashes or hangs the worker, so we cannot replay it.
+When a campaign of [`reference.py`](../weekly/reference.py) fails, the job prints one line. `FAIL numerical difference` (exit 1) means the engines disagreed. `NOT MEASURED` (exit 2) names a setup failure, timeout, worker error, failed control or incomplete coverage. A worker error means that the reference program crashed, broke its protocol or rejected an input. `NOT MEASURED run stopped` means that the whole run was stopped, usually by its 43-minute limit. We announce the first saved difference of a campaign at once, so a later time limit cannot hide it. The line never repeats an error message, because one could describe a private input. We withhold an input that crashes or hangs the worker, so we cannot replay it.
 
 ## Exactly tied alignment costs
 

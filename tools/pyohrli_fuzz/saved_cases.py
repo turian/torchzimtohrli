@@ -3,7 +3,7 @@
 A record holds the recipe of a synthetic input, hashes of its samples, both
 results and the versions used. It never holds samples or a campaign seed. A nonfinite
 score may be security-relevant, so we withhold an input if any of its scores is
-nonfinite. We count it and leave the campaign to report the kind of failure.
+nonfinite or its comparison did not end normally. We only count it, and the run fails.
 """
 from contextlib import contextmanager
 from functools import lru_cache
@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import signal
 import struct
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -54,6 +55,10 @@ def versions(commit, google, highway, compiler):
         "torch": torch.__version__, "torch_cpu": torch.backends.cpu.get_cpu_capability(),
         "numpy": numpy.__version__, "python": platform.python_version(), "machine": platform.machine(),
     }
+
+
+def _pairs(reference, estimate):
+    return set(zip(reference, estimate))
 
 
 def number(word):
@@ -118,6 +123,7 @@ class Cases:
         self.compared = self.failures = self.withheld = self.tie_checked = self.tied = self.tied_sound = 0
         self.excused = 0
         self.inputs, self.saved, self.worst, self.rank = set(), [], None, (False, -1.0)
+        self.refused = set()  # Hashes of the input pairs that we withhold.
         self.summary = None
 
     def __enter__(self):
@@ -131,6 +137,31 @@ class Cases:
         self.tied += tied
         self.tied_sound += tied_with_sound
 
+    @contextmanager
+    def scoring(self, worker, reference, estimate):
+        """Withhold this [channels, samples] input unless its comparison ends normally and the worker still runs."""
+        restarts = getattr(worker, "unexpected_restart_count", None)
+        try:
+            yield
+            if restarts is not None:
+                worker.ping()
+        except BaseException:
+            self.withhold(reference, estimate)
+            raise
+        if restarts is not None and worker.unexpected_restart_count != restarts:
+            self.withhold(reference, estimate)
+
+    def withhold(self, reference, estimate):
+        """Count this input once and refuse every record that shares one of its channels."""
+        pairs = _pairs(samples_sha256(reference), samples_sha256(estimate))
+        self.withheld += not pairs <= self.refused
+        self.refused |= pairs
+        if self.worst is not None and self._refuses(self.worst["samples_sha256"]):
+            self.worst, self.rank = None, (False, -1.0)
+
+    def _refuses(self, hashes):
+        return not self.refused.isdisjoint(_pairs(**hashes))
+
     def add(self, generator, recipe, reference, estimate, rows, *, failed, scores=(), excused=0):
         """Record [channels, samples] inputs with one result pair per backend and channel.
 
@@ -143,7 +174,8 @@ class Cases:
         self.inputs.add(json.dumps(hashes))
         scores = [*scores, *(number(row[name]["score"]) for row in rows for name in ("google", "torch"))]
         if not all(map(math.isfinite, scores)):
-            self.withheld += 1
+            self.withhold(reference, estimate)
+        if self._refuses(hashes):
             return
         largest = max(map(difference, rows))
         record = {
@@ -158,7 +190,7 @@ class Cases:
             self.worst, self.rank = record, (failed, largest)
 
     def _save(self, record):
-        # We write at once, so a later crash or timeout cannot lose the record.
+        # We write at once, so a later crash of this process cannot lose the record.
         self.saved.append(record)
         write(SAVED + json.dumps(record, allow_nan=False))
 
@@ -185,16 +217,34 @@ def counts(text):
 
 
 def require_stages(expected):
-    """Fail unless exactly these stages reported, in order, and each compared something."""
-    ran = [stage["stage"] for stage in counts(Path(os.environ[FILE]).read_text(encoding="utf-8")) if stage["compared"]]
+    """Fail unless exactly these stages compared something, in order, and withheld no input."""
+    stages = counts(Path(os.environ[FILE]).read_text(encoding="utf-8"))
+    if withheld := sum(stage["withheld"] for stage in stages):
+        raise SystemExit(f"Withheld inputs: {withheld}. Investigate privately.")
+    ran = [stage["stage"] for stage in stages if stage["compared"]]
     if ran != list(expected):
         raise SystemExit(f"Expected comparisons in {', '.join(expected)} but got {', '.join(ran) or 'none'}")
 
 
 @contextmanager
+def stopped_cleanly():
+    """Let `finally` blocks run when we are asked to terminate, so counts and records are reported."""
+    def stop(*_):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        # Hypothesis lets this through at once, unlike SystemExit.
+        raise KeyboardInterrupt("terminated")
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@contextmanager
 def published():
-    """Print the records however the run ends, and fail a run that compared nothing."""
-    with TemporaryDirectory() as tmp:
+    """Print the records however the run ends, except when it is killed, and fail one that compared nothing."""
+    with stopped_cleanly(), TemporaryDirectory() as tmp:
         path = Path(tmp) / "cases"
         path.touch(mode=0o600)
         os.environ[FILE] = str(path)

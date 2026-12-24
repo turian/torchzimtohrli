@@ -130,7 +130,7 @@ def replay_all(records, worker=None):
             status, name, detail = 2, f"record {position}", str(error)
         if detail is None:
             # We name no input here, because the output may be public.
-            name, detail = f"record {position}", "A score is nonfinite. Investigate it privately."
+            name, detail = f"record {position}", "We withhold this input. Investigate it privately."
         print(LABELS[status], name, detail, flush=True)
         statuses.append(status)
     if not statuses:
