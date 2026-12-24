@@ -36,7 +36,11 @@ from .functional import (
 
 def _exit_inference() -> AbstractContextManager[None]:
     """Leave inference mode only when active so non-inference calls avoid the C++ guard."""
-    return torch.inference_mode(False) if torch.is_inference_mode_enabled() else nullcontext()
+    # We use the C++ guard directly. It restores the caller's modes when it is
+    # released. An interrupt inside torch.inference_mode's Python __enter__ or
+    # __exit__ leaves the guard referenced by the traceback, so it would switch the
+    # thread back into inference mode after the caller's own block has ended.
+    return torch._C._InferenceMode(False) if torch.is_inference_mode_enabled() else nullcontext()
 
 
 def _in_autograd_backward() -> bool:
@@ -753,10 +757,6 @@ class Zimtohrli(Metric):
             else:
                 # Strip reverse/forward AD and inference mode from persistent state.
                 # Compute both replacements before changing either running total.
-                # Enter inference_mode(False) only when inference mode is active:
-                # inside TorchMetrics' set_grad_enabled(False) wrapper, an orphaned
-                # _InferenceMode guard's destructor would otherwise restore grad=False
-                # after _RestoreOnError restores the caller's grad=True.
                 with _exit_inference():
                     primal_batch = torch.autograd.forward_ad.unpack_dual(batch_sum).primal.detach()
                     new_sum = (self.sum_distance.detach() + primal_batch).to(self.sum_distance).clone()

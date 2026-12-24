@@ -308,9 +308,7 @@ remain [unmeasured for the release](https://github.com/turian/torchzimtohrli/iss
 
 ## Recovering the running mean
 
-With `Zimtohrli` we accumulate `sum_distance` in `torch.float64` regardless of
-the global default dtype, so large totals do not round away small scores.
-`compute()` and `forward()` return `torch.float32` means. We count a batch only
+`compute()` returns the running mean of `Zimtohrli`. We count a batch only
 after scoring succeeds.
 
 Each call to
@@ -321,6 +319,8 @@ previous local sum, waveform count, successful update count, cached results
 and PyTorch grad mode (`torch.is_grad_enabled()`) in a single dictionary
 update before propagating the exception. An interrupt that arrives
 after the state is committed still raises, with the batch already counted.
+A caller inside `torch.inference_mode()` keeps that mode until its own block
+ends, and an interrupt does not leave the thread in it afterwards.
 A second interrupt that arrives on entry to the restoration handler before
 that assignment runs can skip restoration altogether. In the worst case,
 during `forward`, this leaves the metric in TorchMetrics' temporary empty
@@ -392,8 +392,8 @@ checkpoint across ranks before resuming.
 ## Mixed precision, collections and distributed training
 
 `Zimtohrli` accumulates `sum_distance` in `torch.float64` and counts waveforms
-in `torch.int64` `total`, while `compute()` returns a `torch.float32` scalar on
-the metric's device. Direct or parent module casts (`.half()`, `.bfloat16()`,
+in `torch.int64` `total`, whatever the global default dtype, while `compute()`
+and `forward()` return `torch.float32` means on the metric's device. Direct or parent module casts (`.half()`, `.bfloat16()`,
 `.float()`, `.double()`, `.type(...)`, `.to(dtype=...)`, combined
 `.to(device=..., dtype=...)`, `set_dtype(...)`) and `load_state_dict(...)`
 preserve `float64` `sum_distance`, `int64` `total` and `float32` cached
