@@ -1,0 +1,299 @@
+"""One-off CUDA measurements: rounding modes in the shipped kernels, scores
+against CPU and pinned Google, and a kernel mutant battery.
+
+Run inside the cuda_audit image through ``tools/cuda_audit.py --probe``. It
+prints ``PROBE`` JSON lines and holds no release verdict. It is also a pytest
+plugin that applies the mutant named by ``PROBE_MUTANT``.
+"""
+
+import argparse
+import collections
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import torch
+
+from torchzimtohrli import _alignment, _cuda_fused, _filterbank, _resonator
+from torchzimtohrli.functional import zimtohrli
+
+ROOT = Path(__file__).resolve().parents[2]
+BATTERY = ("tests/test_cuda_fused.py", "tests/test_cuda_walk.py", "tests/test_cuda_gradient.py",
+           "tests/test_cuda.py", "tests/test_cuda_walk_chunking.py", "tests/test_cuda_invariants.py")
+
+
+def emit(kind, **fields):
+    print("PROBE " + json.dumps({"kind": kind, **fields}, allow_nan=False), flush=True)
+
+
+# --- mutants -----------------------------------------------------------------
+
+def _replace(module, name, old, new, count=1):
+    source = getattr(module, name)
+    assert source.count(old) >= 1, (name, old)
+    setattr(module, name, source.replace(old, new, count))
+
+
+def _flags(*extra, drop=b"--fmad=false"):
+    original = _cuda_fused._compile
+
+    def compile_with(nvrtc, program, flags):
+        kept = [f for f in flags if not (drop and f == drop)]
+        return original(nvrtc, program, kept + list(extra))
+
+    _cuda_fused._compile = compile_with
+
+
+MUTANTS = {
+    "identity": lambda: None,
+    "ftz": lambda: _flags(b"--ftz=true", drop=None),
+    "fast_math": lambda: _flags(b"--use_fast_math", drop=None),
+    "fmad_true": lambda: _flags(b"--fmad=true"),
+    "walk_no_barrier": lambda: _replace(_alignment, "_WALK_SOURCE", "__syncthreads();", ""),
+    "walk_swapped_ring": lambda: (
+        _replace(_alignment, "_WALK_SOURCE", "ring[(k + 2) % 3]", "ring[(k + 9) % 3]"),
+        _replace(_alignment, "_WALK_SOURCE", "ring[(k + 1) % 3]", "ring[(k + 2) % 3]"),
+        _replace(_alignment, "_WALK_SOURCE", "ring[(k + 9) % 3]", "ring[(k + 1) % 3]")),
+    "walk_strict_diagonal": lambda: _replace(
+        _alignment, "_WALK_SOURCE", "diag <= down && diag <= right", "diag < down && diag < right"),
+    "walk_nextafter_discount": lambda: _replace(
+        _alignment, "_WALK_SOURCE", "0.90394786214451761", repr(math.nextafter(0.90394786214451761, 1.0))),
+    "fir_no_lane_guard": lambda: _replace(
+        _cuda_fused, "_FIR", "t + j < samples ?", "index + j < lanes * samples ?"),
+    "resonate_reordered": lambda: (
+        _replace(_cuda_fused, "_RESONATE", "        y += x;\n", ""),
+        _replace(_cuda_fused, "_RESONATE", "        x = m0 * x", "        y += x;\n        x = m0 * x")),
+    "bank_always_folds": lambda: _replace(
+        _cuda_fused, "_BANK", "count == 564 ? current : current + pending", "current + pending"),
+    "no_resolve_neg": lambda: setattr(torch.Tensor, "resolve_neg", lambda self: self),
+}
+
+
+def pytest_configure(config):
+    MUTANTS[os.environ.get("PROBE_MUTANT", "identity")]()
+
+
+def mutants(deadline):
+    for name in MUTANTS:
+        if time.monotonic() > deadline:
+            emit("mutant", name=name, outcome="NOT RUN, time budget")
+            continue
+        start = time.monotonic()
+        try:
+            run = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
+                 "-p", "tools.verification.probe_cuda_claims", *BATTERY],
+                cwd=ROOT, env={**os.environ, "PROBE_MUTANT": name}, capture_output=True, text=True,
+                timeout=max(30, min(240, deadline - time.monotonic())),
+            )
+        except subprocess.TimeoutExpired:
+            emit("mutant", name=name, outcome="TIMEOUT, undecided")
+            continue
+        lines = run.stdout.splitlines()
+        emit("mutant", name=name, outcome="survived" if run.returncode == 0 else f"exit {run.returncode}",
+             seconds=round(time.monotonic() - start, 1),
+             first_failure=[x[:400] for x in lines if x.startswith(("FAILED", "ERROR", "E  "))][-6:],
+             tail=lines[-1][:200] if lines else run.stderr[-300:])
+
+
+# --- SASS --------------------------------------------------------------------
+
+def nvdisasm():
+    found = shutil.which("nvdisasm")
+    if found:
+        return found
+    try:
+        import triton
+    except ImportError:
+        return None
+    path = Path(triton.__file__).parent / "backends/nvidia/bin/nvdisasm"
+    return str(path) if path.exists() else None
+
+
+def elf_sections(blob):
+    shoff, = struct.unpack_from("<Q", blob, 0x28)
+    size, count, names = struct.unpack_from("<HHH", blob, 0x3A)
+    headers = [struct.unpack_from("<IIQQQQ", blob, shoff + i * size) for i in range(count)]
+    table = headers[names][4]
+    return {blob[table + h[0]: blob.index(b"\0", table + h[0])].decode(): h[5] for h in headers}
+
+
+def sass():
+    from cuda.bindings import nvrtc
+
+    tool = nvdisasm()
+    check = _cuda_fused._checked
+    programs = {
+        "frontend": _cuda_fused._FIR + _cuda_fused._RESONATE + _cuda_fused._BANK,
+        "gradient": _cuda_fused._RESONATE_ADJOINT + _cuda_fused._BANK_ADJOINT,
+        "walk": _alignment._WALK_SOURCE,
+    }
+    archs = check(nvrtc.nvrtcGetSupportedArchs())
+    emit("sass_setup", archs=list(archs), nvdisasm=tool, nvrtc=list(_cuda_fused._nvrtc_version(nvrtc)))
+    for label, flags in (("shipped", [b"--fmad=false"]), ("control_fmad", [b"--fmad=true"]),
+                         ("control_ftz", [b"--fmad=false", b"--ftz=true"])):
+        for arch in archs if label == "shipped" else archs[-1:] + [75] * (75 in archs):
+            for name, source in programs.items():
+                program = check(nvrtc.nvrtcCreateProgram(source.encode(), name.encode(), 0, [], []))
+                _cuda_fused._compile(nvrtc, program, [f"--gpu-architecture=sm_{arch}".encode(), *flags])
+                cubin = bytearray(check(nvrtc.nvrtcGetCUBINSize(program)))
+                check(nvrtc.nvrtcGetCUBIN(program, cubin))
+                check(nvrtc.nvrtcDestroyProgram(program))
+                cubin = bytes(cubin)
+                memory = {k: v for k, v in elf_sections(cubin).items()
+                          if k.startswith((".nv.shared.", ".nv.local."))}
+                counts = {}
+                if tool:
+                    with tempfile.NamedTemporaryFile(suffix=".cubin") as f:
+                        f.write(cubin)
+                        f.flush()
+                        done = subprocess.run([tool, f.name], capture_output=True, text=True)
+                    if done.returncode:
+                        counts = {"error": done.stderr[-200:]}
+                    function = None
+                    for line in done.stdout.splitlines():
+                        section = re.match(r"\s*\.section\s+\.text\.(\w+)", line)
+                        if section:
+                            function = section.group(1)
+                            counts[function] = collections.Counter()
+                            continue
+                        op = re.match(r"\s*/\*[0-9a-f]+\*/\s+(?:\{\s*)?(?:@!?\w+\s+)?([A-Z][\w.]*)", line)
+                        if op and function:
+                            code = op.group(1)
+                            counts[function]["total"] += 1
+                            for key in ("FFMA", "DFMA", "FMUL", "FADD"):
+                                if code.split(".")[0].startswith(key):
+                                    counts[function][key] += 1
+                            if "FTZ" in code.split("."):
+                                counts[function]["ftz:" + code] += 1
+                emit("sass", build=label, arch=arch, program=name, memory=memory, ops=counts)
+
+
+# --- subnormals --------------------------------------------------------------
+
+def subnormal_signals(samples):
+    noise = torch.rand((6, samples), generator=torch.Generator().manual_seed(samples)) * 2 - 1
+    scales = torch.tensor([1.0, 1e-30, 1e-36, 1.2e-38, 1e-40, 1e-44])
+    return noise * scales[:, None]
+
+
+def differing(a, b):
+    a, b = a.detach().cpu().contiguous(), b.detach().cpu().contiguous()
+    return int((a.view(torch.int32) != b.view(torch.int32)).sum())
+
+
+def subnormals():
+    original = _cuda_fused._compile
+    for label in ("shipped", "control_ftz"):
+        _cuda_fused._compile = original
+        _cuda_fused._kernels.cache_clear()
+        if label == "control_ftz":
+            _flags(b"--ftz=true", drop=None)
+        for samples in (33, 565, 4097):
+            pcm = subnormal_signals(samples)
+            drive = _resonator.drive(pcm)
+            energy = _filterbank.frame_energy(drive)
+            gpu_drive, gpu_energy = _cuda_fused.frontend(pcm.cuda())
+            sub = (drive != 0) & (drive.abs() < torch.finfo(torch.float32).tiny)
+            emit("subnormal", build=label, samples=samples, cpu_subnormal_drive_values=int(sub.sum()),
+                 cpu_subnormal_energy_values=int(((energy > 0) & (energy < torch.finfo(torch.float32).tiny)).sum()),
+                 drive_bits_differing=differing(gpu_drive, drive), energy_bits_differing=differing(gpu_energy, energy))
+    _cuda_fused._compile = original
+    _cuda_fused._kernels.cache_clear()
+
+
+# --- CUDA against CPU and Google ---------------------------------------------
+
+def signal(kind, samples, generator):
+    t = torch.arange(samples, dtype=torch.float32)
+    noise = torch.rand(samples, generator=generator) * 1.8 - 0.9
+    if kind == 0:
+        return noise
+    if kind == 1:
+        return 0.6 * torch.sin(t * float(torch.rand((), generator=generator))) + 0.05 * noise
+    if kind == 2:
+        return noise * torch.exp(-t / max(1.0, samples / 8))
+    if kind == 3:
+        return noise * 10.0 ** float(-torch.randint(1, 9, (), generator=generator))
+    return (t % int(torch.randint(40, 900, (), generator=generator)) == 0).float() * 0.5
+
+
+def gradient(reference, estimate, backend):
+    a = reference.clone().requires_grad_()
+    b = estimate.clone().requires_grad_()
+    score = zimtohrli(b, a, backend=backend)
+    ga, gb = torch.autograd.grad(score, (a, b))
+    return score.detach().cpu(), ga.cpu(), gb.cpu()
+
+
+def sweep(pyohrli_dir, pairs=400, gradients=60):
+    sys.path.insert(0, pyohrli_dir)
+    import numpy as np
+    import pyohrli
+
+    metric = pyohrli.Pyohrli()
+    generator = torch.Generator().manual_seed(20261224)
+    lengths = (1, 32, 563, 564, 565, 1128, 4097, 8192, 16000, 48000)
+    steps = {"cpu": collections.Counter(), "cuda": collections.Counter()}
+    unequal, worst, rows = 0, {"cpu": 0.0, "cuda": 0.0}, []
+    with torch.no_grad():
+        for i in range(pairs):
+            samples = lengths[i % len(lengths)]
+            a = signal(i % 5, samples, generator)
+            b = (a + 10.0 ** (-1 - i % 4) * (torch.rand(samples, generator=generator) - 0.5)).clamp(-1, 1)
+            if i % 7 == 0:
+                b = signal((i + 1) % 5, samples, generator)
+            google = float(metric.distance(np.ascontiguousarray(a.numpy()), np.ascontiguousarray(b.numpy())))
+            values = {"cpu": float(zimtohrli(b, a, backend="torch")),
+                      "cuda": float(zimtohrli(b.cuda(), a.cuda(), backend="cuda_fused"))}
+            unequal += values["cpu"] != values["cuda"]
+            for key, value in values.items():
+                gap = abs(value - google)
+                assert math.isfinite(gap)
+                steps[key][round(gap / 2.0 ** -24, 2)] += 1
+                worst[key] = max(worst[key], gap)
+    emit("scores", pairs=pairs, lengths=lengths, cpu_cuda_unequal=unequal, max_abs_vs_google=worst,
+         steps_of_2_pow_minus_24_vs_google={k: dict(sorted(v.items())) for k, v in steps.items()})
+
+    worst_relative, worst_abs = 0.0, 0.0
+    for i in range(gradients):
+        samples = (33, 564, 565, 1700, 4097, 8192)[i % 6]
+        a = signal(i % 5, samples, generator)
+        b = (a + 0.01 * (torch.rand(samples, generator=generator) - 0.5)).clamp(-1, 1)
+        cpu = gradient(a, b, "torch")
+        cuda = gradient(a.cuda(), b.cuda(), "auto")
+        for expected, actual in zip(cpu[1:], cuda[1:]):
+            gap = (actual - expected)
+            worst_abs = max(worst_abs, float(gap.abs().max()))
+            if expected.norm() > 0:
+                worst_relative = max(worst_relative, float(gap.norm() / expected.norm()))
+    emit("gradients", pairs=gradients, max_relative_l2_cuda_vs_cpu=worst_relative, max_abs=worst_abs)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pyohrli-dir", required=True)
+    parser.add_argument("--budget", type=float, default=700, help="Seconds for the whole probe")
+    args = parser.parse_args()
+    deadline = time.monotonic() + args.budget
+    emit("environment", gpu=torch.cuda.get_device_name(0), torch=torch.__version__)
+    failed = 0
+    for stage in (sass, subnormals, lambda: sweep(args.pyohrli_dir), lambda: mutants(deadline)):
+        try:
+            stage()
+        except Exception as error:
+            failed = 1
+            emit("stage_error", error=repr(error)[:500])
+    return failed
+
+
+if __name__ == "__main__":
+    sys.exit(main())

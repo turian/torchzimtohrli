@@ -197,7 +197,9 @@ def modal_run(args: argparse.Namespace, archive: Path) -> int:
                 "set -eu; exec 2>&1; "
                 "mkdir -p /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
                 "python -m pip install -q --no-deps --no-build-isolation --no-index -e .; "
-                f"exec python -u tools/cuda_audit.py {' '.join(shlex.quote(f) for f in worker_flags)}"
+                + (f"exec python -u -m tools.verification.probe_cuda_claims --pyohrli-dir {PYOHRLI_DIR}"
+                   if args.probe else
+                   f"exec python -u tools/cuda_audit.py {' '.join(shlex.quote(f) for f in worker_flags)}")
             )
             process = sandbox.exec("sh", "-c", script)
             for line in process.stdout:
@@ -1533,6 +1535,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gpu", choices=GPUS, default="L4", help="Modal GPU SKU (default: L4)")
     parser.add_argument("--timeout", type=int, default=900, help=f"Modal sandbox timeout seconds, at most {MAX_TIMEOUT}")
     parser.add_argument("--run", action="store_true", help="Allocate Modal GPU and run the suite")
+    parser.add_argument("--probe", action="store_true", help="Run tools/verification/probe_cuda_claims.py instead")
     parser.add_argument("--skip-cpp", action="store_true", help="Skip pinned Google C++ Pyohrli check")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--wheel", type=Path, help="Installed archive for --worker")
