@@ -450,8 +450,9 @@ def _keep(region, *args, saved=None):
         region, *args, use_reentrant=False, determinism_check="none", **options)
 
 
-@pytest.mark.parametrize("penalty", [False, True])
-@pytest.mark.parametrize("op", ["mul", "stack", "clone"])
+# PyTorch refuses a gradient penalty when the policy saves mul or stack.
+@pytest.mark.parametrize("op,penalty", [
+    ("mul", False), ("stack", False), ("clone", False), ("clone", True)])
 def test_selective_checkpoints_keep_the_recorded_graph(monkeypatch, op, penalty):
     # From 2.16, PyTorch refuses a policy that saves an operation under a hook
     # that it did not install, and it counts ours.

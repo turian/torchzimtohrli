@@ -109,7 +109,7 @@ def _reads_frames() -> bool:
         torch._C._autograd._top_saved_tensors_default_hooks(False)
         torch._C._len_torch_dispatch_stack()
         return _frame_of(first) == (frame, True) and _frame_of(second) == (frame, False)
-    except Exception:
+    except (AttributeError, RuntimeError, TypeError, ValueError):
         return False
 
 
