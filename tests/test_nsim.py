@@ -844,12 +844,13 @@ def test_batched_lanes_match_single_lanes_across_thread_splits(monkeypatch):
 
     previous = torch.get_num_threads()
     try:
-        counts = [differing(threads) for threads in (3, 5, 7, 9, 11, 13)]
-        assert counts == [0] * 6
+        # 85,888 elements over PyTorch's grain of 32,768 make at most three
+        # shares, so three threads give the widest split.
+        assert differing(3) == 0
         # Planted mistake: one power over the whole batch. Other processors
         # need not have the two routines, so we require it only on x86.
-        monkeypatch.setattr(_nsim, "_pow", torch.Tensor.pow)
-        planted = sum(differing(threads) for threads in (3, 5, 7, 9, 11, 13))
+        monkeypatch.setattr(_nsim, "_POW_BLOCK", reference.numel())
+        planted = differing(3)
         print("PLANTED", planted)
         if platform.machine() in ("x86_64", "AMD64"):
             assert planted > 0

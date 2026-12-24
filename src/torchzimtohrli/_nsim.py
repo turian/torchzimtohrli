@@ -19,18 +19,6 @@ STRUCTURE_FLOOR = 0.6325126087671703
 _POW_BLOCK = 16_384
 
 
-def _pow(values: Tensor, exponent: float) -> Tensor:
-    # On CPU, PyTorch raises most elements with a vector routine and the
-    # leftovers of each thread's share with std::pow, which can differ in the
-    # last bit. A large batch splits over threads, so the same element could
-    # get another value than when its pair is scored alone. One thread per
-    # block leaves no leftovers in our [lanes, steps, 128] tensors.
-    if values.is_cuda or values.numel() <= _POW_BLOCK:
-        return values.pow(exponent)
-    blocks = values.flatten().split(_POW_BLOCK)
-    return torch.cat([block.pow(exponent) for block in blocks]).view_as(values)
-
-
 def _is_mapped(tensor: Tensor) -> bool:
     # _is_vmap_tensor also finds a batch under an outer grad. _is_batched still
     # works if a PyTorch release drops the wrapper helpers it needs.
@@ -125,7 +113,18 @@ def _pow(values: Tensor, exponent: float) -> Tensor:
     # float64 operands keep the binary64 exponent. A 0-dim CPU tensor serves
     # every device, so we pin it against torch.set_default_device.
     dtype = torch.float64 if values.dtype == torch.float64 else torch.float32
-    return values.pow(torch.tensor(exponent, dtype=dtype, device="cpu"))
+    power = torch.tensor(exponent, dtype=dtype, device="cpu")
+    # On CPU, PyTorch raises most elements with a vector routine and the
+    # leftovers of each thread's share with std::pow, which can differ in the
+    # last bit. A large batch splits over threads, so the same element could
+    # get another value than when its pair is scored alone. One thread per
+    # block leaves no leftovers in our [lanes, steps, 128] tensors. Under
+    # torch.func.vmap, numel() counts one mapped example, so this does not
+    # cover a large mapped batch of small examples.
+    if values.is_cuda or values.numel() <= _POW_BLOCK:
+        return values.pow(power)
+    blocks = values.flatten().split(_POW_BLOCK)
+    return torch.cat([block.pow(power) for block in blocks]).view_as(values)
 
 
 def _sqrt(values: Tensor) -> Tensor:
