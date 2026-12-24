@@ -18,6 +18,7 @@ import sys
 import unittest
 from unittest import mock
 
+import pytest
 import torch
 import torch.distributed as dist
 import torchzimtohrli as tz
@@ -541,6 +542,7 @@ class RunnableExamplesSmoke(unittest.TestCase):
         HAS_TORCHMETRICS and dist.is_available() and dist.is_gloo_available() and sys.platform != "win32",
         "requires torchzimtohrli[metrics] and POSIX gloo",
     )
+    @pytest.mark.ranks
     def test_distributed_eval_recipe(self):
         cmd = [sys.executable]
         if sys.flags.isolated:

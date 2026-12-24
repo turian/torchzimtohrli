@@ -60,3 +60,4 @@ explicit = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["--strict-markers", "-ra"]
+markers = ["ranks: starts several ranks; CI runs these one at a time with no other test process"]

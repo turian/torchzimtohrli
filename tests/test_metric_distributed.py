@@ -126,6 +126,7 @@ def _dist_worker(rank: int, world_size: int, store: str) -> None:
         dist.destroy_process_group()
 
 
+@pytest.mark.ranks
 def test_two_rank_gloo_unequal_batches_and_stereo_reset(tmp_path):
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("torch.distributed gloo backend unavailable")
@@ -637,6 +638,7 @@ def test_rank_total_can_overflow_to_a_positive_number():
     assert not metric._is_synced and metric._cache is None
 
 
+@pytest.mark.ranks
 def test_two_rank_gloo_uneven_multi_batch_and_partial_final_batches(tmp_path):
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("torch.distributed gloo backend unavailable")
@@ -657,6 +659,7 @@ def test_two_rank_gloo_uneven_multi_batch_and_partial_final_batches(tmp_path):
     ),
     reason="requires >= 2 CUDA GPUs and NCCL",
 )
+@pytest.mark.ranks
 def test_two_rank_nccl_uneven_multi_batch_and_partial_final_batches(tmp_path):
     mp.spawn(
         _uneven_ddp_worker,
@@ -796,6 +799,7 @@ def _spawn_with_strict_timeout(
             )
 
 
+@pytest.mark.ranks
 def test_two_rank_gloo_uneven_update_repeated_compute_no_deadlock_or_stale_cache(tmp_path):
     if not dist.is_available() or not dist.is_gloo_available():
         pytest.skip("torch.distributed gloo backend unavailable")
@@ -816,6 +820,7 @@ def test_two_rank_gloo_uneven_update_repeated_compute_no_deadlock_or_stale_cache
     ),
     reason="requires >= 2 CUDA GPUs and NCCL",
 )
+@pytest.mark.ranks
 def test_two_rank_nccl_uneven_update_repeated_compute_no_deadlock_or_stale_cache(tmp_path):
     _spawn_with_strict_timeout(
         _uneven_compute_cache_worker,
