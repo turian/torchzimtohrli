@@ -389,31 +389,62 @@ assert "torch._dynamo" not in sys.modules
 
 
 # ---------------------------------------------------------------------------
-# Nested checkpoints under forward mode (PyTorch's error, see docs/api.md)
+# Forward mode over the backward pass of a checkpoint (PyTorch's error, see docs/api.md)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("pullback", ["backward", "dual_level", "jvp", "jacfwd"])
-def test_nested_checkpoints_give_the_documented_derivative(pullback):
-    gen = torch.Generator().manual_seed(3)
-    reference = torch.rand((1, 64), generator=gen) * 1.6 - 0.8
-    estimate = (reference * 0.5).requires_grad_()
+def _checkpoint(region):  # every checkpoint option at its default
+    return lambda *args: checkpoint(region, *args, use_reentrant=False)
+
+
+def _nested_checkpoints(reference, estimate):
+    """Two checkpoints inside a third, fed our score. Returns a gradient function."""
     weight = torch.tensor(1.0, requires_grad=True)
-
-    def keep(region):  # every checkpoint option at its default
-        return lambda *args: checkpoint(region, *args, use_reentrant=False)
-
-    first = keep(lambda d, w: d.sin() + w)
-    second = keep(lambda d, w: d.sin() + w.sin())
+    first = _checkpoint(lambda d, w: d.sin() + w)
+    second = _checkpoint(lambda d, w: d.sin() + w.sin())
 
     def outer(e, w):
         d = zimtohrli(e, reference).sum()
         return first(d, w) + second(d, w)
 
-    out = keep(outer)(estimate, weight)
-    row = lambda c: torch.autograd.grad(out, weight, c)[0]
-    one = torch.tensor(1.0)
+    out = _checkpoint(outer)(estimate, weight)
     right = 1 + weight.detach().cos()
+    return (lambda c: torch.autograd.grad(out, weight, c)[0]), right
+
+
+def _penalty_in_one_checkpoint(reference, estimate):
+    """One checkpoint with a gradient penalty taken at a detached point."""
+    weight = torch.ones_like(reference, requires_grad=True)
+
+    def region(e, w):
+        point = e.detach()
+        point.requires_grad = True
+        slope = torch.autograd.grad(zimtohrli(point, reference).sum(), point, create_graph=True)[0]
+        return (w * slope).square().sum() + (w * e).sin().sum()
+
+    right = torch.autograd.grad(region(estimate, weight), weight)[0]
+    out = _checkpoint(region)(estimate, weight)
+    return (lambda c: torch.autograd.grad(out, weight, c)[0]), right
+
+
+# The first release, per trigger and transform, that returns a wrong value
+# instead of raising. TorchVersion orders pre-releases before the release.
+_WRONG_FROM = {
+    (_nested_checkpoints, "jvp"): "2.5",
+    (_nested_checkpoints, "jacfwd"): "2.12",
+    (_penalty_in_one_checkpoint, "jvp"): "2.5",
+    (_penalty_in_one_checkpoint, "jacfwd"): "2.5",
+}
+
+
+@pytest.mark.parametrize("pullback", ["backward", "dual_level", "jvp", "jacfwd"])
+@pytest.mark.parametrize("trigger", [_nested_checkpoints, _penalty_in_one_checkpoint])
+def test_checkpoints_give_the_documented_derivative(trigger, pullback):
+    gen = torch.Generator().manual_seed(3)
+    reference = torch.rand((1, 64), generator=gen) * 1.6 - 0.8
+    estimate = (reference * 0.5).requires_grad_()
+    row, right = trigger(reference, estimate)
+    one = torch.tensor(1.0)
 
     if pullback == "backward":
         assert torch.allclose(row(one), right)
@@ -426,10 +457,9 @@ def test_nested_checkpoints_give_the_documented_derivative(pullback):
             "jvp": lambda: torch.func.jvp(row, (one,), (one,))[1],
             "jacfwd": lambda: torch.func.jacfwd(row)(one),
         }[pullback]
-        # TorchVersion orders pre-releases before the release.
-        if torch.__version__ < {"jvp": "2.5", "jacfwd": "2.12"}[pullback]:
+        if torch.__version__ < _WRONG_FROM[trigger, pullback]:
             with pytest.raises(RuntimeError):
                 forward()
         else:
             # PyTorch returns a wrong value. If it stops, revisit the note in docs/api.md.
-            assert (forward() - right).abs() > 0.1
+            assert (forward() - right).norm() > 0.1 * right.norm()
