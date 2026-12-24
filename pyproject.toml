@@ -1,5 +1,5 @@
 [build-system]
-requires = ["uv_build==0.13.10"]
+requires = ["uv_build==0.13.13"]
 build-backend = "uv_build"
 
 [project]
@@ -39,7 +39,7 @@ Issues = "https://github.com/turian/torchzimtohrli/issues"
 
 [dependency-groups]
 dev = [{ include-group = "test" }, { include-group = "build" }, "scipy==1.18.1", "numpy==2.5.5"]
-build = ["uv-build==0.13.10"]
+build = ["uv-build==0.13.13"]
 test = ["pytest==9.2.0", "packaging==26.4"]
 
 [tool.uv]

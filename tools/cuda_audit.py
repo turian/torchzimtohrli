@@ -36,7 +36,7 @@ PACKAGES = (
     "packaging==26.4",
     "numpy==2.5.5",
     "scipy==1.18.1",
-    "uv-build==0.13.10",
+    "uv-build==0.13.13",
     "setuptools==84.2.1",
 )
 GOOGLE_ZIMTOHRLI_COMMIT = "bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94"

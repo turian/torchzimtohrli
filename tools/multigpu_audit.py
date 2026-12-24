@@ -35,7 +35,7 @@ PACKAGES = (
     "packaging==26.4",
     "numpy==2.5.5",
     "scipy==1.18.1",
-    "uv-build==0.13.10",
+    "uv-build==0.13.13",
 )
 ALL_CELLS = ("p0_1", "p0_2", "p0_3", "p0_4", "p0_5", "p0_6")
 DEFAULT_SANDBOX_TIMEOUT = 480
