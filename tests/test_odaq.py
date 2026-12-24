@@ -1,6 +1,7 @@
 """Tiny offline controls for the ODAQ reader, never listening-test evidence."""
 
 import hashlib
+import io
 import json
 import re
 import shlex
@@ -97,6 +98,26 @@ def test_scoring_progress(tmp_path, pairs, monkeypatch, capsys, tty):
     assert lines[8] == "ODAQ 105/210 [elapsed 08:32, ETA 08:48]"
     assert lines[-1] == "ODAQ 210/210 [elapsed 17:04, ETA 00:00]"
     assert len(lines) == 17 and elapsed == 16 * 64
+    assert len(json.loads(output.read_bytes())["rows"]) == 210
+
+
+@pytest.mark.parametrize("fault", ["broken pipe", "closed"])
+@pytest.mark.parametrize("tty", [True, False])
+def test_broken_progress_stream_keeps_the_scores(tmp_path, pairs, monkeypatch, fault, tty):
+    class Broken(io.StringIO):
+        def isatty(self):
+            return tty
+
+        def write(self, text):
+            raise BrokenPipeError
+
+    stream = Broken()
+    if fault == "closed":
+        monkeypatch.setattr(stream, "isatty", lambda: tty)
+        stream.close()
+    monkeypatch.setattr(sys, "stderr", stream)
+    output = tmp_path / "private-results.json"
+    odaq.main([str(tmp_path), seal(tmp_path, pairs), str(output), "--progress"])
     assert len(json.loads(output.read_bytes())["rows"]) == 210
 
 

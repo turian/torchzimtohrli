@@ -115,6 +115,12 @@ def test_installed_gradient_binds_the_short_cpu_probe_to_the_wheel(manifest):
     for field, value in [("slope", False), ("projection", float("nan")), ("budget", 1.0), ("h", 0.0)]:
         with pytest.raises(ValueError, match="finest"):
             check(row | {"finest": row["finest"] | {field: value}})
+    # Well-typed, finite values that break one agreement criterion each.
+    for field, value in [("projection", 0.00480), ("budget", 0.0005), ("slope", 0.0019)]:
+        with pytest.raises(ValueError, match="finest"):
+            check(row | {"finest": row["finest"] | {field: value}})
+    with pytest.raises(ValueError, match="decrease"):
+        check(row | {"decrease": 8 * 2**-23})
     assert check(required=False) is None  # Before the installed probe.
     with pytest.raises(ValueError, match="unexpected INSTALLED_GRADIENT"):
         check(row, required=False)
@@ -508,6 +514,29 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
         return release.check_run(run, ref)
 
     assert execute() == 0
+
+    # One historical revision ran the Torch 2.15 step before it logged a receipt.
+    # There we still require the step to pass, but we do not read its log.
+    def without_compatibility_log():
+        jobs_payload, logs_payload, blobs = build_fixture()
+        kept = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(logs_payload)) as old, zipfile.ZipFile(kept, "w") as new:
+            for name in old.namelist():
+                if not name.endswith(f"_{release.TORCH_215}.txt"):
+                    new.writestr(name, old.read(name))
+        monkeypatch.setattr(
+            release, "github", lambda path: jobs_payload if path.endswith("/jobs") else kept.getvalue()
+        )
+        monkeypatch.setattr(release, "source_blob", lambda _ref, path: blobs[path])
+        return release.check_run(run, ref)
+
+    with pytest.raises(ValueError, match="expected one job log"):
+        without_compatibility_log()
+    with monkeypatch.context() as patch:
+        patch.setattr(release, "TORCH_215_STEP_ONLY", ref)
+        assert without_compatibility_log() == 0
+        with pytest.raises(ValueError, match="expected exactly one step"):
+            execute(omit_torch_215_in_jobs=True)
 
     # Planted negative control: submitted run omits Torch 2.15 from all jobs while ci.yml requires it.
     with pytest.raises(ValueError, match="expected exactly one step"):

@@ -661,8 +661,21 @@ def copy_pair(source: Path, destination: Path, expected_sha256: str) -> None:
                 rollback.callback(target.unlink, missing_ok=True)
                 with os.fdopen(fd, "wb") as dst:
                     shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
         verify_manifest(destination / "manifest.json", expected_sha256)
+        # Sync the new names too, in the new directory and in its parent.
+        for directory in (destination, destination.parent):
+            _sync_directory(directory)
         rollback.pop_all()
+
+
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def check_retrieval(dist: Path, digest: str) -> None:
@@ -710,9 +723,11 @@ def main() -> None:
                 parser.error("copy requires manifest.json")
             try:
                 copy_pair(args.verify_manifest.parent, args.copy_to, args.expected_sha256)
-            except (OSError, ValueError, RuntimeError, KeyError, TypeError, EOFError,
+            except (OSError, RuntimeError) as error:
+                parser.exit(2, f"blocked distribution copy ({type(error).__name__})\n")
+            except (ValueError, KeyError, TypeError, EOFError,
                     tarfile.TarError, zipfile.BadZipFile) as error:
-                parser.error(f"blocked distribution copy ({type(error).__name__})")
+                parser.exit(1, f"failed distribution copy ({type(error).__name__})\n")
             print("Verified copied manifest, sdist and wheel")
             return
         manifest = verify_manifest(args.verify_manifest, args.expected_sha256)

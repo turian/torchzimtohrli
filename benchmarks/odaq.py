@@ -253,16 +253,21 @@ def _progress(pairs):
         eta = duration(ceil(elapsed * (total - samples) / samples)) if samples else "--:--"
         line = f"ODAQ {done}/{len(pairs)} [elapsed {duration(int(elapsed))}, ETA {eta}]"
         if tty:
-            print(f"\r{line:<48}", end="", file=sys.stderr, flush=True)
+            show(f"\r{line:<48}", end="")
         else:
-            print(line, file=sys.stderr, flush=True)
+            show(line)
+
+    def show(text, end="\n"):
+        # Progress is advisory. A closed pipe or stream must not discard the scores.
+        with suppress(OSError, ValueError):
+            print(text, end=end, file=sys.stderr, flush=True)
 
     advance(0, 0)
     try:
         yield advance
     finally:
         if tty:
-            print(file=sys.stderr)
+            show("")
 
 
 def score(stage, pairs, device, *, timings=None, resources=None, advance=None):
