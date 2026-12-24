@@ -209,6 +209,94 @@ for name, expected_fn, fn in [
 """
 
 
+# The limit docs/api.md documents: before PyTorch 2.12 a compiled jacrev or vjp over our score
+# can return zeros. These are observations of PyTorch, pinned so that that page stays accurate.
+_COMPILED_JACOBIAN_LIMIT_SCRIPT = r"""
+import torch
+from torchzimtohrli import zimtohrli
+
+idx = torch.arange(1200, dtype=torch.float32)
+target = 0.3 * torch.sin(idx * 0.13)
+preds = target * 0.8 + 0.01 * torch.sin(idx * 0.57)
+
+def score(x):
+    return zimtohrli(x, target)
+
+affected = torch.torch_version.TorchVersion(torch.__version__) < "2.12"
+
+def vjp(f):
+    def pullback(x):
+        value, pull = torch.func.vjp(f, x)
+        return pull(torch.ones_like(value))[0]
+    return pullback
+
+def compiled(f):
+    return torch.compile(f, backend="aot_eager")
+
+def check(name, got, want, zero):
+    assert want.any(), f"{name}: eager result is zero"
+    if zero:
+        assert not got.any(), f"{name}: expected the documented zeros, got max {got.abs().max()}"
+    else:
+        assert torch.allclose(got, want, rtol=1e-6, atol=0), f"{name}: differs from eager"
+
+def later(name, zero):
+    # A function without our package, compiled afterwards, on an input of the same shape.
+    check(name, compiled(torch.func.jacrev(lambda a: a**2))(preds), torch.func.jacrev(lambda a: a**2)(preds), zero)
+
+def more(x):
+    return 3 - score(x) * 2 + x.square().mean()
+
+# Uncompiled transforms leave nothing behind.
+torch.func.jacrev(more)(preds)
+later("after an eager jacrev", zero=False)
+
+def model_then_score(x):
+    return score((x * 0.9).clamp(-0.875, 0.875))
+
+# The score alone, or after a model, is right on every call. Later compiled calls are not.
+for name, f in (("the score alone", score), ("a model then the score", model_then_score)):
+    torch._dynamo.reset()
+    eager = torch.func.jacrev(f)
+    fn = compiled(eager)
+    for call in ("first", "second"):
+        check(f"{call} jacrev of {name}", fn(preds), eager(preds), zero=False)
+    later(f"after jacrev of {name}", zero=affected)
+    torch._dynamo.reset()
+    later("after torch._dynamo.reset()", zero=False)
+
+for name, transform, zero in (
+    ("jacrev", torch.func.jacrev, affected),
+    ("vjp", vjp, affected),
+    ("grad", torch.func.grad, False),
+):
+    torch._dynamo.reset()
+    check(f"{name} with arithmetic after the score", compiled(transform(more))(preds), transform(more)(preds), zero)
+
+# After such a call, a newly compiled jacrev of the score alone can return zeros too.
+torch._dynamo.reset()
+compiled(torch.func.jacrev(more))(preds)
+alone = torch.func.jacrev(score)
+check("jacrev of the score alone after damage", compiled(alone)(preds), alone(preds), zero=affected)
+
+# The damage reaches any other compiled jacrev, also one compiled earlier and new ones on another
+# input shape. torch._dynamo.reset() clears it, until the next compiled jacrev over our score.
+longer = (torch.cat([preds, preds[:300]]), torch.cat([target, target[:300]]))
+seven = torch.linspace(0.5, 1.5, 7)
+for stage in ("in a fresh compiler", "after torch._dynamo.reset()"):
+    torch._dynamo.reset()
+    square = torch.func.jacrev(lambda a: a**2)
+    early = compiled(square)
+    check(f"{stage}: jacrev compiled before our score", early(preds), square(preds), zero=False)
+    for x, y in ((preds, target), longer):
+        eager = torch.func.jacrev(lambda a: zimtohrli(a, y))
+        check(f"{stage}: jacrev of the score on {x.numel()} samples", compiled(eager)(x), eager(x), zero=False)
+    check(f"{stage}: the same earlier jacrev", early(preds), square(preds), zero=affected)
+    new = torch.func.jacrev(lambda a: a**2)
+    check(f"{stage}: a new jacrev on 7 samples", compiled(new)(seven), new(seven), zero=affected)
+"""
+
+
 _METRIC_COMPILE_SCRIPT = r"""
 import inspect
 import sys
@@ -332,6 +420,15 @@ def test_public_entries_carry_compiler_disable_marker():
 def test_torch_compile_aot_eager_and_fullgraph_functional_with_planted_control():
     """Outer compiled ops around zimtohrli/distance/distance_batch match eager bitwise and reject fullgraph."""
     _run_compile_subprocess(_FUNCTIONAL_COMPILE_SCRIPT)
+
+
+@_REQUIRES_COMPILE
+@pytest.mark.skipif(
+    torch.torch_version.TorchVersion(torch.__version__) < "2.6",
+    reason="the compiled Jacobian limit is unmeasured before PyTorch 2.6",
+)
+def test_compiled_jacobian_limit_is_as_documented():
+    _run_compile_subprocess(_COMPILED_JACOBIAN_LIMIT_SCRIPT)
 
 
 _DIRECT_COMPILE_SCRIPT = r"""

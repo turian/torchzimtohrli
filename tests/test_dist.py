@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import os
 import stat
 import subprocess
@@ -273,6 +274,15 @@ class DistributionChecks(unittest.TestCase):
         )
         self.assertEqual((package / "py.typed").read_bytes(), b"")
 
+    def test_gpu_capabilities_declare_every_shipped_kernel(self):
+        package = ROOT / "src" / NAME
+        source = "".join(path.read_text() for path in package.glob("*.py"))
+        kernels = re.findall(r"__global__ void (\w+)\(", source)
+        # A kernel written any other way must not slip past the pattern above.
+        self.assertEqual(len(kernels), source.count("__global__"))
+        declared = json.loads((package / "gpu-capabilities.json").read_bytes())["kernels"]
+        self.assertEqual(declared, sorted(kernels))
+
     def test_gpu_capabilities_require_the_complete_profile(self):
         data = (ROOT / "src" / NAME / "gpu-capabilities.json").read_bytes()
         for wheel, prefix in ((True, f"{NAME}/"), (False, f"src/{NAME}/")):
@@ -384,7 +394,7 @@ class DistributionChecks(unittest.TestCase):
 
     def test_installed_direction_requires_both_verdicts_for_the_short_cpu_case(self):
         report = {
-            "protocol": "directional-f32-v3", "case": "signs-96", "device": "cpu",
+            "protocol": "directional-f32-v4", "case": "signs-96", "device": "cpu",
             "verdict": "PASS", "directional_verdict": "AGREEMENT",
             "python": "3.13.18", "torch": "2.14.1+cpu", "direction_sha256": "a" * 64,
             "steps": [{"h": 2**-11, "projection": 0.00386, "slope": 0.00390625, "budget": 0.00051}],

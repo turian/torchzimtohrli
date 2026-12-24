@@ -253,7 +253,7 @@ cells before allocation. When a legal batch of $L$ lanes exceeds that
 per-launch budget but a single lane still fits, we split the lanes into
 the fewest balanced chunks of at most $L_c$ lanes that satisfy the same
 cap, release each grid before the next chunk, and concatenate the paths
-and lengths. The reversed copy uses $4L_c(F-1)D$ bytes per chunk. We keep
+and lengths. The kernel fills each grid from the float32 frames, without another copy of them. We keep
 the eager route for singleton grids, larger single-lane grids, inputs
 above 28 lanes beyond 681 frames, gradients that do not use the
 [CUDA gradient kernels](filterbank.md#cuda-backward), and other layouts.

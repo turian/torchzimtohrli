@@ -10,6 +10,11 @@ verification run. We keep them outside the wheel and source distribution.
 by commit separately from the wheel under test. The verifier supplies the
 inputs and checks the observations against its own expectations.
 
+`observe_sum_order.py` returns the fused and rolling CUDA paths on frames
+that the verifier supplies, to compare the
+[order of additions](https://github.com/turian/torchzimtohrli/issues/491) with
+Google's.
+
 We check the installed files and wheel identity in `verify_wheel.py` before
 loading the scorer. We record device use in `odaq_device.py` and return paths,
 lengths and prefix costs in `observe_walk.py`. The separate `observe_ranks.py`
@@ -70,6 +75,15 @@ and return both FIRs, both states and the drive. In a separate run we supply
 `drives`, `widths` and alternate last samples as `tails`, and return the whole
 and split frame energies and the carry before the last sample.
 
+## Score pairs with pinned Google
+
+We use `observe_google_scores.py` to score supplied mono pairs with the Google
+build that [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/issues/399)
+prepares. We pass the build directory, the pair directory and the pair names.
+We return the path and SHA-256 digest of both loaded Google modules and one
+score per pair, without clipping. We refuse nonfinite samples. The verifier
+checks the digests against its build and compares the scores.
+
 ## Observe a public gradient
 
 We use `observe_gradient.py` with `verify_wheel.py` to record what the installed
@@ -89,11 +103,18 @@ score before clamping is below, inside or above [0, 1]. We load
 `../probe_gradients.py`, so the verifier must pin both files. We compute no
 slope, tolerance or verdict here. We measure CPU only.
 
+The recipe may also hold `batches`, each with `reference_bits` and `estimate_bits`
+as `[B][C][T]` words. We return one public batched call's scores, the gradient of
+each score over the whole batch, and each lane's score and gradient alone. These
+come from plain public calls, without decision evidence.
+
 ## Observe the front-end gradient
 
 We use `observe_front_end_gradient.py` with `verify_wheel.py` to record the waveform
 gradient of the filter drive and the frame energies. The JSON recipe on stdin holds
 `cases`, each with a `waveform` and one weight per drive sample and per frame and band.
+The CUDA front end takes lanes in pairs, so on CUDA we send each case beside its reversal
+in time and report the gradient of the case's lane.
 We differentiate the weighted sum once in ordinary reverse mode and once under a
 non-reentrant checkpoint, and list the graph nodes of each run. An optional argument
 such as `cuda:0` selects a GPU. The checkpoint stands alone, with no other hook around
