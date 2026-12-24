@@ -158,11 +158,15 @@ as well as internal `_api.distance` and `_api.distance_batch`)
 is also decorated with `@torch.compiler.disable`. Under
 `torch.compile(..., fullgraph=False)` (the default), outer model and loss
 operations compile around a clean graph break while torchzimtohrli executes
-eagerly with bitwise forward and backward parity. Under
-`torch.compile(..., fullgraph=True)`, TorchDynamo raises
-`torch._dynamo.exc.Unsupported` naming the disabled boundary instead of
-unrolling recurrences or contracting floating-point operations. No global
-precision or determinism setting changes. See the
+eagerly with bitwise forward and backward parity. With `fullgraph=True`,
+compiled user code that calls a scoring entry point raises
+`torch._dynamo.exc.Unsupported`, naming the disabled boundary. Compiling an
+entry point itself, as in `torch.compile(zimtohrli, fullgraph=True)`, leaves
+nothing to trace: PyTorch 2.13 and later raise `RuntimeError` ("found no
+compiled frames"), 2.7 to 2.12 run it eagerly without an error, and releases
+before 2.7 raise `torch._dynamo.exc.Unsupported`.
+We never unroll recurrences or contract floating-point operations, and no
+global precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
 
 On PyTorch 2.8 to 2.11, do not compile a `torch.func.jacrev` call whose function

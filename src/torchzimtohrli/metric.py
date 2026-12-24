@@ -23,7 +23,12 @@ except ModuleNotFoundError as exc:
     raise
 
 from ._api import _compiler_disable
-from ._inputs import _autocast_disabled, _cuda_device_guard, _is_functorch_wrapped
+from ._inputs import (
+    _autocast_disabled,
+    _cuda_device_guard,
+    _get_unwrapped,
+    _is_functorch_wrapped,
+)
 from .functional import (
     _check_backend,
     _check_channel_dim_arg,
@@ -42,6 +47,67 @@ from .functional import (
 # caller's own block had ended. Outside inference mode it only puts back the grad
 # mode it found.
 _exit_inference = partial(torch._C._InferenceMode, False)
+
+
+def _unwrapped(value: Any) -> Any:
+    while isinstance(value, Tensor) and _is_functorch_wrapped(value):
+        inner = _get_unwrapped(value)
+        if inner is None:  # A release without the unwrapper keeps the tensor.
+            break
+        value = inner
+    return value
+
+
+def _strip_transform_wrappers(metric: "Zimtohrli") -> None:
+    """Replace torch.func wrappers in persistent state with the tensors they hold.
+
+    ``torch.func.grad`` and ``jvp`` wrap every tensor created inside them, even
+    from unrelated inputs. A wrapper stored on the metric outlives the transform
+    and breaks ``deepcopy``, pickling and ``.numpy()``. We strip only after the
+    outermost call returns: TorchMetrics ``forward`` sets ``_enable_grad`` while
+    the states still carry the batch derivative.
+    """
+    attributes = metric.__dict__
+    # Construction can fail before TorchMetrics creates its state.
+    if attributes.get("_enable_grad", True):
+        return
+    defaults = attributes.get("_defaults", {})
+    for key, value in defaults.items():
+        defaults[key] = _unwrapped(value)
+    for key in (*defaults, "_computed", "_forward_cache"):
+        value = attributes.get(key)
+        if isinstance(value, Tensor) and _is_functorch_wrapped(value):
+            attributes[key] = _unwrapped(value)
+    cache = attributes.get("_cache")
+    if isinstance(cache, dict):
+        for key, value in cache.items():
+            cache[key] = _unwrapped(value)
+
+
+def _keeps_state_unwrapped(method: Callable) -> Callable:
+    """Strip transform wrappers from the metric's state when ``method`` exits."""
+
+    @wraps(method)
+    def stripped(metric: "Zimtohrli", *args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(metric, *args, **kwargs)
+        finally:
+            _strip_transform_wrappers(metric)
+
+    return stripped
+
+
+def _outside_func_transforms() -> AbstractContextManager[Any]:
+    """Suspend ``torch.func`` transforms while creating tensors from no inputs.
+
+    TorchMetrics' ``add_state`` copies each default, which a wrapper refuses.
+    """
+    peek = getattr(torch._C._functorch, "peek_interpreter_stack", None)
+    if peek is None or peek() is None:
+        return nullcontext()
+    from torch._functorch.pyfunctorch import temporarily_clear_interpreter_stack
+
+    return temporarily_clear_interpreter_stack()
 
 
 def _in_autograd_backward() -> bool:
@@ -230,6 +296,7 @@ class _RestoreOnError:
 
 
 @_compiler_disable
+@_keeps_state_unwrapped
 def _run_wrapped_compute(
     metric: "Zimtohrli", synced: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> Tensor:
@@ -272,6 +339,7 @@ def _refuse_while_synced(metric: "Zimtohrli", call: str) -> None:
 
 
 @_compiler_disable
+@_keeps_state_unwrapped
 def _run_wrapped_update(
     metric: "Zimtohrli", counted: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> None:
@@ -320,7 +388,8 @@ class Zimtohrli(Metric):
         backend: str = "auto",
         **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)
+        with _outside_func_transforms():
+            super().__init__(**kwargs)
         _check_fs(fs)
         _check_channel_dim_arg(channel_dim)
         _check_channel_reduction(channel_reduction)
@@ -331,7 +400,7 @@ class Zimtohrli(Metric):
         self.backend = backend
         # Keep full-precision accumulation even under reduced default or model dtypes,
         # and keep state tensors outside inference mode even if constructed inside it.
-        with _exit_inference():
+        with _exit_inference(), _outside_func_transforms():
             self.add_state(
                 "sum_distance", default=torch.tensor(0.0, dtype=torch.float64), dist_reduce_fx="sum"
             )
@@ -339,6 +408,7 @@ class Zimtohrli(Metric):
         self._scope_defaults()
         self._dtype = torch.float64
 
+    @_keeps_state_unwrapped
     def _apply(self, fn: Callable, *args: Any, **kwargs: Any) -> Any:
         # Preserve float64 sum_distance, int64 total, and float32 cached outputs
         # across direct, parent, .half(), .bfloat16(), .float(), .to(dtype=...),
@@ -380,6 +450,7 @@ class Zimtohrli(Metric):
             self.sum_distance = primal_sum.detach().clone()
             self.total = self.total.detach().clone()
 
+    @_keeps_state_unwrapped
     def reset(self) -> None:
         # An interrupted reset must not leave a zero sum beside the old count.
         with self._device_guard(), _exit_inference(), self._restore_on_error():
@@ -400,6 +471,7 @@ class Zimtohrli(Metric):
             )
 
     @_compiler_disable
+    @_keeps_state_unwrapped
     def forward(self, preds: Tensor, target: Tensor) -> Tensor:
         """Reject invalid inputs before TorchMetrics resets the running totals."""
         self._check_metric_device(preds, target)
@@ -423,6 +495,7 @@ class Zimtohrli(Metric):
                 self._detach_state()
             return value
 
+    @_keeps_state_unwrapped
     def sync(
         self,
         dist_sync_fn: Callable | None = None,
@@ -455,6 +528,7 @@ class Zimtohrli(Metric):
             if not math.isfinite(_scalar_float(self.sum_distance)):
                 raise OverflowError("Accumulated 'sum_distance' overflows float64 during sync")
 
+    @_keeps_state_unwrapped
     def unsync(self, should_unsync: bool = True) -> None:
         """Return to the local totals, or stay synced if interrupted."""
         with self._device_guard(), self._restore_on_error():
@@ -568,6 +642,7 @@ class Zimtohrli(Metric):
             assign=assign,
         )
 
+    @_keeps_state_unwrapped
     def load_state_dict(
         self,
         state_dict: Mapping[str, Any],
@@ -581,6 +656,7 @@ class Zimtohrli(Metric):
     # TorchMetrics 1.9 replaces state attributes directly with checkpoint tensors
     # without preserving float64/int64 dtypes, device placement, or invalidating
     # compute(). Nested modules also load through this hook.
+    @_keeps_state_unwrapped
     def _load_from_state_dict(
         self,
         state_dict: dict[str, Any],
@@ -700,6 +776,7 @@ class Zimtohrli(Metric):
         )
         super()._reduce_states(incoming_state)
 
+    @_keeps_state_unwrapped
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
         """Merge incoming running totals onto this metric's device without mutating the source."""
         _refuse_while_synced(self, "merge_state")
