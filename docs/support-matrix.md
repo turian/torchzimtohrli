@@ -53,38 +53,41 @@ checks.
 ## What did 0.9.5 get wrong?
 
 The agreement above covers those inputs and devices only. Later checks found
-inputs on which 0.9.5 returns a wrong result without an error. The fixes below
-are on `main` and in no published release. The
+cases in which 0.9.5 returns a wrong result without an error. "Fixed" and
+"Refused" mean on `main`. No published release has any of these changes. The
 [paired ledger](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#summary-of-findings)
 holds the witnesses.
 
 | Case | Observed | Status |
 | --- | --- | --- |
 | [Quiet impulses before a loud one, CPU](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#equal-alignment-costs-rounded-differently-by-position) | Equal alignment costs rounded differently by position. With AVX2 or AVX-512, three constructed pairs took a path Google does not take. The largest score change was 0.00148, and one pair changed with its place in the batch. We have not measured CUDA. | [Fixed](https://github.com/turian/torchzimtohrli/pull/438) |
-| [Metric read after a manual `sync()`, CPU](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#torchzimtohrli-returns-a-cached-mean-after-a-manual-sync) | With `sync_on_compute=False`, `compute()` could return the mean from before the sync. An interrupted `reset()` or `unsync()` could leave mismatched totals. Default distributed use was right. | [Fixed](https://github.com/turian/torchzimtohrli/pull/450) |
+| [Metric read after a manual `sync()`, CPU](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#torchzimtohrli-returns-a-cached-mean-after-a-manual-sync) | With `sync_on_compute=False`, `compute()` could return the mean from before the sync. An interrupted `reset()` or `unsync()` could leave mismatched totals. An `update()`, `merge_state()` or `load_state_dict()` between `sync()` and `unsync()` was lost. Default distributed use was right. | [Fixed](https://github.com/turian/torchzimtohrli/pull/450) |
 | [Differently configured metrics in one `MetricCollection`, CPU](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#torchzimtohrli-merges-differently-configured-metrics-in-one-collection) | A mono and a stereo metric could share one state, so the stereo metric returned the mono result. We measured this on 0.9.4 and found the same gap in the 0.9.5 source. | [Fixed](https://github.com/turian/torchzimtohrli/pull/450) |
 | [Second derivatives by `jvp` of `jvp`, CPU](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#torchzimtohrli-loses-second-derivatives-of-forward-mode) | The Hessian was off by about 110% on our test signals. Scores and first derivatives were right. | [Fixed](https://github.com/turian/torchzimtohrli/pull/448) |
 | [`torch.jit.trace` of the scorer, CPU](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#torchjittrace-drops-torchzimtohrlis-input-checks) | A traced program scored NaN, infinite and out-of-range audio without an error. | [Refused](https://github.com/turian/torchzimtohrli/pull/498) |
+| [One rank rejects a batch and carries on, `dist_sync_on_step=True`](https://github.com/turian/torch2fmodel/issues/592) | Its later steps pair with earlier steps on the other ranks, so step means are wrong. Measured with two CPU ranks. The default setting synchronizes only in `compute()`. | [Open](https://github.com/turian/torchzimtohrli/pull/503) |
+| [Compiled Jacobian before PyTorch 2.12, CPU](api.md#automatic-execution) | `torch.compile` of `torch.func.jacrev` over arithmetic after the score can return zeros, and so can later compiled Jacobians in that process. The fault is in PyTorch. | Documented, not fixed |
 
 **We know of these open differences from the reference.**
 
 - On one synthetic 15 kHz pair, CPU and CUDA scored exactly `2^-24` below Google
   [on all seven devices](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md#seven-device-rehearsal),
-  measured on a rehearsal wheel of 0.9.5. That is the tolerance we allow. We do
-  not know the cause.
-- On `main`, CPU scores differ from Google's SSE2 build by up to 3.0 × 10⁻⁷ on
-  an unchanged path. On 1 of 4,096 pairs constructed to tie, the path changed and
-  the score moved by 0.0008. We describe both in
+  measured on a rehearsal wheel of 0.9.5. We allow `2^-24` in this check and on
+  ODAQ. We do not know the cause.
+- On other generated pairs, CPU scores on `main` differ from Google's SSE2 build
+  by up to 3.0 × 10⁻⁷ on an unchanged path, about five times that tolerance. On 1
+  of 4,096 pairs constructed to tie, the path changed and the score moved by
+  0.0008. We describe both in
   [the alignment guide](alignment.md#how-closely-do-we-match-google).
-- On `main`, CUDA adds squared frame differences in another order than CPU and
-  Google. [Supplied frames with near ties](https://github.com/turian/torchzimtohrli/issues/491)
-  took another path on an L4. We know of no waveform whose score changes for
-  that reason.
-
-Two documented limits can also give a wrong result without an error. Before
-PyTorch 2.12 a [compiled Jacobian can be zero](api.md#automatic-execution).
-With `dist_sync_on_step=True`, means can be wrong when ranks make
-[different `forward()` calls](api.md#mixed-precision-collections-and-distributed-training).
+- 0.9.5 adds squared frame differences in another order than Google, on CPU and
+  CUDA. With that order, 71 supplied frame grids took another path on CPU, and
+  scores moved by [up to 0.030](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#equal-alignment-costs-rounded-differently-by-position).
+  We know of no waveform that does so for this reason.
+  [Main uses Google's order on CPU](https://github.com/turian/torchzimtohrli/pull/444).
+  [The CUDA change](https://github.com/turian/torchzimtohrli/pull/506) is open.
+- CUDA powers can differ from the CPU's in the last bit. One 9,024-sample waveform
+  [took another path](https://github.com/turian/torchzimtohrli/issues/491) on an
+  L4 for this reason. Its score did not change.
 
 ## What remains for 1.0?
 
