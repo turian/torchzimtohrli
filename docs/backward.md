@@ -49,6 +49,8 @@ CI runs `signs-96`, `signs-1137` and `gain-1137`, and its
 case report `BLOCKED` only when its sweep is `UNRESOLVED` and the gradient
 still agrees with the slopes. A `projection` disagreement or a gradient that
 changes on replay fails the job, as do the other `BLOCKED` reasons.
+The `gain-1137` slope is below its error budget, so that case alone accepts a
+halved gradient. `signs-1137` rejects it on the same waveforms.
 
 In the [reported CPU and L4 runs](https://github.com/turian/torchzimtohrli/issues/8#issuecomment-7730292674)
 the short sign sweep agreed on both devices. Both long sweeps remained
