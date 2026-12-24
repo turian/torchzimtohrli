@@ -52,6 +52,11 @@ that `Zimtohrli` returns around a manual `sync()`, its totals after an
 interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
 `load_state_dict()` do while the metric is synced.
 
+We use `observe_metric_dist_sync.py` with `verify_wheel.py` to start two `gloo`
+ranks and record what `forward()` and `compute()` return under
+`dist_sync_on_step=True` after one rank rejects a batch and carries on, beside
+each pair's own distance.
+
 We use `observe_metric_transforms.py` with `verify_wheel.py` to record whether
 `Zimtohrli` state written inside `torch.func.grad` or `jvp` still holds
 transform wrappers, and whether the metric can then be copied and pickled.
