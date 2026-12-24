@@ -329,7 +329,8 @@ def test_gradient_penalty_in_a_checkpoint_needs_one_path(monkeypatch):
     for pullback in (_by_vmap, _by_nested_vmap, _by_batch):
         actual, expected = _penalty_gradients(pullback)
         assert (actual - expected).norm() < 1e-5 * expected.norm() and expected.any()
-    _plant(monkeypatch, _resonator, "_plain_reverse", "_HIDES_SAVES if _saved_tensors_hooks_active() else ", "")
+    _plant(monkeypatch, _resonator, "_plain_reverse",
+           "_HIDES_SAVES if _saved_tensors_hooks_active() else ", "")
     monkeypatch.setattr(_filterbank, "_plain_reverse", _resonator._plain_reverse)
     try:
         actual, expected = _penalty_gradients(_by_vmap)
@@ -360,6 +361,37 @@ def test_gradient_penalty_refuses_two_paths_under_forward_mode():
             raise
         pytest.skip("this PyTorch cannot recompute nested checkpoints in forward mode")
     assert torch.equal(actual, w.detach().cos()[None])
+
+
+@pytest.mark.parametrize("operand", ["e", "w"])
+def test_nested_checkpoints_under_jvp_are_right_or_raise(operand):
+    # Before 2.12, PyTorch recomputes these with the wrong saved tensors. Hiding
+    # ours there turned a size error into a wrong gradient.
+    reference, estimate = _random_pair((1, 1, 64))
+    e, w = estimate.requires_grad_(), torch.tensor(0.2, requires_grad=True)
+    wrt = {"e": e, "w": w}[operand]
+    keep = lambda region: lambda e, w: checkpoint(
+        region, e, w, use_reentrant=False, determinism_check="none")
+    score = lambda e: distance_batch(reference, e).sum()
+
+    def descent(e, w):
+        return (torch.autograd.grad(score(e), e)[0] * e).sum() + w.sin()
+
+    def pair(first, second):
+        return lambda e, w: first(e, w) + second(e, w)
+
+    def row(out):
+        return lambda c: torch.autograd.grad(out, wrt, c, retain_graph=True)[0]
+
+    first, one = lambda e, w: score(e) + w, torch.tensor(1.0)
+    expected = row(pair(first, descent)(e, w))(one)
+    out = keep(pair(keep(first), keep(descent)))(e, w)
+    try:
+        actual = torch.func.jvp(row(out), (one,), (one,))[1]
+    except RuntimeError:
+        assert not _resonator._HIDES_SAVES
+        return
+    assert expected.any() and torch.allclose(actual, expected, rtol=1e-4, atol=1e-6)
 
 
 def _private_bytes(monkeypatch, samples):
