@@ -36,6 +36,13 @@ recipe. Each score matrix uses references as rows and predictions as columns.
 We also return one scalar call and a permuted batch for each matrix. We keep
 the witnesses, wheel edits and verdicts in [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/issues/399).
 
+We use `observe_walk_paths.py` with `verify_wheel.py` to record the ordered
+CPU paths for supplied matrices of frames and bands, which may have different
+lengths. For supplied waveforms we call the public scorer and record the scaled
+features that it passes to alignment and the path that it gets back. We also
+return the alignment costs of repeated frames, which should all be equal.
+The verifier computes the expected paths itself.
+
 We use `observe_metric_sync_reset.py` with `verify_wheel.py` to record the means
 that `Zimtohrli` returns around a manual `sync()`, its totals after an
 interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
@@ -73,6 +80,17 @@ the floor, each by aligned step and band. The last byte is 0, 1 or 2 when the
 score before clamping is below, inside or above [0, 1]. We load
 `../probe_gradients.py`, so the verifier must pin both files. We compute no
 slope, tolerance or verdict here. We measure CPU only.
+
+## Observe the front-end gradient
+
+We use `observe_front_end_gradient.py` with `verify_wheel.py` to record the waveform
+gradient of the filter drive and the frame energies. The JSON recipe on stdin holds
+`cases`, each with a `waveform` and one weight per drive sample and per frame and band.
+We differentiate the weighted sum once in ordinary reverse mode and once under a
+non-reentrant checkpoint, and list the graph nodes of each run. An optional argument
+such as `cuda:0` selects a GPU. The checkpoint stands alone, with no other hook around
+it. The node names show whether it used the recorded graph, as on `main`, or the
+hand-written pass from the `checkpoint-adjoint` branch, which is not on `main` yet. The verifier derives the expected gradient itself.
 
 ## Observe the CUDA loader
 

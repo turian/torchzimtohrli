@@ -81,6 +81,29 @@ def test_silence_has_a_zero_gradient(adjoints):
     assert len(adjoints) == 1 and not p.any() and not t.any()
 
 
+def test_cotangents_of_both_outputs_reach_the_waveform(adjoints):
+    # The score uses only the energy, so no public call checks the drive's cotangent.
+    pcm = _signals(SHORT)[:4].requires_grad_()  # The kernels take waveforms in pairs.
+    drive = _cuda_fused._resonator.drive(pcm)
+    recorded = drive, _cuda_fused._filterbank.frame_energy(drive)
+    generator = torch.Generator().manual_seed(456)
+    cotangents = [torch.randn(x.shape, generator=generator).cuda() for x in recorded]
+    parts = [torch.autograd.grad(x, pcm, c, retain_graph=True)[0]
+             for x, c in zip(recorded, cotangents, strict=True)]
+    # The energy's part is over 1e8 times larger and would hide the drive's, so give both the same size.
+    scale = parts[0].norm(dim=1) / parts[1].norm(dim=1)
+    cotangents[1] *= scale[:, None, None]
+    (expected,) = torch.autograd.grad(recorded, pcm, cotangents)
+
+    def error(*cotangents):
+        outputs = _cuda_fused.differentiable_frontend(pcm)
+        return _error(torch.autograd.grad(outputs, pcm, cotangents)[0], expected)
+
+    assert error(*cotangents) < RELATIVE and len(adjoints) == 1
+    for dropped in range(2):
+        assert error(*(c * (i != dropped) for i, c in enumerate(cotangents))) > 0.1
+
+
 def test_a_lane_does_not_depend_on_its_batch(adjoints):
     preds, target = _pair(SHORT)
     _, together, _ = _score(preds, target)
@@ -147,6 +170,13 @@ def _batched_cotangents(score, x, v):
     x = x.clone().requires_grad_()
     seeds = torch.tensor([[1.0], [-2.0]], device="cuda")
     return [g.squeeze(1) for g in torch.autograd.grad(score(x), x, seeds, is_grads_batched=True)]
+
+
+def _vmap_over_backward(score, x, v):
+    x = x.clone().requires_grad_()
+    d = score(x)
+    seeds = torch.tensor([[1.0], [-2.0]], device="cuda")
+    return [torch.func.vmap(lambda c: torch.autograd.grad(d, x, c)[0])(seeds)]
 
 
 def _dual_cotangent(score, x, v):
@@ -223,7 +253,7 @@ def _compiled(score, x, v):
     # The inner pass records its operations. The outer one crosses the node once.
     (_hessian_product, 1),
     # The kernels cannot track these, so they keep the recorded operations.
-    (_batched_cotangents, 0), (_dual_cotangent, 0), (_forward_mode, 0),
+    (_batched_cotangents, 0), (_vmap_over_backward, 0), (_dual_cotangent, 0), (_forward_mode, 0),
     (_forward_over_reverse, 0), (_checkpointed, 0), (_checkpointed_inside_vmap, 0), (_offloaded, 0),
 ], ids=lambda x: getattr(x, "__qualname__", str(x)).split(".")[0])
 def test_other_uses_match_and_take_the_expected_path(adjoints, transform, kernels):

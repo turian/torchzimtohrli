@@ -486,6 +486,30 @@ def test_merge_state_rejects_cross_device_meta_without_mutating_receiver(as_dict
     assert torch.equal(cpu_donor.sum_distance, donor_sum) and torch.equal(cpu_donor.total, donor_total)
 
 
+def test_merge_state_leaves_subclass_states_to_torchmetrics():
+    class WithWorst(Zimtohrli):
+        def __init__(self) -> None:
+            super().__init__()
+            self.add_state(
+                "worst", default=torch.tensor(0.0, dtype=torch.float32), dist_reduce_fx="max"
+            )
+
+    preds, target = pairs()
+    receiver, source = WithWorst(), WithWorst()
+    receiver.update(preds[:1], target[:1])
+    source.update(preds[1:2], target[1:2])
+    source.worst.fill_(12.5)
+    receiver.merge_state(source)
+    assert receiver.worst.item() == 12.5 and receiver.worst.dtype == torch.float32
+    assert receiver.total.item() == 2
+    torch.testing.assert_close(receiver.compute(), zimtohrli(preds[:2], target[:2]).mean())
+    # The package's own states stay checked on a subclass.
+    source.total = source.total.double()
+    with pytest.raises(TypeError, match="incoming 'total'"):
+        receiver.merge_state(source)
+    assert receiver.total.item() == 2
+
+
 def test_merge_state_preserves_torchmetrics_invalid_input_errors():
     class OtherMetric(Metric):
         def __init__(self) -> None:
