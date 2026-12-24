@@ -50,6 +50,42 @@ We have no general minimum-driver result. We leave unreported runtime
 versions unknown and claim no training accuracy from the backward smoke
 checks.
 
+## What did 0.9.5 get wrong?
+
+The agreement above covers those inputs and devices only. Later checks found
+inputs on which 0.9.5 returns a wrong result without an error. The fixes below
+are on `main` and in no published release. The
+[paired ledger](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#summary-of-findings)
+holds the witnesses.
+
+| Case | Observed | Status |
+| --- | --- | --- |
+| [Quiet impulses before a loud one, CPU](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#equal-alignment-costs-rounded-differently-by-position) | Equal alignment costs rounded differently by position. With AVX2 or AVX-512, three constructed pairs took a path Google does not take. The largest score change was 0.00148, and one pair changed with its place in the batch. We have not measured CUDA. | [Fixed](https://github.com/turian/torchzimtohrli/pull/438) |
+| [Metric read after a manual `sync()`, CPU](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#torchzimtohrli-returns-a-cached-mean-after-a-manual-sync) | With `sync_on_compute=False`, `compute()` could return the mean from before the sync. An interrupted `reset()` or `unsync()` could leave mismatched totals. Default distributed use was right. | [Fixed](https://github.com/turian/torchzimtohrli/pull/450) |
+| [Differently configured metrics in one `MetricCollection`, CPU](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#torchzimtohrli-merges-differently-configured-metrics-in-one-collection) | A mono and a stereo metric could share one state, so the stereo metric returned the mono result. We measured this on 0.9.4 and found the same gap in the 0.9.5 source. | [Fixed](https://github.com/turian/torchzimtohrli/pull/450) |
+| [Second derivatives by `jvp` of `jvp`, CPU](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#torchzimtohrli-loses-second-derivatives-of-forward-mode) | The Hessian was off by about 110% on our test signals. Scores and first derivatives were right. | [Fixed](https://github.com/turian/torchzimtohrli/pull/448) |
+| [`torch.jit.trace` of the scorer, CPU](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#torchjittrace-drops-torchzimtohrlis-input-checks) | A traced program scored NaN, infinite and out-of-range audio without an error. | [Refused](https://github.com/turian/torchzimtohrli/pull/498) |
+
+**We know of these open differences from the reference.**
+
+- On one synthetic 15 kHz pair, CPU and CUDA scored exactly `2^-24` below Google
+  [on all seven devices](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md#seven-device-rehearsal),
+  measured on a rehearsal wheel of 0.9.5. That is the tolerance we allow. We do
+  not know the cause.
+- On `main`, CPU scores differ from Google's SSE2 build by up to 3.0 × 10⁻⁷ on
+  an unchanged path. On 1 of 4,096 pairs constructed to tie, the path changed and
+  the score moved by 0.0008. We describe both in
+  [the alignment guide](alignment.md#how-closely-do-we-match-google).
+- On `main`, CUDA adds squared frame differences in another order than CPU and
+  Google. [Supplied frames with near ties](https://github.com/turian/torchzimtohrli/issues/491)
+  took another path on an L4. We know of no waveform whose score changes for
+  that reason.
+
+Two documented limits can also give a wrong result without an error. Before
+PyTorch 2.12 a [compiled Jacobian can be zero](api.md#automatic-execution).
+With `dist_sync_on_step=True`, means can be wrong when ranks make
+[different `forward()` calls](api.md#mixed-precision-collections-and-distributed-training).
+
 ## What remains for 1.0?
 
 We separate the [1.0 checks](https://github.com/turian/torchzimtohrli/issues/382)
@@ -60,8 +96,8 @@ No row above qualifies a new artifact.
    Repeat the minimum, Linux CPU and cross-platform installs, including
    a worker-thread operation and scoring on Python 3.15 with Torch ≥2.15.
    Repeat the paired comparisons and changed-input controls on the proposed
-   wheel. For each claimed GPU, record the actual model, memory, compute
-   capability, driver, Torch and NVRTC versions and executed backend.
+   wheel, including every case in [the table above](#what-did-095-get-wrong).
+   For each claimed GPU, record the actual model, memory, compute capability, driver, Torch and NVRTC versions and executed backend.
    Report the [four CUDA checks](release.md#custom-cuda-verification-matrix)
    separately, including the older-driver controls and two-device isolation.
 2. **After separately approved publication**, download both files from PyPI,

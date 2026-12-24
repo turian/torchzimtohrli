@@ -177,6 +177,11 @@ separately from the training limits below.
 
 ### Known limitations of torchzimtohrli
 
+- **0.9.5 can return a wrong result without an error in five known cases.** They
+  involve quiet impulses on CPU, manual metric syncs, mixed metric collections,
+  one kind of second derivative and `torch.jit.trace`. We list
+  [each case and its fix](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md#what-did-095-get-wrong).
+  No published release has the fixes yet.
 - **Rounding can change the alignment.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
   an earlier CPU build returned 0.00958 where Google returned 0.01363.
   Our regression checks Google’s scores and paths in both argument orders.
