@@ -775,6 +775,100 @@ def test_scores_without_gradients_may_differ_between_the_passes(monkeypatch, ski
     assert len(passes) == 2 and expected.any() and torch.equal(actual, expected)
 
 
+# Each region goes through one checkpoint. We compare with the same checkpoint
+# around the recorded graph, which is what PyTorch gives without our adjoints.
+
+
+def _outcomes(monkeypatch, call):
+    """The result of a call, then the result of the same call with every operation recorded."""
+    actual = call()
+    with monkeypatch.context() as patch:
+        _recorded(patch)
+        expected = call()
+    return actual, expected
+
+
+@pytest.mark.parametrize("extra", ["forward", "recomputation"])
+def test_a_detached_score_in_one_pass_changes_nothing(monkeypatch, extra):
+    # Gradient mode is on, but the call saves nothing.
+    reference, estimate = _random_pair((1, 1, 300))
+
+    def call():
+        e, passes = estimate.clone().requires_grad_(), []
+
+        def region(e):
+            passes.append(None)
+            if (len(passes) == 1) == (extra == "forward"):
+                distance_batch(reference, estimate * 0.25)
+            return distance_batch(reference, e).sum() + distance_batch(reference, e * 0.5).sum()
+
+        return torch.autograd.grad(_checkpoint(region, e), e)[0]
+
+    actual, expected = _outcomes(monkeypatch, call)
+    assert expected.any() and torch.equal(actual, expected)
+
+
+def test_overlapping_backward_passes_each_read_their_own_recomputation(monkeypatch):
+    # Every pass sees another estimate, and a second backward pass runs from a
+    # hook inside the first, after the first has recomputed.
+    reference, estimate = _random_pair((1, 1, 300))
+
+    def call():
+        e, w = estimate.clone().requires_grad_(), torch.tensor(0.7, requires_grad=True)
+        passes, inner, out = [], [], []
+
+        def overlap(grad):
+            if not inner:
+                inner.append(None)
+                inner[0] = torch.autograd.grad(out[0], e, retain_graph=True)[0]
+
+        def region(e, w):
+            passes.append(None)
+            score = distance_batch(reference, e * (1 - 0.2 * len(passes))).sum()
+            if len(passes) == 1:
+                score.register_hook(overlap)
+            return score * w
+
+        out.append(checkpoint(region, e, w, use_reentrant=False))
+        outer = torch.autograd.grad(out[0], e)[0]
+        assert len(passes) == 3
+        return torch.stack([outer, inner[0]])
+
+    actual, expected = _outcomes(monkeypatch, call)
+    assert not torch.equal(expected[0], expected[1])
+    assert torch.equal(actual, expected)
+
+
+def test_jacfwd_over_a_backward_that_records_its_graph(monkeypatch):
+    reference, estimate = _random_pair((1, 1, 300))
+
+    def call():
+        e = estimate.clone().requires_grad_()
+        out = _checkpoint(lambda e: distance_batch(reference, e).sum(), e)
+        row = lambda c: torch.autograd.grad(out, e, c, create_graph=True)[0]
+        return torch.func.jacfwd(row)(torch.tensor(1.0))
+
+    actual, expected = _outcomes(monkeypatch, call)
+    assert expected.any() and torch.allclose(actual, expected, rtol=1e-5, atol=0)
+
+
+@pytest.mark.parametrize("size", [1e-3, 0.3])
+def test_a_gradient_penalty_over_a_changed_estimate_matches(monkeypatch, size):
+    reference, estimate = _random_pair((1, 1, 300))
+
+    def call():
+        e, passes = estimate.clone().requires_grad_(), []
+
+        def region(e):
+            passes.append(None)
+            return _penalty(reference, e * (1 - size * (len(passes) - 1)))
+
+        return torch.autograd.grad(_checkpoint(region, e), e)[0]
+
+    actual, expected = _outcomes(monkeypatch, call)
+    assert expected.any() and torch.allclose(actual, expected, rtol=1e-4, atol=0)
+
+
 def test_disabled_hooks_do_not_disable_the_adjoint(monkeypatch):
     a, x = waveform_pair(BLOCK + 40)
     with torch.autograd.graph.disable_saved_tensors_hooks("hooks are disabled"):
