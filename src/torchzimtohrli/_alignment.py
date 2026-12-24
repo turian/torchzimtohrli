@@ -57,25 +57,6 @@ extern "C" __global__ void walk(const double* local, long long* path, long long*
 """
 
 
-# One thread per cell adds the squares of its 128 differences in Google's order.
-# Torch's sum uses another order, which can change the last bit of a cost.
-_SUM_SOURCE = r"""
-extern "C" __global__ void local_sum(const double* diff, double* out, int cells) {
-    int cell = blockIdx.x * blockDim.x + threadIdx.x;
-    if (cell >= cells) return;
-    const double* x = diff + (long long)cell * 128;
-    double a = 0, b = 0, c = 0, d = 0;
-    for (int k = 0; k < 128; k += 4) {
-        a += x[k] * x[k];
-        b += x[k+1] * x[k+1];
-        c += x[k+2] * x[k+2];
-        d += x[k+3] * x[k+3];
-    }
-    out[cell] = (a + c) + (b + d);
-}
-"""
-
-
 def _capacity(rows: int, cols: int) -> int:
     return 1 if min(rows, cols) == 1 else rows + cols - 1
 
@@ -136,27 +117,10 @@ def _fused_chunks(reference: Tensor, estimate: Tensor, *, fused: bool) -> tuple[
 def _chunked_walk(
     reference: Tensor, estimate: Tensor, chunks: tuple[int, ...]
 ) -> tuple[Tensor, Tensor]:
-    from ._cuda_fused import _check_not_capturing, _kernels
-
     lanes, frames, _ = reference.shape
-    with torch.cuda.device(reference.device):
-        _check_not_capturing(reference.device)
-        _, local_sum = _kernels(reference.device, walk=True)
-
-    def add(diff):
-        diff = diff.contiguous()
-        sums = diff.new_empty(diff.shape[:-1])
-        cells = sums.numel()
-        with torch.cuda.device(diff.device):
-            local_sum(
-                grid=((cells + 255) // 256, 1, 1), block=(256, 1, 1),
-                args=[diff, sums, cells],
-            )
-        return sums
-
     if len(chunks) == 1:
         grid = reference.new_empty((lanes, frames, frames), dtype=torch.float64)
-        _delta_pass(reference, estimate, once=True, grid=grid, add=add)
+        _delta_pass(reference, estimate, once=True, grid=grid)
         return _cuda_walk(grid)[:2]
     paths = reference.new_empty((lanes, _capacity(frames, frames), 2), dtype=torch.long)
     lengths = reference.new_empty((lanes,), dtype=torch.long)
@@ -164,9 +128,7 @@ def _chunked_walk(
     for size in chunks:
         stop = start + size
         grid = reference.new_empty((size, frames, frames), dtype=torch.float64)
-        _delta_pass(
-            reference[start:stop], estimate[start:stop], once=True, grid=grid, add=add
-        )
+        _delta_pass(reference[start:stop], estimate[start:stop], once=True, grid=grid)
         chunk_paths, chunk_lengths, _ = _cuda_walk(grid)
         del grid
         paths[start:stop] = chunk_paths
@@ -207,7 +169,7 @@ def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, T
         paths = local.new_zeros((lanes, _capacity(rows, cols), 2), dtype=torch.long)
         lengths = local.new_empty((lanes,), dtype=torch.long)
         grid = local.new_empty(local.shape if audit else (1,))
-        walk, _ = _kernels(local.device, walk=True)
+        (walk,) = _kernels(local.device, walk=True)
         walk(
             grid=(lanes, 1, 1), block=(256, 1, 1),
             args=[local, paths, lengths, grid, rows, cols, int(audit)],
@@ -241,25 +203,10 @@ def _bins_first(frames: Tensor) -> Tensor:
     return torch.nn.functional.pad(frames, (0, -frames.size(-1) % 4)).permute(2, 0, 1).contiguous()
 
 
-def _google_sum(diff: Tensor) -> Tensor:
-    """Add squared differences in Google's order with Torch alone. May overwrite them."""
-    square = diff.square_()
-    square = torch.nn.functional.pad(square, (0, -square.size(-1) % 4))
-    groups = square.unflatten(-1, (-1, 4)).unbind(-2)
-    totals = groups[0].clone()
-    for group in groups[1:]:
-        totals += group
-    a, b, c, d = totals.unbind(-1)
-    return (a + c).add_(b + d)
-
-
-def _local_cost(diff: Tensor, add=_google_sum) -> Tensor:
-    """Return the powered norms of binary64 frame differences. May overwrite them.
-
-    On CUDA, ``add`` returns the sums of squares over the last dimension.
-    """
+def _local_cost(diff: Tensor) -> Tensor:
+    """Return the powered norms of binary64 frame differences. May overwrite them."""
     if diff.is_cuda:
-        return add(diff).pow_(_POWER)
+        return diff.square_().sum(dim=-1).pow_(_POWER)
     square = _bins_first(diff).square_()
     return _cpu_cost(square, _every_fourth(len(square), square.device))
 
@@ -270,9 +217,7 @@ def _reverse_start(n: int, k: int, lo: int) -> int:
 
 
 @torch.no_grad()
-def _delta_pass(
-    a: Tensor, b: Tensor, *, once: bool, grid: Tensor | None = None, add=_google_sum
-) -> None:
+def _delta_pass(a: Tensor, b: Tensor, *, once: bool, grid: Tensor | None = None) -> None:
     """Evaluate equal-length diagonals. The benchmark can omit grid writes."""
     _check(a, b)
     if a.shape != b.shape:
@@ -291,7 +236,7 @@ def _delta_pass(
             start = _reverse_start(n, k, lo)
             other = reverse[:, start : start + hi - lo]
         diff = (a[:, lo:hi] - other).double()
-        local = _local_cost(diff, add)
+        local = _local_cost(diff)
         del diff, other
         if grid is not None:
             r = torch.arange(lo, hi, device=a.device)
