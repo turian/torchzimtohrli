@@ -254,7 +254,10 @@ def strategies():
         ),
         "spectra": st.fixed_dictionaries({
             "seed": st.integers(0, 2**31 - 1),
-            "steps": st.lists(st.integers(1, 40), min_size=2, max_size=2),
+            # The fused CUDA walk takes only equal lengths.
+            "steps": st.one_of(
+                st.integers(1, 40).map(lambda n: [n, n]), st.lists(st.integers(1, 40), min_size=2, max_size=2)
+            ),
             "frames": st.integers(1, 4),
             "scale": st.sampled_from((1.0, 10.0, 0.1)),
             "nudges": st.integers(0, 6),
