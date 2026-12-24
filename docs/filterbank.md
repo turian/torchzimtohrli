@@ -98,6 +98,8 @@ With `create_graph=True`, forward-mode tangents, `torch.func` transforms,
 saved-tensor hooks or CUDA inputs we differentiate the original operations.
 Checkpointed scores therefore gain nothing: a non-reentrant checkpoint matches
 saved tensors by position, so its two passes must record the same operations.
+We also use the recorded graph for every call if PyTorch drops either private
+function that we use to detect transforms, so gradients stay right but slower.
 The outer pass of a Hessian product also crosses the adjoint. It sums in a
 different order and agreed with the recorded graph to 1.2e-6 relative error.
 
