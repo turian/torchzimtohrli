@@ -186,86 +186,164 @@ def test_decode_cuda_version(raw, expected):
 
 
 _DECISION_TABLE = (
-    # (driver_version, nvrtc_version, use_cubin, expected_allowed)
-    ((13, 0), (13, 2), True, True),
-    ((13, 0), (13, 2), False, False),
-    ((13, 2), (13, 2), True, True),
-    ((13, 2), (13, 2), False, True),
-    ((13, 5), (13, 0), True, True),
-    ((13, 5), (13, 0), False, True),
-    ((12, 8), (13, 0), True, False),
-    ((12, 8), (13, 0), False, False),
-    ((14, 0), (13, 2), True, True),
-    ((14, 0), (13, 2), False, True),
-    (None, (13, 2), True, False),
-    (None, (13, 2), False, False),
+    # (driver_version, nvrtc_version, CUBIN allowed, PTX allowed). We write each
+    # verdict by hand: CUBIN needs the driver's major release to reach NVRTC's,
+    # and PTX needs the driver's whole version to reach NVRTC's.
+    (None, (13, 2), False, False),  # unreadable driver
+    ((12, 0), (13, 2), False, False),  # older major
+    ((12, 8), (13, 0), False, False),  # older major, larger minor
+    ((13, 0), (13, 2), True, False),  # same major, older minor
+    ((13, 2), (13, 2), True, True),  # equal
+    ((13, 5), (13, 2), True, True),  # same major, newer minor
+    ((14, 0), (13, 2), True, True),  # newer major, smaller minor
+    ((14, 8), (13, 2), True, True),  # newer major, larger minor
+    # A second NVRTC release, so that no rule can assume 13.
+    ((11, 8), (12, 8), False, False),
+    ((12, 0), (12, 8), True, False),
+    ((13, 0), (12, 8), True, True),
 )
+
+# Every architecture in verifyzimtohrli's scripts/gpu-matrix.yaml:
+# GPU, compute capability, NVRTC architecture number, CUBIN and PTX targets.
+_MATRIX = (
+    ("T4", (7, 5), 75, b"sm_75", b"compute_75"),
+    ("A100-40GB", (8, 0), 80, b"sm_80", b"compute_80"),
+    ("A10", (8, 6), 86, b"sm_86", b"compute_86"),
+    ("L40S", (8, 9), 89, b"sm_89", b"compute_89"),
+    ("H200", (9, 0), 90, b"sm_90", b"compute_90"),
+    ("B200", (10, 0), 100, b"sm_100", b"compute_100"),
+    ("B300", (10, 3), 103, b"sm_103", b"compute_103"),
+    ("RTX-PRO-6000", (12, 0), 120, b"sm_120", b"compute_120"),
+)
+
+# _compile_kernels options, NVRTC file name and the kernels each module loads.
+_MODULES = {
+    "frontend": ({}, b"frontend.cu", ["fir", "resonate", "bank"]),
+    "walk": ({"walk": True}, b"walk.cu", ["walk"]),
+    "gradient": ({"gradient": True}, b"gradient.cu", ["resonate_adjoint", "bank_adjoint"]),
+}
 
 
 def _evaluate_decision_table(checker):
     return [
         (driver_v, nvrtc_v, use_cubin, checker(driver_v, nvrtc_v, use_cubin=use_cubin) is None)
-        for driver_v, nvrtc_v, use_cubin, _ in _DECISION_TABLE
+        for driver_v, nvrtc_v, _, _ in _DECISION_TABLE
+        for use_cubin in (True, False)
     ]
 
 
-@pytest.mark.parametrize("walk", [False, True])
-@pytest.mark.parametrize("archs", [(89, 90, 120), (89, 120), (), None])
-def test_loader_decision_table(monkeypatch, walk, archs):
+def _check_loader_matrix(monkeypatch, gpu, module):
+    """Run discovery and one module's load for every driver, NVRTC and architecture list."""
+    _, capability, number, sass, ptx = next(row for row in _MATRIX if row[0] == gpu)
+    options, filename, names = _MODULES[module]
+    every = [row[2] for row in _MATRIX]
+    arch_lists = {
+        "listed": every,
+        "every other": [other for other in every if other != number],
+        "empty": [],
+        "no query": None,
+    }
     device = torch.device("cuda:0")
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
     _hide_real_gpu(monkeypatch)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: capability)
+    monkeypatch.setattr(fused, "_load_failure_cache", {})
+    monkeypatch.setattr(ctypes, "CDLL", _raising(OSError("missing libcuda")))
     monkeypatch.setitem(
         sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError)
     )
 
-    for driver_v, nvrtc_v, use_cubin, versions_ok in _DECISION_TABLE:
-        nvrtc, calls = _fake_nvrtc(version=nvrtc_v, archs=archs, with_cubin=use_cubin)
-        if archs is None:
-            del nvrtc.nvrtcGetSupportedArchs
-        expected_allowed = versions_ok and 90 in (archs or ())
-        loaded = []
+    for driver_v, nvrtc_v, cubin_ok, ptx_ok in _DECISION_TABLE:
+        for use_cubin, versions_ok in ((True, cubin_ok), (False, ptx_ok)):
+            for listing, archs in arch_lists.items():
+                case = (gpu, module, driver_v, nvrtc_v, "cubin" if use_cubin else "ptx", listing)
+                nvrtc, calls = _fake_nvrtc(version=nvrtc_v, archs=archs or (), with_cubin=use_cubin)
+                if archs is None:
+                    del nvrtc.nvrtcGetSupportedArchs
+                bindings = SimpleNamespace(nvrtc=nvrtc)
+                if driver_v is not None:
+                    raw = driver_v[0] * 1000 + driver_v[1] * 10
+                    bindings.driver = SimpleNamespace(cuDriverGetVersion=lambda r=raw: (0, r))
+                monkeypatch.setitem(sys.modules, "cuda.bindings", bindings)
+                loaded = []
 
-        def load_module(binary, names):
-            loaded.append((binary, list(names)))
-            return {name: f"kernel:{name}" for name in names}
+                def load_module(binary, kernel_names):
+                    loaded.append(list(kernel_names))
+                    return {name: f"kernel:{name}" for name in kernel_names}
 
-        if driver_v is None:
-            monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc))
-            monkeypatch.setattr(ctypes, "CDLL", _raising(OSError("missing libcuda")))
-        else:
-            raw = driver_v[0] * 1000 + driver_v[1] * 10
-            driver = SimpleNamespace(cuDriverGetVersion=lambda r=raw: (0, r))
-            monkeypatch.setitem(
-                sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc, driver=driver)
-            )
-        monkeypatch.setitem(
-            sys.modules,
-            "torch.cuda._utils",
-            SimpleNamespace(_cuda_load_module=load_module if expected_allowed else pytest.fail),
-        )
+                monkeypatch.setitem(
+                    sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=load_module)
+                )
 
-        assert (
-            fused._version_incompatibility(driver_v, nvrtc_v, use_cubin=use_cubin) is None
-        ) is versions_ok
-        assert fused.available.__wrapped__(device) is expected_allowed
-        reason = fused._unavailable_reason(device)
-        if expected_allowed:
-            assert reason is None
-            kernels = fused._kernels.__wrapped__(device, walk=walk)
-            assert len(kernels) == (1 if walk else 3) and len(loaded) == 1
-        else:
-            assert reason is not None and "backend='torch'" in reason
-            if driver_v is None:
-                assert "driver version" in reason
-            if versions_ok:
-                assert "sm_90" in reason
-            with pytest.raises(fused._KernelLoadError) as error:
-                fused._kernels.__wrapped__(device, walk=walk)
-            assert str(error.value) == reason
-            assert calls == []
+                reason = fused._unavailable_reason(device)
+                try:
+                    kernels, error = fused._compile_kernels(device, **options), None
+                except fused._KernelLoadError as exc:
+                    kernels, error = None, str(exc)
+
+                if versions_ok and listing == "listed":
+                    target = sass if use_cubin else ptx
+                    assert (reason, error) == (None, None), case
+                    assert kernels == tuple(f"kernel:{name}" for name in names), case
+                    assert loaded == [names], case
+                    assert calls[:2] == [
+                        ("create", filename),
+                        ("compile", [b"--gpu-architecture=" + target, b"--fmad=false"]),
+                    ], case
+                    tag = "cubin" if use_cubin else "ptx"
+                    assert calls[2:] == [(f"{tag}_size",), (tag,)], case
+                    continue
+
+                # Refuse before NVRTC or the module loader runs, for the same reason
+                # in discovery and in the load. A version fault outranks the list.
+                assert (calls, loaded) == ([], []), case
+                assert reason is not None and error == reason, case
+                if driver_v is None:
+                    expected = "could not determine the host CUDA driver version"
+                elif not versions_ok:
+                    expected = f"CUDA driver version {driver_v[0]}.{driver_v[1]} is "
+                elif archs is None:
+                    expected = "Install bindings with nvrtcGetSupportedArchs"
+                else:
+                    expected = "is not supported by NVRTC"
+                for part in (expected, sass.decode(), "%d.%d" % nvrtc_v, "backend='torch'"):
+                    assert part in reason, (case, reason)
+
+
+@pytest.mark.parametrize("module", _MODULES)
+@pytest.mark.parametrize("gpu", [row[0] for row in _MATRIX])
+def test_loader_decision_table(monkeypatch, gpu, module):
+    _check_loader_matrix(monkeypatch, gpu, module)
+
+
+def test_loader_decision_table_rejects_planted_loader_mistakes(monkeypatch):
+    gate, compile_kernels = fused._require_supported_target, fused._compile_kernels
+
+    def gate_by_generation(nvrtc, capability, driver_version, nvrtc_version, *, use_cubin):
+        # Also accept a sibling of the same major release, such as sm_89 for an sm_86 GPU.
+        query = getattr(nvrtc, "nvrtcGetSupportedArchs", None)
+        sibling = query is not None and any(arch // 10 == capability[0] for arch in query()[1])
+        versions = fused._version_incompatibility(driver_version, nvrtc_version, use_cubin=use_cubin)
+        if not (sibling and versions is None):
+            gate(nvrtc, capability, driver_version, nvrtc_version, use_cubin=use_cubin)
+
+    def ungated_gradient(device, *, walk=False, gradient=False):
+        with monkeypatch.context() as patch:
+            if gradient:
+                patch.setattr(fused, "_require_supported_target", lambda *args, **kwargs: None)
+            return compile_kernels(device, walk=walk, gradient=gradient)
+
+    for name, mistake, module, first_failure in (
+        ("_require_supported_target", gate_by_generation, "frontend", "every other"),
+        ("_compile_kernels", ungated_gradient, "gradient", "gradient"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(fused, name, mistake)
+            with monkeypatch.context() as inner, pytest.raises(AssertionError, match=first_failure):
+                _check_loader_matrix(inner, "A10", module)
+        with monkeypatch.context() as patch:
+            _check_loader_matrix(patch, "A10", module)
 
 
 def test_loader_decision_table_mutant_controls(monkeypatch):
@@ -292,7 +370,11 @@ def test_loader_decision_table_mutant_controls(monkeypatch):
         fused._kernels.__wrapped__(device, walk=False)
 
     # Explicit mutant controls: confirm the decision table rejects every broken rule.
-    expected = [(d, n, c, ok) for d, n, c, ok in _DECISION_TABLE]
+    expected = [
+        (driver, nvrtc, use_cubin, allowed)
+        for driver, nvrtc, cubin_ok, ptx_ok in _DECISION_TABLE
+        for use_cubin, allowed in ((True, cubin_ok), (False, ptx_ok))
+    ]
     assert _evaluate_decision_table(fused._version_incompatibility) == expected
 
     def mutant_le_instead_of_lt(d, n, *, use_cubin):
