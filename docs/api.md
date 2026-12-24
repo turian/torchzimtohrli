@@ -192,9 +192,10 @@ global precision or determinism setting changes. See the
 around a `torch.func.jacrev` or `torch.func.vjp` call that reaches our score
 raises `RuntimeError`. PyTorch could return zeros from such a call without an
 error, as in `torch.compile(torch.func.jacrev(lambda a: 1 - zimtohrli(a, target)))`. Use
-PyTorch 2.12 or later, leave that call uncompiled, or take the gradient of a
-scalar loss with `loss.backward()` or `torch.func.grad`. We do not refuse those,
-or `torch.func.hessian`.
+PyTorch 2.12 or later, or take the gradient of a scalar loss with
+`loss.backward()` or `torch.func.grad`. We do not refuse those, or
+`torch.func.hessian`. Otherwise keep the whole derivative out of `torch.compile`:
+the `jacrev` or `vjp` call, and also the function that `vjp` returns.
 
 - **Cause.** The fault is in PyTorch. Our score runs outside the compiled graph,
   and PyTorch then compiles the second half of `jacrev` on its own, without the
@@ -204,9 +205,11 @@ or `torch.func.hessian`.
 - **After the error,** call `torch._dynamo.reset()` before you compile another
   `jacrev` or `vjp` in that process. Until then PyTorch can return zeros for it,
   even if it does not use torchzimtohrli.
-- **What we cannot catch.** If you call `torch.func.vjp` uncompiled and then
-  compile only the function it returns, our score has already run. Do not
-  compile that function before PyTorch 2.12.
+- **What we cannot catch.** If `torch.func.vjp` runs uncompiled but the function
+  it returns runs inside `torch.compile`, the gradient can still be zero without
+  an error. Our score has already run, so we cannot raise. This includes
+  `torch.compiler.disable` on the `torch.func.vjp` call alone, inside a compiled
+  function. Disable one function that makes both calls instead.
 - torchzimtohrli 0.9.5 and earlier raise no error.
 
 ## Shapes and units

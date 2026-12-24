@@ -69,9 +69,10 @@ def _refuse_compiled_pullback() -> None:
     if pullback and compiled:
         raise RuntimeError(
             f"PyTorch {torch.__version__} can return a zero gradient, without an error, from a compiled "
-            "torch.func.jacrev or torch.func.vjp that reaches torchzimtohrli. Use PyTorch 2.12 or later, leave "
-            "this call uncompiled, or use loss.backward() or torch.func.grad. Call torch._dynamo.reset() "
-            "before any other compiled jacrev or vjp in this process, which can be zero too."
+            "torch.func.jacrev or torch.func.vjp that reaches torchzimtohrli. Use PyTorch 2.12 or later, "
+            "use loss.backward() or torch.func.grad, or keep both this call and the function that "
+            "torch.func.vjp returns out of torch.compile. Disabling compilation for torch.func.vjp alone can "
+            "still give zeros, without this error. Call torch._dynamo.reset() before any other compiled jacrev or vjp in this process, which can be zero too."
         )
 
 
