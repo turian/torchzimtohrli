@@ -140,18 +140,24 @@ still frees the per-sample state.
 The forward pass decides whether to do this and stores its choice on the
 checkpoint. The recomputation reads that choice. We hide our tensors only if
 nothing surrounds the checkpoint: no other checkpoint, saved-tensor hook,
-`torch.func` transform, forward mode or dispatch mode. For example, forward mode
-wraps the inputs of a nested checkpoint when it recomputes them, but not in the
-forward pass. A gradient penalty (`create_graph=True`) would then save different
-tensors in each pass. In all surrounded checkpoints we keep the recorded graph and
+`torch.func` transform, forward mode or dispatch mode. In a nested checkpoint, for
+example, forward mode over the backward pass can recompute a gradient penalty
+(`create_graph=True`), which would save different tensors than the adjoint in the
+forward pass. In all surrounded checkpoints we keep the recorded graph and
 let the checkpoint see it. The same holds for selective checkpoints, which also
 match operations by position, and directly under any other saved-tensor hook.
 
 Where we hide our tensors, we also use the adjoint when an active `torch.func.vmap`
 maps none of our inputs. Otherwise a gradient penalty inside the region would save
-different tensors when its recomputation runs inside `vmap`. The recomputation also
-compares the path of each call with the forward pass, and raises `RuntimeError` if
-they differ. We know of no call that does this.
+different tensors when its recomputation runs inside `vmap`.
+
+`torch.func.jvp` and `torch.func.jacfwd` over the backward pass wrap the recomputed
+waveform, which the adjoint cannot read. There the recomputation runs the original
+operations, hides what they save, and passes only the value of its drive to the
+adjoint. A gradient penalty inside the region cannot work this way, so it raises
+`RuntimeError`. The recorded graph raised there too in our tests. We also raise if
+the recomputation could use the adjoint where the forward pass did not. We know of
+no call that does this.
 [Tests](../tests/test_fast_backward.py) remove each rule and show the failure.
 
 Before 2.12, forward mode recomputes nested checkpoints with the wrong saved

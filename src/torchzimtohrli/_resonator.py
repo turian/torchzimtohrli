@@ -16,7 +16,6 @@ from typing import NamedTuple
 
 import torch
 from torch import Tensor
-from torch.utils import checkpoint as _checkpoint
 
 _MUL0 = 0.97018703367139569
 _MUL1 = -0.02209312182872265
@@ -61,6 +60,7 @@ _DEFAULT_CHUNK = 2048
 # is active. _plain_reverse then always selects the slower recorded graph.
 _transforms_active = getattr(torch._C, "_are_functorch_transforms_active", lambda: True)
 _is_functorch_wrapped = getattr(torch._C._functorch, "is_functorch_wrapped_tensor", lambda _: True)
+_unwrap = getattr(torch._C._functorch, "get_unwrapped", None)
 _top_hooks = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", lambda _: None)
 
 
@@ -87,7 +87,7 @@ def _recomputes_nested(version: str) -> bool:
 def _frame_of(pack: Callable) -> tuple[object | None, bool]:
     """The checkpoint that owns a pack hook, and whether this is its forward pass."""
     pack = inspect.unwrap(pack)
-    if getattr(pack, "__module__", None) != _checkpoint.__name__:
+    if getattr(pack, "__module__", None) != "torch.utils.checkpoint":
         return None, False
     names = getattr(getattr(pack, "__code__", None), "co_freevars", ())
     cells = dict(zip(names, getattr(pack, "__closure__", None) or ()))
@@ -102,13 +102,15 @@ def _frame_of(pack: Callable) -> tuple[object | None, bool]:
 def _reads_frames() -> bool:
     """Whether this PyTorch lets both passes of a checkpoint find the same object.
 
-    PyTorch loads its compiler to build these hooks, so we wait until a checkpoint
-    has loaded it. Importing this package must stay fast.
+    We ask only inside a checkpoint, which has already loaded this module and
+    PyTorch's compiler. Importing this package must stay fast.
     """
+    from torch.utils import checkpoint
+
     try:
-        frame = _checkpoint._CheckpointFrame(None, True, None, None)
-        first = _checkpoint._checkpoint_hook(frame).pack_hook
-        second = _checkpoint._recomputation_hook(weakref.ref(frame), 0).pack_hook
+        frame = checkpoint._CheckpointFrame(None, True, None, None)
+        first = checkpoint._checkpoint_hook(frame).pack_hook
+        second = checkpoint._recomputation_hook(weakref.ref(frame), 0).pack_hook
         # _stands_alone needs all of these.
         torch._C._len_torch_dispatch_stack()
         torch._C._autograd._push_saved_tensors_default_hooks
@@ -120,8 +122,10 @@ def _reads_frames() -> bool:
 
 
 # Otherwise calls under hooks keep the recorded graph and the hooks see it.
-_HIDES_SAVES = _recomputes_nested(torch.__version__) and hasattr(
-    torch._C._functorch, "is_functorch_wrapped_tensor"
+_HIDES_SAVES = (
+    _recomputes_nested(torch.__version__)
+    and hasattr(torch._C._functorch, "is_functorch_wrapped_tensor")
+    and _unwrap is not None
 )
 
 
@@ -133,8 +137,8 @@ def _top_pack() -> Callable | None:
 def _stands_alone() -> bool:
     """Whether nothing surrounds the innermost checkpoint's forward pass.
 
-    Inside another hook, forward mode can wrap the checkpoint's inputs when it
-    recomputes them, but not in the forward pass. A selective checkpoint matches
+    Inside another hook, forward mode can recompute a gradient penalty that the
+    adjoint in the forward pass cannot match. A selective checkpoint matches
     operations by position too, and it runs under a dispatch mode. In all such
     cases both passes keep the recorded graph.
     """
@@ -203,34 +207,44 @@ def _saved_tensors_hooks_active() -> bool:
         return True
 
 
-def _follow_checkpoint(plain: bool, tensor: Tensor) -> Callable[[Tensor], Tensor]:
+def _follow_checkpoint(plain: bool, tensor: Tensor) -> Callable[[Tensor], Tensor] | None:
     """Match a call in the recomputation with the same call in the forward pass.
 
-    We return the unpack hook for the tensor that our node saves. The checkpoint
-    recomputes what follows the score, so our adjoint must read the recomputed
-    tensor too. It can differ if a random draw, a parameter or an operation's
-    rounding changed in between, and a gradient that mixes both passes matches
-    neither. The checkpoint recomputes before our adjoint runs, because the rest
-    of the score saves tensors.
+    We return the unpack hook for the tensor that our node saves, or None if the
+    forward pass did not use the adjoint. The checkpoint recomputes what follows
+    the score, so our adjoint must read the recomputed tensor too. It can differ
+    if a random draw, a parameter or an operation's rounding changed in between,
+    and a gradient that mixes both passes matches neither. The checkpoint
+    recomputes before our adjoint runs, because the rest of the score saves
+    tensors.
     """
     pack = _top_pack()
     frame, forward = _frame_of(pack)
     calls = vars(frame).setdefault("_torchzimtohrli_calls", [])
-    call = [plain, tensor.detach() if plain else None]
     if forward:
+        call = [tensor.detach() if plain else None]
         calls.append(call)
-        return lambda _: call[1]
+        return (lambda _: call[0]) if plain else None
     # Each recomputation has its own hook, and repeats the calls in order.
     index = getattr(pack, "_torchzimtohrli_index", 0)
     pack._torchzimtohrli_index = index + 1
+    first = calls[index][0] if index < len(calls) else None
+    if first is None and not plain:
+        return None
     if index < len(calls):
-        if calls[index][0] != plain:
+        # Forward mode wraps the output of every operation, so it can wrap our
+        # input in this pass only. The adjoint needs just the value.
+        with torch.no_grad():
+            while _is_functorch_wrapped(tensor):
+                tensor = _unwrap(tensor)
+            tensor = torch.autograd.forward_ad.unpack_dual(tensor).primal.detach()
+        if first is None or first.shape != tensor.shape:
             # We know of no such call. The checkpoint might not notice it.
             raise RuntimeError(
                 "a checkpoint recomputed a score in another way than its forward pass; "
                 "please report this to torchzimtohrli"
             )
-        calls[index][1] = call[1]
+        calls[index][0] = tensor
     return _same
 
 
@@ -241,11 +255,12 @@ def _private_saves(*tensors: Tensor) -> Iterator[Callable[[Tensor], Tensor] | No
     A non-reentrant checkpoint matches saved tensors by position. If its forward
     and its recomputation save different tensors, it can return a wrong gradient
     silently, even for work after the score. Inside this context it sees none of
-    ours, for example when only the recomputation runs inside torch.func.vmap.
+    ours, for example when only the recomputation runs under forward mode.
 
     We yield None if we hide nothing. Otherwise we yield an unpack hook for the
     first tensor that reads its recomputed value. Calls that the adjoints cannot
-    serve, and all CUDA calls, stay visible to the checkpoint in both passes.
+    serve in the forward pass, and all CUDA calls, stay visible to the checkpoint
+    in both passes.
     """
     if (
         _HIDES_SAVES
@@ -253,13 +268,31 @@ def _private_saves(*tensors: Tensor) -> Iterator[Callable[[Tensor], Tensor] | No
         and _saved_tensors_hooks_active()
         and _checkpoint_hides_saves()
     ):
-        plain = _only_reverse(*tensors)
-        latest = _follow_checkpoint(plain, tensors[0])
-        if plain:
+        latest = _follow_checkpoint(_only_reverse(*tensors), tensors[0])
+        if latest is not None:
             with torch.autograd.graph.saved_tensors_hooks(_same, _same):
                 yield latest
             return
     yield None
+
+
+def _refuse_inner_graph(recorded: Tensor) -> None:
+    """Refuse create_graph=True through a recomputation that cannot use the adjoint.
+
+    An inner backward that records its own graph shows the checkpoint what it
+    saves. The adjoint in the forward pass saved other tensors, so we raise
+    instead of trusting the checkpoint to notice.
+    """
+    if recorded.requires_grad:
+        recorded.register_hook(_check_inner_graph)
+
+
+def _check_inner_graph(grad: Tensor) -> None:
+    if torch.is_grad_enabled() and _saved_tensors_hooks_active():
+        raise RuntimeError(
+            "create_graph=True inside a checkpoint does not support a torch.func transform "
+            "of the score; move one of them outside"
+        )
 
 
 def _top_is_ours() -> bool:

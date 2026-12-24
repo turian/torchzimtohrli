@@ -381,8 +381,20 @@ def test_a_gradient_penalty_works_in_a_surrounded_checkpoint(monkeypatch, outer,
     if outer == "checkpoint" and pullback is _by_jacfwd:
         # Ignore the outer checkpoint. The passes then differ, and we must notice.
         monkeypatch.setattr(_resonator, "_stands_alone", lambda: True)
-        with pytest.raises(RuntimeError, match="in another way than its forward pass"):
+        with pytest.raises(RuntimeError, match="create_graph=True inside a checkpoint"):
             call()
+
+
+@pytest.mark.skipif(not RECOMPUTES_NESTED, reason="these versions keep the recorded graph")
+def test_a_recomputation_that_gains_the_adjoint_raises(monkeypatch):
+    # We know of no such call, so we force the forward pass onto the other path.
+    reference, estimate = _random_pair((1, 1, 64))
+    e = estimate.requires_grad_()
+    with monkeypatch.context() as patch:
+        patch.setattr(_resonator, "_only_reverse", lambda *tensors: False)
+        out = checkpoint(distance_batch, reference, e, use_reentrant=False)
+    with pytest.raises(RuntimeError, match="in another way than its forward pass"):
+        out.sum().backward()
 
 
 @pytest.mark.parametrize("operand", ["e", "w"])
@@ -439,14 +451,14 @@ def test_checkpoints_use_the_adjoint_exactly_when_nesting_works(monkeypatch):
     assert (forward > 0) == (len(calls) > forward) == RECOMPUTES_NESTED
 
 
-def test_importing_the_package_does_not_load_the_compiler():
+def test_importing_the_package_loads_no_slow_torch_module():
     script = f"""
 import sys
 sys.path[:0] = {sys.path!r}
 import torch
-before = "torch._dynamo" in sys.modules
+slow = {{"torch._dynamo", "torch.utils.checkpoint"}} - set(sys.modules)
 import torchzimtohrli
-assert before == ("torch._dynamo" in sys.modules)
+assert not slow & set(sys.modules), slow
 """
     subprocess.run([sys.executable, "-c", script], check=True)
 
@@ -520,7 +532,7 @@ def test_a_checkpoint_inside_a_selective_one_remembers_its_path(monkeypatch, rem
         pass  # PyTorch noticed that the two passes differ.
 
 
-def _redraws(change, region):
+def _redraws(change, region, pullback):
     """Gradients of a checkpoint whose second pass sees a changed estimate."""
     reference, estimate = _random_pair((1, 1, 300))
     e, seen = estimate.requires_grad_(), []
@@ -530,7 +542,10 @@ def _redraws(change, region):
         return region(reference, e * 0.5, seen[-1])
 
     out = checkpoint(run, e, use_reentrant=False)
-    actual = torch.autograd.grad(out, e)[0]
+    if pullback == "jacfwd":
+        actual = _by_jacfwd(out, e, torch.ones(1))[0]
+    else:
+        actual = torch.autograd.grad(out, e)[0]
     return actual, [torch.autograd.grad(region(reference, e * 0.5, c), e)[0] for c in seen]
 
 
@@ -552,16 +567,19 @@ def _penalized(reference, estimate, change):
 @pytest.mark.skipif(not RECOMPUTES_NESTED, reason="these versions keep the recorded graph")
 @pytest.mark.parametrize("region", [_one_score, _two_scores, _penalized])
 @pytest.mark.parametrize("size", [2**-22, 1e-3, 1.0], ids=["rounding", "half precision", "redraw"])
-def test_a_changed_estimate_gives_the_recomputed_gradient(monkeypatch, region, size):
+@pytest.mark.parametrize("pullback", ["reverse", "jacfwd"])
+def test_a_changed_estimate_gives_the_recomputed_gradient(monkeypatch, region, size, pullback):
     # The recorded graph gives the gradient of the last pass. Match it, whether
     # an upstream operation rounded differently or drew another random number.
+    if pullback == "jacfwd" and region is _penalized:
+        pytest.skip("PyTorch does not support this")
     change = lambda i: float(size * i)
-    actual, passes = _redraws(change, region)
+    actual, passes = _redraws(change, region, pullback)
     assert len(passes) > 1 and passes[-1].any()
     assert _error(actual, passes[-1]) < 1e-5
     if size == 1 and region is _one_score:
         monkeypatch.setattr(_resonator, "_follow_checkpoint", lambda *args: _resonator._same)
-        mixed, passes = _redraws(change, region)
+        mixed, passes = _redraws(change, region, pullback)
         assert min(_error(mixed, p) for p in passes) > 0.1
 
 

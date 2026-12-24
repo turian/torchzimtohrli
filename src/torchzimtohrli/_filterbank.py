@@ -13,7 +13,7 @@ import torch
 from torch import Tensor
 
 from . import _resonator
-from ._resonator import _plain_reverse, _private_saves
+from ._resonator import _plain_reverse, _private_saves, _refuse_inner_graph
 
 _BLOCK = 564
 # Samples per group in the adjoint. Whole frames made temporaries large enough
@@ -287,4 +287,7 @@ def frame_energy(drive: Tensor, *, chunk_size: int | None = None) -> Tensor:
                 return _FrameEnergy.apply(drive, coeff, chunk_size)
             with torch.autograd.graph.saved_tensors_hooks(_resonator._same, latest):
                 return _UntapedFrameEnergy.apply(drive, coeff, chunk_size)
-        return _run(drive, coeff, chunk_size)
+        energy = _run(drive, coeff, chunk_size)
+        if latest is not None:
+            _refuse_inner_graph(energy)
+        return energy
