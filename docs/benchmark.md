@@ -178,7 +178,7 @@ The first three rows and the process-pool row apply to the native profiles.
 | `expected one <profile> extension and <wrapper>.py` | The directory has no extension, more than one `_pyohrli*.so`, or no wrapper. |
 | `unexpected native wrapper` or `challenge extension digest mismatch` | A file differs from its pin. |
 | `Google extension needs its independent --google-sha256` | The digest is missing, differs from the extension, or names the challenge extension. |
-| `<profile> requires --native-dir`, `native baselines use CPU host arrays`, `challenge requires at least eight allocated frames`, `Torch measurements use one process` or `ten-second Torch batches support at most 28 channel pairs` | We refused an incomplete or unsupported request before generating audio. |
+| `<profile> requires --native-dir`, `native baselines use CPU host arrays`, `challenge requires at least eight allocated frames`, `Torch measurements use one process` or `ten-second Torch batches support at most 28 channel pairs` | We refused an incomplete or unsupported request before scoring. |
 | `A process in the process pool was terminated abruptly while the future was running or pending.` | With `--workers` above 1, a worker failed to load the scorer or died. We look for the cause on standard error. |
 | Any other message | An import, file or runtime error stopped the run, for example a missing dependency with `--workers 1`. |
 
