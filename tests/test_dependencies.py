@@ -934,3 +934,47 @@ def test_inventory_audits_remote_launcher_packages_and_rejects_unaudited_or_drif
     drifted_uv_launcher = good_launcher.replace('"uv==0.13.10"', '"uv==0.13.9"')
     with pytest.raises(SystemExit, match="Align the installed uv and setup-uv versions"):
         dependencies.inventory(make_repo(drifted_uv_launcher))
+
+
+def test_missing_loose_or_duplicated_build_backend_pin_fails(tmp_path):
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=REPO_ROOT).decode().split("\0")
+    files = [name for name in tracked
+             if name.startswith((".github/", "tools/")) or name in ("pyproject.toml", "uv.lock")]
+    for name in files:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes((REPO_ROOT / name).read_bytes())
+    pin, project, lock = '"uv-build==0.13.13"', "pyproject.toml", "uv.lock"
+    release, launcher = dependencies.RELEASE_BUILD, "tools/cuda_audit.py"
+    locked = 'name = "uv-build"\nversion = "0.13.13"'
+    cases = [
+        (project, '"uv_build==0.13.13"', "", "exactly one uv_build pin"),
+        (project, '"uv_build==0.13.13"', '"uv_build"', "exact pinned package"),
+        (project, '"uv_build==0.13.13"', '"uv_build == 0.13.13"', "exact pinned package"),
+        (project, '"uv_build==0.13.13"', '"uv_build>=0.13.13"', "exact pinned package"),
+        (project, '"uv_build==0.13.13"', f'"uv_build==0.13.13", {pin}', "exactly one uv_build pin"),
+        (project, '"uv_build==0.13.13"', '"uv_build==0.13.12"', "build group"),
+        (project, f"build = [{pin}]", "build = []", "build group"),
+        (project, f"build = [{pin}]", f"build = [{pin}, {pin}]", "build group"),
+        (lock, locked, locked.replace("0.13.13", "0.13.12"), "in uv.lock"),
+        (lock, locked, locked.replace("uv-build", "other"), "in uv.lock"),
+        (lock, locked, f"{locked}\n\n[[package]]\n{locked}", "in uv.lock"),
+        (lock, 'hash = "sha256:215416892214', 'hash = "md5:215416892214', "Expected SHA-256 hashes"),
+        *((name, pin, new, message)
+          for name in (launcher, "tools/modal_cuda.py", "tools/multigpu_audit.py", "tools/pyohrli_fuzz/modal_fuzz.py")
+          for new, message in (("", f"in {name}"), ('"uv-build"', "exact pinned package"),
+                               ('"uv-build==0.13.12"', f"in {name}"), (f"{pin}, {pin}", f"in {name}"))),
+        (release, "test -z", "uv run --with uv_build==0.13.12 test -z", "Align uv-build"),
+        (release, "test -z", "uv run --with uv-build test -z", "exact pinned package"),
+        (release, " --no-build-isolation", "", "hash-checked build backend"),
+        (release, "uv sync --locked --offline --only-group build", "uv sync --only-group build",
+         "hash-checked build backend"),
+    ]
+    dependencies.check_build_backend(tmp_path, files)
+    for name, old, new, message in cases:
+        original = (tmp_path / name).read_text()
+        assert old in original, (name, old)
+        (tmp_path / name).write_text(original.replace(old, new))
+        with pytest.raises(SystemExit, match=message):
+            dependencies.check_build_backend(tmp_path, files)
+        (tmp_path / name).write_text(original)
+    dependencies.check_build_backend(tmp_path, files)
