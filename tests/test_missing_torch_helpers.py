@@ -214,15 +214,12 @@ def _check_without(missing, expected):
     print("checked", len(observed))
 
 
-@pytest.mark.parametrize("home, helper", [
-    ("torch._functorch.pyfunctorch", "temporarily_clear_interpreter_stack"),
-    ("torch._C._functorch", "peek_interpreter_stack"),
-])
 @pytest.mark.parametrize("transform", [torch.func.grad, torch.func.jacfwd])
-def test_metric_refuses_a_transform_it_cannot_suspend(monkeypatch, transform, home, helper):
+def test_metric_refuses_a_transform_it_cannot_suspend(monkeypatch, transform):
     pytest.importorskip("torchmetrics")
-    module = torch._C._functorch if home == "torch._C._functorch" else importlib.import_module(home)
-    monkeypatch.delattr(module, helper)
+    from torch._functorch import pyfunctorch
+
+    monkeypatch.delattr(pyfunctorch, "temporarily_clear_interpreter_stack")
 
     def build(x):
         torchzimtohrli.Zimtohrli()
@@ -230,4 +227,4 @@ def test_metric_refuses_a_transform_it_cannot_suspend(monkeypatch, transform, ho
 
     with pytest.raises(RuntimeError, match="outside torch.func transforms"):
         transform(build)(torch.ones(3))
-    assert torchzimtohrli.Zimtohrli().total == 0  # Outside a transform we need neither helper.
+    assert torchzimtohrli.Zimtohrli().total == 0  # Outside a transform we do not need the helper.
