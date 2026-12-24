@@ -272,9 +272,10 @@ This leaves two errors in PyTorch itself, which can give a wrong gradient withou
 a warning when a checkpoint uses `determinism_check="none"`:
 
 - On every version we tested, from 2.5 to 2.15, avoid wrapping a non-reentrant
-  checkpoint in `save_on_cpu` and then applying `torch.func.jacfwd` or
-  `torch.func.jvp` to its backward pass.
+  checkpoint in `save_on_cpu`, or in hooks whose unpack function returns a view,
+  and then applying `torch.func.jacfwd` or `torch.func.jvp` to its backward pass.
 - Before 2.12, avoid applying them to the backward pass of nested checkpoints.
+  Most such calls raise, but some return a wrong gradient.
 
 The default `determinism_check` reported an error in each such case we tried.
 

@@ -364,9 +364,12 @@ def test_gradient_penalty_refuses_two_paths_under_forward_mode():
 
 
 @pytest.mark.parametrize("operand", ["e", "w"])
-def test_nested_checkpoints_under_jvp_are_right_or_raise(operand):
-    # Before 2.12, PyTorch recomputes these with the wrong saved tensors. Hiding
-    # ours there turned a size error into a wrong gradient.
+def test_nested_checkpoints_under_jvp(operand):
+    # Before 2.12, PyTorch recomputes these with the wrong saved tensors. For the
+    # weight it returns a wrong gradient on its own. For the estimate it raises,
+    # and hiding our tensors turned that error into a wrong gradient.
+    if operand == "w" and not _resonator._HIDES_SAVES:
+        pytest.skip("this PyTorch returns a wrong gradient without our package too")
     reference, estimate = _random_pair((1, 1, 64))
     e, w = estimate.requires_grad_(), torch.tensor(0.2, requires_grad=True)
     wrt = {"e": e, "w": w}[operand]
@@ -386,11 +389,11 @@ def test_nested_checkpoints_under_jvp_are_right_or_raise(operand):
     first, one = lambda e, w: score(e) + w, torch.tensor(1.0)
     expected = row(pair(first, descent)(e, w))(one)
     out = keep(pair(keep(first), keep(descent)))(e, w)
-    try:
-        actual = torch.func.jvp(row(out), (one,), (one,))[1]
-    except RuntimeError:
-        assert not _resonator._HIDES_SAVES
+    if not _resonator._HIDES_SAVES:
+        with pytest.raises(RuntimeError):
+            torch.func.jvp(row(out), (one,), (one,))
         return
+    actual = torch.func.jvp(row(out), (one,), (one,))[1]
     assert expected.any() and torch.allclose(actual, expected, rtol=1e-4, atol=1e-6)
 
 
