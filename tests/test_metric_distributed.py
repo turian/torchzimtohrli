@@ -17,7 +17,9 @@ import torch.multiprocessing as mp
 
 pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
 
+from torch.utils.checkpoint import checkpoint
 from torchmetrics import MetricCollection
+from torchmetrics.wrappers import MetricTracker, Running
 from torchmetrics.utilities.exceptions import TorchMetricsUserError
 
 from torchzimtohrli import Zimtohrli
@@ -1149,4 +1151,130 @@ def test_two_rank_gloo_refuses_forward_calls_out_of_step(tmp_path):
         args=(str(tmp_path / "store"),),
         nprocs=2,
         wall_timeout_seconds=60.0,
+    )
+
+
+def _empty_rank_worker(rank: int, store: str) -> None:
+    torch.set_num_threads(1)
+    if "GLOO_SOCKET_IFNAME" not in os.environ:
+        if sys.platform == "darwin":
+            os.environ["GLOO_SOCKET_IFNAME"] = "lo0"
+        elif sys.platform.startswith("linux"):
+            os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{store}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        preds, target = _mono_pairs()
+        scores = zimtohrli(preds, target).double()
+        expected = scores.mean().float()
+        failures = []
+
+        def check(name, got, want, **tol):
+            if not torch.allclose(got, want, **(tol or {"rtol": 1e-6, "atol": 1e-7}), equal_nan=True):
+                failures.append(f"{name}: {got.tolist()} != {want.tolist()}")
+
+        for empty in (0, 1):  # Each rank in turn has no clips.
+            full = rank != empty
+            clips = slice(None) if full else slice(0, 0)
+
+            never = Zimtohrli()
+            if full:
+                never.update(preds, target)
+            check(f"never updated {empty}", never.compute(), expected)
+
+            blank = Zimtohrli()
+            blank.update(preds[clips], target[clips])
+            check(f"empty update {empty}", blank.compute(), expected)
+            assert blank.total.item() == (3 if full else 0)
+            blank.reset()
+            blank.update(preds[clips], target[clips])
+            check(f"empty after reset {empty}", blank.compute(), expected)
+
+            for on_step in (False, True):
+                metric = Zimtohrli(dist_sync_on_step=on_step)
+                own = preds[clips].clone().requires_grad_()
+                value = metric(own, target[clips])
+                want = expected if on_step or full else expected * math.nan
+                check(f"forward {empty} {on_step}", value.detach(), want)
+                if on_step:
+                    value.backward()
+                    whole = preds.clone().requires_grad_()
+                    zimtohrli(whole, target).mean().backward()
+                    check(f"step grad {empty}", own.grad, whole.grad[clips], rtol=1e-4, atol=1e-9)
+                check(f"after forward {empty} {on_step}", metric.compute(), expected)
+
+            collection = MetricCollection({"a": Zimtohrli(), "b": Zimtohrli(), "c": Zimtohrli(dist_sync_on_step=True)})
+            for epoch in range(2):
+                batch = collection(preds[clips], target[clips])
+                check(f"collection step {empty} {epoch}", batch["c"], expected)
+                if full:
+                    collection.update(preds[:1], target[:1])
+                want = torch.cat([scores, scores[:1]]).mean().float()
+                for name, value in collection.compute().items():
+                    check(f"collection {name} {empty} {epoch}", value, want)
+                collection.reset()
+
+            running = Running(Zimtohrli(), window=2)
+            for clip in range(3):
+                running.update(preds[clip:clip + 1] if full else preds[:0], target[clip:clip + 1] if full else target[:0])
+            check(f"running {empty}", running.compute(), scores[1:].mean().float())
+
+            tracker = MetricTracker(Zimtohrli(dist_sync_on_step=True), maximize=False)
+            for _ in range(2):
+                tracker.increment()
+                check(f"tracker step {empty}", tracker(preds[clips], target[clips]), expected)
+            check(f"tracker all {empty}", tracker.compute_all(), expected.expand(2))
+
+        # A checkpoint holds this rank's totals, even right after a global compute().
+        saved = Zimtohrli()
+        saved.persistent(True)
+        own = slice(0, 1) if rank == 0 else slice(1, 3)
+        saved.update(preds[own], target[own])
+        check("before save", saved.compute(), expected)
+        resumed = Zimtohrli()
+        resumed.load_state_dict(saved.state_dict())
+        check("resumed", resumed.compute(), expected)
+
+        # A process group of one rank keeps to that rank.
+        groups = [dist.new_group([0]), dist.new_group([1])]
+        for on_step in (False, True):
+            alone = Zimtohrli(process_group=groups[rank], dist_sync_on_step=on_step)
+            step = alone(preds[own], target[own])
+            check(f"subgroup step {on_step}", step, scores[own].mean().float())
+            check(f"subgroup {on_step}", alone.compute(), scores[own].mean().float())
+
+        # Checkpoint recomputation in backward repeats the step collectives on each rank.
+        for reentrant in (False, True):
+            metric = Zimtohrli(dist_sync_on_step=True)
+            for _ in range(2):
+                gain = torch.tensor(0.85, requires_grad=True)
+                value = checkpoint(lambda g: metric(g * preds[own], target[own]), gain, use_reentrant=reentrant)
+                value.backward()
+                direct = torch.tensor(0.85, requires_grad=True)
+                all_scores = zimtohrli(direct * preds, target)
+                (all_scores[own].sum() / 3).backward()
+                check(f"checkpoint value {reentrant}", value.detach(), all_scores.detach().double().mean().float())
+                check(f"checkpoint grad {reentrant}", gain.grad, direct.grad, rtol=1e-4, atol=1e-7)
+            check(f"checkpoint total {reentrant}", metric.compute(), zimtohrli(0.85 * preds, target).double().mean().float())
+            assert metric.total.item() == 2 * (own.stop - own.start)
+
+        assert not failures, f"rank {rank}: " + "; ".join(failures)
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_gloo_rank_without_clips_subgroups_and_checkpoints(tmp_path):
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("torch.distributed gloo backend unavailable")
+    _spawn_with_strict_timeout(
+        _empty_rank_worker,
+        args=(str(tmp_path / "store"),),
+        nprocs=2,
+        wall_timeout_seconds=90.0,
     )
