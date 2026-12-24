@@ -3,7 +3,7 @@
 # Adapted from google/zimtohrli bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94,
 # cpp/zimt/zimtohrli.{h,cc}. We fuse the forward recurrences within each
 # independent lane and reuse the PyTorch parameter tables.
-"""CUDA forward scoring kernels and per-device NVRTC loader."""
+"""CUDA scoring and gradient kernels and per-device NVRTC loader."""
 
 import ctypes
 from functools import wraps
@@ -112,6 +112,102 @@ extern "C" __global__ void bank(
         float scale = gain[k] / sqrtf(re * re + im * im);
         re *= scale;
         im *= scale;
+    }
+}
+"""
+
+# The transpose of resonate, one thread per waveform, backward in time. The
+# second accumulator feeds only the recurrence, so its own cotangent is zero.
+_RESONATE_ADJOINT = r"""
+extern "C" __global__ void resonate_adjoint(
+    const float* grad, float* excitation, const float* feedback, int samples, int lanes
+) {
+    int lane = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lane >= lanes) return;
+    float m0 = feedback[0], m1 = feedback[1];
+    float x = 0, y = 0;
+    for (int t = samples - 1; t >= 0; --t) {
+        int index = t * lanes + lane;
+        float adjoint = grad[index] + x + y;
+        excitation[index] = adjoint;
+        x = m0 * adjoint;
+        y += m1 * adjoint;
+    }
+}
+"""
+
+# The transpose of bank, laid out like bank. It needs the injecting phase and
+# the third stage at every sample. We keep the state at each frame start, then
+# take the frames in reverse and replay each one into a single-frame tape.
+# The backward half repeats the operations of _filterbank._adjoint in order.
+_BANK_ADJOINT = r"""
+struct State { float re, im, r1, i1, r2, i2, r3, i3; };
+
+__device__ __forceinline__ void advance(State& s, float sample, float a, float co, float ns) {
+    // Keep these operations identical to bank.
+    float dr = s.r1 * a, di = s.i1 * a;
+    s.r2 = __fmaf_rn(s.r2, a, dr);
+    s.i2 = __fmaf_rn(s.i2, a, di);
+    s.r3 = __fmaf_rn(s.r3, a, s.r2);
+    s.i3 = __fmaf_rn(s.i3, a, s.i2);
+    s.r1 = __fmaf_rn(s.re, sample, dr);
+    s.i1 = __fmaf_rn(s.im, sample, di);
+    float next_re = co * s.re - ns * s.im;
+    s.im = co * s.im + ns * s.re;
+    s.re = next_re;
+}
+
+extern "C" __global__ void bank_adjoint(
+    const float* drive, const float* grad, float* output, State* starts, float4* tape,
+    const float* decay, const float* gain, const float* cosine, const float* negative_sine,
+    const float* weight, const float* complement, int samples, int lanes
+) {
+    __shared__ float terms[128];
+    int lane = blockIdx.x, k = threadIdx.x;
+    float a = decay[k], co = cosine[k], ns = negative_sine[k];
+    int frames = (samples + 563) / 564;
+    State s = {gain[k], 0, 0, 0, 0, 0, 0, 0};
+    for (int f = 0; f < frames; ++f) {
+        starts[(lane * frames + f) * 128 + k] = s;
+        if (f == frames - 1) break;
+        for (int t = 0; t < 564; ++t)
+            advance(s, drive[(f * 564 + t) * lanes + lane], a, co, ns);
+        float scale = gain[k] / sqrtf(s.re * s.re + s.im * s.im);
+        s.re *= scale;
+        s.im *= scale;
+    }
+    float r1 = 0, i1 = 0, r2 = 0, i2 = 0, r3 = 0, i3 = 0;
+    for (int f = frames - 1; f >= 0; --f) {
+        int count = min(564, samples - f * 564);
+        s = starts[(lane * frames + f) * 128 + k];
+        for (int t = 0; t < count; ++t) {
+            float re = s.re, im = s.im;
+            advance(s, drive[(f * 564 + t) * lanes + lane], a, co, ns);
+            tape[(lane * 564 + t) * 128 + k] = make_float4(re, im, s.r3, s.i3);
+        }
+        const float* own = grad + (lane * frames + f) * 128 + k;
+        // A final partial frame absorbs its own complement. A full one drops it.
+        float current = own[0], next = f + 1 < frames ? own[128] : count < 564 ? current : 0.0f;
+        for (int t = count - 1; t >= 0; --t) {
+            float4 v = tape[(lane * 564 + t) * 128 + k];
+            float energy = weight[t] * current + complement[t] * next;
+            r3 = 2 * v.z * energy + r3;
+            i3 = 2 * v.w * energy + i3;
+            r2 = r3 + r2;
+            i2 = i3 + i2;
+            terms[k] = r1 * v.x + i1 * v.y;
+            r1 = (r2 + r1) * a;
+            i1 = (i2 + i1) * a;
+            r2 *= a; i2 *= a; r3 *= a; i3 *= a;
+            // Sum the bands pairwise in shared memory.
+            __syncthreads();
+            for (int half = 64; half; half /= 2) {
+                if (k < half) terms[k] += terms[k + half];
+                __syncthreads();
+            }
+            if (k == 0) output[(f * 564 + t) * lanes + lane] = terms[0];
+            __syncthreads();
+        }
     }
 }
 """
@@ -494,7 +590,7 @@ def needs_grad(pcm: Tensor) -> bool:
     return _needs_grad(pcm)
 
 
-def _compile_kernels(device: torch.device, *, walk: bool = False):
+def _compile_kernels(device: torch.device, *, walk: bool = False, gradient: bool = False):
     # The CUDA wheel supplies NVRTC. These kernels need no CUDA toolkit
     # headers, filesystem lookup, external compiler or build directory.
     from cuda.bindings import nvrtc
@@ -517,6 +613,9 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
             from ._alignment import _WALK_SOURCE
 
             source, filename, names = _WALK_SOURCE, b"walk.cu", ["walk"]
+        elif gradient:
+            source, filename = _RESONATE_ADJOINT + _BANK_ADJOINT, b"gradient.cu"
+            names = ["resonate_adjoint", "bank_adjoint"]
         else:
             source, filename = _FIR + _RESONATE + _BANK, b"frontend.cu"
             names = ["fir", "resonate", "bank"]
@@ -582,14 +681,14 @@ def _check_not_capturing(device: torch.device) -> None:
                 raise RuntimeError(_GRAPH_CAPTURE_UNSUPPORTED)
 
 
-_kernel_cache: dict[tuple[torch.device, bool], tuple] = {}
+_kernel_cache: dict[tuple[torch.device, bool | str], tuple] = {}
 _kernel_locks_guard = threading.Lock()
-_kernel_locks: dict[tuple[torch.device, bool], threading.Lock] = {}
+_kernel_locks: dict[tuple[torch.device, bool | str], threading.Lock] = {}
 _kernel_hits = 0
 _kernel_misses = 0
 
 
-def _key_lock(key: tuple[torch.device, bool]) -> threading.Lock:
+def _key_lock(key: tuple[torch.device, bool | str]) -> threading.Lock:
     lock = _kernel_locks.get(key)
     if lock is not None:
         return lock
@@ -616,10 +715,10 @@ def _kernels_cache_info() -> _CacheInfo:
 
 
 @wraps(_compile_kernels)
-def _kernels(device: torch.device, *, walk: bool = False):
+def _kernels(device: torch.device, *, walk: bool = False, gradient: bool = False):
     global _kernel_hits, _kernel_misses
     normalized = _normalize_device(device)
-    key = (normalized, bool(walk))
+    key = (normalized, "gradient" if gradient else bool(walk))
     cached = _kernel_cache.get(key)
     if cached is not None:
         with _kernel_locks_guard:
@@ -638,7 +737,9 @@ def _kernels(device: torch.device, *, walk: bool = False):
         if failed is not None:
             raise _KernelLoadError(failed)
         try:
-            compiled = _compile_kernels(normalized, walk=bool(walk))
+            # Tests replace the compiler with stubs that take only walk.
+            options = {"gradient": True} if gradient else {"walk": bool(walk)}
+            compiled = _compile_kernels(normalized, **options)
         except _KernelLoadError as exc:
             # Publish the failure before releasing the per-key lock so waiting
             # threads reuse the cached failure instead of repeating compilation.
@@ -709,3 +810,88 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
             args=[drive, energy, *coeff, samples, lanes],
         )
         return drive.T, energy
+
+
+def reverse_only(pcm: Tensor) -> bool:
+    """Whether first-order reverse mode is the only derivative of this call.
+
+    Forward-mode duals, torch.func transforms and saved-tensor hooks, such as a
+    checkpoint's, keep the recorded operations. See _resonator._plain_reverse.
+    """
+    return (
+        torch.is_grad_enabled()
+        and pcm.requires_grad
+        and not _resonator._saved_tensors_hooks_active()
+        and not _resonator._transforms_active()
+        and torch.autograd.forward_ad.unpack_dual(pcm).tangent is None
+    )
+
+
+@torch.no_grad()
+def _frontend_adjoint(drive: Tensor, grad_drive: Tensor, grad_energy: Tensor) -> Tensor:
+    """Map cotangents of frontend's two outputs to its [lanes, samples] waveforms."""
+    lanes, samples = drive.shape
+    frames = grad_energy.shape[1]
+    with torch.cuda.device(drive.device):
+        resonate_adjoint, bank_adjoint = _kernels(drive.device, gradient=True)
+        feedback = drive.new_tensor((_resonator._MUL0, _resonator._MUL1))
+        coeff = _filterbank._coefficients(drive.device)
+        total = drive.new_empty(samples, lanes)
+        bank_adjoint(
+            grid=(lanes, 1, 1), block=(128, 1, 1),
+            args=[
+                drive.T.contiguous(), grad_energy.contiguous(), total,
+                drive.new_empty(lanes, frames, 128, 8), drive.new_empty(lanes, _filterbank._BLOCK, 128, 4),
+                *coeff, samples, lanes,
+            ],
+        )
+        total += grad_drive.T
+        excitation = torch.empty_like(total)
+        resonate_adjoint(
+            grid=((lanes + 31) // 32, 1, 1), block=(32, 1, 1),
+            args=[total, excitation, feedback, samples, lanes],
+        )
+        # Each FIR looks ahead, so its transpose looks back with reversed taps.
+        pcm = torch.zeros_like(drive)
+        for grad, taps in ((excitation, _resonator._RESONATOR), (total, _resonator._LINEAR)):
+            past = torch.nn.functional.pad(grad.T, (_resonator._LOOKAHEAD, 0))
+            windows = past.unfold(1, _resonator._LOOKAHEAD + 1, 1)
+            pcm += _resonator._dot32(windows, drive.new_tensor(taps[::-1]))
+        return pcm
+
+
+class _Frontend(torch.autograd.Function):
+    """Run frontend as one graph node with a hand-derived adjoint."""
+
+    @staticmethod
+    def forward(ctx, pcm):
+        signal, energy = frontend(pcm)
+        ctx.save_for_backward(pcm, signal)
+        return signal, energy
+
+    @staticmethod
+    def backward(ctx, grad_signal, grad_energy):
+        pcm, signal = ctx.saved_tensors
+        create_graph = torch.is_grad_enabled()
+        dual = any(
+            torch.autograd.forward_ad.unpack_dual(g).tangent is not None
+            for g in (grad_signal, grad_energy)
+        )
+        if not (create_graph or dual or _resonator._transforms_active()):
+            return _frontend_adjoint(signal, grad_signal, grad_energy)
+        # create_graph=True, a batched cotangent or a tangent: a kernel cannot
+        # follow these, so differentiate the recorded operations instead.
+        with torch.enable_grad():
+            drive = _resonator.drive(pcm)
+            (result,) = torch.autograd.grad(
+                (drive, _filterbank.frame_energy(drive)), pcm, (grad_signal, grad_energy),
+                create_graph=create_graph,
+            )
+        return result
+
+
+def differentiable_frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
+    """Return frontend's two outputs, connected to first-order reverse mode."""
+    # Load the gradient kernels now, while the caller can still fall back.
+    _kernels(pcm.device, gradient=True)
+    return _Frontend.apply(pcm)
