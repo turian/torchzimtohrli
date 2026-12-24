@@ -19,18 +19,6 @@ STRUCTURE_FLOOR = 0.6325126087671703
 _POW_BLOCK = 16_384
 
 
-def _pow(values: Tensor, exponent: float) -> Tensor:
-    # On CPU, PyTorch raises most elements with a vector routine and the
-    # leftovers of each thread's share with std::pow, which can differ in the
-    # last bit. A large batch splits over threads, so the same element could
-    # get another value than when its pair is scored alone. One thread per
-    # block leaves no leftovers in our [lanes, steps, 128] tensors.
-    if values.is_cuda or values.numel() <= _POW_BLOCK:
-        return values.pow(exponent)
-    blocks = values.flatten().split(_POW_BLOCK)
-    return torch.cat([block.pow(exponent) for block in blocks]).view_as(values)
-
-
 def _is_mapped(tensor: Tensor) -> bool:
     # _is_vmap_tensor also finds a batch under an outer grad. _is_batched still
     # works if a PyTorch release drops the wrapper helpers it needs.
@@ -117,6 +105,28 @@ def _sqrt_f32(values: Tensor) -> Tensor:
     return values.double().sqrt().float()
 
 
+def _pow(values: Tensor, exponent: float) -> Tensor:
+    # Google's exponents are binary32. A Python float exponent is binary64:
+    # Torch 2.14 narrows it in its CPU vector kernel and Torch 2.16 does not,
+    # which moves float32 results by one step. A tensor in the values' dtype
+    # fixes the exponent for both, and for the derivative's exponent - 1.
+    # float64 operands keep the binary64 exponent. A 0-dim CPU tensor serves
+    # every device, so we pin it against torch.set_default_device.
+    dtype = torch.float64 if values.dtype == torch.float64 else torch.float32
+    power = torch.tensor(exponent, dtype=dtype, device="cpu")
+    # On CPU, PyTorch raises most elements with a vector routine and the
+    # leftovers of each thread's share with std::pow, which can differ in the
+    # last bit. A large batch splits over threads, so the same element could
+    # get another value than when its pair is scored alone. One thread per
+    # block leaves no leftovers in our [lanes, steps, 128] tensors. Under
+    # torch.func.vmap, numel() counts one mapped example, so this does not
+    # cover a large mapped batch of small examples.
+    if values.is_cuda or values.numel() <= _POW_BLOCK:
+        return values.pow(power)
+    blocks = values.flatten().split(_POW_BLOCK)
+    return torch.cat([block.pow(power) for block in blocks]).view_as(values)
+
+
 def _sqrt(values: Tensor) -> Tensor:
     # Choose a zero gradient on nonpositive inputs. Mask the argument before
     # sqrt so padding, silent cells, and negative products cannot create NaN
@@ -130,15 +140,20 @@ def _sqrt(values: Tensor) -> Tensor:
 def _nan_lanes(
     similarity: Tensor, invalid: Tensor, reference: Tensor, estimate: Tensor
 ) -> Tensor:
-    """Return NaN, with NaN derivatives for reference and estimate, on invalid lanes."""
-    # A constant NaN would leave a bad lane with an all-zero gradient, which a
-    # caller of torch.func.grad cannot tell from a real one. The factor is zero,
-    # not one, on valid lanes so that their backward never multiplies by NaN.
-    total = reference.sum(dim=(1, 2)) + estimate.sum(dim=(1, 2))
+    """Return NaN, with NaN derivatives of every order, on invalid lanes."""
+    # A constant NaN would leave a bad lane with all-zero derivatives, which a
+    # caller of torch.func.grad or hessian cannot tell from real ones. NaN times
+    # a sum only reaches the gradient, so we take exp, which every derivative
+    # keeps. Valid lanes sum zeros and multiply by zero, so their backward never
+    # multiplies by NaN.
+    bad = invalid[:, None, None]
+    total = sum(
+        torch.where(bad, x, x.new_zeros(())).sum(dim=(1, 2)) for x in (reference, estimate)
+    )
     factor = torch.where(
         invalid, similarity.new_full((), float("nan")), similarity.new_zeros(())
     )
-    return torch.where(invalid, total * factor, similarity)
+    return torch.where(invalid, total.exp() * factor, similarity)
 
 
 def _validate_nsim_metadata(
@@ -255,7 +270,7 @@ def nsim(
     bounds ``[0, T_a) x [0, T_b)`` are also validated eagerly before ``gather``.
     On production CUDA (``validate_operands=False``), no scalar reads occur;
     out-of-bounds lanes are masked before ``gather`` and yield ``NaN``, with
-    ``NaN`` derivatives with respect to ``reference`` and ``estimate``.
+    ``NaN`` derivatives of every order with respect to ``reference`` and ``estimate``.
     """
     lanes, frames_a, frames_b, steps, bins = _validate_nsim_metadata(
         reference,

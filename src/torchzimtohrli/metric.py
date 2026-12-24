@@ -143,8 +143,10 @@ def _scalar_int(value: Tensor) -> int:
 
 
 def _distributed_sync_active(metric: "Zimtohrli") -> bool:
-    if not metric._to_sync:
-        return False
+    return metric._to_sync and _distributed_available(metric)
+
+
+def _distributed_available(metric: "Zimtohrli") -> bool:
     dist_available = getattr(metric, "distributed_available_fn", None)
     if callable(dist_available):
         return bool(dist_available())
@@ -378,6 +380,12 @@ class Zimtohrli(Metric):
     is_differentiable = True
     sum_distance: Tensor
     total: Tensor
+    # forward() calls that ranks must share under dist_sync_on_step=True. TorchMetrics
+    # calls reset() inside forward(), so reset() must leave these alone. They are class
+    # defaults so that metrics pickled by earlier releases have them.
+    _forward_calls = 0
+    _inside_forward = False
+    _out_of_step = False
 
     def __init__(
         self,
@@ -437,6 +445,15 @@ class Zimtohrli(Metric):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
+        # Releases through 0.9.3 pickled no channel settings, and 0.9.0 also no
+        # backend and a float32 sum.
+        for name, value in (("channel_dim", None), ("channel_reduction", "mean"), ("backend", "auto")):
+            self.__dict__.setdefault(name, value)
+        if self.sum_distance.dtype != torch.float64:
+            with self._device_guard(), _exit_inference():
+                self.sum_distance = self.sum_distance.double()
+                self._defaults["sum_distance"] = self._defaults["sum_distance"].double()
+            self._dtype = torch.float64
         # Metrics pickled by 0.9.5 or earlier have plain defaults.
         self._scope_defaults()
 
@@ -474,21 +491,25 @@ class Zimtohrli(Metric):
     @_keeps_state_unwrapped
     def forward(self, preds: Tensor, target: Tensor) -> Tensor:
         """Reject invalid inputs before TorchMetrics resets the running totals."""
+        # Count before any check can reject the batch, outside what an error restores.
+        if self.dist_sync_on_step and _distributed_available(self):
+            self._forward_calls += 1
         self._check_metric_device(preds, target)
         # TorchMetrics enables gradients for the batch even under no_grad().
         # A reshape that copies under inference mode loses requires_grad.
         # Validate all layouts under the same gradient budget.
-        grad_enabled = torch.is_grad_enabled()
-        try:
-            with _exit_inference(), torch.enable_grad():
-                _prepare_lanes(preds, target, self.fs, channel_dim=self.channel_dim)
-        except BaseException:
-            torch.set_grad_enabled(grad_enabled)
-            raise
+        # The inference guard also puts back the grad mode if an interrupt skips
+        # enable_grad's exit.
+        with _exit_inference(), torch.enable_grad():
+            _prepare_lanes(preds, target, self.fs, channel_dim=self.channel_dim)
         recomputing = _in_autograd_backward()
         guard = _RestoreOnError(self, always_restore=True) if recomputing else self._restore_on_error()
         with self._device_guard(), guard:
-            value = super().forward(preds, target)
+            try:
+                self._inside_forward = True
+                value = super().forward(preds, target)
+            finally:
+                self._inside_forward = False
             if not recomputing:
                 if isinstance(self._forward_cache, Tensor):
                     self._forward_cache = self._forward_cache.detach()
@@ -507,8 +528,14 @@ class Zimtohrli(Metric):
         gather = gather_all_tensors if dist_sync_fn is None else dist_sync_fn
         counts = None
 
+        # A custom dist_sync_fn brings its own transport, which we cannot use.
+        unchecked = self.dist_sync_on_step and gather is gather_all_tensors
+
         def collect(value: Tensor, group: Any = None) -> list[Tensor]:
-            nonlocal counts
+            nonlocal counts, unchecked
+            if unchecked:  # TorchMetrics is about to synchronize the first state.
+                unchecked = False
+                self._check_ranks_in_step(value.device, group)
             gathered = gather(value, group=group)
             if value.dtype == torch.int64:
                 counts = gathered
@@ -527,6 +554,24 @@ class Zimtohrli(Metric):
                 raise OverflowError("Accumulated 'total' overflows int64 during sync")
             if not math.isfinite(_scalar_float(self.sum_distance)):
                 raise OverflowError("Accumulated 'sum_distance' overflows float64 during sync")
+
+    def _check_ranks_in_step(self, device: torch.device, group: Any) -> None:
+        """Raise on every rank once their calls differ. This is a collective."""
+        # The call count alone would miss a rank that rejected a batch and went on to
+        # compute() while the others are still in that forward().
+        call = 2 * self._forward_calls + self._inside_forward
+        with _outside_func_transforms():
+            extremes = torch.tensor([call, -call, self._out_of_step], device=device)
+            torch.distributed.all_reduce(extremes, op=torch.distributed.ReduceOp.MAX, group=group)
+            highest, negated_lowest, refused = extremes.tolist()
+        # The calls can match again while still paired wrongly, so we keep refusing.
+        self._out_of_step = bool(refused) or highest != -negated_lowest
+        if self._out_of_step:
+            raise RuntimeError(
+                "Ranks are out of step: with dist_sync_on_step=True their forward() and compute() "
+                "calls stopped matching. A rank probably rejected or skipped a batch, so we refuse "
+                "to synchronize this metric again, even after reset(). Stop the run"
+            )
 
     @_keeps_state_unwrapped
     def unsync(self, should_unsync: bool = True) -> None:
@@ -780,6 +825,13 @@ class Zimtohrli(Metric):
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
         """Merge incoming running totals onto this metric's device without mutating the source."""
         _refuse_while_synced(self, "merge_state")
+        # TorchMetrics refuses these settings too. We refuse them before we copy
+        # the incoming totals between devices or inspect them.
+        if self.full_state_update or self.full_state_update is None or self.dist_sync_on_step:
+            raise RuntimeError(
+                "``merge_state`` is not supported for metrics with ``full_state_update=True`` or "
+                "``dist_sync_on_step=True``. Please overwrite the merge_state method in the metric class."
+            )
         # TorchMetrics adds one state at a time, and PyTorch promotes 0-D CPU + CUDA
         # sums onto CUDA. Validate and normalize incoming state tensors onto self's
         # device first, inside _restore_on_error so any invalid input, overflow,

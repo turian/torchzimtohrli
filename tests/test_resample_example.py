@@ -48,3 +48,17 @@ def test_48k_is_untouched_and_bad_input_is_refused():
 def test_example_runs(capsys):
     EXAMPLE["main"]()
     assert capsys.readouterr().out.startswith("Distances")
+
+
+@pytest.mark.parametrize("fs", [44_100, 48_000])
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int32])
+def test_integer_samples_are_refused_not_silenced(fs, dtype):
+    # The resampling filter cast to an integer dtype is zero, so PCM counts came
+    # out as all zeros and the caller scored silence.
+    pcm = torch.full((2_000,), 1, dtype=dtype)
+    with pytest.raises(TypeError, match="floating-point"):
+        to_48k(pcm, pcm, fs=fs)
+    scaled = pcm.float() / 32768
+    for preds, target in ((pcm, scaled), (scaled, pcm)):
+        with pytest.raises(TypeError, match="floating-point"):
+            to_48k(preds, target, fs=fs)
