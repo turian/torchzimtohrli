@@ -70,13 +70,8 @@ jobs:
             status=0
             uv run --locked --offline --no-sync python -I tools/probe_gradients.py \
               --device cpu --case "$probe" > "$RUNNER_TEMP/$probe.json" || status=$?
-            jq -e -c --arg probe "$probe" --argjson code "$status" '
-              select(.case == $probe and .device == "cpu") |
-              {case, verdict, reason, direction_sha256, directional_verdict,
-               finest: (.steps[-1] | {projection, slope, budget}), decrease: .descent.decrease}
-              | if ($code == 0 and .verdict == "PASS") or
-                   ($code == 2 and .verdict == "BLOCKED" and $probe != "signs-96")
-                then . else error(tostring) end' "$RUNNER_TEMP/$probe.json"
+            jq -e -c --arg probe "$probe" --argjson code "$status" \
+              -f tools/probe_gate.jq "$RUNNER_TEMP/$probe.json"
           done
       - name: Check the software citation and update policy
         if: startsWith(matrix.python, '3.13.')

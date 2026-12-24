@@ -142,7 +142,9 @@ environments alongside the qualification receipts:
    `tools/modal_cuda.py --gpu <T4|A10|A100-40GB|L40S|H200|B200|RTX-PRO-6000>`
    across the target architectures (`sm_75` through `sm_120`), verifying
    `\x7fELF` CUBIN module loads and fused-versus-eager parity across
-   `tests/test_cuda_*.py`.
+   `tests/test_cuda_*.py`. On each architecture we also run the sweep and
+   gradient [observers](../tools/verification/README.md#observe-the-cuda-gradient-kernels)
+   on the retained wheel for the [verifier's sweep](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md).
 2. **Older-driver / newer-NVRTC compatibility.** We test a host driver older
    than the bundled NVRTC within the same CUDA major release (for example,
    driver `580` / CUDA `13.0` with NVRTC `13.2.x` on H200), together with a
