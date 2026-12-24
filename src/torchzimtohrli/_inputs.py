@@ -35,6 +35,36 @@ def _skip_code_recursively(code) -> None:
         set_strategy(code, strategy_cls(action_cls.SKIP, action_cls.SKIP))
 
 
+# PyTorch compiles the pullback of torch.func.vjp and jacrev on its own when our eager score splits
+# the compiled function. Before 2.12 its captured tensors then lose their history, and the result
+# is zero without an error.
+_LOSES_PULLBACK = torch.torch_version.TorchVersion(torch.__version__) < "2.12"
+
+
+def _refuse_compiled_pullback() -> None:
+    """Raise if torch.compile surrounds the torch.func.vjp or jacrev that called us."""
+    from torch._dynamo import eval_frame
+
+    pullback = False
+    frame = sys._getframe(1)
+    while frame is not None:
+        code = frame.f_code
+        if not pullback:
+            # jacrev calls _vjp_with_argnums too. PyTorch prefixes the names of split functions.
+            pullback = code.co_name.endswith("_vjp_with_argnums") or "_vjp_with_argnums_at_" in code.co_name
+        elif code.co_filename == eval_frame.__file__ and code.co_name in ("_fn", "compile_wrapper"):
+            # The nearest of torch.compile and torch.compiler.disable decides.
+            if not isinstance(frame.f_locals.get("self"), eval_frame.OptimizeContext):
+                return
+            raise RuntimeError(
+                f"PyTorch {torch.__version__} can return a zero gradient, without an error, from a compiled "
+                "torch.func.jacrev or torch.func.vjp that reaches torchzimtohrli. Use PyTorch 2.12 or later, leave "
+                "this call uncompiled, or use loss.backward() or torch.func.grad. Call torch._dynamo.reset() "
+                "before any other compiled jacrev or vjp in this process, which can be zero too."
+            )
+        frame = frame.f_back
+
+
 def _compiler_disable(fn):
     """Disable TorchDynamo lazily so importing torchzimtohrli never imports torch._dynamo."""
     disabled = None
@@ -43,6 +73,8 @@ def _compiler_disable(fn):
     def wrapper(*args, **kwargs):
         nonlocal disabled
         if sys.modules.get("torch._dynamo") is not None:
+            if _LOSES_PULLBACK and torch._C._functorch.peek_interpreter_stack() is not None:
+                _refuse_compiled_pullback()
             target = disabled
             if target is None:
                 try:
