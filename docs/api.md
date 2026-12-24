@@ -193,7 +193,8 @@ around a `torch.func.jacrev` or `torch.func.vjp` call that reaches our score
 raises `RuntimeError`. PyTorch could return zeros from such a call without an
 error, as in `torch.compile(torch.func.jacrev(lambda a: 1 - zimtohrli(a, target)))`. Use
 PyTorch 2.12 or later, leave that call uncompiled, or take the gradient of a
-scalar loss with `loss.backward()` or `torch.func.grad`, which we do not refuse.
+scalar loss with `loss.backward()` or `torch.func.grad`. We do not refuse those,
+or `torch.func.hessian`.
 
 - **Cause.** The fault is in PyTorch. Our score runs outside the compiled graph,
   and PyTorch then compiles the second half of `jacrev` on its own, without the

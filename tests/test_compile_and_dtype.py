@@ -292,9 +292,14 @@ guard._LOSES_PULLBACK = True
 for name, eager in lossy:
     eager(preds)
     assert refused(eager), f"{name}: the check does not recognize a compiled call"
+mapped = lambda x: torch.func.vmap(lambda c: c * torch.func.jacrev(more)(x))(torch.ones(2))
+mapped(preds)
+assert refused(mapped), "jacrev under vmap: the check does not recognize a compiled call"
 for transform in (torch.func.grad, backward):
     for f in (score, more):
         check(f"{transform.__name__} of {f.__name__}", compiled(transform(f))(preds), transform(f)(preds))
+hessian = torch.func.hessian(lambda t: more(preds * t[0] + 0.01 * torch.cos(idx * 0.11) * t[1]))
+check("hessian", compiled(hessian)(torch.tensor([1.0, 0.5])), hessian(torch.tensor([1.0, 0.5])))
 eager = torch.func.jacrev(more)
 uncompiled = torch.compiler.disable(eager)
 check("an uncompiled jacrev in a compiled function", compiled(lambda x: uncompiled(x) * 1)(preds), eager(preds))

@@ -45,9 +45,11 @@ def _refuse_compiled_pullback() -> None:
     """Raise if torch.compile surrounds an outermost torch.func.vjp or jacrev that reaches us."""
     from torch._dynamo import eval_frame
 
-    # While another transform is active, PyTorch does not compile the pullback, as in hessian.
-    outermost = torch._C._functorch.get_interpreter_stack()[0]
-    if outermost.key() != torch._C._functorch.TransformType.Grad:
+    # Inside a forward-mode transform PyTorch does not compile the pullback, as in hessian.
+    # The jacfwd in hessian also runs under vmap, so we skip vmap levels to find it.
+    kinds = [level.key() for level in torch._C._functorch.get_interpreter_stack()]
+    vmap, reverse = torch._C._functorch.TransformType.Vmap, torch._C._functorch.TransformType.Grad
+    if next((kind for kind in kinds if kind != vmap), None) != reverse:
         return
     pullback, compiled = False, None
     frame = sys._getframe(1)
