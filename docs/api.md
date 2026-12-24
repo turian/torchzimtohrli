@@ -96,8 +96,11 @@ We call `zimtohrli(preds, target)` on either device. The keyword-only
 `backend="auto"` selects the forward CUDA kernels for complete waveforms
 of at least 4,096 samples when the device, NVRTC bindings and PyTorch
 loader support them. The stateful metric and reference-first helpers
-share this selection. We use ordinary PyTorch on CPU, for smaller clips,
-for explicit chunking and while tracking reverse or forward derivatives.
+share this selection. For ordinary reverse mode we select the forward
+kernels and [two gradient kernels](filterbank.md#cuda-backward) from 256
+samples. We use ordinary PyTorch on CPU, for smaller clips, for explicit
+chunking, inside saved-tensor hooks and transforms, and for forward-mode
+derivatives.
 We never move a waveform to the CPU to select an implementation.
 
 For a controlled comparison, `zimtohrli`, `zimtohrli_details`, and `Zimtohrli` accept
@@ -107,7 +110,9 @@ requires CUDA and rejects active gradient tracking. We use the CUDA bindings shi
 Linux `x86_64` PyTorch 2.14.1+cu130 environment and its private module loader.
 We compile the three front-end kernels together and the
 [alignment walk](alignment.md) separately, each on first use per device.
-Both target device SASS (CUBIN, `--gpu-architecture=sm_XY` via `nvrtcGetCUBIN`),
+The first gradient call also compiles the two gradient kernels.
+With a default install on Linux x86-64, the kernels need PyTorch 2.10.0 or later and Python below 3.15. Otherwise scores and gradients use the slower PyTorch operations without a warning.
+All three modules target device SASS (CUBIN, `--gpu-architecture=sm_XY` via `nvrtcGetCUBIN`),
 so a host driver older than the bundled NVRTC within the same CUDA major
 release needs no PTX JIT step.
 
@@ -120,7 +125,7 @@ back with a warning in four cases.
   driver version.
 - NVRTC does not support the GPU architecture (`sm_XY`).
 - A non-OOM NVRTC compilation or module load failure occurs, for either the
-  front-end kernels or the separate alignment walk kernel.
+  front-end, gradient or alignment walk kernels.
 - The device, driver or NVRTC query itself fails, or NVRTC returns a malformed
   version.
 
@@ -133,7 +138,7 @@ process restarts. Explicit
 `backend="cuda_fused"` and direct private calls always raise a `RuntimeError`.
 Set `TORCHZIMTOHRLI_STRICT_CUDA_FUSED=1` to make `backend="auto"` fail closed
 with a `RuntimeError` instead of falling back, for example in CI or
-verification. Transient NVRTC/CUDA out-of-memory errors and runtime execution
+verification. This covers gradients that would use the kernels as well as scores. Transient NVRTC/CUDA out-of-memory errors and runtime execution
 errors always propagate without warning or cache poisoning.
 
 We launch on the current stream. CUDA
@@ -266,20 +271,22 @@ score, as `torch.func.jvp` and `torch.func.jacfwd` do when they recompute nested
 checkpoints. Use a single checkpoint there. A checkpointed forward that carries
 forward-mode tangents keeps its recorded CPU graph until backward.
 
-The recomputation must see the same waveforms. If a waveform that needs a gradient
-changes between the two passes, for example through a random draw with
-`preserve_rng_state=False` or a parameter update before backward, we raise
-`RuntimeError` instead of mixing the two calls in one gradient.
+If a waveform changes between the two passes, for example through a random draw
+with `preserve_rng_state=False` or a parameter update before backward, the
+gradient belongs to the recomputed waveform, as with any PyTorch operation. It
+then does not match the returned score. If the checkpointed forward runs the score
+under forward mode or a `torch.func` transform, a relative change above 1% in our
+filtered waveform raises `RuntimeError` instead.
 
 These calls use the slower recorded graph, and hooks see every saved tensor:
 selective checkpoints and ordinary checkpoints inside them, scores directly under
-`torch.autograd.graph.save_on_cpu` or your own saved-tensor hooks, all CUDA calls,
-and every checkpoint before PyTorch 2.12.
+`torch.autograd.graph.save_on_cpu` or your own saved-tensor hooks, all CUDA calls
+(also with the [gradient kernels](filterbank.md#cuda-backward)), and every checkpoint before PyTorch 2.12.
 
 This leaves two errors in PyTorch itself, which can give a wrong gradient without
 a warning when a checkpoint uses `determinism_check="none"`:
 
-- On every version we tested, from 2.5 to 2.15, avoid wrapping a non-reentrant
+- On every version we tested, from 2.5 to 2.16, avoid wrapping a non-reentrant
   checkpoint in `save_on_cpu`, or in hooks whose unpack function returns a view,
   and then applying `torch.func.jacfwd` or `torch.func.jvp` to its backward pass.
 - Before 2.12, avoid applying them to the backward pass of nested checkpoints.
@@ -311,8 +318,9 @@ and use `F` allocated frames per waveform.
   per launch up to 226.45 MiB. For up to 28 lanes above this cap, we
   split the lanes into bounded balanced chunks of `L_c` lanes and release
   each grid before the next chunk. We keep the rolling PyTorch walk for
-  inputs above 28 lanes beyond 681 frames, for gradient tracking and for
-  other layouts. A padded path can reserve `2*F-1`
+  inputs above 28 lanes beyond 681 frames, for gradients that do not use
+  the [CUDA gradient kernels](filterbank.md#cuda-backward) and for other
+  layouts. A padded path can reserve `2*F-1`
   positions per lane. Each float32 [NSIM](nsim.md) field at this capacity
   occupies about 42.5 MiB at the forward limits.
 - Reverse mode can save operands for every sample even with chunked

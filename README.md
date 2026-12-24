@@ -402,8 +402,8 @@ report
 
 We use the same call on CPU and CUDA. On supported CUDA installations
 we compile the forward CUDA kernels on first use for at least 4,096 samples.
-We keep the PyTorch operations for smaller inputs and when tracking
-gradients. See [backend selection](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#automatic-execution).
+For ordinary gradients we use them from 256 samples. We keep the PyTorch
+operations for smaller inputs and other derivatives. See [backend selection](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#automatic-execution).
 
 We keep [earlier eager timings](https://github.com/turian/torchzimtohrli/blob/main/docs/benchmark.md#measured-forward-times)
 separate from the fused CUDA runs above.
@@ -446,7 +446,9 @@ throughput `RTF = B × D / wall_s` and reported GPU memory, all `MEASURED` in
   rejects `24` real stereo clips exceeding `17.0 s` (`816,000` samples/ch) in
   `ODAQ-Collection`. Forward+backward autograd on L4 CUDA at the maximum allowed
   `B = 1, T = 16,384` (`0.341 s`) takes `12,560 ms` (`0.027x` RTF, `49.7 MiB`
-  GPU memory) because autograd falls back to un-fused PyTorch.
+  GPU memory) because autograd fell back to un-fused PyTorch in that run. With
+  the [gradient kernels](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md)
+  the same shape now takes `46 ms` and `7 MiB`.
 
 ### What changes for training?
 
@@ -454,8 +456,10 @@ We parallelize the [filter states](https://github.com/turian/torchzimtohrli/blob
 pairs. Within each channel we preserve sample order. The CUDA forward
 kernels keep only the running state. For ordinary CPU gradients we run a
 [hand-derived adjoint](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md)
-of both filters. Other derivatives and CUDA gradients use the original
-differentiable operations so PyTorch can retain the required intermediates.
+of both filters. On supported CUDA installations we run
+[the same adjoint in two compiled kernels](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md)
+from 256 samples. Other derivatives use the original differentiable
+operations so PyTorch can retain the required intermediates.
 
 For training we can [backpropagate through short windows](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows).
 We cannot yet differentiate one eight-second stereo pair. Under the

@@ -23,7 +23,7 @@ from torch.utils.checkpoint import (
 )
 
 from tools.probe_gradients import waveform_pair
-from torchzimtohrli import _api, _filterbank, _perceptual, _resonator
+from torchzimtohrli import _api, _cuda_fused, _filterbank, _perceptual, _resonator
 from torchzimtohrli._api import distance, distance_batch
 
 BLOCK = _filterbank._BLOCK
@@ -509,46 +509,95 @@ def test_a_checkpoint_inside_a_selective_one_remembers_its_path(monkeypatch, rem
         pass  # PyTorch noticed that the two passes differ.
 
 
-def _redraws(change, reference=None):
-    """Gradients of a checkpoint that adds a different tensor in each pass."""
-    a, estimate = _random_pair((1, 1, 300))
-    e, noises = estimate.requires_grad_(), []
+def _redraws(change, region, nested=False):
+    """Gradients of a checkpoint whose second pass sees a changed estimate."""
+    reference, estimate = _random_pair((1, 1, 300))
+    e, seen = estimate.requires_grad_(), []
 
-    def region(e):
-        noises.append(change(len(noises)) * torch.ones_like(e) * 0.01)
-        if reference == "changes":
-            return distance_batch(a + noises[-1], e).sum()
-        return distance_batch(a, e * 0.5 + noises[-1]).sum()
+    def run(e):
+        seen.append(change(len(seen)))
+        return region(reference, e * 0.5, seen[-1])
 
-    out = checkpoint(region, e, use_reentrant=False)
+    if nested:
+        inner = run
+        run = lambda e: checkpoint(inner, e, use_reentrant=False)
+    out = checkpoint(run, e, use_reentrant=False)
     actual = torch.autograd.grad(out, e)[0]
-    assert len(noises) == 2
-    noise = noises[1]
-    f = (lambda e: distance_batch(a + noise, e).sum()) if reference == "changes" else (
-        lambda e: distance_batch(a, e * 0.5 + noise).sum())
-    return actual, torch.autograd.grad(f(e), e)[0]
+    return actual, [torch.autograd.grad(region(reference, e * 0.5, c), e)[0] for c in seen]
 
 
-def test_a_checkpoint_that_recomputes_another_estimate_raises(monkeypatch):
-    # The forward pass keeps the first estimate's filter inputs, and PyTorch
-    # recomputes the rest from the second, so the gradient would match neither.
-    if not RECOMPUTES_NESTED:
-        actual, expected = _redraws(float)
-        assert torch.equal(actual, expected)
-        return
+def _one_score(reference, estimate, change):
+    return distance_batch(reference, estimate * (1 + change) + change * 0.01).sum()
+
+
+def _two_scores(reference, estimate, change):
+    first = _one_score(reference, estimate, change)
+    return first + _one_score(reference, estimate * estimate, change) * first.detach()
+
+
+def _penalized(reference, estimate, change):
+    score = _one_score(reference, estimate, change)
+    grad, = torch.autograd.grad(score, estimate, create_graph=True)
+    return score + grad.square().sum()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("region", [_one_score, _two_scores, _penalized])
+@pytest.mark.parametrize("size", [2**-22, 1e-3, 1.0], ids=["rounding", "half precision", "redraw"])
+def test_a_changed_estimate_gives_the_recomputed_gradient(monkeypatch, region, nested, size):
+    # The recorded graph gives the gradient of the last pass. Match it, whether
+    # an upstream operation rounded differently or drew another random number.
+    change = lambda i: size * i
+    actual, passes = _redraws(change, region, nested)
+    assert len(passes) > 1 and passes[-1].any()
+    assert _error(actual, passes[-1]) < 1e-5
+    if RECOMPUTES_NESTED and size == 1 and region is _one_score:
+        monkeypatch.setattr(_filterbank, "_follow_recomputation", lambda drive: _resonator._same)
+        mixed, passes = _redraws(change, region, nested)
+        assert min(_error(mixed, p) for p in passes) > 0.1
+
+
+def _error(actual, expected):
+    return float((actual - expected).norm() / expected.norm())
+
+
+@pytest.mark.skipif(not RECOMPUTES_NESTED, reason="these versions keep the recorded graph")
+def test_a_changed_estimate_under_forward_mode_raises():
+    reference, estimate = _random_pair((1, 1, 300))
+    e, seen = estimate.requires_grad_(), []
+
+    def region(e, size):
+        seen.append(size * len(seen))
+        with torch.autograd.forward_ad.dual_level():
+            dual = torch.autograd.forward_ad.make_dual(e * (1 + seen[-1]), torch.ones_like(e))
+            return torch.autograd.forward_ad.unpack_dual(distance_batch(reference, dual)).primal.sum()
+
+    torch.autograd.grad(checkpoint(region, e, 1e-3, use_reentrant=False), e)
+    seen.clear()
     with pytest.raises(RuntimeError, match="recomputed a different waveform"):
-        _redraws(float)
-    with monkeypatch.context() as patch:
-        patch.setattr(_api, "_match_recomputation", lambda *args: None)
-        actual, expected = _redraws(float)
-    assert (actual - expected).norm() > 0.1 * expected.norm()
-    # The same estimate and a small rounding difference are fine.
-    for change in (lambda i: 1.0, lambda i: 1.0 + i * 1e-6):
-        actual, expected = _redraws(change)
-        assert (actual - expected).norm() < 1e-2 * expected.norm() and expected.any()
-    # A reference needs no gradient. PyTorch then uses the second one throughout.
-    actual, expected = _redraws(float, reference="changes")
-    assert torch.equal(actual, expected)
+        torch.autograd.grad(checkpoint(region, e, 1.0, use_reentrant=False), e)
+
+
+@pytest.mark.parametrize("context_fn", [None, "selective"])
+def test_both_passes_of_a_cuda_checkpoint_would_record(context_fn):
+    # The kernels' check does not read the device, so we can run it without a GPU.
+    # Meta tensors stand for any device other than the CPU.
+    chosen = []
+
+    def region(x):
+        cuda = torch.ones(1, 1, device="meta", requires_grad=True)
+        with _resonator._private_saves(cuda) as hidden:
+            chosen.append((_cuda_fused.reverse_only(x), hidden, _resonator._plain_reverse(cuda)))
+        assert _filterbank._follow_recomputation(cuda) is _resonator._same
+        return x.sin().square()
+
+    x = torch.ones(3, requires_grad=True)
+    region(x)
+    assert chosen.pop()[0]
+    save = lambda ctx, op, *args, **kwargs: CheckpointPolicy.PREFER_RECOMPUTE
+    kwargs = {"context_fn": lambda: create_selective_checkpoint_contexts(save)} if context_fn else {}
+    checkpoint(region, x, use_reentrant=False, **kwargs).sum().backward()
+    assert chosen == [(False, False, False)] * 2
 
 
 def _private_bytes(monkeypatch, samples):

@@ -181,44 +181,47 @@ def _saved_tensors_hooks_active() -> bool:
         return True
 
 
-def _match_recomputation(drive: Tensor, tracked: slice) -> None:
-    """Refuse a checkpoint whose recomputation filters different waveforms.
+def _follow_recomputation(drive: Tensor) -> Callable[[Tensor], Tensor]:
+    """Return the unpack hook for the drive that a score saves in a checkpoint.
 
-    The forward pass keeps its filter inputs, and the checkpoint recomputes the
-    rest. If a random draw or a parameter changed in between, the gradient would
-    mix both calls and match neither. We compare only lanes that need a gradient.
-    Nothing else holds the drive, so nothing can change it in place.
+    A checkpoint recomputes what follows the score, so our adjoint must read the
+    recomputed drive too. The two can differ if a random draw, a parameter or an
+    operation's rounding changed in between, and a gradient that mixes both passes
+    matches neither. The checkpoint recomputes before our adjoint runs, because
+    the rest of the score saves tensors. Call this before hiding any save.
     """
     if not (_HIDES_SAVES and drive.device.type == "cpu" and _saved_tensors_hooks_active()):
-        return
+        return _same
     if not _checkpoint_hides_saves():
-        return
+        return _same
     pack = _top_pack()
     frame, forward = _frame_of(pack)
+    drives = vars(frame).setdefault("_torchzimtohrli_drives", [])
+    transformed = _is_functorch_wrapped(drive)
     with torch.no_grad():
         while _is_functorch_wrapped(drive):
             drive = _unwrap(drive)
-        drive = torch.autograd.forward_ad.unpack_dual(drive).primal.detach()
+        drive, tangent = torch.autograd.forward_ad.unpack_dual(drive)
+        drive = drive.detach()
         if forward:
-            vars(frame).setdefault("_torchzimtohrli_drives", []).append((drive, tracked))
-            return
+            entry = [drive, transformed or tangent is not None]
+            drives.append(entry)
+            return lambda _: entry[0]
         # Each recomputation has its own hook, and repeats the calls in order.
         call = getattr(pack, "_torchzimtohrli_calls", 0)
         pack._torchzimtohrli_calls = call + 1
-        drives = getattr(frame, "_torchzimtohrli_drives", ())
-        if call >= len(drives):
-            return
-        first, tracked = drives[call]
-        if first.shape != drive.shape:
-            return  # A transform mapped the waveforms in this pass only.
-        first = first[tracked]
-        # Upstream operations may round differently in the two passes.
-        if (drive[tracked] - first).norm() > 1e-4 * first.norm():
-            raise RuntimeError(
-                "a checkpoint recomputed a different waveform, so its gradient would mix "
-                "two calls; use preserve_rng_state=True, and change no input or parameter "
-                "before backward"
-            )
+        # A transform can map the waveforms in this pass only.
+        if call < len(drives) and drives[call][0].shape == drive.shape:
+            first, recorded = drives[call]
+            if not recorded:
+                drives[call][0] = drive
+            elif (drive - first).norm() > 1e-2 * first.norm():
+                # The forward pass kept every intermediate, not only the drive.
+                raise RuntimeError(
+                    "a checkpoint recomputed a different waveform for a score under forward "
+                    "mode or torch.func, so its gradient would mix two calls"
+                )
+    return _same
 
 
 @contextmanager

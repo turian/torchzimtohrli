@@ -68,7 +68,8 @@ tests the timing of the correction and says nothing about natural drift.
 This module implements the eager lane-and-band PyTorch path. Eligible forward
 calls of at least 4,096 samples on supported CUDA can use an optional
 [fused kernel](api.md#automatic-execution). Automatic selection falls back to
-the eager path when tracking gradients, chunking or running on unsupported setups.
+the eager path when chunking or running on unsupported setups. Ordinary
+gradients use [their own kernels](#cuda-backward).
 The sample order remains serial. With $L$
 lanes we carry eight arrays of $128L$ floats for the accumulators and
 overlap, plus one shared phase pair per band. This excludes temporaries,
@@ -94,8 +95,10 @@ autograd's order, and on our signals the first derivatives agree
 tests plant a dropped carry, a lost overlap, a missing decay and reversed
 operands in the adjoint, and reject each one.
 
-With `create_graph=True`, forward-mode tangents, `torch.func` transforms or
-CUDA inputs we differentiate the original operations. We also use the recorded graph for every call if PyTorch drops either private
+With `create_graph=True`, forward-mode tangents, `torch.func` transforms or eager
+CUDA calls we differentiate the original operations. Some
+[checkpoints](#checkpoints) and all other saved-tensor hooks do the same.
+We also use the recorded graph for every call if PyTorch drops either private
 function that we use to detect transforms, so gradients stay right but slower.
 The outer pass of a Hessian product also crosses the adjoint. It sums in a
 different order and agreed with the recorded graph to 1.2e-6 relative error.
@@ -157,12 +160,12 @@ because the checkpoint sees none of our tensors. A gradient penalty
 pass, so it raises `RuntimeError`. This refuses some calls that would work with
 the recorded graph in both passes.
 
-The forward pass keeps its filter inputs while the checkpoint recomputes the rest,
-so a changed waveform would give a gradient that matches neither pass. We store
-the drive on the checkpoint and compare it with the recomputed one, only for lanes
-that need a gradient. A relative difference above 0.0001 raises `RuntimeError`.
-The recorded graph instead gives the gradient of the recomputed waveform, which
-does not match the returned score either.
+The recomputed waveform can differ from the first, through a rounding difference, a
+random draw or a changed parameter. The checkpoint recomputes the rest of the score
+before our adjoint runs, so the adjoint also reads the recomputed drive. The
+gradient then belongs to the second pass, as with the recorded graph. If a transform
+wrapped the score in the forward pass, we kept that pass's intermediate values and
+cannot replace them. There a relative change above 1% raises `RuntimeError`.
 
 We timed forward plus backward inside one non-reentrant checkpoint, on one thread
 with PyTorch 2.14.1 and an Intel Xeon. We report medians of 12 calls from three
@@ -179,6 +182,53 @@ processes, and the growth in peak resident memory on the first call:
 | 32, 1, 512 | 168 | 125 | 1.34 | 126 | 62 |
 
 Reentrant checkpoints already used the adjoint, and their times did not change.
+
+## CUDA backward
+
+On CUDA, recording every small tensor operation cost more than the arithmetic.
+One 1,137-sample gradient launched 58,158 kernels, which kept the GPU busy for
+82 ms of a 1,854 ms profiled call. For ordinary reverse mode from 256 samples
+we run the [fused forward kernels](api.md#automatic-execution), then two
+compiled kernels that apply the same transposed recurrences as the
+[CPU adjoint](#cpu-backward). The first one replays each 564-sample frame from
+its saved starting state, so it stores the detailed state of one frame only.
+
+On our signals scores equal the recorded graph's to the bit. We allow a
+relative gradient error of 1e-5 against the recorded graph on the same GPU and
+measured 2e-7 to 5e-7. The
+[tests](../tests/test_cuda_gradient.py) plant eight mistakes in the adjoint and
+require each to break that bound. The narrowest one, an unnormalized phase at
+the start of a frame, gives 3.3e-5. We first asked planted mistakes to reach
+1e-4 and lowered that to 1e-5 after seeing this result.
+
+Checkpoints, `save_on_cpu`, `torch.func` transforms, forward mode, batched
+cotangents and `create_graph=True` still differentiate the recorded operations.
+As on CPU, the outer pass of a Hessian product crosses the adjoint once.
+
+We timed forward plus backward on one NVIDIA L4 with PyTorch 2.16.0+cu132,
+differentiating the estimate of mono clips. Entries are medians of three calls
+with the recorded graph and 15 with the kernels. Memory is the peak above the
+inputs. A gradient that is the first call in a process also spends about
+0.7 s compiling, of which 0.2 s is the gradient kernels.
+
+| Batch, channels, samples | Recorded graph ms | Kernels ms | Ratio | Recorded MiB | Kernels MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1, 1, 16,384 | 12,219 | 46.0 | 265 | 49 | 7 |
+| 8, 1, 2,048 | 1,493 | 26.1 | 57 | 35 | 19 |
+| 16, 1, 1,024 | 816 | 23.7 | 34 | 34 | 37 |
+| 32, 1, 512 | 387 | 23.5 | 16 | 33 | 71 |
+| 64, 1, 256 | 205 | 21.1 | 9.7 | 34 | 143 |
+
+**Wide batches need more memory.** The kernels hold one frame of state per
+lane, about 1.1 MiB. A mono clip uses two lanes, one for each input, so 64 clips
+take 143 MiB where the recorded graph took 34.
+The 16,384-sample autograd cap keeps this bounded: at the 256-sample minimum it
+allows at most 64 mono clips.
+
+The kernels follow the inputs' device. On two L4s we
+[compared gradients](../tests/test_cuda_multigpu.py) with the recorded graph for
+inputs on either device while the other was current, and from two threads at
+once. Nothing was allocated on the other device.
 
 ## Subnormal decay on Intel CPUs
 

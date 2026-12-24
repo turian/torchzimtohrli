@@ -172,7 +172,7 @@ def observe(
     elif live is not None:
         requested_backend = live["backend"]
     elif score_requires_grad:
-        # Gradient-bearing public calls always execute on eager backend="torch".
+        # Nothing observed the call. The eager replay must give the same bits on either backend.
         requested_backend = "torch"
     else:
         requested_backend = "auto"
@@ -294,15 +294,17 @@ def gradient_at(reference: Tensor, x: Tensor) -> tuple[dict, Tensor]:
     estimate = x.detach().requires_grad_()
     with _capture_public_execution() as captured:
         score = zimtohrli(estimate, reference)
-    if captured["fused_frontend"] != 0:
+    # Gradients launch the kernels once, on CUDA only and from 256 samples.
+    if captured["fused_frontend"] > int(x.is_cuda and x.numel() >= _api._MIN_GRADIENT_SAMPLES):
         raise RuntimeError("gradient-bearing call unexpectedly executed cuda_fused frontend")
     if len(captured["nsim_calls"]) != 1:
         raise RuntimeError(
             f"expected one NSIM call during gradient pass, got {len(captured['nsim_calls'])}"
         )
-    live = {"backend": "torch", **captured["nsim_calls"][0]}
+    backend = "cuda_fused" if captured["fused_frontend"] else "torch"
+    live = {"backend": backend, **captured["nsim_calls"][0]}
     (g,) = torch.autograd.grad(score, estimate)
-    return observe(reference, estimate, score, backend="torch", live=live), g
+    return observe(reference, estimate, score, backend=backend, live=live), g
 
 
 def conditioning(g: Tensor) -> dict:
@@ -334,8 +336,7 @@ def difference_rows(reference: Tensor, x: Tensor, direction: Tensor, g: Tensor) 
     rows = []
     for h in STEPS:
         lo, hi = x - h * direction, x + h * direction
-        # A no-grad CUDA call can dispatch to the fused frontend, whereas
-        # the public backward path always uses the eager frontend.
+        # Score the neighbours eagerly, so on CUDA they do not share the gradient's kernels.
         minus = observe(reference, lo, backend="torch")
         plus = observe(reference, hi, backend="torch")
         projection = float(g.double().dot(hi.double() - lo.double())) / (2 * h)
