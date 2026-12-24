@@ -10,7 +10,8 @@ We retain the continuous path through the filter state, both channel maxima and
 the two scaling factors. A changed alignment path, maximum winner, or clamp
 branch can change the derivative. We make no inference about listener
 preferences or training performance. A [separate test on real audio](../experiments/real-audio/README.md)
-found that adding this gradient to a spectral loss made SNR and band error worse.
+found that adding this gradient to a spectral loss made SNR and band error worse on
+average over mostly synthetic damage. The effect was inconclusive on ODAQ's own processing.
 
 ## Reproduce a development probe
 

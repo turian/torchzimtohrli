@@ -7,12 +7,13 @@ original, judged by two measures that no arm optimizes. We fixed the
 amendments, before scoring any recording.
 
 - **Neither scorer improved on a spectral loss alone.** None of the three
-  combinations passed our rule. Adding Zimtohrli made both measures worse.
+  combinations passed our rule. Adding Zimtohrli made both measures worse on average
+  over mostly synthetic damage. The effect is inconclusive on ODAQ's own processing.
 - **Passing 2f gradients through truncation beat the released 2f gradient.** It
   passed our rule for an experimental option, by 0.40 dB SNR. The SNR advantage
   showed only on synthetic damage.
-- **On real codec damage, no arm reliably raised SNR.** The spectral loss alone
-  lowered it slightly.
+- **On ODAQ damage (coding artifacts and dialogue separation), no arm reliably raised
+  SNR.** The spectral loss alone changed it by -0.66 dB.
 
 We ran no listening test. These results do not show that anything sounds better.
 
@@ -26,8 +27,12 @@ We ran no listening test. These results do not show that anything sounds better.
   third of a second. That is the longest clip Zimtohrli can differentiate. 2f also
   sees the preceding 24,576 samples of the original, because it ignores modulation
   in its first frames.
-- **Real damage.** For each kind of ODAQ processing, we took the version with the
-  lowest mean rating, leaving out the low-pass anchors.
+- **ODAQ damage.** ODAQ [processes its originals](https://arxiv.org/abs/2401.00197) in six
+  ways. Five imitate audio coding artifacts: low-pass filtering, tonality mismatch,
+  unmasked noise, spectral holes and pre-echoes. The sixth separates dialogue from its
+  background and remixes it, in 10 of the 30 trials. For each trial we took the version
+  with the lowest mean rating, leaving out the low-pass anchors. We do not report the
+  two groups separately.
 - **Synthetic damage.** We applied 6 dB attenuation, noise at 20 dB SNR, and
   clipping at 30% of peak.
 - **Optimization.** Adam changed the waveform for 50 steps. Each arm tried the same
@@ -40,11 +45,13 @@ We ran no listening test. These results do not show that anything sounds better.
 
 **SNR gain** is the change in waveform SNR against the original, so higher is
 better. **Band error change** is the change in mean absolute log power over
-ERB-spaced bands, so lower is better. The spectral loss is related to band error,
+ERB-spaced bands, so lower is better. It uses 38 of 40 bands, because the other two
+contain no frequency bin. The spectral loss is related to band error,
 though it does not optimize it directly.
 
 We average within a family, then resample families for 95% intervals. "All damage"
-gives each kind equal weight, so real damage counts for a quarter of it.
+gives ODAQ damage and each synthetic kind equal weight, so ODAQ damage counts for a
+quarter of it.
 
 ## Which options passed?
 
@@ -65,7 +72,7 @@ recommend no combined loss.
 
 SNR gain in dB, higher is better:
 
-| Arm | Learning rate | All damage | Real | Synthetic |
+| Arm | Learning rate | All damage | ODAQ damage | Synthetic |
 | --- | ---: | ---: | ---: | ---: |
 | Spectral | 3e-4 | +1.629 [+1.302, +1.923] | -0.663 [-1.729, -0.020] | +2.393 [+2.114, +2.663] |
 | 2f released | 1e-4 | +0.154 [+0.099, +0.210] | -0.012 [-0.073, +0.041] | +0.209 [+0.146, +0.278] |
@@ -77,7 +84,7 @@ SNR gain in dB, higher is better:
 
 Band error change in dB, lower is better:
 
-| Arm | All damage | Real | Synthetic |
+| Arm | All damage | ODAQ damage | Synthetic |
 | --- | ---: | ---: | ---: |
 | Spectral | -1.888 [-2.484, -1.427] | -1.988 [-4.634, +0.280] | -1.855 [-2.214, -1.515] |
 | 2f released | -0.333 [-1.107, +0.464] | -2.075 [-4.411, -0.139] | +0.248 [-0.161, +0.799] |
@@ -87,21 +94,24 @@ Band error change in dB, lower is better:
 | 2f straight-through + spectral | -1.962 [-2.720, -1.327] | -2.864 [-5.842, -0.351] | -1.661 [-1.848, -1.454] |
 | Zimtohrli + spectral | -1.587 [-2.339, -0.929] | -2.104 [-5.225, +0.710] | -1.415 [-1.660, -1.165] |
 
-## Does the result hold on real codec damage?
+## Does the result hold on ODAQ damage?
 
-Only in part. Our rules use all damage together. This split is for context.
+Only in part. Our rules use all damage together. This split is for context, and its 16
+intervals are not corrected for multiple comparisons.
 
-| Comparison | SNR, real | Band error, real | SNR, synthetic | Band error, synthetic |
+| Comparison | SNR, ODAQ | Band error, ODAQ | SNR, synthetic | Band error, synthetic |
 | --- | ---: | ---: | ---: | ---: |
 | Straight-through minus released | -0.201 [-0.898, +0.338] | -0.847 [-1.585, -0.130] | +0.602 [+0.511, +0.696] | -1.097 [-1.357, -0.873] |
 | 2f released + spectral minus spectral | +0.406 [+0.042, +0.936] | +0.057 [-0.392, +0.490] | -0.362 [-0.604, -0.150] | +0.988 [+0.557, +1.534] |
 | 2f straight-through + spectral minus spectral | +0.429 [+0.058, +0.918] | -0.877 [-1.332, -0.454] | -0.228 [-0.381, -0.083] | +0.193 [-0.085, +0.543] |
 | Zimtohrli + spectral minus spectral | -0.136 [-0.366, +0.058] | -0.117 [-0.687, +0.552] | -0.403 [-0.577, -0.242] | +0.440 [+0.222, +0.698] |
 
-- **Straight-through against released.** Its SNR advantage is inconclusive on real
+- **Straight-through against released.** Its SNR advantage is inconclusive on ODAQ
   damage. Its band error advantage holds.
 - **No arm reliably raised SNR.** No interval lies above zero. The spectral loss alone
   was slightly below zero, at -0.663 [-1.729, -0.020] dB.
+- **Adding Zimtohrli was inconclusive here** on both measures. Its harm shows on
+  synthetic damage.
 - **Adding straight-through 2f to the spectral loss did better than the spectral loss
   on both measures here.** It still did not reliably raise SNR, and it gained less SNR on
   synthetic damage. We did not plan a decision on this split, so it is a question for new
@@ -113,24 +123,25 @@ Not reliably. The straight-through arm raised the raw 2f score by 31 points on
 average for 0.56 dB of SNR. In every arm that used a scorer, that scorer improved
 while SNR fell in 16% to 26% of runs.
 
-| Arm | Change in raw 2f score | SNR gain, dB | Own score improved, SNR fell |
-| --- | ---: | ---: | ---: |
-| Spectral | +7.763 [+6.329, +9.155] | +1.629 | |
-| 2f released | +11.610 [+10.271, +13.084] | +0.154 | 21% |
-| 2f straight-through | +30.989 [+27.514, +34.439] | +0.556 | 16% |
-| Zimtohrli | +1.595 [+1.271, +1.927] | +0.006 | 26% |
-| 2f released + spectral | +17.625 [+14.879, +20.448] | +1.459 | 26% |
-| 2f straight-through + spectral | +31.691 [+28.817, +34.493] | +1.565 | 16% |
-| Zimtohrli + spectral | +8.284 [+5.719, +10.552] | +1.292 | 24% |
+Changes from start to end, over all damage:
 
-- **Real damage shows the gap most clearly.** There the straight-through arm raised
+| Arm | Raw 2f score | Zimtohrli distance | SNR gain, dB | Own score improved, SNR fell |
+| --- | ---: | ---: | ---: | ---: |
+| Spectral | +7.763 [+6.329, +9.155] | -0.001 [-0.001, -0.000] | +1.629 | |
+| 2f released | +11.610 [+10.271, +13.084] | +0.000 [-0.000, +0.001] | +0.154 | 21% |
+| 2f straight-through | +30.989 [+27.514, +34.439] | -0.001 [-0.002, -0.000] | +0.556 | 16% |
+| Zimtohrli | +1.595 [+1.271, +1.927] | -0.002 [-0.002, -0.001] | +0.006 | 26% |
+| 2f released + spectral | +17.625 [+14.879, +20.448] | +0.000 [-0.001, +0.001] | +1.459 | 26% |
+| 2f straight-through + spectral | +31.691 [+28.817, +34.493] | -0.002 [-0.002, -0.001] | +1.565 | 16% |
+| Zimtohrli + spectral | +8.284 [+5.719, +10.552] | -0.004 [-0.005, -0.004] | +1.292 | 24% |
+
+- **ODAQ damage shows the gap most clearly.** There the straight-through arm raised
   the 2f score by 35.384 [+28.003, +43.180] points, with no reliable SNR gain.
-- **The other scorer moved little.** Lower Zimtohrli distance is better. It changed
-  by -0.001 [-0.002, -0.000] under straight-through 2f and by +0.000 [-0.000, +0.001]
-  under released 2f. Zimtohrli's own arm changed it by
-  only -0.002 [-0.002, -0.001].
-- **Nothing failed numerically.** No run had a zero gradient, a nonfinite value or
-  a score the package rejected.
+- **Straight-through 2f also lowered Zimtohrli distance on ODAQ damage,** where lower is
+  better. The change was -0.003 [-0.005, -0.001], as large as in Zimtohrli's own arm,
+  -0.003 [-0.004, -0.002]. Released 2f left it at +0.000 [-0.001, +0.002].
+- **No held-out run failed numerically.** None had a zero gradient, a nonfinite value or
+  a score the package rejected. We did not log failures during tuning.
 - **Zimtohrli's alignment path changed** between steps 1.3 times per run alone, and
   7.9 times with the spectral loss.
 
@@ -141,11 +152,12 @@ edge of that range.
 
 - **Five arms chose the largest rate.** A larger one might have done better, so we
   cannot say how much any of them could gain, or that their ranking would hold.
-- **Zimtohrli alone chose the smallest rate.** Its near-zero SNR gain partly reflects
-  small steps. We cannot conclude that its gradient could never help.
+- **Zimtohrli alone chose the smallest rate.** No larger rate did better in
+  tuning, so small steps do not excuse its near-zero SNR gain. We did not test a smaller
+  rate.
 - **The two 2f arms chose different rates**, 1e-4 for released and 3e-4 for
   straight-through. We compared each gradient at its own tuned rate, so we cannot say
-  how much of the advantage comes from direction and how much from larger steps.
+  how much comes from direction. Larger steps may explain some or all of the advantage.
 
 The spectral loss and all three combinations used the same rate, so a difference in
 rate does not explain why the combinations failed.
@@ -191,11 +203,14 @@ There were no ties and no rejected scores.
 - **Four comparisons, no correction.** Each could have led to an offer, so a chance
   pass is more likely than the 95% intervals suggest.
 - **Mostly synthetic damage.** Three of the four kinds are synthetic, and they drive
-  the overall result.
+  the overall result. The results for ODAQ damage mix coding artifacts with dialogue
+  separation, so they do not describe codecs alone.
 - **Short mono excerpts.** We tested 16,384 samples of the left channel. We did not
   test stereo or longer clips.
 - **One setup.** We used 50 Adam steps, one spectral loss and a CPU. We changed
   waveforms directly and trained no model.
+- **Shortened tables.** We quote changes in each score by damage type only where they
+  matter to a point above.
 - **No listening test.** SNR and band error do not measure how audio sounds.
 
 ## Run it again
@@ -209,15 +224,28 @@ devbox run -workload python-hugging-face-reader-torchzimtohrli -size 4xlarge -ti
   turian/torchzimtohrli@7aad70791fb5d46b16816eb17c0c860dd0f2165c -- make real-audio
 ```
 
-All results above come from that one run:
+All results above come from that one complete run:
 
 | Item | Value |
 | --- | --- |
+| Launched | 02:46:40 UTC, 2026-12-24 |
 | Commit | [`7aad707`](https://github.com/turian/torchzimtohrli/commit/7aad70791fb5d46b16816eb17c0c860dd0f2165c) |
 | Box | 16 vCPU, 32 GB, deleted afterwards |
 | Job time | 1h40m44s |
 | Exit status | 0 |
 | Versions | Python 3.13.5, Torch 2.14.1 on CPU, torch2fmodel 0.9.6, torchzimtohrli from the commit |
+
+**An earlier launch scored nothing.** At 02:21:26 UTC that day we launched the same
+command and commit on a smaller box, to test the download. We stopped it 40 seconds into
+the job, after at least 75 of 284 files. We posted the last protocol amendment at
+02:24:14 UTC, saying that no real audio had been downloaded. The log records durations,
+not clock times. They put the start of the job at about 02:24:11 to 02:24:13, and the
+download after that, by 02:24:39. An install and a self-check came first, so the download
+probably began after the amendment, but the log does not prove it.
+
+**The scorer's source has changed since.** The run came before
+[a faster CPU gradient](https://github.com/turian/torchzimtohrli/pull/433), whose tests
+found gradients bitwise equal to the old ones. We have not repeated the experiment with it.
 
 A repeat checks this result. It is not new evidence, and choosing a method by its
 held-out scores would spoil these recordings for that purpose.
