@@ -350,28 +350,39 @@ def test_gradient_penalty_in_a_checkpoint_needs_one_path(monkeypatch):
     assert (actual - expected).norm() > 1e-2 * expected.norm()
 
 
-def test_gradient_penalty_refuses_two_paths_under_forward_mode():
-    # Forward mode wraps the score when it recomputes nested checkpoints, but
-    # the forward pass used the adjoint.
+@pytest.mark.skipif(not RECOMPUTES_NESTED, reason="PyTorch cannot recompute these")
+# PyTorch can return a wrong gradient for save_on_cpu and jacfwd together.
+@pytest.mark.parametrize("outer,pullback", [
+    ("checkpoint", _by_vmap), ("checkpoint", _by_jacfwd), ("save_on_cpu", _by_vmap)])
+def test_a_gradient_penalty_works_in_a_surrounded_checkpoint(monkeypatch, outer, pullback):
+    # Forward mode wraps the score when it recomputes a nested checkpoint, but
+    # not in the forward pass, so the forward pass must not use the adjoint.
     reference, estimate = _random_pair((1, 1, 300))
     e, w = estimate.requires_grad_(), torch.tensor(0.2, requires_grad=True)
-    nested = lambda region: checkpoint(
-        lambda e, w: checkpoint(region, e, w, use_reentrant=False, determinism_check="none"),
-        e, w, use_reentrant=False, determinism_check="none")
-    # Older versions of PyTorch cannot recompute nested checkpoints there at all.
-    unsupported = "_NoopSaveInputs"
-    out = nested(lambda e, w: _penalty(reference, e) + w.sin())
-    with pytest.raises(RuntimeError, match=f"create_graph=True inside a checkpoint|{unsupported}"):
-        _by_jacfwd(out, w, torch.ones(1))
-    # Without the inner backward, the two paths still give the right gradient.
-    out = nested(lambda e, w: distance_batch(reference, e).sum() + w.sin())
-    try:
-        actual = _by_jacfwd(out, w, torch.ones(1))
-    except RuntimeError as error:
-        if unsupported not in str(error):
-            raise
-        pytest.skip("this PyTorch cannot recompute nested checkpoints in forward mode")
-    assert torch.equal(actual, w.detach().cos()[None])
+    region = lambda e, w: _penalty(reference, e) * w.sin()
+    inner = lambda e, w: checkpoint(
+        region, e, w, use_reentrant=False, determinism_check="none")
+    seeds = torch.tensor([1.0, -2.0])
+    with monkeypatch.context() as patch:
+        _recorded(patch)
+        out = region(e, w)
+        expected = torch.stack([torch.autograd.grad(out, w, c, retain_graph=True)[0] for c in seeds])
+
+    def call():
+        if outer == "checkpoint":
+            out = checkpoint(inner, e, w, use_reentrant=False, determinism_check="none")
+        else:
+            with torch.autograd.graph.save_on_cpu():
+                out = inner(e, w)
+        return pullback(out, w, seeds)
+
+    calls = _count_adjoints(monkeypatch)
+    assert expected.any() and torch.equal(call(), expected) and not calls
+    if outer == "checkpoint" and pullback is _by_jacfwd:
+        # Ignore the outer checkpoint. The passes then differ, and we must notice.
+        monkeypatch.setattr(_resonator, "_stands_alone", lambda: True)
+        with pytest.raises(RuntimeError, match="in another way than its forward pass"):
+            call()
 
 
 @pytest.mark.parametrize("operand", ["e", "w"])
@@ -543,17 +554,18 @@ def _penalized(reference, estimate, change):
 
 @pytest.mark.skipif(not RECOMPUTES_NESTED, reason="these versions keep the recorded graph")
 @pytest.mark.parametrize("nested", [False, True])
-@pytest.mark.parametrize("region", [_one_score, _two_scores, _penalized])
+@pytest.mark.parametrize("region", [_one_score, _two_scores, _penalized, "dual"])
 @pytest.mark.parametrize("size", [2**-22, 1e-3, 1.0], ids=["rounding", "half precision", "redraw"])
 def test_a_changed_estimate_gives_the_recomputed_gradient(monkeypatch, region, nested, size):
     # The recorded graph gives the gradient of the last pass. Match it, whether
     # an upstream operation rounded differently or drew another random number.
+    region = _under_forward_mode if region == "dual" else region
     change = lambda i: float(size * i)
     actual, passes = _redraws(change, region, nested)
     assert len(passes) > 1 and passes[-1].any()
     assert _error(actual, passes[-1]) < 1e-5
-    if size == 1 and region is _one_score:
-        monkeypatch.setattr(_filterbank, "_follow_recomputation", lambda drive: _resonator._same)
+    if size == 1 and region is _one_score and not nested:
+        monkeypatch.setattr(_resonator, "_follow_checkpoint", lambda *args: _resonator._same)
         mixed, passes = _redraws(change, region, nested)
         assert min(_error(mixed, p) for p in passes) > 0.1
 
@@ -562,21 +574,12 @@ def _error(actual, expected):
     return float((actual - expected).norm() / expected.norm())
 
 
-@pytest.mark.skipif(not RECOMPUTES_NESTED, reason="these versions keep the recorded graph")
-def test_a_changed_estimate_under_forward_mode_raises():
-    reference, estimate = _random_pair((1, 1, 300))
-    e, seen = estimate.requires_grad_(), []
-
-    def region(e, size):
-        seen.append(torch.tensor(size * len(seen)))
-        with torch.autograd.forward_ad.dual_level():
-            dual = torch.autograd.forward_ad.make_dual(e * (1 - seen[-1] / 2), torch.ones_like(e))
-            return torch.autograd.forward_ad.unpack_dual(distance_batch(reference, dual)).primal.sum()
-
-    torch.autograd.grad(checkpoint(region, e, 1e-3, use_reentrant=False), e)
-    seen.clear()
-    with pytest.raises(RuntimeError, match="recomputed a different waveform"):
-        torch.autograd.grad(checkpoint(region, e, 1.0, use_reentrant=False), e)
+def _under_forward_mode(reference, estimate, change):
+    factor = 1 / (1 + change)
+    with torch.autograd.forward_ad.dual_level():
+        dual = torch.autograd.forward_ad.make_dual(estimate * factor, torch.ones_like(estimate))
+        score = distance_batch(reference, dual)
+        return torch.autograd.forward_ad.unpack_dual(score).primal.sum()
 
 
 @pytest.mark.parametrize("context_fn", [None, "selective"])
@@ -588,8 +591,7 @@ def test_both_passes_of_a_cuda_checkpoint_would_record(context_fn):
     def region(x):
         cuda = torch.ones(1, 1, device="meta", requires_grad=True)
         with _resonator._private_saves(cuda) as hidden:
-            chosen.append((_cuda_fused.reverse_only(x), hidden, _resonator._plain_reverse(cuda)))
-        assert _filterbank._follow_recomputation(cuda) is _resonator._same
+            chosen.append((_cuda_fused.reverse_only(x), hidden is not None, _resonator._plain_reverse(cuda)))
         return x.sin().square()
 
     x = torch.ones(3, requires_grad=True)

@@ -138,14 +138,20 @@ the filter inputs and run the filterbank again during backward, so a checkpoint
 still frees the per-sample state.
 
 The forward pass decides whether to do this and stores its choice on the
-checkpoint. The recomputation reads that choice. A selective checkpoint also
-matches operations by position, so there, and in an ordinary checkpoint inside it,
-we keep the recorded graph and let the checkpoint see it. We do the same directly
-under any other saved-tensor hook.
+checkpoint. The recomputation reads that choice. We hide our tensors only if
+nothing surrounds the checkpoint: no other checkpoint, saved-tensor hook,
+`torch.func` transform, forward mode or dispatch mode. For example, forward mode
+wraps the inputs of a nested checkpoint when it recomputes them, but not in the
+forward pass. A gradient penalty (`create_graph=True`) would then save different
+tensors in each pass. In all surrounded checkpoints we keep the recorded graph and
+let the checkpoint see it. The same holds for selective checkpoints, which also
+match operations by position, and directly under any other saved-tensor hook.
 
-In the first case we also use the adjoint when an active `torch.func.vmap` maps
-none of our inputs. Otherwise a gradient penalty inside the region would save
-different tensors when its recomputation runs inside `vmap`.
+Where we hide our tensors, we also use the adjoint when an active `torch.func.vmap`
+maps none of our inputs. Otherwise a gradient penalty inside the region would save
+different tensors when its recomputation runs inside `vmap`. The recomputation also
+compares the path of each call with the forward pass, and raises `RuntimeError` if
+they differ. We know of no call that does this.
 [Tests](../tests/test_fast_backward.py) remove each rule and show the failure.
 
 Before 2.12, forward mode recomputes nested checkpoints with the wrong saved
@@ -153,19 +159,10 @@ tensors, in PyTorch alone too. Most of our calls there raise by chance, and hidi
 our tensors turned one of those errors into a wrong gradient. We therefore keep
 the recorded graph in every checkpoint on those versions.
 
-A `torch.func` transform can still wrap the score in one pass only, for example
-when forward mode recomputes nested checkpoints. First derivatives stay right
-because the checkpoint sees none of our tensors. A gradient penalty
-(`create_graph=True`) in that region would record a different backward in each
-pass, so it raises `RuntimeError`. This refuses some calls that would work with
-the recorded graph in both passes.
-
 The recomputed waveform can differ from the first, through a rounding difference, a
 random draw or a changed parameter. The checkpoint recomputes the rest of the score
 before our adjoint runs, so the adjoint also reads the recomputed drive. The
-gradient then belongs to the second pass, as with the recorded graph. If a transform
-wrapped the score in the forward pass, we kept that pass's intermediate values and
-cannot replace them. There a relative change above 1% raises `RuntimeError`.
+gradient then belongs to the second pass, as with the recorded graph.
 
 We timed forward plus backward inside one non-reentrant checkpoint, on one thread
 with PyTorch 2.14.1 and an Intel Xeon. We report medians of 12 calls from three

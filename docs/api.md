@@ -265,24 +265,23 @@ On PyTorch 2.12 and later, a non-reentrant `torch.utils.checkpoint.checkpoint` o
 CPU does not see the tensors that the resonator and filterbank save. It therefore
 matches its other saved tensors correctly whichever path its two passes take, and
 checkpointed scores use the [CPU adjoint](filterbank.md#cpu-backward). They keep
-only the filter inputs until backward. A gradient penalty (`create_graph=True`)
-inside a checkpoint raises `RuntimeError` if forward mode then transforms the
-score, as `torch.func.jvp` and `torch.func.jacfwd` do when they recompute nested
-checkpoints. Use a single checkpoint there. A checkpointed forward that carries
-forward-mode tangents keeps its recorded CPU graph until backward.
+only the filter inputs until backward.
 
 If a waveform changes between the two passes, for example through a random draw
 with `preserve_rng_state=False` or a parameter update before backward, the
 gradient belongs to the recomputed waveform, as with any PyTorch operation. It
-then does not match the returned score. If the checkpointed forward runs the score
-under forward mode or a `torch.func` transform, a relative change above 1% in our
-filtered waveform raises `RuntimeError` instead.
+then does not match the returned score.
 
 These calls use the slower recorded graph, and hooks see every saved tensor:
-selective checkpoints and ordinary checkpoints inside them, scores directly under
-`torch.autograd.graph.save_on_cpu` or your own saved-tensor hooks, and every
-checkpoint before PyTorch 2.12. Every CUDA checkpoint does too, so it does not use
-the faster [CUDA gradient kernels](filterbank.md#cuda-backward).
+
+- selective checkpoints;
+- a checkpoint inside another checkpoint, inside `torch.autograd.graph.save_on_cpu`
+  or other saved-tensor hooks, or whose forward pass runs under forward mode or a
+  `torch.func` transform;
+- scores directly under saved-tensor hooks;
+- every checkpoint before PyTorch 2.12;
+- every CUDA checkpoint, which therefore does not use the faster
+  [CUDA gradient kernels](filterbank.md#cuda-backward).
 
 This leaves two errors in PyTorch itself, which can give a wrong gradient without
 a warning when a checkpoint uses `determinism_check="none"`:
