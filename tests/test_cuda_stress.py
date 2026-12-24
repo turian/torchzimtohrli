@@ -20,10 +20,10 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from test_cuda import _decisions
-from test_gradient_identities import _first_order_sqrt, _hvp_residual, _leave_forward_mode_off, _signs
+from test_gradient_identities import _hvp_residual, _signs
 from test_gradient_direction import _advanced_noise, _clipped_tone, _sign_step, chirp, noise, tones
 from tools.probe_gradients import waveform_pair
-from torchzimtohrli import _alignment, _api, _cuda_fused, _nsim
+from torchzimtohrli import _alignment, _api, _cuda_fused
 from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._api import _diagnose, _score
 from torchzimtohrli._inputs import prepare_pair
@@ -408,7 +408,7 @@ def test_vmap_fails_with_the_cpu_error_on_the_device():
 
 
 def _derivative_inputs():
-    """[B, C, T] pairs by name. The first two cross a frame boundary."""
+    """[B, C, T] pairs by name. The first crosses a frame boundary."""
     a, x = waveform_pair(600)
     r = noise()[:600]
     g = torch.Generator().manual_seed(442)
@@ -416,7 +416,6 @@ def _derivative_inputs():
     short_a, short_x = waveform_pair(96)
     silence = torch.zeros(96)
     return {
-        "mono batch": (torch.stack([a, r])[:, None], torch.stack([x, clipped])[:, None]),
         "stereo batch": (torch.stack([a, r, r, a]).reshape(2, 2, -1),
                          torch.stack([x, clipped, r / 2, x.flip(0)]).reshape(2, 2, -1)),
         "full scale": (torch.stack([_signs(96, 3), short_a])[:, None], torch.stack([_signs(96, 4), -_signs(96, 3)])[:, None]),
@@ -427,14 +426,20 @@ def _derivative_inputs():
     }
 
 
-def _derivatives(reference, estimate):
-    """Derivatives of every order and mode that we support, on the inputs' device."""
+def _derivatives(reference, estimate, extra=lambda e: 0):
+    """Derivatives of every order and mode that we support, on the inputs' device.
+
+    extra(e) is added to the distance of each row, to plant a mistake.
+    """
     rows = len(reference)
     u, v = (_signs(estimate.numel(), seed).reshape(estimate.shape).to(estimate) for seed in (1, 2))
     weight = torch.linspace(1, 2, rows).to(estimate)
 
+    def distances(e):
+        return distance_batch(reference, e) + extra(e)
+
     def score(e):
-        return distance_batch(reference, e) @ weight
+        return distances(e) @ weight
 
     def push(f, direction):
         return lambda e: torch.func.jvp(f, (e,), (direction,))[1]
@@ -443,14 +448,14 @@ def _derivatives(reference, estimate):
         return estimate.clone().requires_grad_()
 
     e = leaf()
-    value = distance_batch(reference, e)
+    value = distances(e)
     (first,) = torch.autograd.grad(value @ weight, e, create_graph=True)
     (second,) = torch.autograd.grad((first * v).sum(), e, create_graph=True)
     (third,) = torch.autograd.grad((second * u).sum(), e)
     out = {"distance": value, "first": first, "second": second, "third": third}
     e = leaf()
     (each,) = torch.autograd.grad(
-        distance_batch(reference, e), e, torch.eye(rows).to(e), is_grads_batched=True, create_graph=True
+        distances(e), e, torch.eye(rows).to(e), is_grads_batched=True, create_graph=True
     )
     (out["second after batched first"],) = torch.autograd.grad((each * v).sum(), e)
     out["batched first"] = each
@@ -484,38 +489,33 @@ def _derivative_gaps(actual, expected):
 
 
 @pytest.mark.parametrize("case", list(_derivative_inputs()))
-def test_every_derivative_order_and_mode_matches_cpu(monkeypatch, case):
-    # The CPU side uses the hand-derived adjoints for first derivatives. CUDA always records the graph.
+def test_every_derivative_order_and_mode_matches_cpu(case):
+    # On CPU, first derivatives come from the hand-derived adjoints.
     pair = _derivative_inputs()[case]
+    on_device = [v.to(DEVICE) for v in pair]
     expected = _derivatives(*pair)
 
-    def outside():
-        gaps = _derivative_gaps(_derivatives(*(v.to(DEVICE) for v in pair)), expected)
-        return gaps, [name for name, (gap, limit) in gaps.items() if not gap <= limit]
+    def compare(**planted):
+        gaps = _derivative_gaps(_derivatives(*on_device, **planted), expected)
+        return gaps, {name for name, (gap, limit) in gaps.items() if not gap <= limit}
 
-    gaps, failures = outside()
+    gaps, failures = compare()
     _emit("derivatives", case=case, gaps={k: str(g) for k, (g, _) in gaps.items()},
           scale={k: str(float(v.abs().max())) for k, v in expected.items()})
-    assert failures == [], gaps
-    if case == "mono batch":
+    assert not failures, gaps
+    if case == "full scale":
         assert all(v.any() for v in expected.values())
-        with monkeypatch.context() as patch:  # Control: a square root without its curvature.
-            patch.setattr(_nsim, "_sqrt", _first_order_sqrt)
-            assert "second" in outside()[1]
-        with monkeypatch.context() as patch:  # Control: nested forward mode without our workaround.
-            _leave_forward_mode_off(patch)
-            assert "forward over forward" in outside()[1]
+        # Control: this term is zero here, and so are its first and third derivatives.
+        assert compare(extra=lambda e: (e - on_device[1]).square().sum((1, 2)))[1] == {
+            "second", "second after batched first", "forward over forward", "forward over reverse"}
 
 
-def test_second_derivative_matches_a_difference_of_gradients_on_the_device(monkeypatch):
-    # The limits of test_gradient_identities, which runs this on CPU.
+def test_second_derivative_matches_a_difference_of_gradients_on_the_device():
+    # The limit of test_gradient_identities, which runs this on CPU and shows that it catches a mistake.
     a, x = (v.to(DEVICE) for v in waveform_pair(96))
-    v = _signs(96, 1).to(DEVICE)
-    residual = _hvp_residual(a, x, v)
-    monkeypatch.setattr(_nsim, "_sqrt", _first_order_sqrt)
-    fault = _hvp_residual(a, x, v)
-    _emit("hvp-difference", residual=residual, fault=fault)
-    assert residual < 0.02 and fault > 0.5
+    residual = _hvp_residual(a, x, _signs(96, 1).to(DEVICE))
+    _emit("hvp-difference", residual=residual)
+    assert residual < 0.02
 
 
 def test_vmap_refuses_under_other_transforms_on_the_device():
