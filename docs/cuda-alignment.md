@@ -66,7 +66,7 @@ uv run --script tools/modal_cuda.py --commit "$sha" --platform hf --flavor t4-sm
 
 Arguments after `--` replace the default selection of CUDA test files. The
 default leaves out the CPU guards, the execution contracts and the two
-multi-GPU files. The only Modal GPU accepted is `A100-40GB`, or `none`. We have
+multi-GPU files. The Modal GPUs accepted are `A100-40GB` (the default) and `L4`, or `none`. We have
 not timed the default selection since the stream, chunking and invariant files
 joined it, so it may not fit the 600-second sandbox.
 
@@ -154,6 +154,9 @@ CUDA Inductor outer-loop smoke checks.
 ```sh
 uv run --script tools/cuda_audit.py --commit "$(git rev-parse HEAD)" --run
 ```
+
+`--probe tools/NAME.py` runs that script of the commit in the same sandbox in
+place of the suite, with `--pyohrli-dir` pointing at the pinned Google build.
 
 With `--run` the commit must be public on GitHub. The launcher accepts only an
 L4 and a timeout of at most 900 seconds. We post a receipt for each GPU run on

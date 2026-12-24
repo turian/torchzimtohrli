@@ -457,6 +457,21 @@ def test_cuda_audit_refuses_unbounded_spend(flags, monkeypatch):
     assert refusal.value.code == 2
 
 
+def test_modal_launcher_accepts_an_l4_without_renting_on_a_dry_run(monkeypatch):
+    monkeypatch.setattr(modal_cuda, "stage", lambda *_: REPO_ROOT / "README.md")
+    monkeypatch.setattr(modal_cuda, "modal_run", lambda *_: pytest.fail("allocated"))
+    monkeypatch.setattr("sys.argv", ["modal_cuda.py", "--commit", "0" * 40, "--gpu", "L4"])
+    assert modal_cuda.main() == 0
+
+
+@pytest.mark.parametrize("probe", ("/tmp/x.py", "tools/../x.py", "src/x.py", "tools/x.py; true"))
+def test_cuda_audit_runs_only_probes_under_tools(probe, monkeypatch):
+    monkeypatch.setattr(cuda_audit, "stage", lambda *_: pytest.fail("staged"))
+    with pytest.raises(SystemExit) as refusal:
+        cuda_audit.main(["--commit", "0" * 40, "--probe", probe])
+    assert refusal.value.code == 2
+
+
 def test_modal_launcher_refuses_other_gpus(monkeypatch):
     monkeypatch.setattr(modal_cuda, "stage", lambda *_: pytest.fail("staged"))
     monkeypatch.setattr("sys.argv", ["modal_cuda.py", "--commit", "0" * 40, "--gpu", "H100"])

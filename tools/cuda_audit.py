@@ -197,7 +197,7 @@ def modal_run(args: argparse.Namespace, archive: Path) -> int:
                 "set -eu; exec 2>&1; "
                 "mkdir -p /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
                 "python -m pip install -q --no-deps --no-build-isolation --no-index -e .; "
-                + (f"exec python -u -m tools.verification.probe_cuda_claims --pyohrli-dir {PYOHRLI_DIR}"
+                + (f"exec python -u {shlex.quote(args.probe)} --pyohrli-dir {PYOHRLI_DIR}"
                    if args.probe else
                    f"exec python -u tools/cuda_audit.py {' '.join(shlex.quote(f) for f in worker_flags)}")
             )
@@ -1535,7 +1535,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gpu", choices=GPUS, default="L4", help="Modal GPU SKU (default: L4)")
     parser.add_argument("--timeout", type=int, default=900, help=f"Modal sandbox timeout seconds, at most {MAX_TIMEOUT}")
     parser.add_argument("--run", action="store_true", help="Allocate Modal GPU and run the suite")
-    parser.add_argument("--probe", action="store_true", help="Run tools/verification/probe_cuda_claims.py instead")
+    parser.add_argument("--probe", metavar="tools/NAME.py",
+                        help="Run this script of the commit instead, with --pyohrli-dir")
     parser.add_argument("--skip-cpp", action="store_true", help="Skip pinned Google C++ Pyohrli check")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--wheel", type=Path, help="Installed archive for --worker")
@@ -1577,6 +1578,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--commit must be a full 40-character lowercase commit SHA")
     if not 0 < args.timeout <= MAX_TIMEOUT:
         parser.error(f"--timeout must be between 1 and {MAX_TIMEOUT} seconds")
+    if args.probe and not re.fullmatch(r"tools/(?:\w+/)*\w+\.py", args.probe):
+        parser.error("--probe takes a Python file under tools/")
     if args.run:
         sys.path.append(str(Path(__file__).resolve().parent))
         from modal_cuda import require_public_commit
