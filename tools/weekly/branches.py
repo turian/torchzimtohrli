@@ -19,7 +19,7 @@ SHAPES = ("blocks", "silence", "onset", "gain", "clip")
 LENGTHS = tuple(sorted({1, 2, 31, 32, 33} | {HOP * k + d for k in range(1, 15) for d in (-1, 0, 1)}))
 # Exponents of two. Below 2^-126 the samples are subnormal, and 2^-149 is the smallest.
 GAINS = (0, -1, -6, -12, -20, -60, -126, -149)
-BRANCHES = ("exact tie", "off-diagonal path", "reference peak larger", "estimate peak larger",
+BRANCHES = ("exact tie", "exact tie with sound in both", "off-diagonal path", "reference peak larger", "estimate peak larger",
             "equal peaks", "silent input", "subnormal input", "single frame")
 
 
@@ -80,8 +80,10 @@ def score(ref, est):
     best, margin = trace.successors[0, :length - 1].amin(-1), trace.margins[0, :length - 1]
     peak_a, peak_b = maxima[0].tolist()
     tiny = np.finfo(np.float32).tiny
+    tie = bool(((margin == 0) & (best < _alignment._BORDER)).any())
     hit = {
-        "exact tie": bool(((margin == 0) & (best < _alignment._BORDER)).any()),
+        "exact tie": tie,
+        "exact tie with sound in both": tie and bool(ref.any() and est.any()),
         "off-diagonal path": any(i != j for i, j in path),
         "reference peak larger": peak_a > peak_b,
         "estimate peak larger": peak_a < peak_b,
@@ -110,7 +112,10 @@ def minimize(google, case, difference):
                 break
             smaller = {**case, key: value}
             found, same_path, _ = compare(google, smaller)
-            if same_path and found >= difference:
+            # A nonfinite difference also fails. Keep the recipe out of the public log.
+            if not same_path or not found <= DEFAULT_ABS_TOL:
+                raise SystemExit("Branch campaign failed while shortening. Investigate privately.")
+            if found >= difference:
                 case, difference = smaller, found
                 break
     return case, difference

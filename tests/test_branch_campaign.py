@@ -57,6 +57,28 @@ def test_campaign_rejects_a_planted_disagreement(branches, change, message, caps
     assert capsys.readouterr().out == ""
 
 
+@pytest.mark.parametrize("change", [
+    lambda distance, path: (distance, "0" * 64),
+    lambda distance, path: (float("nan"), path),
+    lambda distance, path: (distance + 2e-6, path),
+])
+def test_campaign_rejects_a_disagreement_found_only_while_shortening(branches, change, capsys):
+    calls = 0
+
+    def later(ref, distance, path):
+        nonlocal calls
+        calls += 1
+        return (distance, path) if calls <= 60 else change(distance, path)
+
+    with pytest.raises(SystemExit, match="while shortening"):
+        branches.campaign(stand_in(branches, later), 20261224, 60)
+    assert calls == 61
+    # The passing main cases print counts, but no recipe follows.
+    output = capsys.readouterr().out
+    assert "branch examples 60" in output
+    assert "Worst" not in output and "seed" not in output
+
+
 def test_campaign_rejects_missing_coverage(branches):
     with pytest.raises(SystemExit, match="never reached"):
         branches.campaign(stand_in(branches), 20261224, 1)
