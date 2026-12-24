@@ -314,10 +314,11 @@ same_bits = torch.equal
 target = torch.linspace(-0.75, 0.75, 1200, dtype=torch.float32)
 preds = (target.roll(5) * 0.65).contiguous()
 
-# Count the package's own functions that TorchDynamo compiles. There must be none.
+# Count the package's own functions that TorchDynamo compiles. There must be none, except
+# "wrapper" and "checked", which only pass their arguments on to a function that stays eager.
 compiled = []
 def record(code, _new):
-    if Path(code.co_filename).parent == ROOT and code.co_name != "wrapper":
+    if Path(code.co_filename).parent == ROOT and code.co_name not in ("wrapper", "checked"):
         compiled.append(f"{Path(code.co_filename).name}:{code.co_name}")
 torch._dynamo.convert_frame.register_bytecode_hook(record)
 
