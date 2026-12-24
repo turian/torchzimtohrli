@@ -12,6 +12,7 @@ import time
 import torch
 import torch2fmodel
 import torchzimtohrli
+from torchzimtohrli import _api
 
 RATE, SAMPLES, STEPS = 48000, 16384, 50
 LEARNING_RATES = (1e-5, 3e-5, 1e-4, 3e-4)
@@ -31,6 +32,22 @@ def straight_through(enabled):
         yield
     finally:
         torch.trunc = original
+
+
+@contextlib.contextmanager
+def recorded_paths():
+    """Collect the path from every Zimtohrli alignment that the scorer runs."""
+    original, paths = _api.align, []
+
+    def align(*args, **kwargs):
+        path, lengths = original(*args, **kwargs)
+        paths.append(path[0, : int(lengths[0])].clone())
+        return path, lengths
+    _api.align = align
+    try:
+        yield paths
+    finally:
+        _api.align = original
 
 
 def spectral_loss(x, y):
@@ -86,22 +103,25 @@ def descend(arm, start, target, rate, steps=STEPS, sign=1.0):
     x = start.clone().requires_grad_()
     optimizer = torch.optim.Adam([x], lr=rate)
     weight, zero, bad = None, 0, 0
-    for _ in range(steps):
-        parts = []
-        if name != "spectral":
-            parts.append(torch.autograd.grad(scorer_loss(name, x, target), x)[0])
-        if combined or name == "spectral":
-            parts.append(torch.autograd.grad(spectral_loss(x, target), x)[0])
-        if combined and weight is None:
-            weight = (parts[1].norm() / parts[0].norm()).item() if parts[0].any() else 0.0
-        gradient = weight * parts[0] + parts[1] if combined else parts[0]
-        bad += not bool(gradient.isfinite().all())
-        zero += not bool(gradient.any())
-        if bad:
-            break
-        x.grad = sign * gradient
-        optimizer.step()
-    return x.detach(), {"zero": zero, "nonfinite": bad}
+    with recorded_paths() as paths:
+        for _ in range(steps):
+            parts = []
+            if name != "spectral":
+                parts.append(torch.autograd.grad(scorer_loss(name, x, target), x)[0])
+            if combined or name == "spectral":
+                parts.append(torch.autograd.grad(spectral_loss(x, target), x)[0])
+            if combined and weight is None:
+                weight = (parts[1].norm() / parts[0].norm()).item() if parts[0].any() else 0.0
+            gradient = weight * parts[0] + parts[1] if combined else parts[0]
+            if not gradient.isfinite().all():
+                bad = 1
+                break
+            zero += not bool(gradient.any())
+            x.grad = sign * gradient
+            optimizer.step()
+    changes = sum(not torch.equal(a, b) for a, b in zip(paths, paths[1:], strict=False))
+    assert len(paths) == (0 if name != "zimtohrli" else steps if not bad else len(paths)), "missed an alignment"
+    return x.detach(), {"zero": zero, "nonfinite": bad, "path changes": changes}
 
 
 def outcome(x, start, y):
@@ -170,7 +190,7 @@ def controls():
     tone = torch.cos(2 * math.pi * 1000 * (torch.arange(3 * SAMPLES, dtype=torch.float64) - 3 * SAMPLES // 2) / RATE)
     octave_up = torch.cos(2 * math.pi * 2000 * (torch.arange(SAMPLES, dtype=torch.float64) - SAMPLES // 2) / RATE)
     assert (moved(tone, zero + 1200, 0.0) - octave_up).abs().max() < 1e-2
-    assert band_error(y, y) == 0 and band_error(damage(y, 101)["noise 20 dB"], y) > 0
+    assert snr(y, y) == math.inf and band_error(y, y) == 0 and band_error(damage(y, 101)["noise 20 dB"], y) > 0
     x = damage(y, 101)["noise 20 dB"]
     with torch.no_grad(), straight_through(True):
         surrogate = two_f(x, y)

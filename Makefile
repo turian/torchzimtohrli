@@ -54,16 +54,28 @@ audit:
 lock: check-uv
 	@uv lock
 
-.PHONY: real-audio-timing
-help: real-audio-timing-help
-.PHONY: real-audio-timing-help
-real-audio-timing-help:
-	@echo "make real-audio-timing checks and times the real-audio gradient test on synthetic audio, on a Python devbox."
+REAL_AUDIO := export PYTHONPATH=src:.; .venv/bin/python -W ignore experiments/real-audio
+.PHONY: real-audio-setup real-audio-check real-audio-timing real-audio
+help: real-audio-help
+.PHONY: real-audio-help
+real-audio-help:
+	@echo "make real-audio-check rehearses the real-audio gradient test on synthetic audio, on a Python devbox."
+	@echo "make real-audio-timing times each arm on synthetic audio, on a Python devbox."
+	@echo "make real-audio runs the test on the private excerpts in DEVBOX_DATA_DIR. It takes hours."
 
-real-audio-timing:
+real-audio-setup:
 	@uv sync --locked --no-dev --no-install-project
 	@uv pip install --no-config --python .venv --no-deps --only-binary :all: --require-hashes -r experiments/real-audio/requirements.txt
-	@export PYTHONPATH=src; pids=; \
-	for args in "controls" $(foreach k,0 1 2 3 4 5 6,"timing $(k)"); do \
-	    .venv/bin/python -W ignore experiments/real-audio/descend.py $$args & pids="$$pids $$!"; done; \
+
+real-audio-check: real-audio-setup
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	($(REAL_AUDIO)/study.py check) && ($(REAL_AUDIO)/descend.py controls) && \
+	($(REAL_AUDIO)/study.py fake "$$tmp/clips.pt") && ($(REAL_AUDIO)/study.py rehearse "$$tmp/clips.pt" "$$tmp/rows.jsonl")
+
+real-audio-timing: real-audio-setup
+	@pids=; for k in 0 1 2 3 4 5 6; do \
+	    ($(REAL_AUDIO)/descend.py timing $$k) & pids="$$pids $$!"; done; \
 	status=0; for pid in $$pids; do wait $$pid || status=1; done; exit $$status
+
+real-audio: real-audio-setup
+	@$(REAL_AUDIO)/study.py run "$(DEVBOX_DATA_DIR)/clips.pt" "$(DEVBOX_OUT_DIR)/rows.jsonl"
