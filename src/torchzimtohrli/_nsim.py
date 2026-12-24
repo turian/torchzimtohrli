@@ -15,6 +15,21 @@ from ._inputs import _compiler_disable, _cuda_device_guard, _is_batched, _is_vma
 
 STRUCTURE_FLOOR = 0.6325126087671703
 
+# Below PyTorch's parallel grain of 32,768, and a multiple of every vector width.
+_POW_BLOCK = 16_384
+
+
+def _pow(values: Tensor, exponent: float) -> Tensor:
+    # On CPU, PyTorch raises most elements with a vector routine and the
+    # leftovers of each thread's share with std::pow, which can differ in the
+    # last bit. A large batch splits over threads, so the same element could
+    # get another value than when its pair is scored alone. One thread per
+    # block leaves no leftovers in our [lanes, steps, 128] tensors.
+    if values.is_cuda or values.numel() <= _POW_BLOCK:
+        return values.pow(exponent)
+    blocks = values.flatten().split(_POW_BLOCK)
+    return torch.cat([block.pow(exponent) for block in blocks]).view_as(values)
+
 
 def _is_mapped(tensor: Tensor) -> bool:
     # _is_vmap_tensor also finds a batch under an outer grad. _is_batched still
