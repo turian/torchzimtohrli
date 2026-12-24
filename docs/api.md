@@ -471,13 +471,17 @@ every rank enters the collective even when only a subset of ranks called
 `compute()` caching remains intact.
 
 With `dist_sync_on_step=True`, every `forward()` call synchronizes too, so every
-rank must make the same `forward()` and `compute()` calls in the same order. If one
-rank rejects a batch, catches the error and carries on, its next synchronization
-pairs with a different step on the other ranks. Later step means, and even
-`compute()`, can then be wrong without an error, or a rank can wait for the others
-until the process group times out. We therefore check inputs before
-`forward()` and agree across ranks to skip a step, or let the error stop the whole
-run. During evaluation with the default `dist_sync_on_step=False`, a rank may skip
+rank must make the same `forward()` and `compute()` calls in the same order. Before
+each synchronization the ranks compare how many `forward()` calls they have made.
+If `forward()` rejects a batch on one rank and that rank carries on, every rank
+raises `RuntimeError` at the next synchronization, and the metric refuses every
+later one. The comparison has limits. It cannot see a batch that a rank skips
+before calling `forward()`: step means can then be wrong without an error until the
+counts differ at a later synchronization. It does not run with a custom
+`dist_sync_fn`. A rank that stops calling the metric still leaves the others waiting
+until the process group times out. We therefore check inputs before `forward()` and
+agree across ranks to skip a step, or let the error stop the whole run. During
+evaluation with the default `dist_sync_on_step=False`, a rank may skip
 a batch: only `compute()` synchronizes, and it averages the waveforms that were
 accumulated.
 
