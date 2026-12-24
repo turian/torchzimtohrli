@@ -302,7 +302,7 @@ def _gradient(reference, estimate, device):
         value = distance(reference.to(device), x)
     launches = int(device == "cuda")
     assert seen == {"frontend": launches, "walk": launches}, (
-        f"gradient-bearing call launched unexpected kernels: {seen}"
+        f"gradient-bearing call unexpectedly executed fused kernels: {seen}"
     )
     assert len(routes) == 1, f"expected one NSIM call during gradient pass, got {len(routes)}"
     (g,) = torch.autograd.grad(value, x)
