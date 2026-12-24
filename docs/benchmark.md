@@ -211,3 +211,55 @@ We [profile the forward stages](stages.md) before selecting an optimization.
 We compare [a compact alignment prototype](compact-alignment.md) on supplied
 local costs and [replay filterbank coefficients](coefficient-replay.md)
 on identical drive samples. Neither experiment changes public scoring.
+
+## A compiled prototype of the CPU forward stages
+
+We asked whether the CPU forward score can be faster than Google's C++ without
+changing any bit of it. On CPU the package runs its two recurrences as Python
+loops over samples, so one second of audio costs about 1.4 s of one core.
+[`benchmarks/native_forward.py`](../benchmarks/native_forward.py) compiles the
+FIR filters, resonator, rotator bank, alignment and NSIM prefix sums for the
+host CPU. The other stages stay in PyTorch. It is a measurement tool and is not
+part of the installed package.
+
+Drives, energies, alignment paths and distances were bit-identical to the
+package on generated inputs, with PyTorch's scalar, AVX2 and AVX-512 kernels.
+[The test](../tests/test_native_forward.py) repeats this where a compiler is
+available. PyTorch's vector kernels fuse the rotator's multiply and add, so the
+prototype follows the kernel that PyTorch selects. It inherits the package's
+differences from Google, which reached 6 × 10⁻⁸ on these inputs.
+
+We built Google's `pyohrli` at
+[`bca3c9cd`](https://github.com/google/zimtohrli/tree/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94)
+with GCC 14.2 and Highway `7fff3c66` three ways. These were `-O3` with dynamic
+dispatch, the same with the extra math flags of Google's CMake library target,
+and the static SSE2 reference profile. Each time below is the fastest of nine
+interleaved calls on generated mono noise on a Ryzen 9 7950X3D. The one-minute
+load was 20 to 77 on 32 logical CPUs. "Google" is the faster of all three
+builds. With two threads and eight pairs, Google ran in two processes.
+
+| Threads | Pairs | Seconds | Prototype ms | Google ms | Prototype / Google |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 1 | 6.1 | 5.3 | 1.14 |
+| 1 | 1 | 5 | 30.8 | 29.0 | 1.06 |
+| 1 | 1 | 10 | 62.2 | 74.8 | 0.83 |
+| 1 | 8 | 1 | 34.0 | 38.0 | 0.89 |
+| 1 | 8 | 5 | 183.7 | 218.5 | 0.84 |
+| 1 | 8 | 10 | 463.1 | 526.5 | 0.88 |
+| 2 | 1 | 1 | 4.0 | 5.1 | 0.78 |
+| 2 | 1 | 5 | 21.1 | 35.5 | 0.59 |
+| 2 | 1 | 10 | 48.2 | 66.6 | 0.72 |
+| 2 | 8 | 1 | 22.4 | 26.2 | 0.86 |
+| 2 | 8 | 5 | 126.4 | 143.5 | 0.88 |
+| 2 | 8 | 10 | 268.2 | 319.5 | 0.84 |
+
+On one thread the prototype was still slower for one pair of one or five
+seconds. Its two-thread gain for one pair comes from scoring the reference and
+estimate in parallel, which Google's single call does not do. The machine was
+shared, so we treat ratios within 0.2 of one as unresolved.
+
+The installed package is unchanged. On one thread it took 200 to 260 times as
+long as Google for one pair, and about 40 times as long for eight one-second
+pairs. Shipping these kernels would need platform wheels or a compiler on the
+user's machine. We have not measured compile time, peak memory, other CPUs,
+Arm, recorded audio or stereo.
