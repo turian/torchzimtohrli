@@ -15,6 +15,7 @@ _SCRIPT = r"""
 import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("observer", sys.argv[1])
 observer = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = observer  # torch._dynamo imports it by name.
 spec.loader.exec_module(observer)
 print(json.dumps(observer.observe_recipe(sys.stdin.buffer.read())))
 """
