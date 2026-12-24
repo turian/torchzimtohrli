@@ -60,6 +60,23 @@ We use `observe_jit_trace.py` with `verify_wheel.py` to record what eager calls
 and `torch.jit.trace` programs return for the valid and invalid estimates that
 the recipe describes, or what tracing itself raises.
 
+## Real audio that may be shared
+
+We use `observe_fsd50k.py` to record Torch and pinned Google on the
+[CC0 and CC BY clips](https://github.com/turian/verifyzimtohrli/issues/6) named
+by a manifest from the verifier. It reads a source checkout, not an installed
+wheel, so it qualifies no release. It fetches the audio itself, derives the
+estimates stated in its header and prints scores, gradient comparisons and
+input digests. [The launcher](../modal_fsd50k.py) runs it on one Modal L4 with
+a 900 s limit. All 32 clips need two runs.
+
+```sh
+uv run --script tools/modal_fsd50k.py --commit "$COMMIT" --manifest subset.json --run \
+  -- --start 0 --count 16 --eager 2
+uv run --script tools/modal_fsd50k.py --commit "$COMMIT" --manifest subset.json --run \
+  -- --start 16 --count 16
+```
+
 ## Replay controls from inputs alone
 
 We use `observe_controls.py` and `observe_resonator.py` with `verify_wheel.py`
