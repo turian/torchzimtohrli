@@ -616,6 +616,7 @@ _HAS_CHECKPOINT_EARLY_STOP = (
         "reentrant-direct",
         "nonreentrant-square",
         "nonreentrant-square-debug",
+        # The two direct cases are controls: nothing later saves the metric output.
         "nonreentrant-direct",
         "nonreentrant-direct-no-early-stop",
     ],
