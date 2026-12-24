@@ -170,6 +170,19 @@ The proposed 14-pair target is twice sequential Torch throughput on the same
 device and a gain over matched parallel Google. Every individual record
 keeps the speedup verdict blocked.
 
+A blocked run names its cause in `reason`. The first three causes below apply
+to the native profiles.
+
+| `reason` | What happened |
+| --- | --- |
+| `expected one <profile> extension and <wrapper>.py` | The directory has no extension, more than one `_pyohrli*.so`, or no wrapper. |
+| `unexpected native wrapper` or `challenge extension digest mismatch` | A file differs from its pin. |
+| `Google extension needs its independent --google-sha256` | The digest is missing, differs from the extension, or names the challenge extension. |
+| Any other message | An import, file or runtime error stopped the run, for example a missing dependency on the worker. |
+
+The last kind carries the exception text, which can include local paths or
+loader output. We keep such records private until we have read them.
+
 ## Replay Google’s ODAQ listening-test pairs
 
 We follow [Google’s ODAQ trial selection](https://github.com/google/zimtohrli/blob/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94/go/bin/odaq/odaq.go)

@@ -31,7 +31,10 @@ from torchzimtohrli.functional import zimtohrli
 @pytest.fixture(params=["cpu", "cuda"])
 def gradient_device(request):
     if request.param == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA unavailable, CUDA gradient checks remain unmeasured")
+        pytest.skip(
+            "CUDA unavailable, CUDA gradient checks remain unmeasured: "
+            "https://github.com/turian/torchzimtohrli/issues/8"
+        )
     return request.param
 
 

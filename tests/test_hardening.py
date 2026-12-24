@@ -469,7 +469,7 @@ def test_verify_wheel_provenance_checks_and_dynamic_version(tmp_path):
 
     script = Path(__file__).resolve().parents[1] / "tools/verification/verify_wheel.py"
     env_dir, pin, direct_url, wheel_path = _make_fake_venv(
-        tmp_path, "0.9.1", {"hashes": {"sha256": "placeholder"}}
+        tmp_path, "9.9.9", {"hashes": {"sha256": "placeholder"}}
     )
     python = env_dir / "bin/python"
 
@@ -512,7 +512,7 @@ def test_verify_wheel_provenance_checks_and_dynamic_version(tmp_path):
     # Empty archive_info={} must still reject non-file:// URLs, wrong pins, or symlink targets.
     assert verify_wheel._recorded_sha256_matches({}, pin, url=wheel_path.as_uri(), wheel=wheel_path)
     assert not verify_wheel._recorded_sha256_matches(
-        {}, pin, url="https://example.com/torchzimtohrli-0.9.1-py3-none-any.whl", wheel=wheel_path
+        {}, pin, url="https://example.com/torchzimtohrli-9.9.9-py3-none-any.whl", wheel=wheel_path
     )
     assert not verify_wheel._recorded_sha256_matches(
         {}, "0" * 64, url=wheel_path.as_uri(), wheel=wheel_path
@@ -533,7 +533,7 @@ def test_verify_wheel_provenance_checks_and_dynamic_version(tmp_path):
         ("missing-extra", torch_reqs + metrics_req),
         ("unsafe-worker", "Provides-Extra: metrics\n" + torch_reqs.replace("2.15", "2.14.1") + metrics_req),
     ):
-        bad_env, bad_pin, _, _ = _make_fake_venv(tmp_path / case, "0.9.1", {}, meta_extra=bad_meta)
+        bad_env, bad_pin, _, _ = _make_fake_venv(tmp_path / case, "9.9.9", {}, meta_extra=bad_meta)
         res = subprocess.run(
             [str(bad_env / "bin/python"), "-IB", str(script), "--check-only"],
             env={
