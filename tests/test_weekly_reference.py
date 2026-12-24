@@ -5,7 +5,9 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -29,20 +31,41 @@ CASES = {
 }
 
 
+def save(*lines):
+    return f"open(os.environ['GOOGLE_CASES'], 'a').write({chr(10).join(lines) + chr(10)!r})\n"
+
+
+def stage(name, *, failed=0, withheld=0, above=0):
+    """Write what the driver leaves behind for one finished stage."""
+    counts = {"stage": name, "failed_inputs": failed, "withheld": withheld}
+    return (f"print('STAGE {name}: running', flush=True)\n" + save("Comparisons " + json.dumps(counts))
+            + f"print('STAGE_DONE {name} cases=32 above_thresh={above}', flush=True)\n")
+
+
+def finish(code, restarts=0, **stages):
+    report = {"worker_metrics": {"unexpected_restart_count": restarts}, **stages}
+    return f"json.dump({report!r}, open(sys.argv[-1], 'w'))\nsys.exit({code})"
+
+
+def interrupt():
+    time.sleep(1)
+    raise KeyboardInterrupt
+
+
 class WeeklyReference(unittest.TestCase):
-    def run_driver(self, body):
+    def run_driver(self, body, mode="short"):
         with tempfile.TemporaryDirectory() as tmp:
             driver = Path(tmp) / "driver.py"
             driver.write_text("import json, os, sys, time\nprint(sys.argv, flush=True)\n" + body)
             cases = Path(tmp) / "cases"
             cases.touch()
             output = io.StringIO()
-            with (mock.patch.object(reference, "DRIVER", driver), mock.patch.dict(reference.LIMITS, short=3),
+            with (mock.patch.object(reference, "DRIVER", driver), mock.patch.dict(reference.LIMITS, {mode: 3}),
                   mock.patch.dict(os.environ, {reference.saved_cases.FILE: str(cases), "GITHUB_SHA": "test"}),
                   redirect_stdout(output), redirect_stderr(output)):
                 code = 0
                 try:
-                    reference.campaign(Path(tmp), Path("worker"), "short", SEED, 32, 3)
+                    reference.campaign(Path(tmp), Path("worker"), mode, SEED, 32, 3)
                 except SystemExit as stopped:
                     code = stopped.code
         return code, output.getvalue()
@@ -56,14 +79,74 @@ class WeeklyReference(unittest.TestCase):
                 self.assertNotIn(str(SEED), output)
 
     def test_restarted_worker_is_not_a_difference(self):
-        report = {"worker_metrics": {"unexpected_restart_count": 1}}
-        code, output = self.run_driver(
-            STAGE + f"print('STAGE_DONE short cases=32 above_thresh=0')\njson.dump({report!r}, open(sys.argv[-1], 'w'))\nsys.exit(1)")
+        # The driver finishes its later stages after a restart or a withheld input.
+        for restarts, kind in ((1, "worker error"), (0, "withheld input")):
+            code, output = self.run_driver(
+                stage("tied", withheld=1) + stage("short") + finish(1, restarts))
+            self.assertEqual(code, 2, output)
+            self.assertIn(f"NOT MEASURED {kind} in short, stage tied", output)
+
+    def test_names_the_stage_that_differed(self):
+        later = stage("short") + stage("long") + finish(1)
+        record = save("Saved comparison " + json.dumps({"stage": "tied", "failed": True}))
+        for body in (stage("tied", failed=1), stage("tied", above=1), "print('STAGE tied: running')\n" + record):
+            code, output = self.run_driver(stage("adversarial") + body + later, "all")
+            self.assertEqual(code, 1, output)
+            self.assertIn("FAIL numerical difference in all, stage tied", output)
+
+    def test_worker_that_never_starts_is_a_setup_failure(self):
+        """Use the real worker class, with programs that end at once, do not exist or stop later."""
+        start = (f"sys.path.insert(0, {str(reference.HARNESS)!r})\nfrom protocol import PersistentPyohrliWorker\n"
+                 "print('STAGE gates: running', flush=True)\n"
+                 "with PersistentPyohrliWorker(%r, startup_timeout_s=1) as worker:\n    worker.ping()\n")
+        once = ("import os, sys; from protocol import GOOGLE_ZIMTOHRLI_COMMIT as commit; "
+                "open('started', 'x'); print('READY', 'SSE2', '0x4000', '0x4000', 'stand-in', commit, sep='\\t', flush=True); input()")
+        for command, kind in (([sys.executable, "-c", "raise SystemExit(3)"], "setup failure"),
+                              ([sys.executable, "-c", "import time; time.sleep(9)"], "setup failure"),
+                              (["/no/such/worker"], "setup failure"),
+                              ([sys.executable, "-c", once], "worker error")):
+            with self.subTest(command):
+                # The last program also fails to restart, which is not a failed first start.
+                code, output = self.run_driver(
+                    f"os.chdir(os.path.dirname(__file__))\nos.environ['PYTHONPATH'] = {str(reference.HARNESS)!r}\n" + start % command, "all")
+                self.assertEqual(code, 2, output)
+                self.assertIn(f"NOT MEASURED {kind} in all, stage gates", output)
+
+    def test_incomplete_coverage(self):
+        code, output = self.run_driver(stage("short") + finish(0, short={"cases": 31, "paths_checked": 31}))
         self.assertEqual(code, 2, output)
-        self.assertIn("worker error in short, stage short", output)
+        self.assertIn("NOT MEASURED incomplete coverage in short, stage short", output)
+
+    def test_run_stopped_from_outside(self):
+        for body, expected, line in (
+                ("", 2, "NOT MEASURED run stopped in short, stage short"),
+                (stage("tied", failed=1), 1, "FAIL numerical difference in short, stage tied")):
+            with mock.patch.object(reference, "watch", side_effect=lambda *_: interrupt()):
+                code, output = self.run_driver(body + STAGE + "time.sleep(60)")
+            self.assertEqual(code, expected, output)
+            self.assertIn(line, output)
+
+    def test_names_failures_of_steps_in_this_process(self):
+        count = "Comparisons " + json.dumps({"stage": "branches", "failed_inputs": 1, "withheld": 0}) + "\n"
+        for error, text, expected, line in (
+                (ValueError(SEED), "", 2, "driver error"), (ValueError(SEED), count, 1, "numerical difference"),
+                (AssertionError(SEED), "", 2, "failed control or internal check"),
+                (KeyboardInterrupt(SEED), "", 2, "run stopped"), (KeyboardInterrupt(SEED), count, 1, "numerical difference"),
+                (SystemExit("Never reached"), "", 2, "incomplete coverage")):
+            with self.subTest(line), tempfile.TemporaryDirectory() as tmp:
+                cases, output = Path(tmp) / "cases", io.StringIO()
+                cases.touch()
+                with (mock.patch.dict(os.environ, {reference.saved_cases.FILE: str(cases)}), redirect_stderr(output),
+                      self.assertRaises(SystemExit) as stopped, reference.named("outer"), reference.named("branches")):
+                    cases.write_text(text)
+                    raise error
+                self.assertEqual(stopped.exception.code, expected)
+                self.assertIn(f"{line} in branches\n", output.getvalue())
+                self.assertNotIn("outer", output.getvalue())
+                self.assertNotIn(str(SEED), output.getvalue())
 
     def test_saved_failure_outranks_a_later_hang(self):
-        saved = "open(os.environ['GOOGLE_CASES'], 'a').write('Saved comparison {\"failed\": %s}\\n')\n"
+        saved = "open(os.environ['GOOGLE_CASES'], 'a').write('Saved comparison {\"stage\": \"short\", \"failed\": %s}\\n')\n"
         for failed, expected in (("true", 1), ("false", 2)):
             code, output = self.run_driver(STAGE + saved % failed + "time.sleep(60)")
             self.assertEqual(code, expected, output)
@@ -71,10 +154,10 @@ class WeeklyReference(unittest.TestCase):
 
     def test_difference_counts_after_its_input_is_refused(self):
         pair = {"reference": ["a"], "estimate": ["b"]}
-        lines = ("Saved comparison " + json.dumps({"failed": True, "samples_sha256": pair}),
+        lines = ("Saved comparison " + json.dumps({"stage": "short", "failed": True, "samples_sha256": pair}),
                  "Refused comparison hashes " + json.dumps([["a", "b"]]),
-                 "Comparisons " + json.dumps({"failed_inputs": 1}))
-        body = STAGE + CRASH + f"open(os.environ['GOOGLE_CASES'], 'a').write({chr(10).join(lines) + chr(10)!r})\n"
+                 "Comparisons " + json.dumps({"stage": "short", "failed_inputs": 1, "withheld": 1}))
+        body = STAGE + CRASH + save(*lines)
         code, output = self.run_driver(body + "raise ProtocolError(sys.argv)")
         self.assertEqual(code, 1, output)
 
