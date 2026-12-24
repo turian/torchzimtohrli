@@ -204,9 +204,16 @@ def _recomputed(reference, estimate, v):
     return torch.autograd.grad(d, e)
 
 
+def _offloaded(reference, estimate, v):
+    e = estimate.clone().requires_grad_()
+    with torch.autograd.graph.save_on_cpu():
+        d = distance(reference, e)
+    return torch.autograd.grad(d, e)
+
+
 @pytest.mark.parametrize("transform,adjoints", [
     (_forward_mode, 0), (_forward_over_reverse, 0), (_closed_over, 0),
-    (_batched_rows, 1), (_dual_cotangent, 1), (_twice, 2), (_recomputed, 1),
+    (_batched_rows, 1), (_dual_cotangent, 1), (_twice, 2), (_recomputed, 0), (_offloaded, 0),
 ])
 def test_other_derivatives_match_and_use_the_expected_path(monkeypatch, transform, adjoints):
     a, x = waveform_pair(BLOCK + 40)
@@ -221,45 +228,166 @@ def test_other_derivatives_match_and_use_the_expected_path(monkeypatch, transfor
         assert right.any() and torch.equal(left, right)
 
 
-def _vmap_pullback(score, estimate, seeds):
-    return torch.func.vmap(lambda c: torch.autograd.grad(score, estimate, c)[0])(seeds)
+def _by_vmap(out, wrt, seeds):
+    return torch.func.vmap(lambda c: torch.autograd.grad(out, wrt, c)[0])(seeds)
 
 
-def _batched_pullback(score, estimate, seeds):
-    return torch.autograd.grad(score, estimate, seeds, is_grads_batched=True)[0]
+def _by_nested_vmap(out, wrt, seeds):
+    inner = torch.func.vmap(lambda c: torch.autograd.grad(out, wrt, c)[0])
+    return torch.func.vmap(inner)(seeds[None])[0]
 
 
-def _checkpointed_outcome(monkeypatch, pullback, shape, check, early_stop):
-    """Compare batched gradients through a checkpoint with the recorded rows."""
+def _by_batch(out, wrt, seeds):
+    return torch.autograd.grad(out, wrt, seeds, is_grads_batched=True)[0]
+
+
+def _random_pair(shape):
     gen = torch.Generator().manual_seed(3)
     reference = torch.rand(shape, generator=gen) * 1.6 - 0.8
-    e = (reference * 0.5 + 0.1 * torch.rand(shape, generator=gen)).requires_grad_()
-    seeds = (torch.arange(2.0 * shape[0] * shape[1]) - 1.25).reshape(2, *shape[:2])
-    score = lambda e: distance_batch(reference, e, reduction="none")
+    return reference, reference * 0.5 + 0.1 * torch.rand(shape, generator=gen)
+
+
+# Function of the reference, estimate and a weight, the weight's shape, and the
+# operand to differentiate. Work outside the score saves tensors of its own.
+REGIONS = {
+    "scalar weight after": (lambda a, e, w: distance_batch(a, e).sum() + w.sin(), (), "w"),
+    "128 weights after": (lambda a, e, w: distance_batch(a, e).sum() + w.sin().sum(), (128,), "w"),
+    "one weight after": (lambda a, e, w: distance_batch(a, e).sum() + w.sin().sum(), (1,), "w"),
+    "learned loss weight": (lambda a, e, w: distance_batch(a, e).sum() * w.exp() + w, (), "w"),
+    "second loss after": (
+        lambda a, e, w: distance_batch(a, e).sum() + (e - a).square().mean(), (), "e"),
+    "weight before": (lambda a, e, w: w.sin() + distance_batch(a, e).sum(), (), "w"),
+}
+
+
+def _region_gradients(monkeypatch, region, shape, pullback, early_stop=True):
+    """Gradients through an unchecked checkpoint, then through the recorded graph."""
+    function, weights, operand = REGIONS[region]
+    reference, estimate = _random_pair(shape)
+    e = estimate.requires_grad_()
+    w = torch.linspace(0.2, 0.9, max((1, *weights))).reshape(weights).requires_grad_()
+    wrt, seeds = {"e": e, "w": w}[operand], torch.tensor([1.0, -2.0])
     with monkeypatch.context() as patch:
         _recorded(patch)
-        recorded = score(e)
-        rows = [torch.autograd.grad(recorded, e, c, retain_graph=True)[0] for c in seeds]
+        out = function(reference, e, w)
+        rows = [torch.autograd.grad(out, wrt, c, retain_graph=True)[0] for c in seeds]
     with set_checkpoint_early_stop(early_stop):
-        checkpointed = checkpoint(score, e, use_reentrant=False, determinism_check=check)
-        try:
-            actual = pullback(checkpointed, e, seeds)
-        except RuntimeError:  # CheckpointError is a subclass.
-            return "raised"
-    return "equal" if torch.equal(actual, torch.stack(rows)) else "different"
+        out = checkpoint(
+            lambda e, w: function(reference, e, w), e, w,
+            use_reentrant=False, determinism_check="none",
+        )
+        return pullback(out, wrt, seeds), torch.stack(rows)
 
 
 @pytest.mark.parametrize("early_stop", [True, False])
-@pytest.mark.parametrize("check", ["default", "none"])
-@pytest.mark.parametrize("shape", [(1, 1, 300), (2, 2, BLOCK + 40)])
-def test_batched_backward_through_a_checkpoint_is_equal_or_raises(
-    monkeypatch, shape, check, early_stop
-):
-    # Under torch.func.vmap the recomputation records other operations, and
-    # determinism_check="none" stops PyTorch from comparing the saved tensors.
-    settings = shape, check, early_stop
-    assert _checkpointed_outcome(monkeypatch, _vmap_pullback, *settings) in ("equal", "raised")
-    assert _checkpointed_outcome(monkeypatch, _batched_pullback, *settings) == "equal"
-    # A wrong gradient that raises nothing must be reported as different.
-    _plant(monkeypatch, *MISTAKES["decay detached from one accumulator"])
-    assert _checkpointed_outcome(monkeypatch, _batched_pullback, *settings) == "different"
+@pytest.mark.parametrize("shape", [(1, 1, 2), (1, 1, 300), (2, 2, BLOCK + 1)])
+@pytest.mark.parametrize("region", REGIONS)
+def test_checkpointed_regions_match_inside_vmap(monkeypatch, region, shape, early_stop):
+    for pullback in (_by_vmap, _by_nested_vmap, _by_batch):
+        actual, expected = _region_gradients(monkeypatch, region, shape, pullback, early_stop)
+        assert expected.any() and torch.equal(actual, expected), pullback.__name__
+
+
+def test_a_checkpoint_that_changes_path_gives_a_wrong_gradient(monkeypatch):
+    # Without the hook test, the recomputation inside vmap uses the recorded
+    # graph and the forward does not. This region then fails silently.
+    monkeypatch.setattr(_resonator, "_saved_tensors_hooks_active", lambda: False)
+    actual, expected = _region_gradients(monkeypatch, "scalar weight after", (1, 1, 300), _by_vmap)
+    assert (actual - expected).abs().amax() > 1
+
+
+@pytest.mark.parametrize("samples", [1, 2, 5, 17, 40])
+@pytest.mark.parametrize("batch,channels", [(1, 1), (2, 2)])
+def test_short_checkpointed_scores_match_inside_vmap(monkeypatch, batch, channels, samples):
+    reference, estimate = _random_pair((batch, channels, samples))
+    e = estimate.requires_grad_()
+    seeds = (torch.arange(2.0 * batch * channels) - 1.25).reshape(2, batch, channels)
+    score = lambda e: distance_batch(reference, e, reduction="none")
+    with monkeypatch.context() as patch:
+        _recorded(patch)
+        out = score(e)
+        rows = [torch.autograd.grad(out, e, c, retain_graph=True)[0] for c in seeds]
+    out = checkpoint(score, e, use_reentrant=False, determinism_check="none")
+    assert torch.equal(_by_vmap(out, e, seeds), torch.stack(rows))
+
+
+def _checkpoint(function, *args):
+    return checkpoint(function, *args, use_reentrant=False)
+
+
+def _under_user_hooks(function, e):
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: t.clone(), lambda t: t):
+        return function(e)
+
+
+# Each wraps the score in at least one checkpoint.
+NESTINGS = {
+    "one checkpoint": lambda f, e: _checkpoint(f, e),
+    "nested checkpoints": lambda f, e: _checkpoint(lambda e: _checkpoint(f, e), e),
+    "checkpoint inside user hooks": lambda f, e: _under_user_hooks(lambda e: _checkpoint(f, e), e),
+    "user hooks inside a checkpoint": lambda f, e: _checkpoint(lambda e: _under_user_hooks(f, e), e),
+}
+
+
+@pytest.mark.parametrize("early_stop", [True, False])
+@pytest.mark.parametrize("nesting", NESTINGS)
+def test_forward_and_recomputation_take_the_same_path(monkeypatch, nesting, early_stop):
+    a, x = waveform_pair(BLOCK + 40)
+    expected = _twice(a, x, None)[0]
+    plain, choices = _resonator._plain_reverse, []
+
+    def observed(*tensors):
+        choices.append(plain(*tensors))
+        return choices[-1]
+
+    for module in (_filterbank, _resonator):
+        monkeypatch.setattr(module, "_plain_reverse", observed)
+    e = x.clone().requires_grad_()
+    with set_checkpoint_early_stop(early_stop):
+        d = NESTINGS[nesting](lambda e: distance(a, e), e)
+        seen = len(choices)
+        for retain in (True, False):
+            before = len(choices)
+            (grad,) = torch.autograd.grad(d, e, retain_graph=retain)
+            assert torch.equal(grad, expected)
+            # Each backward pass recomputes the score and chooses again, unless
+            # the user's inner hooks kept its tensors from the checkpoint.
+            assert (len(choices) > before) != (nesting == "user hooks inside a checkpoint")
+    assert seen and not any(choices)
+
+
+def test_disabled_hooks_do_not_disable_the_adjoint(monkeypatch):
+    a, x = waveform_pair(BLOCK + 40)
+    with torch.autograd.graph.disable_saved_tensors_hooks("hooks are disabled"):
+        assert not _resonator._saved_tensors_hooks_active()
+        fast, recorded = _both(monkeypatch, lambda: _twice(a, x, None)[0])
+        assert torch.equal(fast, recorded)
+        # The check restores the caller's setting and message.
+        with pytest.raises(RuntimeError, match="hooks are disabled"):
+            _checkpoint(lambda e: distance(a, e), x.clone().requires_grad_())
+
+
+def test_checkpointed_forward_inside_vmap_matches(monkeypatch):
+    a, x = waveform_pair(BLOCK + 40)
+
+    def gradient(score):
+        e = x.clone().requires_grad_()
+        rows = torch.func.vmap(lambda c: c * score(e))(torch.tensor([1.0, -2.0]))
+        return torch.autograd.grad(rows.sum(), e)[0]
+
+    def checkpointed(check):
+        return gradient(lambda e: checkpoint(
+            lambda e: distance(a, e), e, use_reentrant=False, determinism_check=check))
+
+    with monkeypatch.context() as patch:
+        _recorded(patch)
+        expected = gradient(lambda e: distance(a, e))
+        try:
+            checkpointed("default")
+        except RuntimeError as error:
+            if "_NoopSaveInputs" not in str(error):
+                raise
+            pytest.skip("this PyTorch cannot run a checkpoint inside vmap")
+    assert expected.any()
+    for check in ("default", "none"):
+        assert torch.equal(checkpointed(check), expected)

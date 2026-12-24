@@ -256,15 +256,11 @@ channel lanes are independent to the bit, we compute per-example gradients in
 one backward pass through `zimtohrli(preds, target).sum()` (or
 `zimtohrli(preds, target, channel_dim=-2).sum()`).
 
-On CPU, a score under `torch.utils.checkpoint.checkpoint(..., use_reentrant=False)`
-needs its forward and backward passes on the same side of `torch.func.vmap`.
-With only one of them inside, the recomputation records different operations
-from the [original forward pass](filterbank.md#cpu-backward), and backward raises
-a `CheckpointError` or another `RuntimeError`. In the mono and stereo cases we
-tried, backward either raised or matched the recorded graph, even with
-`determinism_check="none"` and with early stopping on or off.
-`torch.autograd.grad(..., is_grads_batched=True)` or one backward pass per
-cotangent works.
+Inside any saved-tensor hook, including non-reentrant
+`torch.utils.checkpoint.checkpoint` and `torch.autograd.graph.save_on_cpu`, we
+use the graph that PyTorch records. A checkpoint therefore takes the same path
+in its forward pass and its recomputation. These calls do not get the speed or
+memory savings of the [CPU adjoint](filterbank.md#cpu-backward).
 
 The `B*C*T <= 16,384` autograd cap bounds only **primal input elements** for a
 single first-order forward or reverse pass. Dense transforms (`jacrev`,

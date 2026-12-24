@@ -1,6 +1,8 @@
 """Check the resonator carry inside the public scorer, before the rotator bank."""
 
+import pytest
 import torch
+import torch.utils.checkpoint
 
 from tools.probe_gradients import waveform_pair
 from torchzimtohrli import _api, _resonator
@@ -56,3 +58,54 @@ def test_detached_resonator_changes_late_energy_and_distance_gradients(monkeypat
     assert torch.equal(broken_ds[595:], ds[595:])
     for restored, original in zip(readout(), (energy, score, de, ds), strict=True):
         assert torch.equal(restored, original)
+
+
+def test_hook_detection_leaves_every_setting_alone():
+    # The smoke tests run this file on the oldest PyTorch we support.
+    active = _resonator._saved_tensors_hooks_active
+    graph = torch.autograd.graph
+    assert not active()
+    outer, inner = [], []
+    with graph.saved_tensors_hooks(lambda t: outer.append(1) or t, lambda t: t):
+        with graph.saved_tensors_hooks(lambda t: inner.append(1) or t, lambda t: t):
+            assert active() and active()
+            torch.ones(2, requires_grad=True).exp()
+        assert active() and inner and not outer
+        torch.ones(2, requires_grad=True).exp()
+        assert outer
+    assert not active()
+    with graph.save_on_cpu():
+        assert active()
+    with graph.disable_saved_tensors_hooks("caller's message"):
+        assert not active()
+        with pytest.raises(RuntimeError, match="caller's message"):
+            with graph.save_on_cpu():
+                pass
+    # torch.func.grad disables hooks, and still does after we ask.
+    def transformed(x):
+        assert not active()
+        with pytest.raises(RuntimeError, match="saved tensor hooks"):
+            with graph.save_on_cpu():
+                pass
+        return x.sin()
+
+    torch.func.grad(transformed)(torch.tensor(1.0))
+    with graph.save_on_cpu():  # The check left hooks enabled.
+        assert active()
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_checkpointed_work_after_the_score_keeps_its_gradient(monkeypatch, fault):
+    # Without hook detection the recomputation inside vmap saves different
+    # tensors from the forward, and w silently receives a wrong gradient.
+    if fault:
+        monkeypatch.setattr(_resonator, "_saved_tensors_hooks_active", lambda: False)
+    target, preds = waveform_pair(300)
+    preds.requires_grad_()
+    w, seeds = torch.tensor(0.8, requires_grad=True), torch.tensor([1.0, -2.0])
+    loss = torch.utils.checkpoint.checkpoint(
+        lambda p, w: zimtohrli(p, target) + w.sin(), preds, w,
+        use_reentrant=False, determinism_check="none",
+    )
+    grads = torch.func.vmap(lambda c: torch.autograd.grad(loss, w, c)[0])(seeds)
+    assert torch.allclose(grads, seeds * w.cos()) != fault

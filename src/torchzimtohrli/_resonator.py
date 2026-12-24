@@ -74,14 +74,35 @@ def _dot32(windows: Tensor, taps: Tensor) -> Tensor:
     return lanes[..., 0] + lanes[..., 1]
 
 
+def _saved_tensors_hooks_active() -> bool:
+    """Whether a saved-tensor hook, such as a checkpoint's, is on PyTorch's stack.
+
+    PyTorch refuses to disable hooks while one is active, and restores the
+    caller's setting either way. Any other refusal also counts as active, which
+    selects the slower recorded graph.
+    """
+    try:
+        with torch.autograd.graph.disable_saved_tensors_hooks("checking for active hooks"):
+            return False
+    except RuntimeError:
+        return True
+
+
 def _plain_reverse(*tensors: Tensor) -> bool:
     """Whether only CPU reverse mode can differentiate this call.
 
-    Forward-mode duals and torch.func transforms keep the recorded operations.
-    An active transform matters even when it wraps none of these tensors.
+    Forward-mode duals, torch.func transforms and saved-tensor hooks keep the
+    recorded operations. An active transform matters even when it wraps none
+    of these tensors.
+
+    A non-reentrant checkpoint matches saved tensors by position. Its forward
+    and its recomputation both run under hooks, so the hook test sends both to
+    the recorded graph. Without it they can differ, and the checkpoint can
+    return a wrong gradient silently.
     """
     return (
         torch.is_grad_enabled()
+        and not _saved_tensors_hooks_active()
         and not torch._C._are_functorch_transforms_active()
         and any(t.requires_grad for t in tensors)
         and all(

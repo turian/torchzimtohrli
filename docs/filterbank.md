@@ -94,10 +94,12 @@ autograd's order, and on our signals the first derivatives agree
 tests plant a dropped carry, a lost overlap, a missing decay and reversed
 operands in the adjoint, and reject each one.
 
-With `create_graph=True`, forward-mode tangents, `torch.func` transforms or
-CUDA inputs we differentiate the original operations. The outer pass of a
-Hessian product also crosses the adjoint. It sums in a different order and
-agreed with the recorded graph to 1.2e-6 relative error.
+With `create_graph=True`, forward-mode tangents, `torch.func` transforms,
+saved-tensor hooks or CUDA inputs we differentiate the original operations.
+Checkpointed scores therefore gain nothing: a non-reentrant checkpoint matches
+saved tensors by position, so its two passes must record the same operations.
+The outer pass of a Hessian product also crosses the adjoint. It sums in a
+different order and agreed with the recorded graph to 1.2e-6 relative error.
 
 We timed forward plus backward on an eight-vCPU Intel Xeon Linux box with
 PyTorch 2.14.1 and one thread, differentiating the estimate. Each entry is the
@@ -118,8 +120,7 @@ calls from ten processes on another box because short calls were noisy.
 
 The gain is largest for a few long lanes and vanishes for the widest batch,
 where arithmetic outweighs the cost of recording. Times and ratios vary between
-machines: three measurements of the long mono pair on other boxes, before we
-grouped the adjoint in 16-sample steps, gave 2.1 to 2.9.
+machines. Across five boxes, the long mono pair gave 2.0 to 2.9.
 
 For the long mono pair only, resident memory grew by a median of 272 MiB before
 backward with the recorded graph and 73 MiB with the adjoint. The serial
