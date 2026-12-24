@@ -71,7 +71,10 @@ We regenerate the input hashes and recompute medians, throughput and
 per-channel differences. The output ratio divides Google’s median by
 Torch’s median. A value below one means Google took less time. We reject
 unequal inputs, mismatched timing boundaries, malformed samples and
-inconsistent summaries. A matching report cannot authenticate the binaries
+inconsistent summaries. We also reject a Google report that carries a field
+only the Torch scorer writes. The output names the requested `backend` and the
+`resolved_backend` observed in the Torch run. Reports from earlier harnesses
+did not observe dispatch, so both read `UNRECORDED`. A matching report cannot authenticate the binaries
 that generated it. We require the independent release checks separately.
 
 ## Match the inputs

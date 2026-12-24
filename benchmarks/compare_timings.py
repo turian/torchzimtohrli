@@ -30,6 +30,12 @@ BATCHES_BY_HARNESS = {
 }
 WRAPPER = "60e5b898692db1a81c3167b8f79fc83dd1493d71638571beec390f8d3cc57c27"
 CHALLENGE = "12ff9334b8ea5685fd058411a198263cfad5c7220ff56eb7e35646f955e27dfd"
+# Fields measure.py writes for the Torch scorer and never for a native one.
+TORCH_ONLY = frozenset((
+    "torch", "torch_git_version", "torch_build_sha256", "torch_cuda_build", "torchzimtohrli",
+    "scorer_sha256", "api", "operand_order", "inference_mode", "ambient_autocast", "call_shape",
+    "backend", "resolved_backend",
+))
 SAMPLES = {"latency": 512, "checkpoint": 384_000, "stress": 480_000}
 
 
@@ -112,6 +118,8 @@ def _validate(row, *, google):
     case = row.get("case")
     _require(isinstance(case, str) and samples == SAMPLES.get(case), "case length")
     _require(samples <= 384_000 or batch * channels <= 28, "stress extent")
+    if google:
+        _require(TORCH_ONLY.isdisjoint(row), "Torch-only fields")
     if not google and harness in DISPATCH_HARNESSES:
         fixed["backend"] = "auto"
         # The reviewed automatic selector always uses eager Torch for short inputs.
@@ -229,10 +237,9 @@ def compare(google, functional):
         "numerical_parity": "UNMEASURED",
         "speedup": "BLOCKED",
     }
-    if functional["harness_sha256"] in DISPATCH_HARNESSES:
-        result.update(
-            backend=functional["backend"], resolved_backend=functional["resolved_backend"]
-        )
+    # Reports from before dispatch was observed cannot say which backend ran.
+    for key in ("backend", "resolved_backend"):
+        result[key] = functional.get(key, "UNRECORDED")
     return result
 
 

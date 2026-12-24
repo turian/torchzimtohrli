@@ -156,8 +156,10 @@ def energy_observations(trace):
         "expected": tail[state], "observed": reset[state],
         "energy_sha256": hashlib.sha256(energy).hexdigest(),
     }
-    if (trace["reset_control"] != witness or tail[state] == reset[state]
-            or tail[drive] == reset[drive]):
+    control = trace["reset_control"]
+    # Dictionary equality alone would accept 564.0 as the sample coordinate.
+    if (control != witness or type(control["sample"]) is not int
+            or tail[state] == reset[state] or tail[drive] == reset[drive]):
         raise ValueError("missing or ineffective reset control")
     dropped = trace["native_carry_control"]
     change = dropped["energy"]
@@ -196,6 +198,7 @@ def load_stage(stage):
     if (
         control["case"] != "delayed"
         or control["fault"] != "omit_linear"
+        or type(control["sample"]) is not int
         or control["sample"] != 0
         or control["drive"] != first[-1]
         or control["altered_drive"] != first[OPERANDS.index("x_after")]
@@ -333,6 +336,12 @@ def measure_energy(decoded, observations, *, word_cases=None):
                 "id": name, "frames": [words(row) for row in pair], "carry": words(overlap_row),
             })
     return {**summary, **overlap}, {"frames": first, "carry": first_carry}
+
+
+def _vacant(destination):
+    """Say whether a new file can be linked at this name, without creating it."""
+    return (destination.parent.is_dir() and not destination.is_symlink()
+            and not destination.exists())
 
 
 def _publish(record, destination):
@@ -993,27 +1002,45 @@ def main(argv=None):
     try:
         if (
             args.energy_words and args.difference
-            and args.difference.resolve() == args.energy_words.resolve()
+            # Folding case also catches aliases on case-insensitive filesystems.
+            and str(args.difference.resolve()).casefold()
+            == str(args.energy_words.resolve()).casefold()
         ):
             print("BLOCKED: private outputs need separate destinations")
             return 2
+        if args.energy_words and not _vacant(args.energy_words):
+            print("BLOCKED: could not publish the private energy record")
+            return 2
+        if args.difference and not _vacant(args.difference):
+            print("WARN: could not save the private diagnostic")
+            args.difference = None
         decoded, trace, filter_sha256 = load_stage(args.stage)
+        observations = energy_observations(trace)
+    except (ValueError, TypeError, KeyError, IndexError, struct.error):
+        print("BLOCKED: invalid native filter stage or operands")
+        return 2
+    except OSError:
+        print("BLOCKED: native stage or Torch environment unavailable")
+        return 2
+    # The stage is valid from here on, so an exception comes from scoring it.
+    try:
         difference = compare(decoded)
         if difference:
             return report_failure(difference, args.difference)
         print("PASS: CPU resonator, 5 cases x 565 samples x 7 operands x 2 schedules")
-        summary, first = measure_energy(decoded, energy_observations(trace), word_cases=word_cases)
+        summary, first = measure_energy(decoded, observations, word_cases=word_cases)
     except InvalidEnergy as error:
         field, mismatch = error.args
         return report_failure(
             {"schedule": "supplied", "field": field, "mismatch": mismatch}, args.difference
         )
-    except (ValueError, TypeError, KeyError, IndexError, struct.error):
-        print("BLOCKED: invalid native filter stage or operands")
-        return 2
-    except (OSError, RuntimeError, ImportError):
+    except ImportError:
         print("BLOCKED: native stage or Torch environment unavailable")
         return 2
+    except Exception as error:
+        # The type alone, since a message can quote private operands or paths.
+        print("FAIL scoring raised", type(error).__name__)
+        return 1
     if args.energy_words:
         try:
             digest = _publish({

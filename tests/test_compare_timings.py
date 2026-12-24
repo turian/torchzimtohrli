@@ -102,7 +102,15 @@ class CompareTimings(unittest.TestCase):
             del functional["backend"], functional["resolved_backend"]
             result = timing.compare(google, functional)
             self.assertEqual(result["harness_sha256"], previous)
-            self.assertNotIn("resolved_backend", result)
+            self.assertEqual(result["backend"], "UNRECORDED")
+            self.assertEqual(result["resolved_backend"], "UNRECORDED")
+
+    def test_google_report_rejects_torch_only_fields(self):
+        for key in sorted(timing.TORCH_ONLY):
+            google, functional = reports()
+            google[key] = functional.get(key, "planted")
+            with self.assertRaisesRegex(ValueError, "Torch-only fields"):
+                timing.compare(google, functional)
 
     def test_only_a_supported_long_call_can_report_automatic_fusion(self):
         google, functional = reports()

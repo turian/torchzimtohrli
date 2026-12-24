@@ -171,10 +171,36 @@ def test_private_energy_words_cli(tmp_path, capsys, monkeypatch):
 
     words.write_bytes(b"keep")
     assert probe.main(args) == 2 and words.read_bytes() == b"keep"
-    assert capsys.readouterr().out.splitlines() == [
-        baseline[0], "BLOCKED: could not publish the private energy record",
-    ]
+    # A taken destination blocks the run before any scoring.
+    assert capsys.readouterr().out == "BLOCKED: could not publish the private energy record\n"
     words.unlink()
+    difference.unlink()
+    difference.write_bytes(b"keep")
+    assert probe.main([*args, "--difference", str(difference)]) == 0
+    assert difference.read_bytes() == b"keep"
+    assert capsys.readouterr().out.startswith("WARN: could not save the private diagnostic\nPASS")
+    words.unlink()
+    assert probe.main([*args, "--difference", str(tmp_path / "PRIVATE-WORDS")]) == 2
+    assert capsys.readouterr().out == "BLOCKED: private outputs need separate destinations\n"
+
+    def fail(*args, **kwargs):
+        raise ValueError("private detail")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(bank, "frame_energy", fail)
+        assert probe.main([str(tmp_path)]) == 1
+        output = capsys.readouterr().out
+        assert output.splitlines()[-1] == "FAIL scoring raised ValueError"
+        assert "private detail" not in output
+
+    for control, key in (("control", "sample"), ("reset_control", "sample")):
+        value = stage[control][key]
+        stage[control][key] = float(value)
+        save()
+        assert probe.main([str(tmp_path)]) == 2
+        assert "invalid native filter stage" in capsys.readouterr().out
+        stage[control][key] = value
+    digest = save()
     measured = tmp_path / "private-observation"
     assert probe.main([*args, "--difference", str(measured)]) == 0
     assert json.loads(measured.read_bytes())["status"] == "MEASURED"
