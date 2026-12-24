@@ -235,6 +235,25 @@ def test_other_uses_match_and_take_the_expected_path(adjoints, transform, kernel
         assert _error(a, e) < RELATIVE
 
 
+def test_gradients_run_on_the_callers_stream():
+    # Delayed copies feed the inputs. Work on another stream would read zeros.
+    source, target = _pair(SHORT)
+    expected = _score(source, target)
+    late_preds, late_target = torch.zeros_like(source), torch.zeros_like(target)
+    torch.cuda.synchronize()
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        torch.cuda._sleep(200_000_000)
+        late_preds.copy_(source)
+        late_target.copy_(target)
+        actual = _score(late_preds, late_target)
+        # Reuse freed memory at once, as a training loop would.
+        for a in actual:
+            torch.full_like(a, float("nan"))
+    stream.synchronize()
+    assert all(torch.equal(a, e) for a, e in zip(actual, expected, strict=True))
+
+
 def test_explicit_backends_keep_their_contracts(adjoints):
     preds, target, _ = _inputs()
     with pytest.raises(RuntimeError, match="cannot track gradients"):
