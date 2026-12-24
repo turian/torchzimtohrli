@@ -28,6 +28,15 @@ the leftover elements. That broke ties between quiet repeated frames, so three
 copies of one pair in a batch could score 0.0326 and 0.0338. On CPU we evaluate
 the power on strided memory, where Torch calls `std::pow` for every element.
 
+The order of the 128 additions can also change the last bit of a cost and break
+a tie. On CPU we add in the order of Google’s SSE2 build: every fourth square
+goes to one of four totals $t_0,\ldots,t_3$, then we form
+$(t_0+t_2)+(t_1+t_3)$. Google’s other builds can differ. SSE4 and 128-bit NEON
+use the same order, AVX2 keeps eight totals and AVX-512 keeps sixteen. CUDA
+keeps Torch’s own sum. We have not measured whether CPU and CUDA agree on
+such ties. We only know constructed frames that trigger a difference, not a
+recording.
+
 For example, take one-bin frames $a=(0,0,8)$ and $b=(0,0,0)$, already
 scaled. From $(1,1)$ we choose $(1,2)$ at zero cost and stop. Tracing back
 from $(2,2)$ includes the unmatched 8. This [independent alignment
