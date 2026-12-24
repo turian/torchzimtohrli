@@ -70,7 +70,7 @@ they do not appear when we unpack the tuple.
 | `sample_count`, `hop_samples` | integers | Input samples per channel and the 564-sample spacing between frame labels |
 
 We choose an explicit clock in `alignment.windows(count, clock=...)`.
-Use `"reference"` or `"degraded"` for a given signal. Use `"later"` only
+We use `"reference"` or `"degraded"` for a given signal and `"later"` only
 for joint progress, which assigns each step to the larger index.
 We split the full duration into `count` equal half-open intervals, with
 one to `sample_count` windows. Frame `i` belongs to interval
@@ -78,7 +78,7 @@ one to `sample_count` windows. Frame `i` belongs to interval
 
 All window fields have shape `[..., C, count]`. We count repeated
 assignments in `step_counts` and distinct frame labels in `visited_frames`.
-Compare the latter with `total_frames` for partial coverage.
+We compare the latter with `total_frames` for partial coverage.
 `has_steps` means at least one step contributed. A window can have
 no frame label at all when we choose very fine intervals.
 
@@ -168,6 +168,14 @@ before 2.7 raise `torch._dynamo.exc.Unsupported`.
 We never unroll recurrences or contract floating-point operations, and no
 global precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
+
+On PyTorch 2.8 to 2.11, do not compile a `torch.func.jacrev` call whose function
+has a graph break followed by more arithmetic, as with our score inside a larger
+loss. It can return an all-zero Jacobian without an error, and later compiled
+`jacrev` calls in the same process then return zero too. The error is in PyTorch
+and also appears without our package. We measured it on CPU with
+`backend="aot_eager"` on 2.8.0, 2.9.1, 2.10.0 and 2.11.0. Versions 2.12.1 to
+2.16.0 were right, and we did not measure versions before 2.8.0.
 
 ## Shapes and units
 
@@ -489,6 +497,12 @@ affects calls made from backward hooks. Any
 `torch.autograd.Function.backward` also sees an active graph task and skips
 persistent state updates (`forward` still returns the batch mean, while
 `update` is a no-op).
+
+This guard covers only counting a batch. `merge_state`, `reset` and
+`load_state_dict` calls inside a checkpointed function run again during
+recomputation, so we call them outside it. Reading a saved tensor outside
+backward, for example `loss.grad_fn._saved_self`, also recomputes the region.
+The check does not catch that case, and the metric counts the batch again.
 
 Our [mixed-precision and distributed checks](../tests/test_metric_distributed.py)
 exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype

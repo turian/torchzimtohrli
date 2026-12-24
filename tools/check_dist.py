@@ -461,6 +461,15 @@ def _direction_receipt(report: dict, commit: str, wheel_sha256: str) -> dict:
     }
 
 
+def _probe_reason(output: bytes | None) -> str:
+    """Return the probe's own verdict and reason, bounded, and nothing else it printed."""
+    try:
+        report = json.loads(output)
+        return f"{report['verdict']}: {report['reason']}"[:300]
+    except (TypeError, ValueError, KeyError):
+        return "no report"
+
+
 def _exercise_observers(work: Path, commit: str, wheel_sha256: str, env: dict) -> None:
     """Run the CPU observers on synthetic inputs before imports create bytecode."""
     for name in (
@@ -536,8 +545,12 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
     mode = "sdist" if archive.suffix != ".whl" else "pristine"
     if mode == "pristine" and sys.version_info[:2] == (3, 13):
         mode = "wheel"
-        probe = uv(*run, "tools/probe_gradients.py", "--device", "cpu", "--case", "signs-96",
-                   stdout=subprocess.PIPE)
+        try:
+            probe = uv(*run, "tools/probe_gradients.py", "--device", "cpu", "--case", "signs-96",
+                       stdout=subprocess.PIPE)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"installed gradient probe exited {error.returncode}, "
+                             f"{_probe_reason(error.stdout)}") from None
         direction = _direction_receipt(json.loads(probe.stdout), commit, receipt["sha256"])
         print("INSTALLED_GRADIENT", json.dumps(direction, allow_nan=False, sort_keys=True), flush=True)
         env.update(_mutant_install(archive, env, deps, run))

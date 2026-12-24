@@ -264,13 +264,16 @@ def test_equal_costs_stay_equal_at_every_position():
     frames = torch.tensor(values, dtype=torch.float64)[:, None, None, None]
     expected = [math.pow(value * value, _alignment._POWER) for value in values]
 
-    def mismatches(cost):
-        rows = [cost(frame.expand(1, 21, 1).clone()).flatten().tolist() for frame in frames]
+    def mismatches(cost, cells):
+        rows = [cost(frame.expand(1, cells, 1).clone()).flatten().tolist() for frame in frames]
         return sum(set(row) != {value} for row, value in zip(rows, expected, strict=True))
 
-    assert mismatches(_alignment._local_cost) == 0
+    # A one-cell tensor counts as contiguous whatever its stride, and the first
+    # and last diagonals of a single pair have one cell.
+    assert mismatches(_alignment._local_cost, 1) == 0
+    assert mismatches(_alignment._local_cost, 21) == 0
     if torch.backends.cpu.get_cpu_capability() in ("AVX2", "AVX512"):
-        assert mismatches(_contiguous_cost) > 0
+        assert mismatches(_contiguous_cost, 21) > 0
 
 
 def test_copies_in_a_batch_follow_the_same_tied_path(monkeypatch):
