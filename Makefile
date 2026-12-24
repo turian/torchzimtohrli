@@ -4,9 +4,9 @@
 OMP_NUM_THREADS ?= 1
 MKL_NUM_THREADS ?= 1
 PYTEST_ARGS ?= -q -rfEs
-# pytest-xdist processes, each on OMP_NUM_THREADS threads. A fixed number, since auto takes every
-# core of a shared machine. 0 runs the suite in one process.
-PYTEST_WORKERS ?= 4
+# pytest-xdist processes, each on OMP_NUM_THREADS threads; 0 runs the suite in one process. CI sets 2
+# and leaves out the tests that must run alone (ci.yml). Never auto, which takes every core.
+PYTEST_WORKERS ?= 0
 
 help:
 	@echo "make test and make verify (alias check) wait for the GitHub CPU and distribution checks."
@@ -34,8 +34,6 @@ deploy:
 
 .PHONY: decision-margins
 decision-margins: PYTEST_ARGS = -q -s tests/test_decision_margins.py
-# xdist discards what -s would print.
-decision-margins: PYTEST_WORKERS = 0
 decision-margins: box-test
 	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" uv run --locked --offline --no-sync python -m tools.decision_margins $(MARGIN_ARGS)
 

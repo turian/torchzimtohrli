@@ -32,6 +32,10 @@ jobs:
       OMP_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
       UV_PYTHON: ${{ matrix.python }}
+      # These start distributed ranks, so they run with no other test process beside them.
+      RANK_FILE: tests/test_metric_distributed.py
+      RANK_TEST: tests/test_public_api_snapshot.py::RunnableExamplesSmoke::test_distributed_eval_recipe
+      SWEEP_TEST: tests/test_metric_walk.py::test_interrupt_sweep_preserves_grad_mode_and_state
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -113,12 +117,19 @@ jobs:
           else:
               raise SystemExit("expected ModuleNotFoundError for torchzimtohrli.Zimtohrli")
           PYTHON
+          # A rank test in any other file would run beside the other suite.
+          found="$(grep -lE 'init_process_group|distributed_eval\.py|torch\.multiprocessing|mp\.spawn' tests/test_*.py | paste -sd' ')"
+          if [[ "$found" != "$RANK_FILE ${RANK_TEST%%::*}" ]]; then
+            echo "Run the tests that start ranks alone; files that mention ranks: $found" >&2
+            exit 1
+          fi
           # Start the suite with TorchMetrics alongside this one. Each suite takes two pytest-xdist
           # processes of one thread, so the four together match the runner's four CPUs.
-          # The next step prints its log and fails with its exit status.
+          # The next step prints its log, fails with its exit status and then runs, in one process,
+          # the rank tests and the interrupt sweep, which has failed on a worker.
           (
             status=0
-            make box-test PYTEST_WORKERS=2 PYTEST_ARGS="-q --durations=15" || status=$?
+            make box-test PYTEST_WORKERS=2 PYTEST_ARGS="-q --durations=15 --ignore=$RANK_FILE --deselect=$RANK_TEST --deselect=$SWEEP_TEST" || status=$?
             echo "$status" > "$RUNNER_TEMP/metrics-suite.status"
           ) > "$RUNNER_TEMP/metrics-suite.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/metrics-suite.pid"
@@ -128,7 +139,8 @@ jobs:
           pid="$(cat "$RUNNER_TEMP/metrics-suite.pid")"
           tail -n +1 -f --pid="$pid" "$RUNNER_TEMP/metrics-suite.log"
           status="$(cat "$RUNNER_TEMP/metrics-suite.status")"
-          exit "$status"
+          [[ "$status" == 0 ]] || exit "$status"
+          make box-test PYTEST_ARGS="-q --durations=15 $RANK_FILE $RANK_TEST $SWEEP_TEST"
       - name: Record CPU recurrence drift on the pinned diagnostic inputs
         if: matrix.python == '3.13.18'
         env:
