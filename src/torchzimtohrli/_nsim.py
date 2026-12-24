@@ -126,15 +126,20 @@ def _sqrt(values: Tensor) -> Tensor:
 def _nan_lanes(
     similarity: Tensor, invalid: Tensor, reference: Tensor, estimate: Tensor
 ) -> Tensor:
-    """Return NaN, with NaN derivatives for reference and estimate, on invalid lanes."""
-    # A constant NaN would leave a bad lane with an all-zero gradient, which a
-    # caller of torch.func.grad cannot tell from a real one. The factor is zero,
-    # not one, on valid lanes so that their backward never multiplies by NaN.
-    total = reference.sum(dim=(1, 2)) + estimate.sum(dim=(1, 2))
+    """Return NaN, with NaN derivatives of every order, on invalid lanes."""
+    # A constant NaN would leave a bad lane with all-zero derivatives, which a
+    # caller of torch.func.grad or hessian cannot tell from real ones. NaN times
+    # a sum only reaches the gradient, so we take exp, which every derivative
+    # keeps. Valid lanes sum zeros and multiply by zero, so their backward never
+    # multiplies by NaN.
+    bad = invalid[:, None, None]
+    total = sum(
+        torch.where(bad, x, x.new_zeros(())).sum(dim=(1, 2)) for x in (reference, estimate)
+    )
     factor = torch.where(
         invalid, similarity.new_full((), float("nan")), similarity.new_zeros(())
     )
-    return torch.where(invalid, total * factor, similarity)
+    return torch.where(invalid, total.exp() * factor, similarity)
 
 
 def _validate_nsim_metadata(
@@ -251,7 +256,7 @@ def nsim(
     bounds ``[0, T_a) x [0, T_b)`` are also validated eagerly before ``gather``.
     On production CUDA (``validate_operands=False``), no scalar reads occur;
     out-of-bounds lanes are masked before ``gather`` and yield ``NaN``, with
-    ``NaN`` derivatives with respect to ``reference`` and ``estimate``.
+    ``NaN`` derivatives of every order with respect to ``reference`` and ``estimate``.
     """
     lanes, frames_a, frames_b, steps, bins = _validate_nsim_metadata(
         reference,

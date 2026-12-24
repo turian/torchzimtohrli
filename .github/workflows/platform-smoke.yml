@@ -129,13 +129,19 @@ jobs:
               f"samples_ms={[round(x, 2) for x in samples_ms]}"
           )
           PYTHON
-          "$SMOKE_PY" -m pytest -q \
+          # Two pytest processes side by side, each on one thread. The step fails if either does.
+          log="$RUNNER_TEMP/smoke-alongside.log"
+          "$SMOKE_PY" -m pytest -q -p no:cacheprovider \
             tests/test_public_api_snapshot.py \
+            tests/test_compile_and_dtype.py \
+            > "$log" 2>&1 &
+          alongside=$!
+          status=0
+          "$SMOKE_PY" -m pytest -q \
             tests/test_api.py \
             tests/test_inputs.py \
             tests/test_optional_metrics.py \
             tests/test_runtime_compat.py \
-            tests/test_compile_and_dtype.py \
             tests/test_batch.py \
             tests/test_wav.py \
             tests/test_resonator_backward.py \
@@ -144,4 +150,8 @@ jobs:
             tests/test_alignment.py::test_costs_add_squares_in_googles_order \
             tests/test_alignment.py::test_order_of_additions_selects_googles_path \
             tests/test_alignment.py::test_copies_in_a_batch_follow_the_same_tied_path \
-            tests/test_ambient_state.py::test_inference_tensors_and_parameters_score_like_plain_inputs
+            tests/test_ambient_state.py::test_inference_tensors_and_parameters_score_like_plain_inputs \
+            || status=$?
+          wait "$alongside" || status=$?
+          cat "$log"
+          exit "$status"
