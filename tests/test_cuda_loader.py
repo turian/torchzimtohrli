@@ -1870,4 +1870,4 @@ def test_missing_pathfinder_is_named_on_request_and_silent_in_auto(monkeypatch, 
         cuda = SimpleNamespace(is_cuda=True, shape=(2, 8192), device=device)
         assert _api._forward_backend(cuda, None) == "torch"
     finally:
-        fused.available.cache_clear()
+        fused._available_cache_clear()

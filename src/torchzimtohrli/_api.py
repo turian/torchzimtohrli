@@ -46,6 +46,7 @@ def _forward_backend(pcm: Tensor, chunk_size: int | None) -> str:
     if not pcm.is_cuda or chunk_size is not None:
         return "torch"
     from ._cuda_fused import (
+        _SILENT_REASONS,
         _UNAVAILABLE,
         _strict_cuda_fused,
         _unavailable_reason,

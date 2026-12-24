@@ -97,6 +97,7 @@ def _fused_chunks(reference: Tensor, estimate: Tensor, *, fused: bool) -> tuple[
     if not chunks:
         return ()
     from ._cuda_fused import (
+        _SILENT_REASONS,
         _KernelLoadError,
         _UNAVAILABLE,
         _unavailable_reason,
@@ -141,6 +142,7 @@ def _chunked_walk(
 def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, Tensor | None]:
     """Consume finite interior binary64 deltas. Borders are never read."""
     from ._cuda_fused import (
+        _SILENT_REASONS,
         _KernelLoadError,
         _UNAVAILABLE,
         _check_not_capturing,
