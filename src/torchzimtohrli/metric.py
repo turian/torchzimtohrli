@@ -46,7 +46,10 @@ def _exit_inference() -> AbstractContextManager[None]:
 
 def _unwrapped(value: Any) -> Any:
     while isinstance(value, Tensor) and _is_functorch_wrapped(value):
-        value = _get_unwrapped(value)
+        inner = _get_unwrapped(value)
+        if inner is None:  # A release without the unwrapper keeps the tensor.
+            break
+        value = inner
     return value
 
 
@@ -520,6 +523,7 @@ class Zimtohrli(Metric):
             if not math.isfinite(_scalar_float(self.sum_distance)):
                 raise OverflowError("Accumulated 'sum_distance' overflows float64 during sync")
 
+    @_keeps_state_unwrapped
     def unsync(self, should_unsync: bool = True) -> None:
         """Return to the local totals, or stay synced if interrupted."""
         with self._device_guard(), self._restore_on_error():

@@ -350,6 +350,10 @@ def backend(graph_module, example_inputs):
 
 # Passing an entry point itself to torch.compile must not trace its internals.
 # With dynamic=True the traced scorer also raised a RecursionError.
+# With fullgraph=True there is no frame to compile. PyTorch 2.13 refuses that;
+# earlier releases run the function eagerly.
+refuses = tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2]) >= (2, 13)
+
 for dynamic in (False, True):
     for name, fn, args, kwargs in [
         ("zimtohrli", zimtohrli, (est, ref), {}),
@@ -364,6 +368,19 @@ for dynamic in (False, True):
             out, want = out.distance, want.distance
         assert torch.equal(out, want), name
         assert not graphs, f"{name}: torch.compile traced {len(graphs)} graphs inside the scorer"
+
+        torch._dynamo.reset()
+        whole = torch.compile(fn, backend=backend, dynamic=dynamic, fullgraph=True)
+        try:
+            out = whole(*args, **kwargs)
+        except RuntimeError as exc:
+            assert refuses and "found no compiled frames" in str(exc), f"{name}: {exc!r}"
+        else:
+            assert not refuses, f"{name}: expected RuntimeError from fullgraph=True"
+            if name == "zimtohrli_details":
+                out = out.distance
+            assert torch.equal(out, want), name
+        assert not graphs, f"{name}: fullgraph=True traced {len(graphs)} graphs inside the scorer"
 """
 
 

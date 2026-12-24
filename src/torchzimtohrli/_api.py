@@ -247,7 +247,9 @@ def distance(
     Return a scalar channel mean or RMS, or a [C] tensor for reduction="none".
     Lower raw distance indicates greater similarity according to the metric.
     Under ``torch.compile``, scoring executes eagerly across a clean graph
-    break (``fullgraph=True`` raises an unsupported graph-break error).
+    break. With ``fullgraph=True``, compiled code that calls this function
+    raises ``torch._dynamo.exc.Unsupported``. Compiling this function itself
+    raises ``RuntimeError`` from PyTorch 2.13 and runs eagerly before it.
     """
     return _distance(
         reference, estimate, sample_rate=sample_rate, reduction=reduction, batched=False
@@ -265,9 +267,8 @@ def distance_batch(
     """Score matched [B,C,T] float32 waveforms at 48 kHz in [-1,1].
 
     Return [B] channel means or RMS values, or [B,C] for reduction="none".
-    We score each mono or stereo example independently. Under ``torch.compile``,
-    scoring executes eagerly across a clean graph break (``fullgraph=True``
-    raises an unsupported graph-break error).
+    We score each mono or stereo example independently. ``torch.compile``
+    behaves as for :func:`distance`.
     """
     return _distance(
         reference, estimate, sample_rate=sample_rate, reduction=reduction, batched=True
