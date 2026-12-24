@@ -1,4 +1,4 @@
-"""Observe two ranks whose Zimtohrli.forward() calls differ, without verdicts.
+"""Observe two ranks whose Zimtohrli calls differ, without verdicts.
 
 Each rank is its own process in a gloo group. Rank 1 first offers a batch holding
 a NaN, and carries on after the error.
@@ -54,6 +54,20 @@ def observe_rank(recipe, rank, store):
         rejected = _outcome(lambda: metric(bad, reference))["error"]
     steps = [_outcome(lambda: metric(*first)), _outcome(lambda: metric(*second))]
     seen = {"matched": matched, "rejected": rejected, "steps": steps, "compute": _outcome(metric.compute)}
+
+    # Rank 1 rejects its second batch and goes straight to compute(), while rank 0
+    # offers its second batch to forward(). Each then stops.
+    metric = Zimtohrli(dist_sync_on_step=True)
+    before = _outcome(lambda: metric(*first))
+    if rank == 0:
+        after = _outcome(lambda: metric(*second))
+    else:
+        degraded, reference = first
+        bad = degraded.clone()
+        bad[..., 0] = float("nan")
+        _outcome(lambda: metric(bad, reference))
+        after = _outcome(metric.compute)
+    seen["last"] = [before, after]
     dist.destroy_process_group()
     return seen
 
