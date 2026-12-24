@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import os
+import pkgutil
 import statistics
 import subprocess
 import sys
@@ -347,6 +349,21 @@ if METRIC is not None:
     value = compile_(m.forward)(preds, target)
     assert not compiled and same_bits(value, METRIC()(preds, target)) and int(m.total) == 1
 
+# 3. Metric state written inside a compiled step. With mode="reduce-overhead" on CUDA,
+#    PyTorch reuses the memory of a compiled graph's outputs, so state must come from eager code.
+if METRIC is not None:
+    other = METRIC()
+    other.update(preds, target)
+    def reset_and_merge(x, r):
+        m.reset()
+        m.update(x, r)
+        m.merge_state(other)
+        m.unsync(should_unsync=False)
+        return m.compute()
+    value = compile_(reset_and_merge)(preds, target)
+    assert not compiled, f"TorchDynamo compiled our metric: {compiled}"
+    assert same_bits(value, other.compute()) and int(m.total) == 2
+
 # Planted mistake: one backward function without the decorator. The count must see it.
 orig = PLANTED.backward
 PLANTED.backward = staticmethod(orig.__wrapped__)
@@ -395,13 +412,18 @@ def test_public_entries_carry_compiler_disable_marker():
 
 def test_every_custom_backward_stays_eager():
     """TorchDynamo would otherwise trace these for a minute per input shape in a compiled CPU step."""
-    from torchzimtohrli import _cuda_fused  # noqa: F401
+    import torchzimtohrli
 
+    for module in pkgutil.iter_modules(torchzimtohrli.__path__):
+        if module.name != "metric":  # needs torchmetrics and defines no custom function
+            importlib.import_module(f"torchzimtohrli.{module.name}")
     functions = [f for f in torch.autograd.Function.__subclasses__() if f.__module__.startswith("torchzimtohrli.")]
     assert len(functions) >= 4
     for function in functions:
-        assert getattr(function.backward, "_torchdynamo_disable", False), (
-            f"{function.__qualname__}.backward needs @_compiler_disable"
+        # A custom function may define vjp instead of backward.
+        name = "backward" if "backward" in vars(function) else "vjp"
+        assert getattr(getattr(function, name), "_torchdynamo_disable", False), (
+            f"{function.__qualname__}.{name} needs @_compiler_disable"
         )
 
 

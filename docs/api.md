@@ -151,17 +151,24 @@ points) checks `torch.cuda.is_current_stream_capturing()` on the input device
 and raises a `RuntimeError` instructing the caller to run eagerly outside
 graph capture.
 
-Every public scoring entry point (`zimtohrli`, `zimtohrli_details`,
-`Zimtohrli.forward`, and the internal update and compute
-helpers invoked through `Zimtohrli._wrap_update` and `Zimtohrli._wrap_compute`,
-as well as internal `_api.distance` and `_api.distance_batch`)
-is also decorated with `@torch.compiler.disable`. Under
-`torch.compile(..., fullgraph=False)` (the default), outer model and loss
-operations compile around a clean graph break while torchzimtohrli executes
-eagerly with bitwise forward and backward parity. Under
-`torch.compile(..., fullgraph=True)`, TorchDynamo raises
-`torch._dynamo.exc.Unsupported` naming the disabled boundary instead of
-unrolling recurrences or contracting floating-point operations. No global
+Use `torch.compile` for the model and leave the scorer as it is. Our scoring
+and its backward pass always run eagerly, so their values match an eager call.
+
+```python
+model = torch.compile(model)
+loss = zimtohrli(model(noisy), clean).mean()
+loss.backward()
+```
+
+We can also call the scorer or `Zimtohrli` inside a compiled function, including
+a whole training step that calls `backward()`. PyTorch then compiles the code
+around the scorer and leaves a graph break at our call. Passing the scorer or
+metric itself to `torch.compile` changes nothing, because it still runs eagerly.
+`torch.compile(..., fullgraph=True)` around our call and `torch.export` are not
+supported, and PyTorch raises an error. Second derivatives do not work through a
+compiled function, because PyTorch does not support them there.
+`zimtohrli_to_mos` is plain tensor arithmetic and does compile. Its check for
+negative or non-finite distances then does not run. No global
 precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
 
