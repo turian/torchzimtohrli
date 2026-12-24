@@ -93,8 +93,8 @@ questions. We report `step_counts` and treat empty windows as missing.
 
 > [!CAUTION]
 > **[Training remains experimental](#what-changes-for-training).** Alignment
-> can skip a changed tail entirely. Both skipped samples and similarity
-> clipping can give zero gradients. A local step can also change the path
+> can skip a changed tail entirely. Both skipped samples and exactly
+> silent estimates can give zero gradients. A local step can also change the path
 > and increase dissimilarity. We limit gradient calls to 16,384 samples per
 > input across all channels and pairs, and avoid this score as the sole loss.
 
@@ -188,7 +188,7 @@ separately from the training limits below.
   emit only a single frame with zero DTW decisions (see the
   [emitted-frames table](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows)).
   Three active gradient pathologies—upward jumps on route flips, dead gradients
-  on unvisited tails, and zero gradients at the similarity-clamp boundary—make
+  on unvisited tails, and zero gradients at exact silence—make
   torchzimtohrli unsuitable as a standalone training loss. See
   [training gradient hazards](#training-gradient-hazards-do-not-optimize-standalone).
   [Two 1,137-sample gradient checks](https://github.com/turian/torchzimtohrli/issues/8#issuecomment-7730292674)
@@ -514,14 +514,19 @@ profile are witnessed deterministically in
   when the estimate leads the reference, samples that feed only unvisited
   trailing estimate frames receive an exact zero derivative until a discrete
   decision (the global scaling peak or the alignment route) flips.
-- **Zero loss and dead gradient at the similarity-clamp boundary
+- **Zero loss, and in releases through 0.9.5 a dead gradient, near the reference
   ([torchzimtohrli#212](https://github.com/turian/torchzimtohrli/issues/212)):**
   Small degradations (such as a `0.1 dB` attenuation on our 4,096-sample
-  witnesses) can round pre-clamp NSIM to `1.0` in `float32`, yielding
-  dissimilarity `0.0`. On PyTorch `2.14+`, `torch.clamp(0, 1)` returns
-  subgradient `0` at `1.0` in both reverse-mode and forward-mode AD, zeroing
-  the gradient even though the pre-clamp derivative still points toward the
-  reference.
+  witnesses) can round NSIM to `1.0` in `float32`, yielding dissimilarity
+  `0.0`. Through 0.9.5 with PyTorch `2.14+`, the final `torch.clamp(0, 1)` then
+  zeroed the whole gradient without a warning. Exact NSIM never exceeds 1, so
+  later releases keep the clamped score and differentiate the unclamped
+  similarity. RMS channel pooling still has a zero gradient when every channel
+  scores exactly zero.
+- **Zero gradient at exact silence:** the filterbank squares the signal, so an
+  estimate channel that is exactly silent is a stationary point with a zero
+  first derivative. Gradient descent cannot leave it, so we start from a
+  nonzero estimate.
 
 ## Psychoacoustic blind spots and cross-corpus summary
 
