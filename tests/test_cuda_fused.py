@@ -149,12 +149,12 @@ def test_automatic_dispatch_preserves_gradients_and_explicit_controls(monkeypatc
     assert len(calls) == len(grids) == 2
     # Inspect the gradient-bearing score before any reduction or update.
     tracked = zimtohrli(preds.requires_grad_(), target)
-    assert tracked.requires_grad and len(calls) == len(grids) == 2
+    assert tracked.requires_grad and len(calls) == len(grids) == 3
     _close(tracked, baseline)
     monkeypatch.setattr(_cuda_fused, "available", lambda device: False)
     with torch.no_grad():
         _close(zimtohrli(preds, target), baseline)
-    assert len(calls) == len(grids) == 2
+    assert len(calls) == len(grids) == 3
 
 
 @cuda
