@@ -729,6 +729,92 @@ def waveform_search(deadline):
     emit("waveform_search", tried=dict(tried), hits=hits, seconds=round(time.monotonic() - start))
 
 
+def verify_fix():
+    """Time the order fix against the old sum and replay the waveform witness."""
+    from torchzimtohrli._api import _diagnose
+
+    after = _alignment._local_cost
+
+    def before(diff, add=None):
+        return diff.square_().sum(dim=-1).pow_(_alignment._POWER) if diff.is_cuda else after(diff)
+
+    def cpu_pow(diff, add=_alignment._google_sum):
+        # Google-order sums with the CPU's pow, to tell the two causes apart.
+        if not diff.is_cuda:
+            return after(diff)
+        total = add(diff)
+        return total.cpu().pow_(_alignment._POWER).to(total.device)
+
+    ref, est = torch.zeros(2, 16 * 564)
+    for x, entries in ((ref, ((1128, "0x1.dd1ff20000000p-20"), (2256, "0x1.3e154c0000000p-21"),
+                              (2820, "0x1.3e154c0000000p-21"), (4760, "0x1p0"))),
+                       (est, ((1128, "0x1.3e154c0000000p-19"), (1692, "0x1.3e154c0000000p-20"),
+                              (3384, "0x1.3e154c0000000p-20"), (4760, "0x1p0")))):
+        for index, word in entries:
+            x[index] = float.fromhex(word)
+    ref[5324::564] = 0.125
+
+    with torch.no_grad():
+        trace = _diagnose(ref[None, None], est[None, None])
+        a, b = trace.scaled_reference, trace.scaled_estimate
+        cpu_paths, cpu_lengths = _alignment.align(a, b)
+        n = int(cpu_lengths[0])
+        cpu_score = float(zimtohrli(est, ref, backend="torch"))
+        for name, cost in (("before", before), ("after", after), ("after_with_cpu_pow", cpu_pow)):
+            _alignment._local_cost = cost
+            same = {}
+            for route, fused in (("fused", True), ("rolling", False)):
+                paths, lengths = _alignment.align(a.cuda(), b.cuda(), fused=fused)
+                same[route] = bool(int(lengths[0]) == n and torch.equal(paths[0, :n].cpu(), cpu_paths[0, :n]))
+            emit("witness", variant=name, cuda_path_equals_cpu=same, cpu=cpu_score,
+                 cuda=float(zimtohrli(est.cuda(), ref.cuda(), backend="cuda_fused")))
+            for label, x, y in ties():
+                paths, lengths = _alignment.align(x, y)
+                want = paths[0, :lengths[0]].tolist()
+                got = {}
+                for route, fused in (("fused", True), ("rolling", False)):
+                    paths, lengths = _alignment.align(x.cuda(), y.cuda(), fused=fused)
+                    got[route] = paths[0, :lengths[0]].tolist() == want
+                emit("tie", variant=name, case=label, cuda_path_equals_cpu=got)
+        _alignment._local_cost = after
+
+    def timed(call, repeats):
+        call()
+        torch.cuda.synchronize()
+        times = []
+        for _ in range(repeats):
+            start = time.perf_counter()
+            call()
+            torch.cuda.synchronize()
+            times.append(time.perf_counter() - start)
+        return times
+
+    generator = torch.Generator().manual_seed(7)
+    for label, batch, samples, backend, grad in (
+        ("1s", 1, 48000, "cuda_fused", False), ("8s", 1, 384000, "cuda_fused", False),
+        ("batch8_1s", 8, 48000, "cuda_fused", False), ("batch28_8s", 28, 384000, "cuda_fused", False),
+        ("torch_backend_1s", 1, 48000, "torch", False), ("grad_16000", 1, 16000, "auto", True),
+    ):
+        y = (torch.rand((batch, samples), generator=generator) - 0.5).cuda()
+        z = (y + 0.01 * torch.rand((batch, samples), generator=generator).cuda()).clamp(-1, 1)
+
+        def call():
+            with torch.set_grad_enabled(grad):
+                preds = z.clone().requires_grad_(grad)
+                score = zimtohrli(preds, y, backend=backend)
+                if grad:
+                    score.sum().backward()
+
+        times = {"before": [], "after": []}
+        for _ in range(3):
+            for name, cost in (("before", before), ("after", after)):
+                _alignment._local_cost = cost
+                times[name] += timed(call, 3 if "28" in label else 7)
+        _alignment._local_cost = after
+        median = {k: round(sorted(v)[len(v) // 2] * 1000, 3) for k, v in times.items()}
+        emit("fix_time", case=label, median_ms=median, ratio=round(median["after"] / median["before"], 3))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pyohrli-dir", required=True)
@@ -737,7 +823,7 @@ def main():
     deadline = time.monotonic() + args.budget
     emit("environment", gpu=torch.cuda.get_device_name(0), torch=torch.__version__)
     failed = 0
-    for stage in (order_measure, lambda: waveform_search(min(deadline, time.monotonic() + 300))):
+    for stage in (verify_fix,):
         try:
             stage()
         except Exception as error:
