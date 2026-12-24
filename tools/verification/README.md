@@ -81,6 +81,17 @@ score before clamping is below, inside or above [0, 1]. We load
 `../probe_gradients.py`, so the verifier must pin both files. We compute no
 slope, tolerance or verdict here. We measure CPU only.
 
+## Observe the front-end gradient
+
+We use `observe_front_end_gradient.py` with `verify_wheel.py` to record the waveform
+gradient of the filter drive and the frame energies. The JSON recipe on stdin holds
+`cases`, each with a `waveform` and one weight per drive sample and per frame and band.
+We differentiate the weighted sum once in ordinary reverse mode and once under a
+non-reentrant checkpoint, and list the graph nodes of each run. An optional argument
+such as `cuda:0` selects a GPU. The checkpoint stands alone, with no other hook around
+it. The node names show whether it used the recorded graph, as on `main`, or the
+hand-written pass from the `checkpoint-adjoint` branch, which is not on `main` yet. The verifier derives the expected gradient itself.
+
 ## Observe the CUDA loader
 
 We install the exact wheel and its metrics dependencies in a clean environment
