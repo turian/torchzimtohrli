@@ -635,6 +635,36 @@ def test_sass_cubin_refuses_older_major_driver_before_module_load(monkeypatch, w
     assert fused.available.__wrapped__(device)
 
 
+@pytest.mark.parametrize("walk", [False, True])
+def test_context_is_bound_before_module_load(monkeypatch, walk):
+    # torch.cuda.device is a function here, not the class. Product code must not care.
+    nvrtc, _ = _fake_nvrtc(version=(13, 2), archs=(90,), with_cubin=True)
+    driver = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13020))
+    events = []
+
+    def load_module(binary, names):
+        events.append("load")
+        return {name: object() for name in names}
+
+    class Event:
+        def record(self, stream):
+            events.append(stream)
+
+    monkeypatch.setattr(torch.version, "cuda", "13.2")
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: f"stream of {dev}")
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
+    monkeypatch.setitem(sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError))
+    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc, driver=driver))
+    monkeypatch.setitem(sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=load_module))
+
+    fused._compile_kernels(torch.device("cuda", 0), walk=walk)
+    assert events == ["stream of cuda:0", "load"]
+
+
 def test_compile_error_bounds_log_and_preserves_original_status():
     log = b"frontend.cu(7): error\n\x1b[31m invalid \xff" + b"." * 4000 + b"tail\0"
 

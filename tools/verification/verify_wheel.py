@@ -25,7 +25,7 @@ def reject(reason):
     raise SystemExit(2)
 
 
-def _file_url_matches_pin(url, expected_wheel, pin):
+def _file_url_matches_pin(url, expected_wheel, pin, digest=None):
     if not isinstance(url, str):
         return False
     parsed = urllib.parse.urlparse(url)
@@ -42,11 +42,14 @@ def _file_url_matches_pin(url, expected_wheel, pin):
         return False
     if target.resolve() != expected_wheel.resolve():
         return False
-    with target.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest() == pin
+    if digest is None:
+        with target.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return digest == pin
 
 
-def _recorded_sha256_matches(info, pin, *, url=None, wheel=None):
+def _recorded_sha256_matches(info, pin, *, url=None, wheel=None, digest=None):
+    """Check the recorded digest. digest, if given, is the SHA-256 already read from wheel."""
     if not isinstance(info, dict):
         return False
     has_hash = "hash" in info
@@ -57,7 +60,7 @@ def _recorded_sha256_matches(info, pin, *, url=None, wheel=None):
         # target on disk matches expected_wheel and pin.
         if info or wheel is None:
             return False
-        return _file_url_matches_pin(url, wheel, pin)
+        return _file_url_matches_pin(url, wheel, pin, digest)
     if has_hash and info["hash"] != "sha256=" + pin:
         return False
     if has_hashes:
@@ -107,7 +110,9 @@ def main():
         reject("wrong wheel origin")
     if digest != pin:
         reject("wrong wheel digest")
-    if not _recorded_sha256_matches(info, pin, url=origin.get("url"), wheel=wheel):
+    if not _recorded_sha256_matches(
+        info, pin, url=origin.get("url"), wheel=wheel, digest=digest
+    ):
         reject("wrong recorded digest")
 
     # Bind both RECORDs to the pinned archive, including the installed module bytes.

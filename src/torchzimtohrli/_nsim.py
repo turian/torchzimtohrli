@@ -11,9 +11,15 @@ import torch
 from torch import Tensor
 from torch.autograd import forward_ad
 
-from ._inputs import _cuda_device_guard, _is_batched
+from ._inputs import _cuda_device_guard, _is_batched, _is_vmap_tensor
 
 STRUCTURE_FLOOR = 0.6325126087671703
+
+
+def _is_mapped(tensor: Tensor) -> bool:
+    # _is_vmap_tensor also finds a batch under an outer grad. _is_batched still
+    # works if a PyTorch release drops the wrapper helpers it needs.
+    return _is_batched(tensor) or _is_vmap_tensor(tensor)
 
 
 def _window_sum(values: Tensor, width: int, dim: int, *, leading: bool) -> Tensor:
@@ -106,6 +112,20 @@ def _sqrt(values: Tensor) -> Tensor:
     return root.masked_fill(nonpositive, 0)
 
 
+def _nan_lanes(
+    similarity: Tensor, invalid: Tensor, reference: Tensor, estimate: Tensor
+) -> Tensor:
+    """Return NaN, with NaN derivatives for reference and estimate, on invalid lanes."""
+    # A constant NaN would leave a bad lane with an all-zero gradient, which a
+    # caller of torch.func.grad cannot tell from a real one. The factor is zero,
+    # not one, on valid lanes so that their backward never multiplies by NaN.
+    total = reference.sum(dim=(1, 2)) + estimate.sum(dim=(1, 2))
+    factor = torch.where(
+        invalid, similarity.new_full((), float("nan")), similarity.new_zeros(())
+    )
+    return torch.where(invalid, total * factor, similarity)
+
+
 def _validate_nsim_metadata(
     reference: Tensor,
     estimate: Tensor,
@@ -182,7 +202,8 @@ def validate_nsim_operands(
         return
     with _cuda_device_guard(reference.device):
         invalid_lengths = (lengths < 0) | (lengths > steps)
-        if _is_batched(invalid_lengths) or torch.compiler.is_compiling():
+        # Test is_compiling first: torch.compile cannot trace the mapped check.
+        if torch.compiler.is_compiling() or _is_mapped(invalid_lengths):
             raise RuntimeError(
                 "validate_nsim_operands(check_bounds=True) is not supported under vmap or torch.compile"
             )
@@ -218,7 +239,8 @@ def nsim(
     calls or when ``validate_operands=True``, length and active coordinate
     bounds ``[0, T_a) x [0, T_b)`` are also validated eagerly before ``gather``.
     On production CUDA (``validate_operands=False``), no scalar reads occur;
-    out-of-bounds lanes are masked before ``gather`` and yield ``NaN``.
+    out-of-bounds lanes are masked before ``gather`` and yield ``NaN``, with
+    ``NaN`` derivatives with respect to ``reference`` and ``estimate``.
     """
     lanes, frames_a, frames_b, steps, bins = _validate_nsim_metadata(
         reference,
@@ -265,7 +287,8 @@ def _nsim_impl(
     validate_operands: bool,
 ) -> Tensor:
     invalid_lengths = (lengths < 0) | (lengths > steps)
-    is_transformed = _is_batched(invalid_lengths) or torch.compiler.is_compiling()
+    # Test is_compiling first: torch.compile cannot trace the mapped check.
+    is_transformed = torch.compiler.is_compiling() or _is_mapped(invalid_lengths)
     if validate_operands and is_transformed:
         raise RuntimeError(
             "nsim(..., validate_operands=True) is not supported under vmap or torch.compile"
@@ -301,9 +324,7 @@ def _nsim_impl(
             + estimate[:, :0, :0].sum(dim=(1, 2))
         )
         if not host_checked:
-            return torch.where(
-                invalid_lanes, empty.new_full((), float("nan")), empty
-            )
+            return _nan_lanes(empty, invalid_lanes, reference, estimate)
         return empty
 
     assert valid_mask is not None and bad_a is not None and bad_b is not None
@@ -361,9 +382,7 @@ def _nsim_impl(
         )
     similarity = pre_clamp.clamp(0, 1)
     if not host_checked:
-        return torch.where(
-            invalid_lanes, similarity.new_full((), float("nan")), similarity
-        )
+        return _nan_lanes(similarity, invalid_lanes, reference, estimate)
     return similarity
 
 
