@@ -52,6 +52,11 @@ that `Zimtohrli` returns around a manual `sync()`, its totals after an
 interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
 `load_state_dict()` do while the metric is synced.
 
+We use `observe_metric_dist_sync.py` with `verify_wheel.py` to start two `gloo`
+ranks and record what `forward()` and `compute()` return under
+`dist_sync_on_step=True` after one rank rejects a batch and carries on, beside
+each pair's own distance.
+
 We use `observe_compiled_jacobian.py` with `verify_wheel.py` to record what a
 compiled `torch.func.jacrev` returns for a function of the score, and for `a**2`
 before and after it. PyTorch before 2.12 can return zeros without an error, so
@@ -64,6 +69,23 @@ transform wrappers, and whether the metric can then be copied and pickled.
 We use `observe_jit_trace.py` with `verify_wheel.py` to record what eager calls
 and `torch.jit.trace` programs return for the valid and invalid estimates that
 the recipe describes, or what tracing itself raises.
+
+## Real audio that may be shared
+
+We use `observe_fsd50k.py` to record Torch and pinned Google on the
+[CC0 and CC BY clips](https://github.com/turian/verifyzimtohrli/issues/6) named
+by a manifest from the verifier. It reads a source checkout, not an installed
+wheel, so it qualifies no release. It fetches the audio itself, derives the
+estimates stated in its header and prints scores, gradient comparisons and
+input digests. [The launcher](../modal_fsd50k.py) runs it on one Modal L4 with
+a 900 s limit. All 32 clips need two runs.
+
+```sh
+uv run --script tools/modal_fsd50k.py --commit "$COMMIT" --manifest subset.json --run \
+  -- --start 0 --count 16 --eager 2
+uv run --script tools/modal_fsd50k.py --commit "$COMMIT" --manifest subset.json --run \
+  -- --start 16 --count 16
+```
 
 ## Replay controls from inputs alone
 
