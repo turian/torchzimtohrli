@@ -322,10 +322,18 @@ def conditioning(g: Tensor) -> dict:
     }
 
 
-def difference(h: float, minus: dict, plus: dict, projection: float) -> dict:
+def exact_step(x: Tensor, step: float, direction: Tensor, moved: Tensor) -> bool:
+    """Whether moved is exactly x + step * direction, with no float32 rounding."""
+    x, moved = x.double(), moved.double()
+    change = step * direction.double()
+    # When one comparison rounds in float64, the other is exact.
+    return bool(((moved - x == change) & (moved - change == x)).all())
+
+
+def difference(h: float, minus: dict, plus: dict, projection: float, exact: bool) -> dict:
     slope = (plus["distance"] - minus["distance"]) / (2 * h)
     return {
-        "h": h, "minus": minus, "plus": plus,
+        "h": h, "minus": minus, "plus": plus, "exact": exact,
         "slope": slope, "projection": projection,
         "budget": 2 * EPS / h + 0.005 * abs(slope),
     }
@@ -340,7 +348,8 @@ def difference_rows(reference: Tensor, x: Tensor, direction: Tensor, g: Tensor) 
         minus = observe(reference, lo, backend="torch")
         plus = observe(reference, hi, backend="torch")
         projection = float(g.double().dot(hi.double() - lo.double())) / (2 * h)
-        rows.append(difference(h, minus, plus, projection))
+        exact = exact_step(x, -h, direction, lo) and exact_step(x, h, direction, hi)
+        rows.append(difference(h, minus, plus, projection, exact))
     return rows
 
 
@@ -422,9 +431,14 @@ def assess_sweep(original: dict, rows: list[dict]) -> dict:
             reasons.append({
                 "gate": "projection", "h": row["h"], "residual": error, "budget": row["budget"],
             })
-    if unresolved:
-        return result("UNRESOLVED")
-    return result("MISMATCH" if reasons else "AGREEMENT")
+    status = "UNRESOLVED" if unresolved else "MISMATCH" if reasons else "AGREEMENT"
+    # Rounded steps add a linear term to the gap that can cancel a real kink, so
+    # neither agreement nor a mismatch means anything.
+    rounded = [row["h"] for row in (coarse, fine) if not row["exact"]]
+    if rounded:
+        reasons.extend({"gate": "inexact_step", "h": h} for h in rounded)
+        status = "INEXACT_DISPLACEMENT"
+    return result(status)
 
 
 def verdict(original: dict, rows: list[dict]) -> str:
@@ -490,7 +504,7 @@ def run(device: str, case: str = "gain-1137") -> dict:
     original, g = gradient_at(a, x)
     stats = conditioning(g)
     report = {
-        "protocol": "directional-f32-v3",
+        "protocol": "directional-f32-v4",
         "observation_origin": "executed_public_call",
         "case": case, "direction": name, "device": device,
         "direction_sha256": _digest(direction), "gradient_sha256": _digest(g),
@@ -557,7 +571,7 @@ def outcome(report: dict) -> tuple[str, str]:
     if any(row["conditioning"]["nonfinite"] for row in paired):
         return "FAIL", "nonfinite gradient on a comparison waveform"
     result = report["directional_verdict"]
-    if result not in ("AGREEMENT", "BRANCH_UNSTABLE", "UNRESOLVED"):
+    if result not in ("AGREEMENT", "BRANCH_UNSTABLE", "UNRESOLVED", "INEXACT_DISPLACEMENT"):
         return "FAIL", result
     if result == "AGREEMENT" and not report["descent"]["decreased"]:
         return "FAIL", "bounded decrease or unchanged replay failed"

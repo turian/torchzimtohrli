@@ -22,7 +22,7 @@ jobs:
   cpu:
     name: ${{ startsWith(matrix.python, '3.13.') && 'CPU compatibility' || format('CPU on Python {0}', matrix.python) }}
     runs-on: ubuntu-24.04
-    # The suite runs twice and hosted runner speed varies; a 3.15.2 job reached 20 minutes.
+    # The suite runs twice, side by side, and hosted runner speed varies.
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -108,9 +108,21 @@ jobs:
           else:
               raise SystemExit("expected ModuleNotFoundError for torchzimtohrli.Zimtohrli")
           PYTHON
+          # Start the suite with TorchMetrics alongside this one, each on one thread.
+          # The next step prints its log and fails with its exit status.
+          (
+            status=0
+            make box-test PYTEST_ARGS="-q --durations=15" || status=$?
+            echo "$status" > "$RUNNER_TEMP/metrics-suite.status"
+          ) > "$RUNNER_TEMP/metrics-suite.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/metrics-suite.pid"
           "$torch_only/bin/python" -m pytest -q --durations=15
       - name: Test the source tree
-        run: uv run --locked --offline --no-sync python -m pytest -q --durations=15
+        run: |
+          pid="$(cat "$RUNNER_TEMP/metrics-suite.pid")"
+          tail -n +1 -f --pid="$pid" "$RUNNER_TEMP/metrics-suite.log"
+          status="$(cat "$RUNNER_TEMP/metrics-suite.status")"
+          exit "$status"
       - name: Record CPU recurrence drift on the pinned diagnostic inputs
         if: matrix.python == '3.13.18'
         env:
@@ -181,6 +193,9 @@ jobs:
               --verify-manifest "$GITHUB_WORKSPACE/dist/manifest.json" \
               --expected-sha256 "$MANIFEST" --check-installed-wheel
           "$py" -m pytest -q "$GITHUB_WORKSPACE/tests/test_observe_edges.py" -k final_clamp
+          # vmap detection uses private functorch helpers, so a new PyTorch can drop it.
+          PYTHONPATH="$GITHUB_WORKSPACE" \
+            "$py" -m pytest -q "$GITHUB_WORKSPACE/tests/test_gradient_paths.py" -k vmap_is_rejected
       - name: Exercise the inclusive clamp boundary on Torch 2.13 CPU
         if: matrix.python == '3.13.18'
         env:
