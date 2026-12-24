@@ -296,17 +296,16 @@ one backward pass through `zimtohrli(preds, target).sum()` (or
 `zimtohrli(preds, target, channel_dim=-2).sum()`).
 
 On PyTorch 2.12 and later, a non-reentrant `torch.utils.checkpoint.checkpoint` on
-CPU does not see the tensors that the resonator and filterbank save. It therefore
-matches its other saved tensors correctly whichever path its two passes take, and
-checkpointed scores use the [CPU adjoint](filterbank.md#cpu-backward). They keep
-only the filter inputs until backward.
+CPU uses the [CPU adjoint](filterbank.md#cpu-backward) for checkpointed scores.
+The checkpoint saves and recomputes only the inputs of our two filters, and
+[matches them itself](filterbank.md#checkpoints).
 
 If a waveform changes between the two passes, for example through a random draw
 with `preserve_rng_state=False` or a parameter update before backward, the
 gradient belongs to the recomputed waveform, as with any PyTorch operation. It
 then does not match the returned score.
 
-These calls use the slower recorded graph, and hooks see every saved tensor:
+These calls use the slower recorded graph:
 
 - selective checkpoints;
 - a checkpoint inside another checkpoint, inside `torch.autograd.graph.save_on_cpu`

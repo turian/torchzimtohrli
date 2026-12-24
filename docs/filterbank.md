@@ -131,73 +131,57 @@ forward loop is now the largest cost for long lanes.
 ### Checkpoints
 
 A non-reentrant checkpoint matches saved tensors by position. If its forward and
-its recomputation take different paths, it can return a wrong gradient silently,
+its recomputation save different tensors, it can return a wrong gradient silently,
 even for work after the score. Inside a CPU checkpoint, with PyTorch 2.12 or
-later, we therefore keep both filters' saved tensors away from it. We save only
-the filter inputs and run the filterbank again during backward, so a checkpoint
-still frees the per-sample state.
+later, each adjoint saves only its operands, where the checkpoint sees them: the
+resonator its excitation and carries, and the front end its drive. We run the
+filterbank again during backward, so the checkpoint records no per-sample tape.
 
-The forward pass decides whether to do this and stores its choice on the
-checkpoint. The recomputation reads that choice. We hide our tensors only if
-nothing surrounds the checkpoint: no other checkpoint, saved-tensor hook,
-`torch.func` transform, forward mode or dispatch mode. In a nested checkpoint, for
-example, forward mode over the backward pass can recompute a gradient penalty
-(`create_graph=True`), which would save different tensors than the adjoint in the
-forward pass. In all surrounded checkpoints we keep the recorded graph and
-let the checkpoint see it. The same holds for selective checkpoints, which also
-match operations by position, and directly under any other saved-tensor hook.
+PyTorch does the matching. A score without gradients saves nothing, and each
+backward pass reads its own recomputation. If a waveform changes between the two
+passes, through a rounding difference, a random draw or a changed parameter, the
+adjoints read the recomputed tensors, as the recorded graph does.
 
-Where we hide our tensors, we also use the adjoint when an active `torch.func.vmap`
-maps none of our inputs. Otherwise a gradient penalty inside the region would save
-different tensors when its recomputation runs inside `vmap`.
+Both passes must choose between the adjoint and the recorded graph alike:
 
-`torch.func.jvp` and `torch.func.jacfwd` over the backward pass wrap the recomputed
-waveform, which the adjoint cannot read. There the recomputation runs the original
-operations, hides what they save, and passes only the value of its drive to the
-adjoint. A gradient penalty inside the region cannot work this way, so it raises
-`RuntimeError`. The recorded graph raised there too in our tests.
+- The forward pass decides whether the checkpoint uses the adjoints and stores
+  its choice there. It does so only if nothing surrounds the checkpoint: no other
+  checkpoint, saved-tensor hook, `torch.func` transform, forward mode or dispatch
+  mode. Selective checkpoints and all other saved-tensor hooks keep the recorded
+  graph.
+- Within such a checkpoint, only the operands decide. A score under `jvp` or
+  `dual_level` inside the region has a tangent in both passes and is recorded in
+  both. `torch.func.jvp` or `jacfwd` over the backward pass wraps the recomputed
+  operands without giving them a tangent, so we remove the wrappers. `vmap` over
+  the backward pass maps none of them.
 
-The recomputation matches its score calls to the forward pass's calls by order,
-counting only calls made with gradients, which are the only ones that save
-tensors. A pass may therefore skip a call without gradients, as our metric does
-with its running totals. If a matched call has another size, we raise
-`RuntimeError`. This happens, for example, when only the forward pass makes an
-earlier score of another size with gradients; the recorded graph refuses that
-region too. We also raise if the recomputation could use the adjoint where the
-forward pass did not. We know of no call that does this.
-[Tests](../tests/test_fast_backward.py) exercise these rules.
+[Tests](../tests/test_fast_backward.py) compare checkpointed calls with the same
+checkpoint around the recorded graph, over several regions and ways of pulling
+back, with estimates that change between the passes.
 
 Before 2.12, forward mode recomputes some nested checkpoints with the wrong saved
-tensors, in PyTorch alone too. Most of our calls there raise by chance, and hiding
-our tensors turned one of those errors into a wrong gradient. We therefore keep
-the recorded graph in every checkpoint on those versions.
-
-PyTorch 2.12 did not fix all such errors. With work in an outer checkpoint before
-an inner one, `jvp` over the backward pass still returns a wrong gradient on
-2.14.1, in PyTorch alone and with the default `determinism_check`. An outer
-checkpoint that stands alone and holds a score still hides our tensors. In the
-960 nested cases we compared on 2.14.1, it raised, answered correctly or answered
-wrongly exactly where the recorded graph did. All wrong answers there used
-`determinism_check="none"`. We have not shown this for every nesting.
-
-The recomputed waveform can differ from the first, through a rounding difference, a
-random draw or a changed parameter. The checkpoint recomputes the rest of the score
-before our adjoint runs, so the adjoint also reads the recomputed drive. The
-gradient then belongs to the second pass, as with the recorded graph.
+tensors, in PyTorch alone too, and saving other tensors than the recorded graph
+turned one such error into a wrong gradient. We therefore keep the recorded graph
+in every checkpoint on those versions. PyTorch 2.12 did not fix all such errors;
+see [the limits we document](api.md) for nested checkpoints and gradient
+penalties under forward mode. In the 960 nested cases we compared on each of
+2.12.0, 2.14.1 and 2.16.0, we raised, answered correctly or answered wrongly
+exactly where the recorded graph did. We have not shown this for every nesting.
 
 We timed forward plus backward inside one non-reentrant checkpoint, on one thread
-with PyTorch 2.14.1 and an Intel Xeon. We report medians of 12 calls from three
-processes, and the growth in peak resident memory on the first call:
+with PyTorch 2.14.1 on an AMD Ryzen 9 7950X3D shared with other jobs. We report
+the median of five calls in one process, and the growth in peak resident memory
+on the first call, after a warm-up on a tiny input:
 
 | Batch, channels, samples | Recorded ms | Adjoint ms | Ratio | Recorded MiB | Adjoint MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1, 1, 16,384 | 4,598 | 1,591 | 2.89 | 586 | 69 |
-| 1, 2, 8,192 | 2,316 | 870 | 2.66 | 317 | 55 |
-| 2, 2, 4,096 | 1,156 | 458 | 2.53 | 255 | 55 |
-| 4, 2, 2,048 | 643 | 274 | 2.35 | 242 | 55 |
-| 8, 2, 1,024 | 298 | 166 | 1.79 | 187 | 57 |
-| 16, 1, 1,024 | 295 | 173 | 1.70 | 185 | 57 |
-| 32, 1, 512 | 168 | 125 | 1.34 | 126 | 62 |
+| 1, 1, 16,384 | 3,982 | 1,284 | 3.10 | 604 | 71 |
+| 1, 2, 8,192 | 2,045 | 753 | 2.72 | 337 | 59 |
+| 2, 2, 4,096 | 1,100 | 373 | 2.95 | 236 | 57 |
+| 4, 2, 2,048 | 576 | 214 | 2.69 | 267 | 57 |
+| 8, 2, 1,024 | 257 | 135 | 1.90 | 269 | 59 |
+| 16, 1, 1,024 | 252 | 121 | 2.08 | 269 | 59 |
+| 32, 1, 512 | 194 | 91 | 2.13 | 261 | 62 |
 
 Reentrant checkpoints already used the adjoint, and their times did not change.
 
