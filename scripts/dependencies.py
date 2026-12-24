@@ -16,6 +16,16 @@ import tomllib
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
+PACKAGE_BUILD = ".github/workflows/ci.yml"
+PACKAGE_JOB = "cpu"
+# CI builds with the backend that uv sync installs from uv.lock, which checks its hash.
+PACKAGE_COMMANDS = [
+    'UV_PROJECT_ENVIRONMENT="$build_env" uv sync --locked --offline --only-group build',
+    'uv build --offline --no-build-isolation --python "$build_env/bin/python" --sdist',
+    'uv build --offline --no-build-isolation --python "$build_env/bin/python" --wheel dist/*.tar.gz --out-dir dist',
+]
+_COMMENT_RE = re.compile(r"(?m)(?:^|(?<=\s))#.*$")
+_UV_BUILD_RE = re.compile(r"\buv(?:\s+-\S+)*\s+build\b")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _MATRIX_EXPR_RE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}")
 _PINNED_SPEC_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9._+-]*)$")
@@ -361,6 +371,64 @@ def extract_script_packages(text, filename, *, check_inline_pip=False):
     return packages
 
 
+def check_build_backend(root, files):
+    """Require one exact uv-build pin and its hashes wherever we install the backend."""
+    project = tomllib.loads((root / "pyproject.toml").read_text())
+    system = project.get("build-system", {})
+    # Another key, backend-path, could replace the hashed backend with a module from this repository.
+    require(set(system) == {"requires", "build-backend"},
+            "Expected only requires and build-backend in build-system")
+    pins = [parse_pinned_spec(spec, "pyproject.toml") for spec in system["requires"]]
+    require(len(pins) == 1 and pins[0][1] == "uv-build" and system["build-backend"] == "uv_build",
+            "Expected exactly one uv_build pin in build-system.requires")
+    pin = pins[0]
+    group = project.get("dependency-groups", {}).get("build", [])
+    require([parse_pinned_spec(spec, "pyproject.toml") for spec in group] == [pin],
+            "Expected the build group to repeat the uv_build pin from build-system.requires")
+    rows = [item for item in tomllib.loads((root / "uv.lock").read_text())["package"] if item["name"] == "uv-build"]
+    require(len(rows) == 1 and rows[0]["version"] == pin[2]
+            and rows[0].get("source") == {"registry": "https://pypi.org/simple"},
+            "Expected exactly one uv-build version from PyPI matching pyproject.toml in uv.lock")
+    archives = [*rows[0].get("wheels", []), *([rows[0]["sdist"]] if "sdist" in rows[0] else [])]
+    require(archives and all(re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("hash", "")) for item in archives),
+            "Expected SHA-256 hashes for uv-build in uv.lock")
+    for filename in files:
+        if filename.startswith((".github/workflows/", ".github/actions/")):
+            text = _COMMENT_RE.sub("", (root / filename).read_text())
+            for spec in re.findall(r"(?i)\buv[-_.]build\b[^\s'\"]*", text):
+                require(parse_pinned_spec(spec, filename) == pin, f"Align uv-build in {filename}")
+        elif filename.endswith(".py") and not filename.startswith(("tests/", "scripts/")):
+            text = (root / filename).read_text(encoding="utf-8")
+            # The remote launchers install this project without build isolation, so they need the backend.
+            specs = [item.value for stmt in ast.parse(text, filename=filename).body
+                     if isinstance(stmt, (ast.Assign, ast.AnnAssign))
+                     for target in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target])
+                     if isinstance(target, ast.Name) and target.id in _LAUNCHER_PACKAGE_NAMES
+                     for item in stmt.value.elts]
+            if specs and "--no-build-isolation" in text:
+                found = [spec for spec in (parse_pinned_spec(item, filename) for item in specs) if spec[1] == "uv-build"]
+                require(found == [pin], f"Expected exactly one uv-build pin matching pyproject.toml in {filename}")
+
+
+def _commands(steps):
+    """List the shell commands in these steps, without comments and with continued lines joined."""
+    text = "\n".join(step.get("run") or "" for step in steps)
+    lines = _COMMENT_RE.sub("", text).replace("\\\n", " ").splitlines()
+    return [" ".join(line.split()) for line in lines if line.strip()]
+
+
+def check_package_build(workflow):
+    """Require the exact hash-checked commands in steps that always run, and no other uv build."""
+    jobs, job = workflow["jobs"], workflow["jobs"].get(PACKAGE_JOB, {})
+    steps = [step for step in job.get("steps", []) if "if" not in step and "if" not in job]
+    commands, size = _commands(steps), len(PACKAGE_COMMANDS)
+    require(PACKAGE_COMMANDS in [commands[i:i + size] for i in range(len(commands))],
+            f"Expected a hash-checked build backend in the {PACKAGE_JOB} job of {PACKAGE_BUILD}")
+    every = _commands([step for job in jobs.values() for step in job.get("steps", [])])
+    require(sum(len(_UV_BUILD_RE.findall(line)) for line in every) == 2,
+            f"Expected only the two hash-checked uv build commands in {PACKAGE_BUILD}")
+
+
 def inventory(root):
     import yaml
 
@@ -374,11 +442,12 @@ def inventory(root):
         project = tomllib.loads((root / "pyproject.toml").read_text())
         require(project["tool"]["uv"]["exclude-newer"] == "14 days", "Check the uv cutoff")
         require((root / "uv.lock").is_file(), "Missing uv.lock")
-        for tool in project["build-system"]["requires"]:
+        for tool in project.get("build-system", {}).get("requires", []):
             packages.add(parse_pinned_spec(tool, "pyproject.toml"))
 
     files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode().split("\0")
-    for filename in filter(None, files):
+    files = [name for name in files if name]
+    for filename in files:
         path = root / filename
         if path.name == "Cargo.toml":
             manifest = tomllib.loads(path.read_text())
@@ -420,6 +489,9 @@ def inventory(root):
     # Dependabot updates pyproject.toml and uv.lock but not the GPU launchers.
     require(len({v for e, n, v in packages if (e, n) == ("PyPI", "uv-build")}) <= 1,
             "Align uv-build across pyproject.toml, uv.lock and the launchers")
+    if (root / "pyproject.toml").exists():
+        check_build_backend(root, files)
+        check_package_build(yaml.safe_load((root / PACKAGE_BUILD).read_text()))
     updates = config["updates"]
     actual = {(entry["package-ecosystem"], entry["directory"]) for entry in updates}
     require(actual == expected and len(actual) == len(updates), f"Expected update coverage {sorted(expected)}")

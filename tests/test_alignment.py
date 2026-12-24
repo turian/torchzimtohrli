@@ -229,6 +229,35 @@ def _contiguous_cost(diff):
     return diff.square_().sum(dim=-1).pow_(_alignment._POWER)
 
 
+def _left_to_right(squares):
+    total = 0.0
+    for square in squares:
+        total += square
+    return total
+
+
+def _google_order(squares):
+    # Google's SSE2 build adds every fourth square, then lanes 0+2 and 1+3.
+    lanes = [_left_to_right(squares[lane::4]) for lane in range(4)]
+    return (lanes[0] + lanes[2]) + (lanes[1] + lanes[3])
+
+
+@pytest.mark.parametrize("bins", [1, 6, 8, 128])
+def test_costs_add_squares_in_googles_order(bins):
+    gen = torch.Generator().manual_seed(421)
+    a, b = 6 + 40 * torch.rand(2, 3, 9, bins, generator=gen)
+    deltas = alignment_trace(a, b).deltas[:, 1:, 1:]
+    squares = (a[:, 1:, None] - b[:, None, 1:]).double().square().tolist()
+
+    def costs(add):
+        power = _alignment._POWER
+        return [[[add(cell) ** power for cell in row] for row in lane] for lane in squares]
+
+    assert deltas.tolist() == costs(_google_order)
+    if bins == 128:
+        assert deltas.tolist() != costs(_left_to_right)
+
+
 def test_equal_costs_stay_equal_at_every_position():
     # Row lengths leave a remainder after both four-wide and eight-wide SIMD loops.
     values = [1 + k / 997 for k in range(400)]
@@ -278,11 +307,42 @@ def test_copies_in_a_batch_follow_the_same_tied_path(monkeypatch):
     assert wrong_batches() == []
     assert scores(3) == pytest.approx([0.03376489877700806] * 3, abs=1e-6)
 
-    monkeypatch.setattr(_alignment, "_local_cost", _contiguous_cost)
+    def contiguous(square, _):
+        return square.permute(1, 2, 0).contiguous().sum(dim=-1).pow_(_alignment._POWER)
+
+    monkeypatch.setattr(_alignment, "_cpu_cost", contiguous)
     if torch.backends.cpu.get_cpu_capability() in ("AVX2", "AVX512"):
         wrong = wrong_batches()
         assert wrong
         assert max(scores(wrong[0])) - min(scores(wrong[0])) > 1e-3
+
+
+def test_order_of_additions_selects_googles_path(monkeypatch):
+    # Repeated frames tie two routes. Adding the same squares left to right
+    # changes the last bit of a cost and the tie breaks the other way.
+    words = """
+        3f28a547 3ec5a511 415ac7f9 4156927d 419e917f 4052d0bd 3ff7f212 40949ae5
+        3faf69c5 3fe43997 41759af1 412a2b9b 3f576be2 4182b317 41934cce 40c5cd8d
+        418c0ece 416c39f0 410c2c0a 413fe5d6 40a91c69 40913d4c 404800da 40611538
+    """.split()
+    palette = torch.tensor([int(word, 16) for word in words]).int().view(torch.float32).view(3, 8)
+    a, b = palette[[1, 0, 1, 0, 1]][None], palette[[1, 1, 2, 2, 1]][None]
+
+    def path():
+        paths, lengths = align(a, b)
+        return paths[0, : lengths[0]].tolist()
+
+    assert path() == [[0, 0], [1, 1], [2, 1], [3, 2], [4, 3]]
+
+    def left_to_right(square, _):
+        costs = [
+            [_left_to_right(cell) ** _alignment._POWER for cell in lane]
+            for lane in square.permute(1, 2, 0).tolist()
+        ]
+        return torch.tensor(costs, dtype=torch.float64)
+
+    monkeypatch.setattr(_alignment, "_cpu_cost", left_to_right)
+    assert path() == [[0, 0], [1, 1], [2, 1], [3, 2], [3, 3], [4, 4]]
 
 
 def test_empty_and_mismatched_grids():
