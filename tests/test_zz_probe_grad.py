@@ -3,7 +3,8 @@
 import torch
 from torch.autograd import forward_ad
 
-from torchzimtohrli import distance, distance_batch, zimtohrli, zimtohrli_details
+from torchzimtohrli import zimtohrli, zimtohrli_details
+from torchzimtohrli._api import distance, distance_batch
 
 
 def _pair(shape, seed=3):
