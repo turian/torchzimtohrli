@@ -445,7 +445,7 @@ def _stage_installed_tests(work: Path, commit: str, *, standalone: bool) -> None
 def _direction_receipt(report: dict, commit: str, wheel_sha256: str) -> dict:
     """Require the short CPU result and keep its evidence separate from suite counts."""
     expected = {
-        "protocol": "directional-f32-v3", "case": "signs-96", "device": "cpu",
+        "protocol": "directional-f32-v4", "case": "signs-96", "device": "cpu",
         "verdict": "PASS", "directional_verdict": "AGREEMENT",
     }
     for key, value in expected.items():

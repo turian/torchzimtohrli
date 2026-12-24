@@ -265,3 +265,36 @@ def test_cuda_nsim_keeps_zero_scalar_reads_and_supports_diagnostic_validation():
         with pytest.raises(ValueError, match=r"paths must have shape \[lanes, steps, 2\]"):
             nsim(a, b, paths[..., :1], lengths)
     assert counter.scalar_reads == 0
+
+
+@pytest.mark.parametrize("fault", ["length", "path"])
+def test_nsim_mapped_second_derivative_of_a_bad_lane_is_nan_not_zero(fault):
+    # A NaN times a sum of the operands has a NaN gradient and a zero Hessian,
+    # which a caller of torch.func.hessian would read as a real curvature.
+    a, b, paths, lengths = _valid_operands()
+    a_v, b_v, p_v, l_v = (x.unsqueeze(1).clone() for x in (a, b, paths, lengths))
+    total = lambda x, y, p, n: nsim(x, y, p, n).sum()
+    forward = torch.func.hessian(total, argnums=(0, 1))
+    reverse = torch.func.jacrev(torch.func.jacrev(total, argnums=(0, 1)), argnums=(0, 1))
+    expected = torch.func.vmap(forward)(a_v, b_v, p_v, l_v)
+    if fault == "length":
+        l_v[0] = 99
+    else:
+        p_v[0, 0, 1, 0] = 99
+
+    for transform in (forward, reverse):
+        got = torch.func.vmap(transform)(a_v, b_v, p_v, l_v)
+        for row, expected_row in zip(got, expected):
+            for block, expected_block in zip(row, expected_row):
+                assert torch.isnan(block[0]).all()
+                torch.testing.assert_close(block[1], expected_block[1])
+
+
+def test_nsim_mapped_third_derivative_of_a_bad_lane_is_nan_not_zero():
+    a = torch.arange(8, dtype=torch.float32).reshape(2, 1, 2, 2)
+    paths = torch.tensor([[[0, 0], [1, 1]]]).repeat(2, 1, 1, 1)
+    lengths = torch.tensor([[99], [2]])
+    total = lambda x, p, n: nsim(x, (x.detach() + 1) * 0.5, p, n).sum()
+    third = torch.func.jacfwd(torch.func.hessian(total))
+    got = torch.func.vmap(third)(a, paths, lengths)
+    assert torch.isnan(got[0]).all() and torch.isfinite(got[1]).all()

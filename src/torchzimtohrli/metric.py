@@ -437,6 +437,15 @@ class Zimtohrli(Metric):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
+        # Releases through 0.9.3 pickled no channel settings, and 0.9.0 also no
+        # backend and a float32 sum.
+        for name, value in (("channel_dim", None), ("channel_reduction", "mean"), ("backend", "auto")):
+            self.__dict__.setdefault(name, value)
+        if self.sum_distance.dtype != torch.float64:
+            with self._device_guard(), _exit_inference():
+                self.sum_distance = self.sum_distance.double()
+                self._defaults["sum_distance"] = self._defaults["sum_distance"].double()
+            self._dtype = torch.float64
         # Metrics pickled by 0.9.5 or earlier have plain defaults.
         self._scope_defaults()
 
@@ -479,13 +488,10 @@ class Zimtohrli(Metric):
         # TorchMetrics enables gradients for the batch even under no_grad().
         # A reshape that copies under inference mode loses requires_grad.
         # Validate all layouts under the same gradient budget.
-        grad_enabled = torch.is_grad_enabled()
-        try:
-            with _exit_inference(), torch.enable_grad():
-                _prepare_lanes(preds, target, self.fs, channel_dim=self.channel_dim)
-        except BaseException:
-            torch.set_grad_enabled(grad_enabled)
-            raise
+        # The inference guard also puts back the grad mode if an interrupt skips
+        # enable_grad's exit.
+        with _exit_inference(), torch.enable_grad():
+            _prepare_lanes(preds, target, self.fs, channel_dim=self.channel_dim)
         recomputing = _in_autograd_backward()
         guard = _RestoreOnError(self, always_restore=True) if recomputing else self._restore_on_error()
         with self._device_guard(), guard:
@@ -784,6 +790,13 @@ class Zimtohrli(Metric):
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
         """Merge incoming running totals onto this metric's device without mutating the source."""
         _refuse_while_synced(self, "merge_state")
+        # TorchMetrics refuses these settings too. We refuse them before we copy
+        # the incoming totals between devices or inspect them.
+        if self.full_state_update or self.full_state_update is None or self.dist_sync_on_step:
+            raise RuntimeError(
+                "``merge_state`` is not supported for metrics with ``full_state_update=True`` or "
+                "``dist_sync_on_step=True``. Please overwrite the merge_state method in the metric class."
+            )
         # TorchMetrics adds one state at a time, and PyTorch promotes 0-D CPU + CUDA
         # sums onto CUDA. Validate and normalize incoming state tensors onto self's
         # device first, inside _restore_on_error so any invalid input, overflow,

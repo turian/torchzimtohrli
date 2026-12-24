@@ -836,22 +836,21 @@ def run_planted_controls(
                 torch_eval_fn=shifted_eval,
                 baseline_torch=snap,
             )
-            if cls.classification != "dtw_tie_flip":
-                witness = {
-                    "observation_origin": "diagnostic_replay",
-                    "samples": samples,
-                    "seed": seed,
-                    "amp": amp,
-                    "cpp_dist": cpp_res.distance,
-                    "shifted_torch_dist": snap.distance,
-                    "abs_diff": cls.abs_diff,
-                    "classification": cls.classification,
-                }
-                shift_witness.clear()
-                shift_witness.update(witness)
-                raise _PlantedControlDetected(
-                    f"Planted off-by-one shift detected: {cls.classification}", witness
-                )
+            witness = {
+                "observation_origin": "diagnostic_replay",
+                "samples": samples,
+                "seed": seed,
+                "amp": amp,
+                "cpp_dist": cpp_res.distance,
+                "shifted_torch_dist": snap.distance,
+                "abs_diff": cls.abs_diff,
+                "classification": cls.classification,
+            }
+            shift_witness.clear()
+            shift_witness.update(witness)
+            raise _PlantedControlDetected(
+                f"Planted off-by-one shift detected: {cls.classification}", witness
+            )
 
     try:
         check_planted_shift()

@@ -571,8 +571,8 @@ def test_interrupt_sweep_preserves_grad_mode_and_state(mode, caller, monkeypatch
 @pytest.mark.parametrize("use_forward", [True, False], ids=["forward", "update"])
 def test_second_interrupt_uses_single_dict_restore(use_forward, monkeypatch):
     # With a first interrupt in scoring and a second at every later trace point,
-    # single-assignment restoration keeps the unrestored window to <= 9 points
-    # and never leaves a half-restored mix of old and new state.
+    # single-assignment restoration keeps the unrestored window to <= 5 points
+    # (4 measured on CPython 3.13, with one spare for other versions) and never leaves a half-restored mix of old and new state.
     # https://github.com/turian/torchzimtohrli/issues/224
     preds = torch.tensor([0.2, -0.3])
     target = torch.tensor([0.0, 0.1])
@@ -651,7 +651,7 @@ def test_second_interrupt_uses_single_dict_restore(use_forward, monkeypatch):
                     assert metric.total.item() == 0 and metric.update_count == 0
                 else:
                     assert same_sum and same_total and metric.update_count == before[2] + 1
-        assert unrestored <= 9, (use_forward, unrestored, len(unwind_points))
+        assert unrestored <= 5, (use_forward, unrestored, len(unwind_points))
     finally:
         torch.set_grad_enabled(saved_grad)
 
