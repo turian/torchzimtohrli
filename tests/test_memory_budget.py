@@ -1,7 +1,7 @@
 """Pin saved-for-backward storage per channel-second in CPU CI with negative controls.
 
-Saved-tensor hooks measure the recorded graph, which we select and show to them.
-We measure the adjoint, which CPU gradients use, by reading its graph.
+Saved-tensor hooks measure the recorded graph. We measure the adjoint, which
+ordinary CPU gradients use, by reading its graph.
 
 Tracks https://github.com/turian/torchzimtohrli/issues/251: neither CPU CI nor the
 CUDA stress suite previously guarded training-time saved-for-backward storage in
@@ -102,13 +102,7 @@ def _measure_saved_storage(
         live[id(saved)] = saved
         return saved
 
-    recorded = {"_plain_reverse": lambda *tensors: False}
-    with (
-        patch.multiple(_filterbank, **recorded),
-        # The front end hides what it saves from hooks that it detects.
-        patch.multiple(_resonator, _saved_tensors_hooks_active=lambda: False, **recorded),
-        torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor),
-    ):
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
         out = fn()
 
     stores: dict[int, int] = {}
@@ -232,8 +226,8 @@ def test_saved_backward_storage_within_budget_and_negative_control():
 def _graph_storage(output: torch.Tensor, exclude: tuple[torch.Tensor, ...]) -> int:
     """Bytes of distinct storage that the graph behind output holds.
 
-    The front end hides the adjoint's tensors from saved-tensor hooks. We read
-    what each node holds instead.
+    Saved-tensor hooks select the recorded graph, so they cannot measure the
+    adjoint. We read what each node holds instead.
     """
     skipped = {t.untyped_storage().data_ptr() for t in exclude}
     stores: dict[int, int] = {}

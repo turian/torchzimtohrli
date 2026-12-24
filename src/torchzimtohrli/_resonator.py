@@ -5,13 +5,17 @@
 # ChunkedAnalyzer kernels to batched PyTorch and add optional state traces.
 """Build the scalar drive for each independent lane of the rotator bank."""
 
-from collections.abc import Iterable, Iterator
+import inspect
+import re
+import weakref
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from itertools import chain
 from typing import NamedTuple
 
 import torch
 from torch import Tensor
+from torch.utils import checkpoint as _checkpoint
 
 _MUL0 = 0.97018703367139569
 _MUL1 = -0.02209312182872265
@@ -61,11 +65,78 @@ _is_functorch_wrapped = getattr(torch._C._functorch, "is_functorch_wrapped_tenso
 # Without this helper we record every call, so both passes of a checkpoint agree.
 _DETECTS_WRAPPERS = hasattr(torch._C._functorch, "is_functorch_wrapped_tensor")
 
-# Before this release, forward mode recomputes nested checkpoints with the wrong
-# saved tensors, in PyTorch alone too. Most such calls raise by chance. Hiding our
-# tensors turned one of those errors into a wrong gradient, so there we keep the
-# recorded graph under hooks and let them see it.
-_HIDES_SAVES = tuple(map(int, torch.__version__.split(".")[:2])) >= (2, 12)
+
+def _same(tensor: Tensor) -> Tensor:
+    return tensor
+
+
+def _recomputes_nested(version: str) -> bool:
+    """Whether this PyTorch recomputes nested checkpoints correctly.
+
+    Before 2.12, forward mode recomputes them with the wrong saved tensors, in
+    PyTorch alone too. Most such calls raise by chance. Hiding our tensors turned
+    one of those errors into a wrong gradient. Early 2.12 pre-releases lack the
+    fix, so we accept only releases of 2.12, and reject versions we cannot read.
+    """
+    match = re.match(r"(\d+)\.(\d+)\.\d+(.*)", version, re.DOTALL)
+    if match is None:
+        return False
+    minor = int(match[1]), int(match[2])
+    released = re.fullmatch(r"(\.post\d+)?(\+[\w.]+)?", match[3]) is not None
+    return minor > (2, 12) or (minor == (2, 12) and released)
+
+
+def _frame_of(pack: Callable) -> tuple[object | None, bool]:
+    """The checkpoint that owns a pack hook, and whether this is its forward pass."""
+    pack = inspect.unwrap(pack)
+    if getattr(pack, "__module__", None) != _checkpoint.__name__:
+        return None, False
+    names = getattr(getattr(pack, "__code__", None), "co_freevars", ())
+    cells = dict(zip(names, getattr(pack, "__closure__", None) or ()))
+    if "frame" in cells:
+        return cells["frame"].cell_contents, True
+    if "target_frame_ref" in cells:
+        return cells["target_frame_ref"].cell_contents(), False
+    return None, False
+
+
+def _reads_frames() -> bool:
+    """Whether this PyTorch lets both passes of a checkpoint find the same object."""
+    try:
+        frame = _checkpoint._CheckpointFrame(None, True, None, None)
+        first = _checkpoint._checkpoint_hook(frame).pack_hook
+        second = _checkpoint._recomputation_hook(weakref.ref(frame), 0).pack_hook
+        torch._C._autograd._top_saved_tensors_default_hooks(False)
+        torch._C._len_torch_dispatch_stack()
+        return _frame_of(first) == (frame, True) and _frame_of(second) == (frame, False)
+    except Exception:
+        return False
+
+
+# Otherwise calls under hooks keep the recorded graph and the hooks see it.
+_HIDES_SAVES = _recomputes_nested(torch.__version__) and _reads_frames()
+
+
+def _top_pack() -> Callable | None:
+    hooks = torch._C._autograd._top_saved_tensors_default_hooks(False)
+    return hooks and hooks[0]
+
+
+def _checkpoint_hides_saves() -> bool:
+    """Whether the innermost hook is a checkpoint that uses our adjoint.
+
+    The forward pass decides and we store its choice on the checkpoint, so the
+    recomputation cannot decide differently. A selective checkpoint matches
+    operations by position too, and it runs under a dispatch mode. An ordinary
+    checkpoint inside it sees that mode in its forward pass only. All other
+    saved-tensor hooks, such as save_on_cpu, see the recorded graph.
+    """
+    frame, forward = _frame_of(_top_pack())
+    if frame is None:
+        return False
+    if forward and not hasattr(frame, "_torchzimtohrli_hides"):
+        frame._torchzimtohrli_hides = torch._C._len_torch_dispatch_stack() == 0
+    return getattr(frame, "_torchzimtohrli_hides", False)
 
 
 class DriveTrace(NamedTuple):
@@ -105,7 +176,7 @@ def _saved_tensors_hooks_active() -> bool:
 
 @contextmanager
 def _private_saves(tensor: Tensor) -> Iterator[bool]:
-    """Keep what a CPU recurrence saves away from the caller's saved-tensor hooks.
+    """Keep what a CPU recurrence saves away from an ordinary checkpoint.
 
     A non-reentrant checkpoint matches saved tensors by position. If its forward
     and its recomputation save different tensors, it can return a wrong gradient
@@ -116,19 +187,20 @@ def _private_saves(tensor: Tensor) -> Iterator[bool]:
     must finish inside the context. CUDA tensors always use the recorded graph,
     so their saves stay visible and a checkpoint can still free them.
     """
-    if _HIDES_SAVES and tensor.device.type == "cpu" and _saved_tensors_hooks_active():
+    if (
+        _HIDES_SAVES
+        and tensor.device.type == "cpu"
+        and _saved_tensors_hooks_active()
+        and _checkpoint_hides_saves()
+    ):
         with torch.autograd.graph.saved_tensors_hooks(_same, _same):
             yield True
     else:
         yield False
 
 
-def _same(tensor: Tensor) -> Tensor:
-    return tensor
-
-
 def _refuse_inner_graph(recorded: Tensor, source: Tensor) -> None:
-    """Refuse create_graph=True under hooks through a score that a transform wraps.
+    """Refuse create_graph=True in a checkpoint through a score that a transform wraps.
 
     A checkpoint can wrap our input in only one of its passes, for example when
     forward mode recomputes nested checkpoints. The other pass then uses the
@@ -142,9 +214,13 @@ def _refuse_inner_graph(recorded: Tensor, source: Tensor) -> None:
 def _check_inner_graph(grad: Tensor) -> None:
     if torch.is_grad_enabled() and _saved_tensors_hooks_active():
         raise RuntimeError(
-            "create_graph=True inside a checkpoint or other saved-tensor hook does not "
-            "support a torch.func transform of the score; move one of them outside"
+            "create_graph=True inside a checkpoint does not support a torch.func transform "
+            "of the score; move one of them outside"
         )
+
+
+def _top_is_ours() -> bool:
+    return _HIDES_SAVES and _top_pack() is _same
 
 
 def _plain_reverse(*tensors: Tensor) -> bool:
@@ -153,15 +229,15 @@ def _plain_reverse(*tensors: Tensor) -> bool:
     Forward-mode duals and torch.func transforms keep the recorded operations.
     An active transform matters even when it wraps none of these tensors.
 
-    Under hooks we ignore a transform that wraps none of them. A checkpoint can
-    run its forward normally and its recomputation inside torch.func.vmap. If
-    the region itself calls backward with create_graph=True, that inner backward
+    Where we hide our saves, we ignore a transform that wraps none of them. A
+    checkpoint can run its forward normally and its recomputation inside
+    torch.func.vmap. If the region itself calls backward with create_graph=True, that inner backward
     saves tensors too, and they match only if both passes use the same node.
-    Where we cannot hide our tensors, both passes use the recorded graph.
+    Under any other hook, both passes use the recorded graph.
     """
     return (
         torch.is_grad_enabled()
-        and (_HIDES_SAVES if _saved_tensors_hooks_active() else not _transforms_active())
+        and (_top_is_ours() if _saved_tensors_hooks_active() else not _transforms_active())
         and any(t.requires_grad for t in tensors)
         and all(
             t.device.type == "cpu"

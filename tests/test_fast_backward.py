@@ -12,13 +12,21 @@ import math
 
 import pytest
 import torch
-from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
+from torch.utils.checkpoint import (
+    CheckpointPolicy,
+    checkpoint,
+    create_selective_checkpoint_contexts,
+    set_checkpoint_early_stop,
+)
 
 from tools.probe_gradients import waveform_pair
 from torchzimtohrli import _filterbank, _perceptual, _resonator
 from torchzimtohrli._api import distance, distance_batch
 
 BLOCK = _filterbank._BLOCK
+# PyTorch 2.12 fixed nested checkpoints under forward mode. TorchVersion orders
+# pre-releases before the release. We do not read the package's own setting here.
+RECOMPUTES_NESTED = torch.__version__ >= "2.12"
 
 
 def _recorded(patch):
@@ -214,7 +222,7 @@ def _offloaded(reference, estimate, v):
 @pytest.mark.parametrize("transform,adjoints", [
     (_forward_mode, 0), (_forward_over_reverse, 0), (_closed_over, 0),
     (_batched_rows, 1), (_dual_cotangent, 1), (_twice, 2),
-    (_recomputed, int(_resonator._HIDES_SAVES)), (_offloaded, int(_resonator._HIDES_SAVES)),
+    (_recomputed, int(RECOMPUTES_NESTED)), (_offloaded, 0),
 ])
 def test_other_derivatives_match_and_use_the_expected_path(monkeypatch, transform, adjoints):
     a, x = waveform_pair(BLOCK + 40)
@@ -330,7 +338,7 @@ def test_gradient_penalty_in_a_checkpoint_needs_one_path(monkeypatch):
         actual, expected = _penalty_gradients(pullback)
         assert (actual - expected).norm() < 1e-5 * expected.norm() and expected.any()
     _plant(monkeypatch, _resonator, "_plain_reverse",
-           "_HIDES_SAVES if _saved_tensors_hooks_active() else ", "")
+           "_top_is_ours() if _saved_tensors_hooks_active() else ", "")
     monkeypatch.setattr(_filterbank, "_plain_reverse", _resonator._plain_reverse)
     try:
         actual, expected = _penalty_gradients(_by_vmap)
@@ -368,7 +376,7 @@ def test_nested_checkpoints_under_jvp(operand):
     # Before 2.12, PyTorch recomputes these with the wrong saved tensors. For the
     # weight it returns a wrong gradient on its own. For the estimate it raises,
     # and hiding our tensors turned that error into a wrong gradient.
-    if operand == "w" and not _resonator._HIDES_SAVES:
+    if operand == "w" and not RECOMPUTES_NESTED:
         pytest.skip("this PyTorch returns a wrong gradient without our package too")
     reference, estimate = _random_pair((1, 1, 64))
     e, w = estimate.requires_grad_(), torch.tensor(0.2, requires_grad=True)
@@ -389,12 +397,100 @@ def test_nested_checkpoints_under_jvp(operand):
     first, one = lambda e, w: score(e) + w, torch.tensor(1.0)
     expected = row(pair(first, descent)(e, w))(one)
     out = keep(pair(keep(first), keep(descent)))(e, w)
-    if not _resonator._HIDES_SAVES:
+    if not RECOMPUTES_NESTED:
         with pytest.raises(RuntimeError):
             torch.func.jvp(row(out), (one,), (one,))
         return
     actual = torch.func.jvp(row(out), (one,), (one,))[1]
     assert expected.any() and torch.allclose(actual, expected, rtol=1e-4, atol=1e-6)
+
+
+def _count_adjoints(monkeypatch):
+    calls, apply = [], _resonator._Resonate.apply
+
+    def counted(*args):
+        calls.append(1)
+        return apply(*args)
+
+    monkeypatch.setattr(_resonator._Resonate, "apply", counted)
+    return calls
+
+
+def test_checkpoints_use_the_adjoint_exactly_when_nesting_works(monkeypatch):
+    # We compare versions here without the package's own check.
+    assert _resonator._HIDES_SAVES is RECOMPUTES_NESTED
+    calls = _count_adjoints(monkeypatch)
+    reference, estimate = _random_pair((1, 1, 64))
+    e = estimate.requires_grad_()
+    out = checkpoint(distance_batch, reference, e, use_reentrant=False)
+    forward = len(calls)
+    out.sum().backward()
+    assert (forward > 0) == (len(calls) > forward) == RECOMPUTES_NESTED
+
+
+@pytest.mark.parametrize("version,expected", [
+    ("2.4.0", False), ("2.11.0+cpu", False), ("2.12.0a0+gitabc1234", False),
+    ("2.12.0.dev20260220+cpu", False), ("2.12.0rc1", False), ("2.12.0-custom", False),
+    ("unknown", False), ("", False), ("2.12", False),
+    ("2.12.0", True), ("2.12.0+cpu", True), ("2.12.1+cu128", True), ("2.12.0.post2", True),
+    ("2.13.0a0+gitabc1234", True), ("2.16.0", True), ("3.0.0", True),
+])
+def test_only_versions_with_the_nesting_fix_hide_saves(version, expected):
+    assert _resonator._recomputes_nested(version) is expected
+
+
+def _keep(region, *args, saved=None):
+    """Checkpoint a region. With a saved operation, use a selective policy."""
+    options = {}
+    if saved is not None:
+        policy = lambda ctx, op, *_, **__: (
+            CheckpointPolicy.MUST_SAVE if op is saved else CheckpointPolicy.PREFER_RECOMPUTE)
+        options["context_fn"] = lambda: create_selective_checkpoint_contexts(policy)
+    return checkpoint(
+        region, *args, use_reentrant=False, determinism_check="none", **options)
+
+
+@pytest.mark.parametrize("penalty", [False, True])
+@pytest.mark.parametrize("op", ["mul", "stack", "clone"])
+def test_selective_checkpoints_keep_the_recorded_graph(monkeypatch, op, penalty):
+    # From 2.16, PyTorch refuses a policy that saves an operation under a hook
+    # that it did not install, and it counts ours.
+    saved = {"mul": torch.ops.aten.mul.Tensor, "stack": torch.ops.aten.stack.default,
+             "clone": torch.ops.aten.clone.default}[op]
+    calls = _count_adjoints(monkeypatch)
+    reference, estimate = _random_pair((1, 1, 64))
+    e, w = estimate.requires_grad_(), torch.tensor(0.2, requires_grad=True)
+    score = _penalty if penalty else lambda a, e: distance_batch(a, e).sum()
+    region = lambda e, w: score(reference, e) + w.sin()
+    actual = torch.autograd.grad(_keep(region, e, w, saved=saved), (e, w))
+    assert not calls
+    with monkeypatch.context() as patch:
+        _recorded(patch)
+        expected = torch.autograd.grad(region(e, w), (e, w))
+    assert all(torch.equal(a, b) and b.any() for a, b in zip(actual, expected, strict=True))
+
+
+@pytest.mark.parametrize("remembers", [True, False])
+def test_a_checkpoint_inside_a_selective_one_remembers_its_path(monkeypatch, remembers):
+    if not remembers:
+        if not RECOMPUTES_NESTED:
+            pytest.skip("this PyTorch always keeps the recorded graph")
+        # Decide again in each pass. The inner recomputation no longer sees the
+        # outer checkpoint's dispatch mode, so it takes the other path.
+        monkeypatch.setattr(_resonator, "_checkpoint_hides_saves",
+                            lambda: torch._C._len_torch_dispatch_stack() == 0)
+    reference, estimate = _random_pair((1, 1, 300))
+    e, w = estimate.requires_grad_(), torch.tensor(0.2, requires_grad=True)
+    region = lambda e, w: distance_batch(reference, e).sum() + w.sin()
+    out = _keep(lambda e, w: _keep(region, e, w), e, w, saved=torch.ops.aten.sin.default)
+    call = lambda: torch.autograd.grad(out, w)[0]
+    if remembers:
+        assert torch.equal(call(), w.detach().cos())
+        return
+    try:
+        assert (call() - w.detach().cos()).abs() > 1e-2
+    except RuntimeError:
+        pass  # PyTorch noticed that the two passes differ.
 
 
 def _private_bytes(monkeypatch, samples):
@@ -412,7 +508,7 @@ def _private_bytes(monkeypatch, samples):
     return sum(kept.values())
 
 
-@pytest.mark.skipif(not _resonator._HIDES_SAVES, reason="this PyTorch keeps the recorded graph")
+@pytest.mark.skipif(not RECOMPUTES_NESTED, reason="this PyTorch keeps the recorded graph")
 def test_checkpointed_forward_keeps_only_the_filter_inputs(monkeypatch):
     samples = 2 * BLOCK
     # Observed 32 bytes per sample: the drive, the excitation and both resonator
@@ -479,12 +575,14 @@ def test_forward_and_recomputation_take_the_same_path(monkeypatch, nesting, earl
             # Each backward pass recomputes the score and chooses again, unless
             # the user's inner hooks kept its tensors from the checkpoint.
             assert (len(choices) > before) != (nesting == "user hooks inside a checkpoint")
+        hidden = RECOMPUTES_NESTED and nesting != "user hooks inside a checkpoint"
+        assert seen and set(choices) == {hidden}
         # A recomputation inside vmap must choose it too.
         d = NESTINGS["one checkpoint"](lambda e: distance(a, e), e)
         before = len(choices)
         rows = _by_vmap(d, e, torch.tensor([1.0, -2.0]))
-        assert len(choices) > before and torch.equal(rows[0], expected)
-    assert seen and set(choices) == {_resonator._HIDES_SAVES}
+        assert set(choices[before:]) == {RECOMPUTES_NESTED}
+        assert torch.equal(rows[0], expected)
 
 
 def test_disabled_hooks_do_not_disable_the_adjoint(monkeypatch):
