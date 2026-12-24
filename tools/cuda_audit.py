@@ -193,13 +193,13 @@ def modal_run(args: argparse.Namespace, archive: Path) -> int:
                 f"modal={modal.__version__} gpu={args.gpu} image={IMAGE} commit={args.commit}",
                 flush=True,
             )
+            worker = (f"python -u {shlex.quote(args.probe)} --pyohrli-dir {PYOHRLI_DIR}" if args.probe else
+                      f"python -u tools/cuda_audit.py {' '.join(shlex.quote(f) for f in worker_flags)}")
             script = (
                 "set -eu; exec 2>&1; "
                 "mkdir -p /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
                 "python -m pip install -q --no-deps --no-build-isolation --no-index -e .; "
-                + (f"exec python -u {shlex.quote(args.probe)} --pyohrli-dir {PYOHRLI_DIR}"
-                   if args.probe else
-                   f"exec python -u tools/cuda_audit.py {' '.join(shlex.quote(f) for f in worker_flags)}")
+                f"exec {worker}"
             )
             process = sandbox.exec("sh", "-c", script)
             for line in process.stdout:
