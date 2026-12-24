@@ -6,7 +6,8 @@
 
 Modal (default): one ephemeral sandbox, one A100-40GB (or ``--gpu none``),
 at most two CPU cores, 16 GiB and 300 seconds, always terminated. Hugging Face
-Jobs (``--platform hf``): one job on ``--flavor`` with a ten-minute timeout.
+Jobs (``--platform hf``): one job on ``--flavor`` with a ten-minute timeout;
+it takes no ``--gpu``.
 Without ``--run`` we only stage and print the plan. With it, the commit must be
 downloadable from public GitHub. Arguments after ``--``
 replace the default pytest selection. Run with ``uv run --script``.
@@ -124,8 +125,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--platform", choices=("modal", "hf"), default="modal")
-    parser.add_argument("--gpu", choices=("A100-40GB", "none"), default="A100-40GB",
-                        help="Modal GPU, or none for CPU only")
+    parser.add_argument("--gpu", choices=("A100-40GB", "none"),
+                        help="Modal GPU (default A100-40GB), or none for CPU only")
     parser.add_argument("--flavor", default="t4-small", help="Hugging Face Jobs flavor")
     parser.add_argument("--env", action="append", default=[], metavar="TORCHZIMTOHRLI_X=1",
                         help="Opt-in test switch; repeatable. No other variables are passed.")
@@ -134,6 +135,10 @@ def main():
     if "--" in argv:
         argv, tests = argv[: argv.index("--")], argv[argv.index("--") + 1 :]
     args = parser.parse_args(argv)
+    if args.platform == "hf" and args.gpu is not None:
+        parser.error("--platform hf rents the --flavor hardware and takes no --gpu; "
+                     "use --platform modal --gpu none for a CPU dry run")
+    args.gpu = args.gpu or "A100-40GB"
     if not re.fullmatch("[0-9a-f]{40}", args.commit):
         parser.error("--commit must be a full 40-character lowercase commit")
     if not all(re.fullmatch(r"TORCHZIMTOHRLI_[A-Z_]+=[\w.-]*", e) for e in args.env):

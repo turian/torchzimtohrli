@@ -74,7 +74,8 @@ joined it, so it may not fit the 300-second sandbox.
 header pins the Modal client to 1.7.0, and `make check-deps` scans it. Each
 invocation is one metered attempt, so we record its app or job ID, exit
 status and the printed environment line with the result. The Hugging Face
-route downloads the pushed public commit. The
+route downloads the pushed public commit. It rents the `--flavor` hardware and
+refuses `--gpu`. The
 [CUDA stress catalog](https://github.com/turian/torchzimtohrli/issues/229)
 holds the measured receipts.
 

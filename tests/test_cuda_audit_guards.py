@@ -483,3 +483,14 @@ def test_launchers_refuse_an_unpublished_commit_before_allocating(launcher, monk
     monkeypatch.setattr(module, "modal_run", lambda *_: pytest.fail("allocated"))
     with pytest.raises(SystemExit, match="not downloadable from public GitHub"):
         module.main() if launcher == "modal_cuda" else module.main(argv)
+
+
+@pytest.mark.parametrize("gpu", ("none", "A100-40GB"))
+def test_hugging_face_route_refuses_gpu_instead_of_renting_one(gpu, monkeypatch):
+    monkeypatch.setattr(modal_cuda, "require_public_commit", lambda _: None)
+    monkeypatch.setattr(modal_cuda.subprocess, "run", lambda *_, **__: pytest.fail("rented"))
+    argv = ["modal_cuda.py", "--commit", "0" * 40, "--platform", "hf", "--gpu", gpu, "--run"]
+    monkeypatch.setattr("sys.argv", argv)
+    with pytest.raises(SystemExit) as refusal:
+        modal_cuda.main()
+    assert refusal.value.code == 2
