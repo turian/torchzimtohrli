@@ -317,7 +317,7 @@ def _gradient(reference, estimate, device):
         value = distance(reference.to(device), x)
     launches = int(device == "cuda")
     assert seen == {"frontend": launches, "walk": launches}, (
-        f"gradient-bearing call unexpectedly executed fused kernels: {seen}"
+        f"expected {launches} fused front-end and walk launches, counted {seen}"
     )
     assert len(routes) == 1, f"expected one NSIM call during gradient pass, got {len(routes)}"
     (g,) = torch.autograd.grad(value, x)
@@ -601,6 +601,11 @@ def test_a_real_kernel_failure_falls_back_to_the_cpu_result(monkeypatch, fault):
                 warnings.simplefilter("always")
                 scores = [distance_batch(reference, estimate, reduction="none").cpu() for _ in range(2)]
                 actual_gradient = gradient()
+            # A planted mistake in the eager energy gradient leaves every score alone.
+            energy = _api.frame_energy
+            patch.setattr(_api, "frame_energy", lambda *args, **kwargs: (
+                y := energy(*args, **kwargs)) + 1e-3 * (y - y.detach()))
+            planted_gradient = gradient()
         gradient_gap = float((actual_gradient - expected_gradient).abs().max() / expected_gradient.abs().max())
         messages = [str(w.message) for w in caught if "falling back" in str(w.message)]
         _emit("fallback", fault=fault, gap=float((scores[0] - expected).abs().max()),
@@ -613,6 +618,9 @@ def test_a_real_kernel_failure_falls_back_to_the_cpu_result(monkeypatch, fault):
         assert len(messages) == (fault not in ("none", "driver"))
         # Control: scores from the wrong rows exceed the tolerance.
         assert (scores[0].roll(1, 0) - expected).abs().max() > ATOL
+        # Control: the planted gradient exceeds the tolerance exactly when the call fell back.
+        planted_gap = float((planted_gradient - expected_gradient).abs().max() / expected_gradient.abs().max())
+        assert (planted_gap > 2e-5) == (fault not in ("none", "driver")), planted_gap
     finally:
         _cuda_fused._available_cache_clear()
         _cuda_fused._kernels_cache_clear()
@@ -638,23 +646,26 @@ def test_repeated_calls_are_bitwise_identical(backend, grad):
     # Twenty calls. Gradients reach repeated frames through gather's backward.
     if backend != "torch" and not FUSED:
         pytest.skip("the fused kernels need CUDA")
-    first = _bits(_call(backend, grad))
-    distinct = {tuple(first.tolist())}
-    for _ in range(19):
-        distinct.add(tuple(_bits(_call(backend, grad)).tolist()))
-    previous = torch.are_deterministic_algorithms_enabled()
-    torch.use_deterministic_algorithms(True)
-    try:
-        deterministic = _bits(_call(backend, grad))
-        outcome = "same" if torch.equal(deterministic, first) else "changed"
-    except RuntimeError as error:
-        outcome = f"raised: {str(error)[:120]}"
-    finally:
-        torch.use_deterministic_algorithms(previous)
+    with _watch_adjoints() as adjoints:
+        first = _bits(_call(backend, grad))
+        distinct = {tuple(first.tolist())}
+        for _ in range(19):
+            distinct.add(tuple(_bits(_call(backend, grad)).tolist()))
+        previous = torch.are_deterministic_algorithms_enabled()
+        torch.use_deterministic_algorithms(True)
+        try:
+            deterministic = _bits(_call(backend, grad))
+            outcome = "same" if torch.equal(deterministic, first) else "changed"
+        except RuntimeError as error:
+            outcome = f"raised: {str(error)[:120]}"
+        finally:
+            torch.use_deterministic_algorithms(previous)
     _emit("repeat", backend=backend, grad=grad, distinct=len(distinct),
           deterministic_mode=outcome)
     assert len(distinct) == 1
     assert outcome == "same"
+    # Recorded operations would repeat too, so require the gradient kernels for "auto".
+    assert len(adjoints) == (21 if (backend, grad) == ("auto", True) else 0)
 
 
 @contextmanager
@@ -698,11 +709,13 @@ def test_training_loop_settings_leave_the_cuda_score_unchanged(name):
     def calls():
         return [_bits(_call("cuda_fused")), _bits(_call("torch", grad=True)), _bits(_call("auto", grad=True))]
 
-    plain = calls()
+    with _watch_adjoints() as adjoints:
+        plain = calls()
     cpu_plain = _bits(zimtohrli(*(x.cpu() for x in _stack()[2:0:-1])))
     metric_state = "skipped: requires torchzimtohrli[metrics]"
     with AMBIENT[name]():
-        changed = calls()
+        with _watch_adjoints() as changed_adjoints:
+            changed = calls()
         cpu = _bits(zimtohrli(*(x.cpu() for x in _stack()[2:0:-1])))
         if HAS_TORCHMETRICS:
             from torchzimtohrli import Zimtohrli
@@ -714,6 +727,8 @@ def test_training_loop_settings_leave_the_cuda_score_unchanged(name):
           cpu_inputs_same=torch.equal(cpu, cpu_plain), metric_state=metric_state)
     assert all(torch.equal(p, c) for p, c in zip(plain, changed, strict=True))
     assert torch.equal(cpu, cpu_plain)
+    # Only the "auto" gradient uses the kernels, once before the setting and once under it.
+    assert (len(adjoints), len(changed_adjoints)) == (1, 1)
 
 
 def _small(seed):
@@ -954,7 +969,8 @@ def _invalid():
 def test_device_rejects_invalid_input_like_cpu(kind):
     # Same exception type and message for both argument roles.
     bad, good = _invalid()[kind], torch.linspace(-0.5, 0.5, N)
-    good = good[: bad.shape[-1]] if bad.ndim else good
+    good = good[: bad.shape[-1]] if bad.ndim and bad.numel() else good
+    assert good.numel()  # Trimmed to empty, both argument roles would be the same call.
     for args in ((bad, good), (good, bad)):
         errors = []
         for device in ("cpu", DEVICE):

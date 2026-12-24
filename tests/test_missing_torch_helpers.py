@@ -136,9 +136,11 @@ def _check_mapped():
 
 def _expected_refusals(missing):
     """Name the calls that _check_mapped must refuse, in the same form."""
-    refused = {"nsim: grad": False}  # torch.func.grad hides the mapped lengths from our check.
+    refused = {}
     if BATCHED in missing:
         refused["nsim"] = False
+    if {WRAPPED, BATCHED, UNWRAP} & set(missing):
+        refused["nsim: grad"] = False  # We cannot see the mapped lengths under torch.func.grad.
     for name, _, _, scores in _mapped():
         # We look inside the wrapper that torch.func.grad adds to find the mapped tensor.
         needed = {WRAPPED, BATCHED, UNWRAP} if name.endswith(": grad") else {WRAPPED, BATCHED}

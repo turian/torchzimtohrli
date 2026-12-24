@@ -1,7 +1,9 @@
 """Tiny offline controls for the ODAQ reader, never listening-test evidence."""
 
 import hashlib
+import io
 import json
+import os
 import re
 import shlex
 import struct
@@ -97,6 +99,50 @@ def test_scoring_progress(tmp_path, pairs, monkeypatch, capsys, tty):
     assert lines[8] == "ODAQ 105/210 [elapsed 08:32, ETA 08:48]"
     assert lines[-1] == "ODAQ 210/210 [elapsed 17:04, ETA 00:00]"
     assert len(lines) == 17 and elapsed == 16 * 64
+    assert len(json.loads(output.read_bytes())["rows"]) == 210
+
+
+@pytest.mark.parametrize("fault", ["broken pipe", "closed"])
+@pytest.mark.parametrize("tty", [True, False])
+def test_broken_progress_stream_keeps_the_scores(tmp_path, pairs, monkeypatch, fault, tty):
+    class Broken(io.StringIO):
+        def isatty(self):
+            return tty
+
+        def write(self, text):
+            raise BrokenPipeError
+
+    if fault == "closed":
+        from torchzimtohrli import functional
+
+        stream = (tmp_path / "progress.log").open("w")
+        monkeypatch.setattr(stream, "isatty", lambda: tty)
+        score = functional.zimtohrli
+
+        def close_during_scoring(*args, **kwargs):
+            stream.close()
+            return score(*args, **kwargs)
+
+        monkeypatch.setattr(functional, "zimtohrli", close_during_scoring)
+    else:
+        stream = Broken()
+    monkeypatch.setattr(sys, "stderr", stream)
+    output = tmp_path / "private-results.json"
+    odaq.main([str(tmp_path), seal(tmp_path, pairs), str(output), "--progress"])
+    assert len(json.loads(output.read_bytes())["rows"]) == 210
+
+
+def test_broken_progress_pipe_keeps_the_exit_status(tmp_path, pairs):
+    output = tmp_path / "private-results.json"
+    script = Path(odaq.__file__)
+    args = [sys.executable, "-I", script, tmp_path, seal(tmp_path, pairs), output, "--progress"]
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        done = subprocess.run(args, stderr=write, timeout=300)
+    finally:
+        os.close(write)
+    assert done.returncode == 0
     assert len(json.loads(output.read_bytes())["rows"]) == 210
 
 
@@ -307,7 +353,7 @@ def test_private_measurements_follow_scored_batches(tmp_path, pairs, device):
     data = json.loads(report.read_bytes())
     assert set(data) == {"timings", "resources"}
     times, resources = data["timings"], data["resources"]
-    assert set(times) == {"forward_ns", "preflight_ns", "range_scan_ns"}
+    assert set(times) == {"forward_ns", "import_ns", "preflight_ns", "range_scan_ns"}
     assert set(resources) == {
         "trial_rows", "channel_comparisons", "distinct_references",
         "distinct_ordered_pairs", "identity_rows", "batches",
@@ -456,6 +502,8 @@ def test_staging_paths_and_manifest_pin(tmp_path, pairs):
         ("conflicting_length", "inconsistent PCM length"),
         ("missing", "regular file"),
         ("symlink", "regular file"),
+        ("directory", "regular file"),
+        ("fifo", "regular file"),
         ("truncated", "PCM length"),
         ("corrupt", "SHA-256"),
         ("nan", "estimate samples"),
@@ -480,6 +528,10 @@ def test_last_batch_defect_blocks_every_forward_call(tmp_path, pairs, fault, rea
         pairs[-1]["estimate_sha256"] = pairs[0]["estimate_sha256"]
     elif fault == "symlink":
         path.symlink_to(path.rename(tmp_path / "elsewhere"))
+    elif fault in ("directory", "fifo"):
+        # A FIFO without a writer must fail at once rather than block the open.
+        path.unlink()
+        path.mkdir() if fault == "directory" else os.mkfifo(path)
     elif fault == "truncated":
         path.write_bytes(raw[:-4])
     elif fault == "corrupt":
@@ -513,9 +565,9 @@ def test_estimate_identical_to_reference_keeps_its_trial_key(tmp_path, pairs, ca
     stdout, stderr = capsys.readouterr()
     assert not stdout
     times = json.loads(stderr)
-    assert set(times) == {"preflight_ns", "range_scan_ns", "forward_ns"}
+    assert set(times) == {"preflight_ns", "import_ns", "range_scan_ns", "forward_ns"}
     assert all(type(value) is int and value > 0 for value in times.values())
-    assert times["range_scan_ns"] <= times["preflight_ns"]
+    assert times["range_scan_ns"] + times["import_ns"] <= times["preflight_ns"]
     record = json.loads(output.read_bytes())
     assert record["device"] == "cpu"
     assert set(record) == {"version", "manifest_sha256", "profile", "device", "rows"}
@@ -670,7 +722,7 @@ def test_interrupted_publication_then_both_reports(tmp_path, pairs, monkeypatch,
     stdout, stderr = capsys.readouterr()
     private = json.loads(report.read_bytes())
     assert not stdout and json.loads(stderr) == private["timings"]
-    assert set(private["timings"]) == {"preflight_ns", "range_scan_ns", "forward_ns"}
+    assert set(private["timings"]) == {"preflight_ns", "import_ns", "range_scan_ns", "forward_ns"}
     batches = private["resources"]["batches"]
     assert sum(batch["forward_ns"] for batch in batches) == private["timings"]["forward_ns"]
     assert len(json.loads(output.read_bytes())["rows"]) == 210

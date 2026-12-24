@@ -112,6 +112,7 @@ def test_silence_one_sample_and_final_impulse():
         zimtohrli_details(reference=silence[-1:], degraded=impulse[-1:]).distance, baseline
     )
     assert zimtohrli(impulse, silence) > baseline
+    assert zimtohrli(silence, impulse) > baseline
 
 
 def test_noncontiguous_inputs_and_independent_calls():

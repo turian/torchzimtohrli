@@ -84,6 +84,16 @@ def test_window_words_from_binary64_exp_and_planted_f32_exp_control(monkeypatch,
 
     target = torch.device(device)
     coeff = _coefficients(target)
+    # The oracle above repeats the recipe of _exp_f32, so Google's build is the
+    # authority: SHA-256 of the 564 LE float32 words of google/zimtohrli
+    # bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94, built with -O3 -march=x86-64
+    # -ffp-contract=off (gcc:14.2.0-bookworm, glibc 2.36).
+    for field, digest in (
+        ("weight", "fa41277f6ff4940e18a30a8894c370b0d9dbcc81bc112d3dc4806ac65349c944"),
+        ("complement", "a3c3581391cd494a94a4fdf2d896c05a4719faa10c1b0c4093bf43b75bffbeea"),
+    ):
+        words = struct.pack("<564f", *getattr(coeff, field).tolist())
+        assert hashlib.sha256(words).hexdigest() == digest, field
     assert coeff.weight.tolist() == expected_weight
     assert coeff.complement.tolist() == expected_complement
     assert word(coeff.weight[119].item()) == 0x3F7D8330

@@ -26,7 +26,8 @@ def _front_end(waveform):
     if waveform.is_cuda:
         from torchzimtohrli._cuda_fused import differentiable_frontend, reverse_only
 
-        # The public scorer makes the same choice.
+        # The public scorer asks the same question, but also requires 256 samples.
+        # We take the kernels at any length, so that short cases check them too.
         if reverse_only(waveform):
             return differentiable_frontend(waveform)
     drive = _resonator.drive(waveform)

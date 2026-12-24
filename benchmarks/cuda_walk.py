@@ -27,6 +27,10 @@ from .compact_alignment import compact
 from .measure import cuda_runtime_version, nvidia_driver
 
 
+class Unsupported(RuntimeError):
+    """This environment cannot build the walk kernel."""
+
+
 def _check(expected, actual):
     names = ("path", "length", "prefix")[:len(expected)]
     for name, x, y in zip(names, expected, actual, strict=True):
@@ -40,7 +44,9 @@ def _check(expected, actual):
                 index.insert(0, pos)
             cell = tuple(index)
             detail = f"{name} mismatch at {cell}: {x[cell].item()} vs {y[cell].item()}"
-            if name == "path" and len(expected) == 3 and index[1] > 0:
+            # Past a lane's length the path is zero padding, with no walk step to explain.
+            if (name == "path" and len(expected) == 3
+                    and 0 < index[1] < expected[1][index[0]].item()):
                 lane, step, _ = index
                 i, j = x[lane, step - 1].tolist()
                 costs = expected[2][lane]
@@ -108,7 +114,10 @@ def profile(batch, repeats):
     torch.cuda.synchronize(a.device)
     start = time.perf_counter()
     with torch.cuda.device(a.device):
-        _cuda_fused._kernels(a.device, walk=True)
+        try:
+            _cuda_fused._kernels(a.device, walk=True)
+        except (ImportError, RuntimeError) as exc:
+            raise Unsupported(f"cannot compile the CUDA walk here: {exc}") from exc
     compile_s = time.perf_counter() - start
     _check((*expected, trace.costs), cuda_walk(local, audit=True))
     _check(expected, compact(local))
@@ -154,4 +163,8 @@ if __name__ == "__main__":
         parser.error("require positive repeats")
     if not torch.cuda.is_available():
         parser.exit(2, "BLOCKED: CUDA unavailable\n")
-    print(json.dumps(profile(args.batch, args.repeats), allow_nan=False))
+    try:
+        report = profile(args.batch, args.repeats)
+    except Unsupported as exc:
+        parser.exit(2, f"BLOCKED: {exc}\n")
+    print(json.dumps(report, allow_nan=False))

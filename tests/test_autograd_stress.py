@@ -6,8 +6,8 @@ from itertools import accumulate
 import pytest
 import torch
 from torch.autograd import forward_ad
-from torch.utils._python_dispatch import TorchDispatchMode
 
+from test_nsim_validation import _ScalarReadCounter
 from torchzimtohrli._api import distance
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._nsim import _sqrt, _trailing_sum, nsim, reduce_channels
@@ -389,17 +389,6 @@ def test_reduce_channels_rms_underflow_overflow_and_normal_bit_exactness():
             torch.tensor([1e-23 * inv_sqrt2], dtype=torch.float32),
             rtol=1e-6,
         )
-
-
-class _ScalarReadCounter(TorchDispatchMode):
-    def __init__(self) -> None:
-        super().__init__()
-        self.scalar_reads = 0
-
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        if func is torch.ops.aten._local_scalar_dense.default:
-            self.scalar_reads += 1
-        return func(*args, **(kwargs or {}))
 
 
 def test_reduce_channels_rms_vmap_grad_jacfwd_and_no_scalar_reads():

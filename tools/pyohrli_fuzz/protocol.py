@@ -328,14 +328,12 @@ def classify_divergence(
       - "same_path_divergence": distances disagree on an identical DTW path (or on an
         agreeing path reached after ±1 ULP perturbation), or non-finite on same path.
       - "dtw_tie_flip": DTW paths differ, all baseline and probe distances are finite,
-        at least one ±1 ULP probe achieves positive same-path agreement with
-        |torch - cpp| <= abs_tol, no agreeing probe exceeds abs_tol, and a perturbed
-        path on one side equals the other side's baseline path
-        (cpp_matched_torch or torch_matched_cpp).
+        at least one ±1 ULP probe achieves same-path agreement with
+        |torch - cpp| <= abs_tol on one side's baseline path, and no agreeing
+        probe exceeds abs_tol.
       - "unresolved_path_sensitive": DTW paths differ, all probe distances are finite,
-        and at least one side's path flips under ±1 ULP without reaching positive
-        same-path agreement onto the other side's baseline path (never excused as a
-        tie flip).
+        and a path flips under ±1 ULP, or the sides agree, without any one probe
+        agreeing on either baseline path (never excused as a tie flip).
       - "path_divergence": DTW paths differ and remain locally stable under ±1 ULP
         perturbations, or any baseline or ±1 ULP probe distance is non-finite on
         disagreeing paths.
@@ -393,6 +391,7 @@ def classify_divergence(
     torch_flipped = False
     cpp_matched_torch = False
     torch_matched_cpp = False
+    agreed_on_baseline_path = False
     any_nonfinite_probe = False
     agreeing_diffs: list[float] = []
     probe_rows: list[dict] = []
@@ -419,6 +418,11 @@ def classify_divergence(
             torch_matched_cpp = True
         if p_same_path:
             agreeing_diffs.append(p_abs_diff)
+            if any(
+                p_cpp.path_sha256 == base.path_sha256 and p_cpp.path_len == base.path_len
+                for base in (baseline_cpp, baseline_torch)
+            ):
+                agreed_on_baseline_path = True
 
         probe_rows.append(
             {
@@ -440,7 +444,7 @@ def classify_divergence(
         verdict = "same_path_divergence"
     elif any_nonfinite_probe:
         verdict = "path_divergence"
-    elif agreeing_max is not None and (cpp_matched_torch or torch_matched_cpp):
+    elif agreed_on_baseline_path:
         verdict = "dtw_tie_flip"
     elif cpp_flipped or torch_flipped or agreeing_max is not None:
         verdict = "unresolved_path_sensitive"
