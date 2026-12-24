@@ -102,6 +102,17 @@ def _sqrt_f32(values: Tensor) -> Tensor:
     return values.double().sqrt().float()
 
 
+def _pow(values: Tensor, exponent: float) -> Tensor:
+    # Google's exponents are binary32. A Python float exponent is binary64:
+    # Torch 2.14 narrows it in its CPU vector kernel and Torch 2.16 does not,
+    # which moves float32 results by one step. A tensor in the values' dtype
+    # fixes the exponent for both, and for the derivative's exponent - 1.
+    # float64 operands keep the binary64 exponent. A 0-dim CPU tensor serves
+    # every device, so we pin it against torch.set_default_device.
+    dtype = torch.float64 if values.dtype == torch.float64 else torch.float32
+    return values.pow(torch.tensor(exponent, dtype=dtype, device="cpu"))
+
+
 def _sqrt(values: Tensor) -> Tensor:
     # Choose a zero gradient on nonpositive inputs. Mask the argument before
     # sqrt so padding, silent cells, and negative products cannot create NaN
@@ -351,9 +362,9 @@ def _nsim_impl(
 
     c1, c3 = 26.426389124321354, 1.9522719384622791
     numerator = 2 * _sqrt(mean_a * mean_b) + c1
-    intensity = (numerator / (mean_a.abs() + mean_b.abs() + c1)).pow(1.0500187278772866)
+    intensity = _pow(numerator / (mean_a.abs() + mean_b.abs() + c1), 1.0500187278772866)
     structure_base = (cov + c3) / (_sqrt(var_a) * _sqrt(var_b) + c3)
-    structure = structure_base.clamp_min(STRUCTURE_FLOOR).pow(0.25808223975919764)
+    structure = _pow(structure_base.clamp_min(STRUCTURE_FLOOR), 0.25808223975919764)
 
     # Google widens each factor before multiplying, then narrows the quotient
     # to float before clamping the similarity. The caller computes 1 - NSIM.
