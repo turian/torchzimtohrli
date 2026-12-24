@@ -20,7 +20,7 @@ DRIVER = HARNESS / "fuzz_driver.py"
 # The weekly run uses all, short and long. Together they fit in the 43 minutes that the workflow
 # gives this script, so we can name a hang.
 # A failing campaign probes each difference and may reach its limit, but we announce the first one at once.
-LIMITS = {"all": 1500, "tied": 300, "short": 300, "long": 600}
+LIMITS = {"all": 1380, "tied": 300, "short": 300, "long": 720}
 
 # The stages that must report comparisons, in the order main() runs them.
 STAGES = ("adversarial", "tied", "short", "long", "tied", "short", "long", "branches", "branches")
@@ -140,11 +140,15 @@ def campaign(directory, binary, mode, seed, short, long):
                 with suppress(subprocess.TimeoutExpired):
                     child.wait(20)
                 child.kill()
-    if returncode != 0:
+    # A stopped driver may leave no report or part of one.
+    data = None
+    with suppress(FileNotFoundError, ValueError):
+        data = json.loads(report.read_text())
+    if returncode != 0 or data is None:
         text, records = log.read_text(errors="replace"), since(saved, before)
         # The driver writes its report after its last stage, so then the last stage need not be at fault.
-        finished = returncode is not None and report.is_file()
-        restarts = json.loads(report.read_text())["worker_metrics"]["unexpected_restart_count"] if finished else 0
+        finished = returncode is not None and data is not None
+        restarts = data["worker_metrics"]["unexpected_restart_count"] if finished else 0
         different, withheld = differing(records, text), sorted(counted(records, "withheld"), key=STAGES.index)
         kind = explain(text, returncode, bool(different), restarts, bool(withheld))
         if stopped and not different:
@@ -152,7 +156,6 @@ def campaign(directory, binary, mode, seed, short, long):
         running = re.findall(r"^STAGE ([a-z]+):", text, re.M)[-1:] or ["startup"]
         stage = (different or (withheld if finished else running) or ["unknown"])[0]
         stop(kind, f"{mode}, stage {stage}")
-    data = json.loads(report.read_text())
     for kind, expected in (("short", short), ("long", long)):
         if mode in ("all", kind):
             stage = data[kind]

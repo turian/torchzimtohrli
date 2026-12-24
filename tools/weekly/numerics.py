@@ -69,15 +69,20 @@ def planted_mistakes():
         wrong = _trailing_sum(values, width + 1, dim)
         return _trailing_sum(values, width, dim).detach() + wrong - wrong.detach()
 
+    def shifted_sum(values, width, dim):
+        # The gradient stays correct.
+        return _trailing_sum(values, width, dim) + 2**-8
+
     case = (3, 0, 2, 5)
     check(case)
-    for name, mistake in (("root", {"sqrt": next_root}), ("gradient window", {"trailing_sum": wide_gradient})):
+    for name, mistake in (("root", {"sqrt": next_root}), ("sum", {"trailing_sum": shifted_sum}),
+                          ("gradient window", {"trailing_sum": wide_gradient})):
         try:
             check(case, **mistake)
         except AssertionError:
             continue
         raise RuntimeError(f"The oracle accepted the planted {name} mistake")
-    print("Caught the planted root and gradient window mistakes")
+    print("Caught the planted root, sum and gradient window mistakes")
 
 
 def run(number):

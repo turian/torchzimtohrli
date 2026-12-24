@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -14,7 +15,12 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("weekly_reference", ROOT / "tools/weekly/reference.py")
 reference = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(reference)
+# The script extends the import path and imports `saved_cases`. Other tests must see neither.
+known = "saved_cases" in sys.modules
+with mock.patch.object(sys, "path", sys.path[:]):
+    spec.loader.exec_module(reference)
+if not known:
+    del sys.modules["saved_cases"]
 
 SEED = 8123456789012345678
 STAGE = "print('STAGE short: running', flush=True)\n"
@@ -94,6 +100,27 @@ class WeeklyReference(unittest.TestCase):
             self.assertEqual(code, 1, output)
             self.assertIn("FAIL numerical difference in all, stage tied", output)
 
+    def test_names_the_stage_that_crashed(self):
+        code, output = self.run_driver(stage("tied") + STAGE + CRASH + "raise ProtocolError(sys.argv)")
+        self.assertEqual(code, 2, output)
+        self.assertIn("NOT MEASURED worker error in short, stage short", output)
+
+    def test_half_written_line_is_ignored(self):
+        whole = "Comparisons " + json.dumps({"stage": "short", "failed_inputs": 0, "withheld": 0}) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = Path(tmp) / "cases"
+            saved.write_text(whole + whole[:-9])
+            self.assertEqual(reference.since(saved, 0), whole)
+        body = STAGE + f"open(os.environ['GOOGLE_CASES'], 'a').write({whole + whole[:-9]!r})\ntime.sleep(60)"
+        code, output = self.run_driver(body)
+        self.assertEqual(code, 2, output)
+        self.assertIn("NOT MEASURED timeout in short, stage short", output)
+
+    def test_time_limits_fit_in_the_workflow(self):
+        workflow = (ROOT / ".github/workflows/weekly.yml").read_text()
+        (minutes,) = re.findall(r"timeout --kill-after=60s (\d+)m", workflow)
+        self.assertLess(sum(reference.LIMITS[mode] for mode in ("all", "short", "long")), 60 * int(minutes))
+
     def test_worker_that_never_starts_is_a_setup_failure(self):
         """Use the real worker class, with programs that end at once, do not exist or stop later."""
         start = (f"sys.path.insert(0, {str(reference.HARNESS)!r})\nfrom protocol import PersistentPyohrliWorker\n"
@@ -116,6 +143,12 @@ class WeeklyReference(unittest.TestCase):
         code, output = self.run_driver(stage("short") + finish(0, short={"cases": 31, "paths_checked": 31}))
         self.assertEqual(code, 2, output)
         self.assertIn("NOT MEASURED incomplete coverage in short, stage short", output)
+
+    def test_truncated_report(self):
+        for code in (0, 1):
+            result, output = self.run_driver(STAGE + f"open(sys.argv[-1], 'w').write('{{')\nsys.exit({code})")
+            self.assertEqual(result, 2, output)
+            self.assertIn("NOT MEASURED driver error in short, stage short", output)
 
     def test_run_stopped_from_outside(self):
         for body, expected, line in (
