@@ -524,6 +524,22 @@ recomputation, so we call them outside it. Reading a saved tensor outside
 backward, for example `loss.grad_fn._saved_self`, also recomputes the region.
 The check does not catch that case, and the metric counts the batch again.
 
+Do not apply `torch.func.jvp` or `torch.func.jacfwd` to the backward pass of a
+non-reentrant checkpoint. PyTorch can then return a wrong gradient without an
+error, with all checkpoint options at their defaults and whether or not the
+region calls our scores. Two known triggers are a checkpoint nested inside
+another, and a gradient penalty inside the region that differentiates at a
+detached point. Other regions may trigger it too. Upgrading does not avoid this:
+we reproduced wrong values from 2.5 to 2.16. Neither `determinism_check` nor
+`set_checkpoint_early_stop(False)` guards against every case. Plain backward gave
+the right gradient in every case we tried. So did
+`torch.autograd.forward_ad.dual_level` around the backward pass, with the
+gradient taken by `torch.autograd.grad`; do not use `.backward()` there. We add
+no error of our own, because a score cannot tell whether forward mode will
+follow, and an affected checkpoint need not call torchzimtohrli.
+[`tests/test_runtime_compat.py`](../tests/test_runtime_compat.py) pins one
+example of each trigger.
+
 Our [mixed-precision and distributed checks](../tests/test_metric_distributed.py)
 exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype
 moves, CPU `bfloat16` autocast, `MetricCollection`, `reset()` followed by an
