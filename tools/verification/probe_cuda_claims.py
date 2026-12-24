@@ -421,6 +421,121 @@ def flush_control():
     _cuda_fused._compile = original
 
 
+def batch_order():
+    """Do CUDA local costs, paths and scores depend on the batch size? See verifyzimtohrli#499."""
+    from torchzimtohrli._api import _diagnose
+
+    cuda = torch.device("cuda", 0)
+
+    def walks(a, b):
+        """Local costs, prefix costs, paths and lengths through both CUDA routes."""
+        lanes, frames, _ = a.shape
+        grids = tuple(a.new_full((lanes, frames, frames), math.nan, dtype=torch.float64) for _ in range(2))
+        paths, lengths = _alignment._rolling(a, b, grids)
+        delta = a.new_empty((lanes, frames, frames), dtype=torch.float64)
+        _alignment._delta_pass(a, b, once=True, grid=delta)
+        result = {"rolling_local": grids[0], "rolling_prefix": grids[1], "rolling_paths": paths,
+                  "rolling_lengths": lengths, "delta_pass_local": delta}
+        if a.shape[-1] == 128:
+            chunks = _alignment._fused_chunks(a, b, fused=True)
+            assert chunks, "the fused walk was not taken"
+            fused_grid = delta.clone()
+            _, _, audit = _alignment._cuda_walk(fused_grid, audit=True)
+            fused_paths, fused_lengths = _alignment.align(a, b, fused=True)
+            result.update(fused_paths=fused_paths, fused_lengths=fused_lengths, fused_prefix=audit)
+        return result
+
+    def bits(x):
+        return x.view(torch.int64) if x.dtype == torch.float64 else x
+
+    def compare(a, b):
+        """Count elements that differ between one pair alone and each lane of a batch."""
+        alone = walks(a, b)
+        found = collections.Counter()
+        for size in (3, 28):
+            others = [(a.roll(k, 2), b.roll(k, 2)) for k in range(1, size)]
+            for position in (0, size // 2, size - 1):
+                for company in ("copies", "mixed"):
+                    batch = [(a, b)] * size if company == "copies" else list(others)
+                    if company == "mixed":
+                        batch.insert(position, (a, b))
+                    got = walks(torch.cat([x for x, _ in batch]), torch.cat([y for _, y in batch]))
+                    lanes = range(size) if company == "copies" else [position]
+                    for name, value in alone.items():
+                        for lane in lanes:
+                            found[name] += int((bits(got[name][lane]) != bits(value[0])).sum())
+                    if company == "copies":
+                        break
+        return dict(found)
+
+    def cases():
+        words = """
+            3f28a547 3ec5a511 415ac7f9 4156927d 419e917f 4052d0bd 3ff7f212 40949ae5
+            3faf69c5 3fe43997 41759af1 412a2b9b 3f576be2 4182b317 41934cce 40c5cd8d
+            418c0ece 416c39f0 410c2c0a 413fe5d6 40a91c69 40913d4c 404800da 40611538
+        """.split()
+        palette = torch.tensor([int(word, 16) for word in words]).int().view(torch.float32).view(3, 8)
+        a, b = palette[[1, 0, 1, 0, 1]][None], palette[[1, 1, 2, 2, 1]][None]
+        yield "order_tie_8_bins", a, b
+        yield "order_tie_zero_padded_128", torch.nn.functional.pad(a, (0, 120)), torch.nn.functional.pad(b, (0, 120))
+        yield "order_tie_repeated_128", a.repeat(1, 1, 16), b.repeat(1, 1, 16)
+        quiet = float.fromhex("0x1.3e154cp-19")
+        reference, estimate = torch.zeros(2, 16 * 564)
+        reference[[4 * 564, 5 * 564]] = quiet
+        estimate[3 * 564] = 2 * quiet
+        reference[7 * 564 + 31] = estimate[7 * 564 + 31] = 1
+        reference[8 * 564 + 31 :: 564] = 0.25
+        trace = _diagnose(reference[None, None], estimate[None, None])
+        yield "click_tie_128", trace.scaled_reference, trace.scaled_estimate
+        generator = torch.Generator().manual_seed(499)
+        for frames in (2, 9, 33, 129, 257):
+            x, y = 6 + 40 * torch.rand(2, 1, frames, 128, generator=generator)
+            yield f"random_{frames}_frames_128", x, y
+
+    local_cost = _alignment._local_cost
+
+    def by_batch(diff):
+        # Planted mistake: batches add the squares in another order than one pair does.
+        if diff.shape[0] > 1:
+            diff = diff.flip(-1)
+        return local_cost(diff)
+
+    with torch.no_grad():
+        for label, a, b in cases():
+            cpu_paths, cpu_lengths = _alignment.align(a, b)
+            cpu_local = a.new_full((1, a.shape[1], a.shape[1]), math.nan, dtype=torch.float64)
+            _alignment._delta_pass(a, b, once=True, grid=cpu_local)
+            a, b = a.to(cuda), b.to(cuda)
+            alone = walks(a, b)
+            route = "fused" if "fused_paths" in alone else "rolling"
+            interior = ~cpu_local.isnan()
+            emit("batch_order", case=label, differing_alone_vs_batched=compare(a, b),
+                 cpu_cuda_local_costs_differing=int((alone["delta_pass_local"].cpu()[interior] != cpu_local[interior]).sum()),
+                 local_cells=int(interior.sum()),
+                 cuda_path_equals_cpu=bool(torch.equal(alone[route + "_paths"].cpu(), cpu_paths)
+                                           and torch.equal(alone[route + "_lengths"].cpu(), cpu_lengths)))
+        _alignment._local_cost = by_batch
+        for label, a, b in cases():
+            if label in ("order_tie_8_bins", "random_33_frames_128"):
+                emit("batch_order_control", case=label, differing=compare(a.to(cuda), b.to(cuda)))
+        _alignment._local_cost = local_cost
+
+    quiet = float.fromhex("0x1.3e154cp-19")
+    reference, estimate = torch.zeros(2, 16 * 564)
+    reference[[4 * 564, 5 * 564]] = quiet
+    estimate[3 * 564] = 2 * quiet
+    reference[7 * 564 + 31] = estimate[7 * 564 + 31] = 1
+    reference[8 * 564 + 31 :: 564] = 0.25
+    cpu = float(zimtohrli(estimate, reference, backend="torch"))
+    for route, backend, grad in (("fused", "cuda_fused", False), ("gradient", "auto", True)):
+        scores = {}
+        for size in (1, 3, 28):
+            x = estimate.cuda().expand(size, -1).clone().requires_grad_(grad)
+            y = reference.cuda().expand(size, -1).clone()
+            scores[size] = sorted(set(zimtohrli(x, y, backend=backend).detach().reshape(-1).tolist()))
+        emit("batch_score", route=route, scores=scores, cpu=cpu)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pyohrli-dir", required=True)
@@ -429,7 +544,7 @@ def main():
     deadline = time.monotonic() + args.budget
     emit("environment", gpu=torch.cuda.get_device_name(0), torch=torch.__version__)
     failed = 0
-    for stage in (flush_control,):
+    for stage in (batch_order,):
         try:
             stage()
         except Exception as error:
