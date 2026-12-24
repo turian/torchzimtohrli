@@ -3,9 +3,9 @@
 Part of https://github.com/turian/torchzimtohrli/issues/246.
 
 We verify:
-1. Static signed 32-bit index bounds, the 48 KiB shared-memory budget (with a
-   compiled negative control) and filterbank ``gain**2`` float32 underflow margin on
-   CPU without a GPU.
+1. Static signed 32-bit index bounds, the 48 KiB shared-memory budget (with an
+   arithmetic negative control on CPU and a compiled one that needs NVRTC) and
+   filterbank ``gain**2`` float32 underflow margin on CPU without a GPU.
 2. Offline NVRTC compilation of both ``frontend.cu`` and ``walk.cu`` with
    production ``--fmad=false`` across every architecture reported by
    ``nvrtcGetSupportedArchs()``, plus SASS disassembly checks of each one (when
@@ -67,7 +67,7 @@ def test_frontend_signed_int32_index_bounds(pair_lanes: int, samples: int):
     assert packed_lanes * frames * 128 < _INT32_LIMIT
 
 
-def test_walk_shared_memory_fits_48kib():
+def test_walk_shared_memory_fits_48kib_with_negative_control():
     assert f"#define MAX_FRAMES {_alignment._MAX_FRAMES}\n" in _alignment._WALK_SOURCE
     assert "__shared__ double ring[3][MAX_FRAMES];" in _alignment._WALK_SOURCE
 
@@ -77,6 +77,10 @@ def test_walk_shared_memory_fits_48kib():
     assert _alignment._MAX_FRAMES == 1447
     assert ring_bytes(_alignment._MAX_FRAMES) == 34_728
     assert ring_bytes(_alignment._MAX_FRAMES) <= _DEFAULT_SHARED_MEM_BYTES
+
+    # Negative control: 2048 fills 48 KiB exactly; 2049 exceeds default static shared memory.
+    assert ring_bytes(2048) == _DEFAULT_SHARED_MEM_BYTES
+    assert ring_bytes(2049) > _DEFAULT_SHARED_MEM_BYTES
 
 
 def test_walk_grid_and_path_signed_int32_index_bounds():
@@ -331,7 +335,7 @@ def test_sass_disassembly_forbids_unintended_fma_with_negative_control():
 
 
 def test_nvrtc_rejects_a_walk_ring_beyond_shared_memory():
-    """Negative control for the static shared-memory budget, compiled rather than computed."""
+    """Compiled negative control for the static shared-memory budget, beside the arithmetic one."""
     nvrtc, archs = _load_nvrtc_or_skip()
     if not _has_cubin_api(nvrtc):
         pytest.skip("NVRTC CUBIN API unavailable")
