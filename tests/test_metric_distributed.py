@@ -17,6 +17,7 @@ import torch.multiprocessing as mp
 pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
 
 from torchmetrics import MetricCollection
+from torchmetrics.utilities.exceptions import TorchMetricsUserError
 
 from torchzimtohrli import Zimtohrli
 from torchzimtohrli.functional import zimtohrli
@@ -776,6 +777,25 @@ def test_two_rank_nccl_uneven_update_repeated_compute_no_deadlock_or_stale_cache
         nprocs=2,
         wall_timeout_seconds=45.0,
     )
+
+
+@pytest.mark.parametrize("on_step", [False, True])
+def test_update_while_synced_raises_instead_of_losing_the_batch(on_step):
+    preds, target = _mono_pairs()
+    metric = Zimtohrli(
+        dist_sync_on_step=on_step,
+        distributed_available_fn=lambda: True,
+        dist_sync_fn=lambda value, group=None: [value, value],
+    )
+    metric(preds, target)  # Forward updates internally and must still work.
+    metric.sync(dist_sync_fn=metric.dist_sync_fn)
+    for call in (metric.update, metric):
+        with pytest.raises(TorchMetricsUserError, match="unsync"):
+            call(preds, target)
+    assert (metric.total.item(), metric.update_count) == (6, 1)
+    metric.unsync()
+    metric.update(preds, target)
+    assert (metric.total.item(), metric.update_count) == (6, 2)
 
 
 def test_interrupted_reset_keeps_the_sum_and_count_together():

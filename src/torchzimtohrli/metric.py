@@ -13,6 +13,7 @@ from torch import Tensor
 try:
     from torchmetrics import Metric
     from torchmetrics.utilities.distributed import gather_all_tensors
+    from torchmetrics.utilities.exceptions import TorchMetricsUserError
 except ModuleNotFoundError as exc:
     if exc.name == "torchmetrics" or (exc.name is not None and exc.name.startswith("torchmetrics.")):
         raise ModuleNotFoundError(
@@ -255,6 +256,12 @@ def _run_wrapped_update(
 ) -> None:
     if not metric._enable_grad and _in_autograd_backward():
         return
+    if metric._is_synced:
+        # unsync() would restore the earlier local totals and drop this batch.
+        raise TorchMetricsUserError(
+            "The Metric shouldn't be synced when performing ``update``. "
+            "HINT: Did you forget to call ``unsync``?"
+        )
     # An interrupt can arrive after update has replaced the totals,
     # so we restore the totals together with the count and cache.
     with metric._device_guard(), metric._restore_on_error():
