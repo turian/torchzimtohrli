@@ -57,6 +57,10 @@ ranks and record what `forward()` and `compute()` return under
 `dist_sync_on_step=True` after one rank rejects a batch and carries on, beside
 each pair's own distance.
 
+We use `observe_compiled_jacobian.py` with `verify_wheel.py` to record what a
+compiled `torch.func.jacrev` returns for a function of the score, and for `a**2`
+before and after it. PyTorch before 2.12 returns zeros without an error.
+
 We use `observe_metric_transforms.py` with `verify_wheel.py` to record whether
 `Zimtohrli` state written inside `torch.func.grad` or `jvp` still holds
 transform wrappers, and whether the metric can then be copied and pickled.
