@@ -13,6 +13,7 @@ from tools.probe_gradients import (
     difference_rows,
     gradient_at,
     observe,
+    exact_step,
     one_sided_check,
     outcome,
     replay_gradient,
@@ -39,7 +40,7 @@ def gradient_device(request):
 
 
 def test_centered_slope_hides_a_kink_or_a_wrong_unperturbed_score():
-    # The exact dyadic analytic control from directional-f32-v3. Every
+    # The exact dyadic analytic control from directional-f32-v4. Every
     # recorded branch agrees, including at the undisclosed absolute value.
     def point(t, kink):
         return {"distance": 0.5 + t + 64 * t**2 + kink * abs(t), "branch": 0, "strict": True}
@@ -64,6 +65,29 @@ def test_centered_slope_hides_a_kink_or_a_wrong_unperturbed_score():
     assert verdict(stale, rows) == "UNRESOLVED"
     assert verdict(dict(original, distance=float("nan")), rows) == "NONFINITE"
     assert verdict(original, rows) == "AGREEMENT"
+
+
+def test_rounded_steps_cannot_certify_a_sweep():
+    center = {"distance": 0.5, "branch": 0, "strict": True}
+
+    def point(t):
+        return dict(center, distance=0.5 + t)
+
+    for exact, expected in ((True, "AGREEMENT"), (False, "INEXACT_DISPLACEMENT")):
+        rows = [difference(h, point(-h), point(h), 1.0, exact) for h in STEPS]
+        assert verdict(center, rows) == expected
+    # A wrong gradient stays a mismatch, and a kink is never agreement.
+    assert verdict(center, [dict(r, projection=2.0) for r in rows]) == "MISMATCH"
+
+    h = STEPS[-1]
+    x = torch.tensor([0.5, 2.0**-100])
+    for direction, expected in (
+        ([1.0, 0.0], True),
+        ([1.0, 2.0**-14], False),  # The small step rounds away above 1/2.
+        ([0.0, 1.0], False),  # float64 also rounds 2**-100 + h.
+    ):
+        d = torch.tensor(direction)
+        assert all(exact_step(x, s, d, x + s * d) for s in (-h, h)) is expected
 
 
 def test_sweep_reports_each_bad_step_without_promoting_an_unresolved_mismatch():
