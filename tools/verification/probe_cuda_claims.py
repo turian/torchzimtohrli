@@ -538,6 +538,197 @@ def batch_order():
         emit("batch_score", route=route, scores=scores, cpu=cpu)
 
 
+# --- order fix candidates (torchzimtohrli#491) ----------------------------------
+
+_SUM = r"""
+extern "C" __global__ void google_sum(const double* sq, double* out, int cells, int bins) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= cells) return;
+    const double* x = sq + (long long)c * bins;
+    double a = x[0], b = x[1], d = x[2], e = x[3];
+    for (int k = 4; k < bins; k += 4) { a += x[k]; b += x[k+1]; d += x[k+2]; e += x[k+3]; }
+    out[c] = (a + d) + (b + e);
+}
+"""
+
+
+def order_variants():
+    from cuda.bindings import nvrtc
+    from torch.cuda._utils import _cuda_load_module
+
+    check = _cuda_fused._checked
+    program = check(nvrtc.nvrtcCreateProgram(_SUM.encode(), b"sum.cu", 0, [], []))
+    _cuda_fused._compile(nvrtc, program, [b"--gpu-architecture=sm_89", b"--fmad=false"])
+    cubin = bytearray(check(nvrtc.nvrtcGetCUBINSize(program)))
+    check(nvrtc.nvrtcGetCUBIN(program, cubin))
+    google_sum = _cuda_load_module(bytes(cubin), ["google_sum"])["google_sum"]
+    original = _alignment._local_cost
+
+    def padded(diff):
+        return torch.nn.functional.pad(diff.square_(), (0, -diff.size(-1) % 4)).contiguous()
+
+    def loop_sum(square):
+        groups = square.unflatten(-1, (-1, 4)).unbind(-2)
+        total = groups[0].clone()
+        for group in groups[1:]:
+            total += group
+        a, b, c, d = total.unbind(-1)
+        return (a + c) + (b + d)
+
+    def kernel_sum(square):
+        out = square.new_empty(square.shape[:-1])
+        cells = out.numel()
+        google_sum(grid=((cells + 127) // 128, 1, 1), block=(128, 1, 1),
+                   args=[square, out, cells, square.size(-1)])
+        return out
+
+    def variant(add):
+        def cost(diff):
+            return add(padded(diff)).pow_(_alignment._POWER) if diff.is_cuda else original(diff)
+        return cost
+
+    return {"torch_sum": original, "loop": variant(loop_sum), "kernel": variant(kernel_sum)}, loop_sum, kernel_sum
+
+
+def ties():
+    words = """
+        3f28a547 3ec5a511 415ac7f9 4156927d 419e917f 4052d0bd 3ff7f212 40949ae5
+        3faf69c5 3fe43997 41759af1 412a2b9b 3f576be2 4182b317 41934cce 40c5cd8d
+        418c0ece 416c39f0 410c2c0a 413fe5d6 40a91c69 40913d4c 404800da 40611538
+    """.split()
+    palette = torch.tensor([int(word, 16) for word in words]).int().view(torch.float32).view(3, 8)
+    a, b = palette[[1, 0, 1, 0, 1]][None], palette[[1, 1, 2, 2, 1]][None]
+    yield "zero_padded", torch.nn.functional.pad(a, (0, 120)), torch.nn.functional.pad(b, (0, 120))
+    yield "repeated", a.repeat(1, 1, 16), b.repeat(1, 1, 16)
+
+
+def order_measure():
+    variants, loop_sum, kernel_sum = order_variants()
+    original = _alignment._local_cost
+    with torch.no_grad():
+        # Sum and pow apart, on the same operands as the CPU.
+        x = (torch.rand((200_000, 128), generator=torch.Generator().manual_seed(491), dtype=torch.float32)
+             * 30 - 15).double()
+        square = x.square()
+        lanes = [square[:, k] .clone() for k in range(4)]
+        for k in range(4, 128):
+            lanes[k % 4] += square[:, k]
+        cpu_sum = (lanes[0] + lanes[2]) + (lanes[1] + lanes[3])
+        gpu = square.cuda()
+        emit("order_arith", cells=len(x),
+             torch_sum_differs=int((gpu.sum(-1).cpu() != cpu_sum).sum()),
+             loop_differs=int((loop_sum(gpu).cpu() != cpu_sum).sum()),
+             kernel_differs=int((kernel_sum(gpu).cpu() != cpu_sum).sum()),
+             pow_differs_on_equal_sums=int((cpu_sum.cuda().pow(_alignment._POWER).cpu()
+                                            != cpu_sum.clone().pow_(_alignment._POWER)).sum()))
+        for label, a, b in ties():
+            cpu_paths, cpu_lengths = _alignment.align(a, b)
+            expected = cpu_paths[0, :cpu_lengths[0]].tolist()
+            for name, cost in variants.items():
+                _alignment._local_cost = cost
+                got = {}
+                for route, fused in (("fused", True), ("rolling", False)):
+                    paths, lengths = _alignment.align(a.cuda(), b.cuda(), fused=fused)
+                    got[route] = paths[0, :lengths[0]].tolist() == expected
+                emit("order_tie", case=label, variant=name, cuda_equals_cpu=got)
+            _alignment._local_cost = original
+
+        def timed(call, repeats=15):
+            call()
+            torch.cuda.synchronize()
+            times = []
+            for _ in range(repeats):
+                start = time.perf_counter()
+                call()
+                torch.cuda.synchronize()
+                times.append(time.perf_counter() - start)
+            return round(sorted(times)[repeats // 2] * 1000, 3)
+
+        generator = torch.Generator().manual_seed(7)
+        for label, batch, samples, grad in (("1s", 1, 48000, False), ("8s", 1, 384000, False),
+                                            ("batch8_1s", 8, 48000, False), ("batch28_8s", 28, 384000, False),
+                                            ("grad_16000", 1, 16000, True)):
+            y = (torch.rand((batch, samples), generator=generator) - 0.5).cuda()
+            z = (y + 0.01 * torch.rand((batch, samples), generator=generator).cuda()).clamp(-1, 1)
+            for name, cost in variants.items():
+                _alignment._local_cost = cost
+
+                def call():
+                    with torch.set_grad_enabled(grad):
+                        preds = z.clone().requires_grad_(grad)
+                        score = zimtohrli(preds, y, backend="auto" if grad else "cuda_fused")
+                        if grad:
+                            score.sum().backward()
+
+                emit("order_time", case=label, variant=name, median_ms=timed(call, 7 if "28" in label else 15))
+            _alignment._local_cost = original
+
+
+def waveform_search(deadline):
+    """Look for a waveform whose CUDA path differs from its CPU path."""
+    from torchzimtohrli._api import _diagnose
+
+    block, frames = 564, 16
+    samples = frames * block
+    generator = torch.Generator().manual_seed(49100)
+    rng = __import__("random").Random(491)
+    quiet = float.fromhex("0x1.3e154cp-19")
+
+    def clicks():
+        a, b = torch.zeros(samples), torch.zeros(samples)
+        scale = quiet * 2.0 ** rng.randrange(-3, 4) * rng.choice((1.0, 1.0, 1.5, rng.random() + 0.5))
+        for x in (a, b):
+            for _ in range(rng.randrange(1, 4)):
+                x[rng.randrange(2, 7) * block] = scale * rng.choice((1, 2, 3, 4))
+        loud = rng.randrange(7, 10)
+        at = loud * block + rng.randrange(block)
+        a[at] = b[at] = rng.choice((1.0, 0.5))
+        a[at + block::block] = rng.choice((0.25, 0.5, 0.125))
+        if rng.random() < 0.3:
+            b[at + block::block] = a[at + block]
+        return a, b
+
+    def pulses():
+        period = rng.choice((188, 282, 564, 573, 1128, rng.randrange(40, 1200)))
+        t = torch.arange(samples)
+        return ((t % period == 0).float() * 0.5,
+                ((t + rng.randrange(1, period)) % period == 0).float() * rng.choice((0.5, 0.25)))
+
+    def blocks():
+        palette = torch.rand((3, block), generator=generator) - 0.5
+        palette[0] = 0
+        pick = lambda: torch.cat([palette[rng.randrange(3)] for _ in range(frames)])
+        return pick(), pick()
+
+    tried, hits = collections.Counter(), 0
+    start = time.monotonic()
+    with torch.no_grad():
+        while time.monotonic() < deadline and hits < 5:
+            for family, make in (("clicks", clicks), ("pulses", pulses), ("blocks", blocks)):
+                pairs = [make() for _ in range(64)]
+                a = torch.stack([p[0] for p in pairs])[:, None].cuda()
+                b = torch.stack([p[1] for p in pairs])[:, None].cuda()
+                trace = _diagnose(a, b)
+                cpu_paths, cpu_lengths = _alignment.align(trace.scaled_reference.cpu(), trace.scaled_estimate.cpu())
+                gpu_paths, gpu_lengths = trace.paths.cpu(), trace.lengths.cpu()
+                tried[family] += len(pairs)
+                for lane in range(len(pairs)):
+                    n = int(cpu_lengths[lane])
+                    if int(gpu_lengths[lane]) == n and torch.equal(gpu_paths[lane, :n], cpu_paths[lane, :n]):
+                        continue
+                    ref, est = pairs[lane]
+                    cpu = float(zimtohrli(est, ref, backend="torch"))
+                    cuda = float(zimtohrli(est.cuda(), ref.cuda(), backend="cuda_fused"))
+                    hits += 1
+                    nonzero = {name: [[int(i), float(x[i]).hex()] for i in x.nonzero().flatten().tolist()]
+                               for name, x in (("reference", ref), ("estimate", est)) if int((x != 0).sum()) <= 40}
+                    emit("waveform_hit", family=family, cpu=cpu, cuda=cuda, samples=samples, nonzero=nonzero,
+                         cpu_steps=n, cuda_steps=int(gpu_lengths[lane]))
+                    if hits >= 5:
+                        break
+    emit("waveform_search", tried=dict(tried), hits=hits, seconds=round(time.monotonic() - start))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pyohrli-dir", required=True)
@@ -546,7 +737,7 @@ def main():
     deadline = time.monotonic() + args.budget
     emit("environment", gpu=torch.cuda.get_device_name(0), torch=torch.__version__)
     failed = 0
-    for stage in (batch_order,):
+    for stage in (order_measure, lambda: waveform_search(min(deadline, time.monotonic() + 300))):
         try:
             stage()
         except Exception as error:
