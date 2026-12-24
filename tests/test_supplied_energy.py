@@ -1,5 +1,6 @@
 """Reader and supplied-drive controls. Native measurements need the staged probe."""
 
+import builtins
 import hashlib
 import json
 import stat
@@ -171,10 +172,36 @@ def test_private_energy_words_cli(tmp_path, capsys, monkeypatch):
 
     words.write_bytes(b"keep")
     assert probe.main(args) == 2 and words.read_bytes() == b"keep"
-    assert capsys.readouterr().out.splitlines() == [
-        baseline[0], "BLOCKED: could not publish the private energy record",
-    ]
+    # A taken destination blocks the run before any scoring.
+    assert capsys.readouterr().out == "BLOCKED: could not publish the private energy record\n"
     words.unlink()
+    difference.unlink()
+    difference.write_bytes(b"keep")
+    assert probe.main([*args, "--difference", str(difference)]) == 0
+    assert difference.read_bytes() == b"keep"
+    assert capsys.readouterr().out.startswith("WARN: could not save the private diagnostic\nPASS")
+    words.unlink()
+    assert probe.main([*args, "--difference", str(tmp_path / "PRIVATE-WORDS")]) == 2
+    assert capsys.readouterr().out == "BLOCKED: private outputs need separate destinations\n"
+
+    def fail(*args, **kwargs):
+        raise ValueError("private detail")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(bank, "frame_energy", fail)
+        assert probe.main([str(tmp_path)]) == 1
+        output = capsys.readouterr().out
+        assert output.splitlines()[-1] == "FAIL scoring raised ValueError"
+        assert "private detail" not in output
+
+    for control, key in (("control", "sample"), ("reset_control", "sample")):
+        value = stage[control][key]
+        stage[control][key] = float(value)
+        save()
+        assert probe.main([str(tmp_path)]) == 2
+        assert "invalid native filter stage" in capsys.readouterr().out
+        stage[control][key] = value
+    digest = save()
     measured = tmp_path / "private-observation"
     assert probe.main([*args, "--difference", str(measured)]) == 0
     assert json.loads(measured.read_bytes())["status"] == "MEASURED"
@@ -198,3 +225,42 @@ def test_private_energy_words_cli(tmp_path, capsys, monkeypatch):
             for i, case in enumerate(probe.CASES)
         ],
     }
+
+
+def test_unavailable_environment_blocks_before_scoring(tmp_path, capsys, monkeypatch):
+    stage, _ = _reader_stage()
+    raw = json.dumps(stage).encode()
+    (tmp_path / "v07-v08.json").write_bytes(raw)
+    smoke = tmp_path / "smoke.json"
+    smoke.write_text(json.dumps({
+        "schema": "native-smoke-v1", "build": {"google_dispatch": "Highway static SSE2"},
+        "filter_sha256": hashlib.sha256(raw).hexdigest(),
+    }))
+    blocked = "BLOCKED: native stage or Torch environment unavailable\n"
+    real_import = builtins.__import__
+    # A missing shared library makes `import torch` raise OSError.
+    for kind in (ImportError, OSError, RuntimeError):
+        def broken(name, *args, **kwargs):
+            if name == "torch":
+                raise kind("private library path")
+            return real_import(name, *args, **kwargs)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(builtins, "__import__", broken)
+            assert probe.main([str(tmp_path)]) == 2
+        assert capsys.readouterr().out == blocked
+
+    # Python 3.11 reports a symlink loop from resolve() as RuntimeError.
+    def loop(self, *args, **kwargs):
+        raise RuntimeError(f"Symlink loop from {self}")
+
+    outputs = ["--difference", str(tmp_path / "a"), "--energy-words", str(tmp_path / "b")]
+    with monkeypatch.context() as fault:
+        fault.setattr(probe.Path, "resolve", loop)
+        assert probe.main([str(tmp_path), *outputs]) == 2
+    assert capsys.readouterr().out == blocked
+
+    # Deep nesting is a bad stage on every Python, whether or not it parses.
+    smoke.write_text("[" * 100_000 + "]" * 100_000)
+    assert probe.main([str(tmp_path)]) == 2
+    assert capsys.readouterr().out == "BLOCKED: invalid native filter stage or operands\n"

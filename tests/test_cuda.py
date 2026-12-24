@@ -4,9 +4,9 @@ from itertools import zip_longest
 
 import pytest
 import torch
-from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 
+from test_nsim_validation import _ScalarReadCounter
 from tools.probe_gradients import waveform_pair
 from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._api import _diagnose
@@ -17,18 +17,15 @@ from torchzimtohrli.functional import zimtohrli
 _DISTANCE_ATOL = 1e-4
 
 
-class _DeviceWatch(TorchDispatchMode):
+class _DeviceWatch(_ScalarReadCounter):
     """Detect host tensor results and count scalar reads in public scoring."""
 
     def __init__(self, device):
         super().__init__()
         self.device = device
-        self.scalar_reads = 0
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        if func is torch.ops.aten._local_scalar_dense.default:
-            self.scalar_reads += 1
-        result = func(*args, **(kwargs or {}))
+        result = super().__torch_dispatch__(func, types, args, kwargs)
         # torch.tensor may lift a constant on the host before copying it
         # onto the requested device. No waveform operand has been read.
         if func is torch.ops.aten.lift_fresh.default:
@@ -61,7 +58,7 @@ def _compare_decisions(cpu, cuda, order):
         assert n == m, f"{where} path length CPU={n} CUDA={m}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, CUDA parity checks remain unmeasured")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, CUDA parity checks remain unmeasured: https://github.com/turian/torchzimtohrli/issues/22")
 def test_cuda_public_batch_has_no_fallback_or_per_frame_scalar_reads():
     a, x = waveform_pair(1137)
     device = torch.device("cuda", torch.cuda.current_device())
@@ -99,7 +96,7 @@ def test_cuda_public_batch_has_no_fallback_or_per_frame_scalar_reads():
         )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, CUDA parity checks remain unmeasured")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, CUDA parity checks remain unmeasured: https://github.com/turian/torchzimtohrli/issues/22")
 @torch.no_grad()
 def test_cuda_strided_stereo_matches_standalone_cpu_and_preserves_operand_roles():
     device = torch.device("cuda", torch.cuda.current_device())

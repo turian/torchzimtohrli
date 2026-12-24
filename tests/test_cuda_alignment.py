@@ -73,7 +73,7 @@ def test_cpu_alignment_controls():
     _exercise(torch.device("cpu"))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, CUDA alignment checks remain unmeasured")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, CUDA alignment checks remain unmeasured: https://github.com/turian/torchzimtohrli/issues/22")
 def test_cuda_alignment_controls():
     cpu = _exercise(torch.device("cpu"))
     gpu = _exercise(torch.device("cuda", torch.cuda.current_device()))

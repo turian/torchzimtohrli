@@ -70,6 +70,13 @@ public calls. We label this record `observation_origin: executed_public_call`.
 We check the selector for automatic dispatch and the invoked frontend
 for explicit dispatch. Missing, extra or changing dispatches fail the
 measurement. We leave missing origins in older records unknown.
+
+Each record keeps the `first` call, its `warm` repeat on the same inputs and
+three `trials` on new batches, with SHA-256 digests of the inputs and scores.
+The repeat must agree within `atol=1e-6` and `rtol=1e-5`, so
+`score_replay_exact` says whether the score bytes matched and
+`score_replay_max_abs` gives the largest difference. A training record also
+carries `gradient_sha256`, which must be identical on the repeat.
 The following historical results use eager PyTorch.
 
 ## Eight-second forward throughput
@@ -149,6 +156,29 @@ the device more lanes per step. It leaves the dependency between successive
 samples intact. [Moving fixed work outside the loop](https://github.com/turian/torchzimtohrli/issues/23#issuecomment-7732036198)
 preserved the observed state and gradient words on our controls. A change
 to the arithmetic order needs its own [drift checks](recurrence.md).
+
+## Long recordings as overlapping segments
+
+Can we train on a recording longer than the gradient limit? The
+[segment average example](../examples/long_clips.py) scores overlapping
+segments and accumulates their gradients one at a time. It is experimental,
+lives outside the installed package and is not the whole-clip score.
+
+We cut both signals at the same samples and leave the audio unmodified.
+Segments start every `hop` samples, half a segment by default. We move the
+last one back to end at the last sample, so only a recording shorter than
+one segment gives a short segment. Periodic Hann windows at half overlap
+sum to one wherever two segments cover a sample. Each sample splits one
+unit of weight between its covering segments in proportion to their windows,
+which also settles both ends. A segment's weight is the sum of its shares.
+
+Every segment restarts the auditory filters, finds its own two maxima for
+scaling and starts a new alignment at `(0, 0)`. A delay that the whole-clip
+alignment could follow may therefore count differently. The
+[tests](../tests/test_long_clips.py) check the weights and compare the
+accumulated gradient with one graph over all segments. We have not measured
+rank agreement or bias against whole-clip scores on speech or music, so we
+[keep that question open](https://github.com/turian/torchzimtohrli/issues/425).
 
 ## Backward on short windows
 

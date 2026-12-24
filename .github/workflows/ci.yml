@@ -22,7 +22,8 @@ jobs:
   cpu:
     name: ${{ startsWith(matrix.python, '3.13.') && 'CPU compatibility' || format('CPU on Python {0}', matrix.python) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # The suite runs twice and hosted runner speed varies; a 3.15.2 job reached 20 minutes.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -112,9 +113,9 @@ jobs:
           else:
               raise SystemExit("expected ModuleNotFoundError for torchzimtohrli.Zimtohrli")
           PYTHON
-          "$torch_only/bin/python" -m pytest -q
+          "$torch_only/bin/python" -m pytest -q --durations=15
       - name: Test the source tree
-        run: uv run --locked --offline --no-sync python -m pytest -q
+        run: uv run --locked --offline --no-sync python -m pytest -q --durations=15
       - name: Score inside torch.compile with its default compiler
         if: matrix.python == '3.13.18'
         env:

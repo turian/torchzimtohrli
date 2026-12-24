@@ -70,7 +70,7 @@ they do not appear when we unpack the tuple.
 | `sample_count`, `hop_samples` | integers | Input samples per channel and the 564-sample spacing between frame labels |
 
 We choose an explicit clock in `alignment.windows(count, clock=...)`.
-Use `"reference"` or `"degraded"` for a given signal. Use `"later"` only
+We use `"reference"` or `"degraded"` for a given signal and `"later"` only
 for joint progress, which assigns each step to the larger index.
 We split the full duration into `count` equal half-open intervals, with
 one to `sample_count` windows. Frame `i` belongs to interval
@@ -78,7 +78,7 @@ one to `sample_count` windows. Frame `i` belongs to interval
 
 All window fields have shape `[..., C, count]`. We count repeated
 assignments in `step_counts` and distinct frame labels in `visited_frames`.
-Compare the latter with `total_frames` for partial coverage.
+We compare the latter with `total_frames` for partial coverage.
 `has_steps` means at least one step contributed. A window can have
 no frame label at all when we choose very fine intervals.
 
@@ -151,8 +151,7 @@ points) checks `torch.cuda.is_current_stream_capturing()` on the input device
 and raises a `RuntimeError` instructing the caller to run eagerly outside
 graph capture.
 
-Use `torch.compile` for the model and leave the scorer as it is. Our scoring
-and its backward pass always run eagerly, so their values match an eager call.
+We compile the model and leave the scorer as it is:
 
 ```python
 model = torch.compile(model)
@@ -160,19 +159,56 @@ loss = zimtohrli(model(noisy), clean).mean()
 loss.backward()
 ```
 
-We can also call the scorer or `Zimtohrli` inside a compiled function, including
-a whole training step that calls `backward()`. PyTorch then compiles the code
-around the scorer and leaves a graph break at our call. Passing the scorer or
-metric itself to `torch.compile` changes nothing, because it still runs eagerly.
-`torch.compile(..., fullgraph=True)` around our call and `torch.export` are not
-supported, and PyTorch raises an error. Second derivatives do not work through a
-compiled function, because PyTorch does not support them there. With
-`mode="reduce-overhead"` on CUDA, PyTorch reuses the memory of a compiled
-function's outputs, so call `.clone()` on any output you keep for a later step.
+Every public scoring entry point (`zimtohrli`, `zimtohrli_details`,
+`Zimtohrli.forward`, and the internal update and compute
+helpers invoked through `Zimtohrli._wrap_update` and `Zimtohrli._wrap_compute`,
+as well as internal `_api.distance` and `_api.distance_batch`)
+is also decorated with `@torch.compiler.disable`. So are our custom backward
+functions and the metric's `reset`, `merge_state`, `sync` and `unsync`. Under
+`torch.compile(..., fullgraph=False)` (the default), outer model and loss
+operations compile around a clean graph break while torchzimtohrli executes
+eagerly with bitwise forward and backward parity, also in a compiled training
+step that calls `backward()`. A compiled model may round its own output
+differently from the eager model, and our score then differs too. With `fullgraph=True`,
+compiled user code that calls a scoring entry point raises
+`torch._dynamo.exc.Unsupported`, naming the disabled boundary. Compiling an
+entry point itself, as in `torch.compile(zimtohrli, fullgraph=True)`, leaves
+nothing to trace: PyTorch 2.13 and later raise `RuntimeError` ("found no
+compiled frames"), 2.7 to 2.12 run it eagerly without an error, and releases
+before 2.7 raise `torch._dynamo.exc.Unsupported`.
+With `mode="reduce-overhead"` on CUDA, PyTorch reuses the memory of a compiled
+function's outputs, so we call `.clone()` on any output we keep for a later step.
 `zimtohrli_to_mos` is plain tensor arithmetic and does compile. Its check for
-negative or non-finite distances then does not run. No global
-precision or determinism setting changes. See the
+negative or non-finite distances then does not run.
+We never unroll recurrences or contract floating-point operations, and no
+global precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
+
+**Known limit: before PyTorch 2.12, a compiled Jacobian can be silently zero.**
+On these versions, do not apply `torch.compile` to a `torch.func.jacrev` or
+`torch.func.vjp` call that reaches our score. Use PyTorch 2.12 or later, leave
+that call uncompiled, or take the gradient of a scalar loss with
+`torch.func.grad`.
+
+- With more arithmetic after the score, as in
+  `torch.compile(torch.func.jacrev(lambda a: 1 - zimtohrli(a, target)))`, the
+  result can be all zeros, with no error.
+- With the score alone, or a model followed by the score, the result is right,
+  also when we call the same compiled function again, as long as no earlier call
+  has done the damage below.
+- After any compiled `jacrev` that reaches our score, including a right one, any
+  other compiled `jacrev` in the process can return zeros, at any input shape
+  and even if it was compiled earlier and was right. This includes `jacrev` of
+  the score alone. `torch._dynamo.reset()` restores them until the next such
+  call.
+
+The fault is in PyTorch, where a graph break inside such a call can trigger it
+without our package. We raise no error. While our score runs, we cannot see
+whether arithmetic follows it, so an error would also stop calls that return
+the right result, and it would not protect later calls. We measured on CPU with
+`backend="aot_eager"`: 2.6.0, 2.7.1 and 2.8.0 to 2.11.0 showed the limit and
+2.12.0, 2.13.0 and
+2.14.1 did not. We did not measure CUDA or versions before 2.6.0.
 
 ## Shapes and units
 
@@ -317,9 +353,7 @@ remain [unmeasured for the release](https://github.com/turian/torchzimtohrli/iss
 
 ## Recovering the running mean
 
-With `Zimtohrli` we accumulate `sum_distance` in `torch.float64` regardless of
-the global default dtype, so large totals do not round away small scores.
-`compute()` and `forward()` return `torch.float32` means. We count a batch only
+`compute()` returns the running mean of `Zimtohrli`. We count a batch only
 after scoring succeeds.
 
 Each call to
@@ -330,6 +364,8 @@ previous local sum, waveform count, successful update count, cached results
 and PyTorch grad mode (`torch.is_grad_enabled()`) in a single dictionary
 update before propagating the exception. An interrupt that arrives
 after the state is committed still raises, with the batch already counted.
+A caller inside `torch.inference_mode()` keeps that mode until its own block
+ends, and an interrupt does not leave the thread in it afterwards.
 A second interrupt that arrives on entry to the restoration handler before
 that assignment runs can skip restoration altogether. In the worst case,
 during `forward`, this leaves the metric in TorchMetrics' temporary empty
@@ -344,7 +380,9 @@ atomically, leaving prior state and `_computed` untouched. Direct
 `metric.load_state_dict(..., strict=True)` calls also roll back atomically on
 unexpected or missing keys, preserving prior totals and cached results. When
 `Zimtohrli` is loaded as a submodule through an outer `nn.Module.load_state_dict(..., strict=True)`,
-invalid `Zimtohrli` entries still fail atomically before mutating the metric,
+invalid `Zimtohrli` entries still fail atomically before mutating the metric.
+Atomicity holds per metric, not per `load_state_dict` call: another metric under
+the same parent can load while this one is rejected. Also,
 but PyTorch provides no cross-submodule rollback if `Zimtohrli`'s own entries
 are valid and the parent call later raises `RuntimeError` for a parent or
 sibling unexpected/missing key. Persistent metrics report absent state keys
@@ -401,8 +439,8 @@ checkpoint across ranks before resuming.
 ## Mixed precision, collections and distributed training
 
 `Zimtohrli` accumulates `sum_distance` in `torch.float64` and counts waveforms
-in `torch.int64` `total`, while `compute()` returns a `torch.float32` scalar on
-the metric's device. Direct or parent module casts (`.half()`, `.bfloat16()`,
+in `torch.int64` `total`, whatever the global default dtype, while `compute()`
+and `forward()` return `torch.float32` means on the metric's device. Direct or parent module casts (`.half()`, `.bfloat16()`,
 `.float()`, `.double()`, `.type(...)`, `.to(dtype=...)`, combined
 `.to(device=..., dtype=...)`, `set_dtype(...)`) and `load_state_dict(...)`
 preserve `float64` `sum_distance`, `int64` `total` and `float32` cached
@@ -494,6 +532,12 @@ affects calls made from backward hooks. Any
 `torch.autograd.Function.backward` also sees an active graph task and skips
 persistent state updates (`forward` still returns the batch mean, while
 `update` is a no-op).
+
+This guard covers only counting a batch. `merge_state`, `reset` and
+`load_state_dict` calls inside a checkpointed function run again during
+recomputation, so we call them outside it. Reading a saved tensor outside
+backward, for example `loss.grad_fn._saved_self`, also recomputes the region.
+The check does not catch that case, and the metric counts the batch again.
 
 Our [mixed-precision and distributed checks](../tests/test_metric_distributed.py)
 exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype

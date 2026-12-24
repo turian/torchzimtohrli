@@ -38,6 +38,27 @@ free. Scoring or serialization failures leave no partial report.
 The private report records per-channel input hashes and scores,
 package module hashes, Python and Torch versions, CPU dispatch and threads.
 
+## Does batch position change a channel's score?
+
+With `--native-batches native.json` in place of `--native`, we group the pairs
+by their exact `[channels, samples]` shape, in the order each shape first
+appears in the inventory. Within a group we keep inventory order, rotate it
+left by one and score it in one `[batch, channels, samples]` call. A group of
+one keeps its only pair. The report's rows stay in inventory order.
+
+We also write `OUTPUT.batch-order.json`, private like the report, and refuse to
+start if either name is taken. We link the sidecar first and the report last,
+and remove our sidecar if the report cannot be linked.
+
+| Sidecar field | Value |
+| --- | --- |
+| `schema` | `torch-cpu-batch-order-v1` |
+| `inventory_sha256` | The pinned inventory digest |
+| `candidate_score_sha256` | The same digest as `comparison.candidate_score_sha256` in the report |
+| `calls` | One entry per group, in call order |
+| `calls[].shape` | `[batch, channels, samples]` of that call |
+| `calls[].indices` | Zero-based inventory positions of the pairs, in batch order |
+
 ## Isolate CPU variation on two controls
 
 The [independent recount](https://github.com/turian/verifyzimtohrli/issues/17#issuecomment-7729565718)
@@ -91,6 +112,10 @@ before running the candidate. We save each differing ID and channel,
 both words and the absolute error in order. A null `channel_differences`
 means we lacked native rows. An empty list means every word agreed.
 We print only counts, the candidate score digest and the comparison status.
+
+Termination that skips Python cleanup, such as a crash, can leave a partial pair
+of report and `.batch-order.json` file. We use a result only when the command
+exited successfully and, for a batched comparison, both files exist.
 
 A successful exit means we completed the diagnostic. We report a score
 difference without assigning a tolerance. Invalid evidence or a failed

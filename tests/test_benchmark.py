@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import subprocess
 import sys
 from contextlib import ExitStack
 from pathlib import Path
@@ -272,3 +273,22 @@ def test_functional_benchmark_preserves_estimate_role():
         swapped = measure.torch_call(args, estimate, reference, stack, {})
         with pytest.raises(ValueError, match=r"^reference must contain only finite samples"):
             swapped()
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [FileNotFoundError(), PermissionError(), subprocess.TimeoutExpired("nvidia-smi", 3),
+     subprocess.CalledProcessError(9, "nvidia-smi"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"),
+     "", "N/A\n", "550.1\n551.2\n"],
+    ids=["missing", "denied", "timeout", "failed", "undecodable", "empty", "unknown", "mixed"],
+)
+def test_unavailable_driver_information_is_not_guessed(monkeypatch, outcome):
+    def query(*args, **kwargs):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(measure.subprocess, "check_output", query)
+    assert measure.nvidia_driver() is None
+    monkeypatch.setattr(measure.subprocess, "check_output", lambda *a, **k: "550.54.15\n550.54.15\n")
+    assert measure.nvidia_driver() == "550.54.15"

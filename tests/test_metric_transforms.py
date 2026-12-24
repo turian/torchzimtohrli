@@ -12,6 +12,9 @@ from torchzimtohrli import zimtohrli
 
 pytest.importorskip("torchmetrics")
 
+from torchmetrics.utilities.exceptions import TorchMetricsUserError  # noqa: E402
+
+from torchzimtohrli import metric as metric_module  # noqa: E402
 from torchzimtohrli.metric import Zimtohrli  # noqa: E402
 
 
@@ -27,13 +30,13 @@ def _source() -> Zimtohrli:
 
 
 _OPERATIONS = {
-    "construct": lambda metric: Zimtohrli(),
-    "update": lambda metric: metric.update(*_pair()),
-    "forward": lambda metric: metric(*_pair()),
-    "compute": lambda metric: metric.compute(),
-    "reset": lambda metric: (metric.reset(), metric.update(*_pair())),
-    "merge": lambda metric: metric.merge_state(_source()),
-    "cast": lambda metric: metric.to(torch.float32),
+    "construct": lambda metric, source: Zimtohrli(),
+    "update": lambda metric, source: metric.update(*_pair()),
+    "forward": lambda metric, source: metric(*_pair()),
+    "compute": lambda metric, source: metric.compute(),
+    "reset": lambda metric, source: (metric.reset(), metric.update(*_pair())),
+    "merge": lambda metric, source: metric.merge_state(source),
+    "cast": lambda metric, source: metric.to(torch.float32),
 }
 
 _TRANSFORMS = {
@@ -63,10 +66,11 @@ def _assert_plain(metric: Zimtohrli) -> None:
 def test_state_written_inside_a_transform_holds_no_wrappers(transform, operation):
     metric = Zimtohrli()
     metric.update(*_pair())
+    source = _source()  # Built outside, so the merge itself runs in the transform.
     made = []
 
     def body(value):
-        made.append(_OPERATIONS[operation](metric))
+        made.append(_OPERATIONS[operation](metric, source))
         return value * 2
 
     _TRANSFORMS[transform](body)
@@ -94,3 +98,32 @@ def test_forward_keeps_its_derivative_inside_transforms():
     torch.testing.assert_close(tangent, expected.sum(), rtol=1e-4, atol=1e-7)
     _assert_plain(metric)
     assert metric.total.item() == 2
+
+
+@pytest.mark.parametrize("transform", _TRANSFORMS)
+def test_refused_unsync_inside_a_transform_keeps_the_wrappers_out(transform):
+    metric = _source()
+    refused = []
+
+    def body(value):
+        try:
+            metric.unsync()  # Nothing was synced.
+        except TorchMetricsUserError:
+            refused.append(True)
+        return value * 2
+
+    _TRANSFORMS[transform](body)
+    assert refused == [True]
+    _assert_plain(metric)
+
+
+def test_missing_unwrapper_keeps_the_state_tensor(monkeypatch):
+    monkeypatch.setattr(metric_module, "_get_unwrapped", lambda _: None)
+    seen = []
+
+    def body(value):
+        seen.append(metric_module._unwrapped(value) is value)
+        return value * 2
+
+    torch.func.grad(body)(torch.tensor(0.0))
+    assert seen == [True]

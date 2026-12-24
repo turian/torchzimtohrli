@@ -1,6 +1,5 @@
 """Chunked CUDA walk dispatch, boundary math, and exact lane-order controls."""
 
-import math
 from unittest.mock import patch
 
 import pytest
@@ -146,8 +145,8 @@ def test_walk_chunks_invariants_across_legal_shapes():
                 assert chunks == ()
                 continue
             max_lanes = _alignment._MAX_GRID_CELLS // (frames * frames)
-            expected_count = math.ceil(lanes / max_lanes)
-            assert len(chunks) == expected_count
+            # Minimal: the previous count is too few, the chosen count is enough.
+            assert (len(chunks) - 1) * max_lanes < lanes <= len(chunks) * max_lanes
             assert sum(chunks) == lanes
             assert max(chunks) - min(chunks) <= 1
             for size in chunks:
@@ -402,6 +401,23 @@ def test_cuda_580356_and_580357_boundary_exact_paths_reordered_and_singletons(
         _assert_exact_alignment(
             diag.paths, diag.lengths, bad_paths, bad_lengths, scores, bad_scores
         )
+
+
+@cuda
+@torch.no_grad()
+def test_cuda_walk_audit_costs_match_between_one_launch_and_14_plus_14():
+    lanes, frames = 28, 1029
+    generator = torch.Generator(device="cuda").manual_seed(240)
+    a, b = torch.rand(2, lanes, frames, 128, device="cuda", generator=generator)
+
+    def prefix_costs(rows):
+        grid = a.new_empty((rows.stop - rows.start, frames, frames), dtype=torch.float64)
+        _alignment._delta_pass(a[rows], b[rows], once=True, grid=grid)
+        return _alignment._cuda_walk(grid, audit=True)[2].view(torch.int64).cpu()
+
+    whole = prefix_costs(slice(0, lanes))
+    split = torch.cat((prefix_costs(slice(0, 14)), prefix_costs(slice(14, lanes))))
+    assert torch.equal(whole, split)
 
 
 @cuda

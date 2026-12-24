@@ -338,6 +338,7 @@ def main(argv=None):
         "--native-batches", type=Path, metavar="FILE",
         help="compare native rows after rotating each exact [channels, samples] group by one "
         "and scoring [batch, channels, samples] in a single call per group. "
+        "Groups of one stay as they are. "
         "Write the call order to OUTPUT.batch-order.json",
     )
     mode.add_argument("--cpu-diagnostic", action="store_true", help="replay only first-31 and final-31")

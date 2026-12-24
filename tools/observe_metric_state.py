@@ -22,6 +22,9 @@ from typing import Any
 RECIPE_SCHEMA = "metric-state-recipe-v1"
 OBSERVATION_SCHEMA = "metric-state-observation-v1"
 
+_CASE_KEYS = frozenset(
+    ("name", "assign", "strict", "merge_into_fresh", "initial_state", "checkpoint", "update")
+)
 _SUPPORTED_DTYPE_NAMES = (
     "float16",
     "bfloat16",
@@ -48,7 +51,12 @@ def _loads_unique_json(raw: bytes) -> Any:
             result[key] = value
         return result
 
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
+    def reject_constant(name: str) -> Any:
+        raise ValueError(f"bare {name} is not JSON; write it as a string")
+
+    return json.loads(
+        raw.decode("utf-8"), object_pairs_hook=unique_pairs, parse_constant=reject_constant
+    )
 
 
 def _sha256_f32_le(values: list[float]) -> str:
@@ -145,6 +153,9 @@ def _snapshot_metric(metric: Any, torch_mod: Any) -> dict[str, Any]:
 def _observe_case(case: dict[str, Any], torch_mod: Any, zimtohrli_cls: Any) -> dict[str, Any]:
     if not isinstance(case, dict):
         raise ValueError("each case must be a JSON object")
+    unknown = sorted(set(case) - _CASE_KEYS)
+    if unknown:
+        raise ValueError(f"unknown case keys: {unknown}")
     name = case.get("name")
     if not isinstance(name, str) or not name:
         raise ValueError("each case must have a non-empty string 'name'")
@@ -309,6 +320,8 @@ def observe_recipe_bytes(raw_recipe: bytes) -> dict[str, Any]:
     return {
         "schema": OBSERVATION_SCHEMA,
         "recipe_sha256": recipe_sha256,
+        # Names the observer that produced this output.
+        "observer_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "torchzimtohrli_version": importlib.metadata.version("torchzimtohrli"),
         "torch_version": str(torch.__version__),
         "torchmetrics_version": importlib.metadata.version("torchmetrics"),

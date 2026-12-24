@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from tools.check_dist import (
     ARCHIVES, INFO, LICENSES, MODULES, NAME, PACKAGE_DATA, PREFIX, PROBE, ROOT, SCHEMA, VERSION,
-    _change_tie, _check_reviewed_modules, _direction_receipt, _executed_tests, _module_hashes,
+    _change_tie, _check_reviewed_modules, _direction_receipt, _executed_tests, _module_hashes, _probe_reason,
     _package_fields, _stage_archive, _stage_installed_tests, _wheel_files, check_retrieval,
     validate, validate_wheel, verify_manifest,
 )
@@ -221,6 +221,24 @@ class DistributionChecks(unittest.TestCase):
                     self.assertNotEqual(bad.returncode, 0)
                     self.assertIn("installed version changed", bad.stderr)
 
+            marker = pkg / "py.typed"
+            (root / "empty").write_bytes(b"")
+            for case, plant in (
+                ("missing", lambda: None),
+                ("not empty", lambda: marker.write_bytes(b"partial\n")),
+                ("symlink", lambda: marker.symlink_to(root / "empty")),
+            ):
+                with self.subTest(marker=case):
+                    marker.unlink()
+                    plant()
+                    bad = run_with_installed_version("0.9.5")
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertIn("missing or invalid PEP 561 py.typed marker", bad.stderr)
+                    marker.unlink(missing_ok=True)
+                    marker.write_bytes(b"")
+            restored = run_with_installed_version("0.9.5")
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+
     def test_count_only_executed_installed_tests(self):
         cases = (
             '<testcase classname="test_api" name="mono"/>'
@@ -373,13 +391,19 @@ class DistributionChecks(unittest.TestCase):
             "descent": {"decrease": 0.000069},
         }
         commit, wheel = "b" * 40, "c" * 64
-        for key, wrong in (("directional_verdict", "UNRESOLVED"), ("verdict", "BLOCKED"),
+        for key, wrong in (("protocol", "directional-f32-v2"), ("directional_verdict", "UNRESOLVED"), ("verdict", "BLOCKED"),
                            ("case", "signs-1137"), ("device", "cuda")):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"installed gradient {key}"):
                 _direction_receipt(report | {key: wrong}, commit, wheel)
         receipt = _direction_receipt(report, commit, wheel)
         self.assertEqual((receipt["commit"], receipt["wheel_sha256"]), (commit, wheel))
         self.assertEqual(receipt["finest"], report["steps"][-1])
+
+    def test_failed_probe_keeps_a_bounded_reason(self):
+        output = json.dumps({"verdict": "BLOCKED", "reason": "x" * 1000, "other": "private"}).encode()
+        self.assertEqual(_probe_reason(output), ("BLOCKED: " + "x" * 1000)[:300])
+        for unreadable in (None, b"Traceback", b"[]", b"{}"):
+            self.assertEqual(_probe_reason(unreadable), "no report")
 
     def test_installed_scripts_match_producer_before_staging(self):
         with tempfile.TemporaryDirectory() as directory:
