@@ -13,14 +13,15 @@ import warnings
 
 import torch
 
-from torchzimtohrli import zimtohrli, zimtohrli_details
+import torchzimtohrli
 
-ENTRY_POINTS = {
-    "zimtohrli": zimtohrli,
-    "zimtohrli_details": lambda preds, target: zimtohrli_details(
-        reference=target, degraded=preds
-    ).distance,
-}
+
+def details(preds, target):
+    return torchzimtohrli.zimtohrli_details(reference=target, degraded=preds).distance
+
+
+# Releases before 0.9.4 have no zimtohrli_details, so we look it up only on use.
+ENTRY_POINTS = {"zimtohrli": torchzimtohrli.zimtohrli, "zimtohrli_details": details}
 
 
 def outcome(call, preds, target):
