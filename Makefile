@@ -68,9 +68,11 @@ real-audio-setup:
 	@uv pip install --no-config --python .venv --no-deps --only-binary :all: --require-hashes -r experiments/real-audio/requirements.txt
 
 real-audio-check: real-audio-setup
-	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	($(REAL_AUDIO)/study.py check) && ($(REAL_AUDIO)/descend.py controls) && \
-	($(REAL_AUDIO)/study.py fake "$$tmp/clips.pt") && ($(REAL_AUDIO)/study.py rehearse "$$tmp/clips.pt" "$$tmp/rows.jsonl")
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; pids=; \
+	($(REAL_AUDIO)/study.py check) & pids="$$pids $$!"; \
+	($(REAL_AUDIO)/descend.py controls) & pids="$$pids $$!"; \
+	(($(REAL_AUDIO)/study.py fake "$$tmp/clips.pt") && ($(REAL_AUDIO)/study.py rehearse "$$tmp/clips.pt" "$$tmp/rows.jsonl")) & pids="$$pids $$!"; \
+	status=0; for pid in $$pids; do wait $$pid || status=1; done; exit $$status
 
 real-audio-timing: real-audio-setup
 	@pids=; for k in 0 1 2 3 4 5 6; do \

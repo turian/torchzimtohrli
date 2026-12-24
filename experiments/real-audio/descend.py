@@ -4,6 +4,7 @@ https://github.com/turian/torchzimtohrli/issues/426#issuecomment-8001067130
 """
 
 import contextlib
+import itertools
 import json
 import math
 import sys
@@ -120,8 +121,9 @@ def descend(arm, start, target, rate, steps=STEPS, sign=1.0):
             zero += not bool(gradient.any())
             x.grad = sign * gradient
             optimizer.step()
-    changes = sum(not torch.equal(a, b) for a, b in zip(paths, paths[1:], strict=False))
-    assert len(paths) == (0 if name != "zimtohrli" else steps if not bad else len(paths)), "missed an alignment"
+    changes = sum(not torch.equal(a, b) for a, b in itertools.pairwise(paths))
+    if name == "zimtohrli" and not bad and len(paths) != steps:
+        raise RuntimeError("missed an alignment")
     return x.detach(), {"zero": zero, "nonfinite": bad, "path changes": changes}
 
 
