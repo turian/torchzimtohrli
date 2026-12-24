@@ -30,13 +30,13 @@ def _source() -> Zimtohrli:
 
 
 _OPERATIONS = {
-    "construct": lambda metric: Zimtohrli(),
-    "update": lambda metric: metric.update(*_pair()),
-    "forward": lambda metric: metric(*_pair()),
-    "compute": lambda metric: metric.compute(),
-    "reset": lambda metric: (metric.reset(), metric.update(*_pair())),
-    "merge": lambda metric: metric.merge_state(_source()),
-    "cast": lambda metric: metric.to(torch.float32),
+    "construct": lambda metric, source: Zimtohrli(),
+    "update": lambda metric, source: metric.update(*_pair()),
+    "forward": lambda metric, source: metric(*_pair()),
+    "compute": lambda metric, source: metric.compute(),
+    "reset": lambda metric, source: (metric.reset(), metric.update(*_pair())),
+    "merge": lambda metric, source: metric.merge_state(source),
+    "cast": lambda metric, source: metric.to(torch.float32),
 }
 
 _TRANSFORMS = {
@@ -66,10 +66,11 @@ def _assert_plain(metric: Zimtohrli) -> None:
 def test_state_written_inside_a_transform_holds_no_wrappers(transform, operation):
     metric = Zimtohrli()
     metric.update(*_pair())
+    source = _source()  # Built outside, so the merge itself runs in the transform.
     made = []
 
     def body(value):
-        made.append(_OPERATIONS[operation](metric))
+        made.append(_OPERATIONS[operation](metric, source))
         return value * 2
 
     _TRANSFORMS[transform](body)

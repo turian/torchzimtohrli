@@ -301,8 +301,9 @@ def zimtohrli(
     tracking. Under ``torch.compile``, scoring executes
     eagerly across a clean graph break. With ``fullgraph=True``, compiled
     code that calls this function raises ``torch._dynamo.exc.Unsupported``.
-    Compiling this function itself raises ``RuntimeError`` from PyTorch 2.13
-    and runs eagerly on earlier releases.
+    Compiling this function itself raises ``RuntimeError`` from PyTorch 2.13,
+    runs eagerly from 2.7 to 2.12 and raises ``torch._dynamo.exc.Unsupported``
+    before 2.7.
     """
     _check_channel_reduction(channel_reduction)
     _check_backend(backend)

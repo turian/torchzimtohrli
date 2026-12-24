@@ -25,13 +25,15 @@ def observe(recipe):
         metric.update(estimate, reference)
         return metric
 
+    # Built outside the transform: TorchMetrics 0.9.5 cannot construct a metric inside one.
+    source = used()
     operations = {
         "construct": lambda metric: Zimtohrli(),
         "update": lambda metric: metric.update(estimate, reference),
         "forward": lambda metric: metric(estimate, reference),
         "compute": lambda metric: metric.compute(),
         "reset": lambda metric: metric.reset(),
-        "merge_state": lambda metric: metric.merge_state(used()),
+        "merge_state": lambda metric: metric.merge_state(source),
         "cast": lambda metric: metric.to(torch.float32),
         "refused_unsync": lambda metric: metric.unsync(),
     }
