@@ -8,6 +8,7 @@ from ctypes import c_float
 import pytest
 import torch
 
+from torchzimtohrli import _alignment, zimtohrli
 from torchzimtohrli._api import distance
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._alignment import align, alignment_trace
@@ -222,6 +223,66 @@ def test_rounding_prefix_costs_invents_an_axial_tie():
     with pytest.raises(AssertionError, match="wrong successor at lane 1, step 1"):
         _check_transitions(trace._replace(paths=mutant), 1)
     _check_transitions(trace, 1)
+
+
+def _contiguous_cost(diff):
+    return diff.square_().sum(dim=-1).pow_(_alignment._POWER)
+
+
+def test_equal_costs_stay_equal_at_every_position():
+    # Row lengths leave a remainder after both four-wide and eight-wide SIMD loops.
+    values = [1 + k / 997 for k in range(400)]
+    frames = torch.tensor(values, dtype=torch.float64)[:, None, None, None]
+    expected = [math.pow(value * value, _alignment._POWER) for value in values]
+
+    def mismatches(cost):
+        rows = [cost(frame.expand(1, 21, 1).clone()).flatten().tolist() for frame in frames]
+        return sum(set(row) != {value} for row, value in zip(rows, expected, strict=True))
+
+    assert mismatches(_alignment._local_cost) == 0
+    if torch.backends.cpu.get_cpu_capability() in ("AVX2", "AVX512"):
+        assert mismatches(_contiguous_cost) > 0
+
+
+def test_copies_in_a_batch_follow_the_same_tied_path(monkeypatch):
+    # Quiet clicks one block apart tie both axial moves. Later loud clicks turn
+    # a different choice into a score change of about 0.0012.
+    quiet = float.fromhex("0x1.3e154cp-19")
+    reference, estimate = torch.zeros(2, 16 * 564)
+    reference[[4 * 564, 5 * 564]] = quiet
+    estimate[3 * 564] = 2 * quiet
+    reference[7 * 564 + 31] = estimate[7 * 564 + 31] = 1
+    reference[8 * 564 + 31 :: 564] = 0.25
+    trace = _diagnose(reference[None, None], estimate[None, None])
+    a, b = trace.scaled_reference, trace.scaled_estimate
+    _, _, expected = _scalar(a[0].tolist(), b[0].tolist())
+    steps = {(1, 1): "D", (1, 0): "A", (0, 1): "B"}
+    assert "".join(
+        steps[i - p, j - q] for (p, q), (i, j) in itertools.pairwise(expected)
+    ) == "DDAABDDBDABABABABABABABA"
+
+    def wrong_batches():
+        wrong = []
+        for size in range(1, 17):
+            paths, lengths = align(a.expand(size, -1, -1), b.expand(size, -1, -1))
+            if any(
+                path[:length].tolist() != expected
+                for path, length in zip(paths, lengths.tolist(), strict=True)
+            ):
+                wrong.append(size)
+        return wrong
+
+    def scores(size):
+        return zimtohrli(estimate.expand(size, -1), reference.expand(size, -1)).tolist()
+
+    assert wrong_batches() == []
+    assert scores(3) == pytest.approx([0.03376489877700806] * 3, abs=1e-6)
+
+    monkeypatch.setattr(_alignment, "_local_cost", _contiguous_cost)
+    if torch.backends.cpu.get_cpu_capability() in ("AVX2", "AVX512"):
+        wrong = wrong_batches()
+        assert wrong
+        assert max(scores(wrong[0])) - min(scores(wrong[0])) > 1e-3
 
 
 def test_empty_and_mismatched_grids():
