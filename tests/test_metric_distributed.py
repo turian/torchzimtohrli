@@ -1,7 +1,10 @@
 """Mixed-precision cast hardening, MetricCollection, and two-rank gloo sync for Zimtohrli."""
 
+import copy
 import datetime
+import itertools
 import os
+import pickle
 import socket
 import sys
 import time
@@ -702,6 +705,19 @@ def _uneven_compute_cache_worker(
         val_4 = metric.compute()
         assert val_4.dtype == torch.float32
         torch.testing.assert_close(val_4, expected_3, rtol=1e-6, atol=1e-6)
+
+        # A cached local mean must not answer for the synced totals, or the reverse.
+        # TorchMetrics unsyncs by itself when this compute() returns.
+        manual = Zimtohrli(sync_on_compute=False).to(device)
+        own = 2 * rank  # Pairs 0 and 2 have different distances.
+        manual.update(preds[own:own + 1], targets[own:own + 1])
+        both = ref_scores[[0, 2]].double().mean().to(torch.float32)
+        assert abs(both.item() - ref_scores[own].item()) > 1e-4
+        for _ in range(2):
+            torch.testing.assert_close(manual.compute(), ref_scores[own], rtol=1e-6, atol=1e-6)
+            manual.sync()
+            torch.testing.assert_close(manual.compute(), both, rtol=1e-6, atol=1e-6)
+            assert manual.total.item() == 1
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -762,54 +778,58 @@ def test_two_rank_nccl_uneven_update_repeated_compute_no_deadlock_or_stale_cache
     )
 
 
-def test_metric_collection_mono_first_then_stereo_compute_groups_safety():
+def test_interrupted_reset_keeps_the_sum_and_count_together():
+    class Interrupting(torch.Tensor):
+        def detach(self):
+            raise KeyboardInterrupt
+
+    preds, target = _mono_pairs()
+    metric = Zimtohrli()
+    metric.update(preds, target)
+    expected = metric.compute().item()
+    # TorchMetrics clears sum_distance, then asks for the default count.
+    metric._defaults["total"] = torch.tensor(0).as_subclass(Interrupting)
+    with pytest.raises(KeyboardInterrupt):
+        metric.reset()
+    metric.update(preds, target)
+    assert metric.compute().item() == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.parametrize("copied", [lambda m: m, copy.deepcopy, lambda m: pickle.loads(pickle.dumps(m))],
+                         ids=["original", "deepcopy", "pickle"])
+@pytest.mark.parametrize("groups", [True, False])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_collection_keeps_differently_configured_metrics_apart(reverse, groups, copied):
+    # One-channel batches give all three metrics the same state. TorchMetrics must not then
+    # treat them as one metric, or the stereo batch is scored with the first one's settings.
     mono_p, mono_t = _mono_pairs()
-    mono_p = mono_p[:2, None, :]  # [2, 1, 96]
-    mono_t = mono_t[:2, None, :]  # [2, 1, 96]
     stereo_p, stereo_t = _stereo_pairs()
-    stereo_p = stereo_p[:2]  # [2, 2, 96]
-    stereo_t = stereo_t[:2]  # [2, 2, 96]
+    batches = [(mono_p[:2, None, :], mono_t[:2, None, :]), (stereo_p[:2], stereo_t[:2])]
+    settings = [{}, {"channel_dim": -2}, {"channel_dim": -2, "channel_reduction": "rms"}]
+    if reverse:
+        settings.reverse()
+    names = ["a", "b", "c"]
+    collection = copied(MetricCollection(
+        {name: Zimtohrli(**kwargs) for name, kwargs in zip(names, settings, strict=True)},
+        compute_groups=groups,
+    ))
+    for batch in batches:
+        collection.update(*batch)
+    results = collection.compute()
+    expected = [
+        torch.cat([zimtohrli(*batch, **kwargs).double().flatten() for batch in batches]).mean().float()
+        for kwargs in settings
+    ]
+    assert min(abs(x - y).item() for x, y in itertools.combinations(expected, 2)) > 1e-4
+    for name, value in zip(names, expected, strict=True):
+        torch.testing.assert_close(results[name], value, rtol=1e-6, atol=1e-7)
 
-    # Standalone references for [B, 1, T] followed by [B, 2, T].
-    ref_mono = Zimtohrli()
-    ref_stereo_rms = Zimtohrli(channel_dim=-2, channel_reduction="rms")
-    for p, t in ((mono_p, mono_t), (stereo_p, stereo_t)):
-        ref_mono.update(p, t)
-        ref_stereo_rms.update(p, t)
-    expected_mono = ref_mono.compute()
-    expected_stereo_rms = ref_stereo_rms.compute()
-    assert ref_mono.total.item() == 6 and ref_stereo_rms.total.item() == 4
-    assert abs(expected_mono.item() - expected_stereo_rms.item()) > 1e-4
 
-    # Safe configuration: compute_groups=False keeps mixed-channel Zimtohrli metrics independent.
-    safe = MetricCollection(
-        {
-            "mono": Zimtohrli(),
-            "stereo_rms": Zimtohrli(channel_dim=-2, channel_reduction="rms"),
-        },
-        compute_groups=False,
-    )
-    safe.update(mono_p, mono_t)
-    safe.update(stereo_p, stereo_t)
-    safe_out = safe.compute()
-    assert safe["mono"].total.item() == 6
-    assert safe["stereo_rms"].total.item() == 4
-    torch.testing.assert_close(safe_out["mono"], expected_mono, rtol=0, atol=0)
-    torch.testing.assert_close(safe_out["stereo_rms"], expected_stereo_rms, rtol=0, atol=0)
-
-    # Negative control: TorchMetrics' default compute_groups=True merges both metrics after the
-    # [B, 1, T] batch (identical initial state) and then skips updating stereo_rms on [B, 2, T].
-    unsafe = MetricCollection(
-        {
-            "mono": Zimtohrli(),
-            "stereo_rms": Zimtohrli(channel_dim=-2, channel_reduction="rms"),
-        },
-        compute_groups=True,
-    )
-    unsafe.update(mono_p, mono_t)
-    assert len(unsafe.compute_groups) == 1
-    unsafe.update(stereo_p, stereo_t)
-    unsafe_out = unsafe.compute()
-    assert unsafe["stereo_rms"].total.item() == 6
-    torch.testing.assert_close(unsafe_out["stereo_rms"], expected_mono, rtol=0, atol=0)
-    assert abs(unsafe_out["stereo_rms"].item() - expected_stereo_rms.item()) > 1e-4
+def test_identical_metrics_still_share_a_compute_group():
+    preds, target = _mono_pairs()
+    collection = MetricCollection({"a": Zimtohrli(), "b": Zimtohrli()})
+    collection.update(preds[:1], target[:1])
+    assert len(collection.compute_groups) == 1
+    collection.update(preds[1:], target[1:])
+    for value in collection.compute().values():
+        torch.testing.assert_close(value, zimtohrli(preds, target).double().mean().float(), rtol=1e-6, atol=1e-7)

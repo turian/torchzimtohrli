@@ -307,8 +307,8 @@ the global default dtype, so large totals do not round away small scores.
 after scoring succeeds.
 
 Each call to
-`metric.update(preds, target)`, `metric(preds, target)` or
-`metric.merge_state(...)` is all-or-nothing. If it raises, including
+`metric.update(preds, target)`, `metric(preds, target)`,
+`metric.merge_state(...)` or `metric.reset()` is all-or-nothing. If it raises, including
 through a `KeyboardInterrupt`, it either takes full effect or restores the
 previous local sum, waveform count, successful update count, cached results
 and PyTorch grad mode (`torch.is_grad_enabled()`) in a single dictionary
@@ -390,12 +390,12 @@ retains `float64` accumulation, `float32` results and finite gradients.
 We can group `Zimtohrli` inside `torchmetrics.MetricCollection` (for example
 `MetricCollection({"zimtohrli": Zimtohrli()})`) for `forward`, `update`,
 `compute`, `reset` and `clone`. Casts applied to the collection preserve the
-same `float64` and `int64` state dtypes. When placing multiple `Zimtohrli`
-instances with different `channel_dim`, `channel_reduction`, or `backend`
-options in one `MetricCollection`, pass `compute_groups=False`. TorchMetrics'
-default `compute_groups=True` merges metrics whose states match on the first
-batch (for example, mono `[B, 1, T]` audio) and then skips updating grouped
-peers on subsequent stereo `[B, 2, T]` batches.
+same `float64` and `int64` state dtypes. `Zimtohrli` instances with different
+settings, such as `channel_dim` or `channel_reduction`, keep separate totals
+in one collection. Only instances with the same settings share updates under
+TorchMetrics' default `compute_groups=True`. Through 0.9.5, metrics whose states
+matched on the first batch (for example, mono `[B, 1, T]` audio) were merged
+whatever their settings, so those versions need `compute_groups=False`.
 
 In distributed training we keep `Zimtohrli` outside
 `torch.nn.parallel.DistributedDataParallel` (DDP) as a separate per-rank metric
