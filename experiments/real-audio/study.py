@@ -28,7 +28,19 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
-from descend import ARMS, LEARNING_RATES, SAMPLES, SCORERS, STEPS, controls, damage, descend, orientation, outcome, synthetic
+from descend import (
+    ARMS,
+    LEARNING_RATES,
+    SAMPLES,
+    SCORERS,
+    STEPS,
+    controls,
+    damage,
+    descend,
+    orientation,
+    outcome,
+    synthetic,
+)
 
 REVISION = "64f2f2e7f8bc43a788d534a6c95a1372eacccf3b"
 AUDIO = "2024-icassp/ODAQ_listening_test"
@@ -162,9 +174,9 @@ def job(task):
     return row | {"damage": extra} | faults | outcome(x, start, target)
 
 
-def tasks(clips, kind, arms, rates, steps):
+def tasks(clips, kind, arms, rates, steps, pairs=PAIRS):
     if kind == "orientation":
-        return [(kind, c, arm, None, pair, steps) for c in clips for arm in arms for pair in range(PAIRS)]
+        return [(kind, c, arm, None, pair, steps) for c in clips for arm in arms for pair in range(pairs)]
     names = ("attenuation 6 dB", "noise 20 dB", "clipping 30%")
     return [(kind, c, arm, rate, d, steps) for c in clips for arm in arms for rate in rates[arm] for d in (*c["processed"], *names)]
 
@@ -238,7 +250,7 @@ def report_orientation(rows):
             print(f"{arm}, {key}: {show(interval([np.mean(v) for _, v in sorted(cells.items())]))}", flush=True)
 
 
-def run(path, output, steps=STEPS):
+def run(path, output, steps=STEPS, pairs=PAIRS):
     clips = torch.load(path, weights_only=True)
     tuning, held = ([c for c in clips if c["tuning"] == flag] for flag in (True, False))
     workers = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
@@ -260,7 +272,7 @@ def run(path, output, steps=STEPS):
         rates = choose(work("tuning", tasks(tuning, "tuning", ARMS, dict.fromkeys(ARMS, LEARNING_RATES), steps)))
         print("chosen rates", json.dumps(rates), flush=True)
         rows = work("held out", tasks(held, "held out", ARMS, rates, steps))
-        turns = work("orientation", tasks(held, "orientation", SCORERS, None, steps))
+        turns = work("orientation", tasks(held, "orientation", SCORERS, None, steps, pairs))
     report(rows)
     report_orientation(turns)
 
@@ -324,7 +336,7 @@ if __name__ == "__main__":
             controls()
             run(Path(clips), Path(rows))
         case ["rehearse", clips, rows]:
-            run(Path(clips), Path(rows), steps=1)
+            run(Path(clips), Path(rows), steps=1, pairs=2)
         case ["check"]:
             check()
         case _:
