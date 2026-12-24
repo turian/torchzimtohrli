@@ -230,7 +230,8 @@ def test_fused_and_eager_agree_on_the_same_device():
 
 DISPATCH = [
     (4095, "plain", "torch"), (4096, "plain", "cuda_fused"), (4097, "plain", "cuda_fused"),
-    (255, "grad", "torch"), (256, "grad", "cuda_fused"), (4096, "grad", "cuda_fused"), (4096, "no_grad", "cuda_fused"), (4096, "inference", "cuda_fused"),
+    (255, "grad", "torch"), (256, "grad", "cuda_fused"), (4096, "grad", "cuda_fused"),
+    (4096, "no_grad", "cuda_fused"), (4096, "inference", "cuda_fused"),
     (4096, "detached_leaf", "cuda_fused"), (16384, "grad", "cuda_fused"),
     (16384, "plain", "cuda_fused"), (16385, "no_grad", "cuda_fused"),
 ]
