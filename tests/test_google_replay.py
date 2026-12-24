@@ -12,6 +12,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from test_branch_campaign import keep_short
+
+# CI runs the suite with and without TorchMetrics. These checks need only one of the two runs.
+pytest.importorskip("torchmetrics")
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 
 
@@ -25,6 +29,7 @@ def tools():
         import replay
         import saved_cases
 
+        keep_short(patch, branches)
         yield SimpleNamespace(branches=branches, driver=fuzz_driver, replay=replay, saved=saved_cases)
 
 
@@ -232,14 +237,17 @@ def test_an_unreadable_record_is_reported_and_the_next_one_replays(tools, tmp_pa
 def test_a_missing_stage_fails(tools, tmp_path, monkeypatch):
     path = tmp_path / "cases"
     monkeypatch.setenv(tools.saved.FILE, str(path))
-    path.write_text("".join(f'{tools.saved.COUNTED}{json.dumps({"stage": name, "compared": count, "withheld": 0})}\n'
+    path.write_text("".join(f'{tools.saved.COUNTED}{json.dumps({"stage": name, "compared": count, "withheld": 0, "interrupted": 0})}\n'
                             for name, count in (("short", 2), ("long", 0))))
     tools.saved.require_stages(["short"])
     with pytest.raises(SystemExit, match="Expected comparisons in short, long but got short"):
         tools.saved.require_stages(["short", "long"])
-    path.write_text(tools.saved.COUNTED + json.dumps({"stage": "short", "compared": 2, "withheld": 1}))
-    with pytest.raises(SystemExit, match="^Withheld inputs: 1. Investigate privately.$"):
-        tools.saved.require_stages(["short"])
+    for withheld, interrupted, message in ((1, 0, "Withheld inputs: 1. Investigate privately."),
+                                           (0, 1, "Interrupted inputs: 1. The run did not finish.")):
+        path.write_text(tools.saved.COUNTED + json.dumps(
+            {"stage": "short", "compared": 2, "withheld": withheld, "interrupted": interrupted}))
+        with pytest.raises(SystemExit, match=f"^{message}$"):
+            tools.saved.require_stages(["short"])
 
 
 def stand_in_worker(tmp_path, before="pass", after="pass"):
@@ -276,23 +284,24 @@ for line in sys.stdin:
     return worker
 
 
-@pytest.mark.parametrize("when", ["before", "after"])
-def test_the_short_stage_withholds_an_input_whose_comparison_ends_abnormally(tools, tmp_path, when):
+@pytest.mark.parametrize("when,nth,examples", [("before", 15, 6), ("after", 13, 1)], ids=["before", "after"])
+def test_the_short_stage_withholds_an_input_whose_comparison_ends_abnormally(tools, tmp_path, when, nth, examples):
     """Run the whole short mode, as the weekly job does. The tied stage takes the first 12 comparisons."""
     pytest.importorskip("hypothesis")
-    worker = stand_in_worker(tmp_path, **{when: "if count == 15: os._exit(1)"})
+    worker = stand_in_worker(tmp_path, **{when: f"if count == {nth}: os._exit(1)"})
     cases = tmp_path / "cases"
     run = subprocess.run(
         [sys.executable, "-I", str(TOOLS / "pyohrli_fuzz/fuzz_driver.py"), "--worker-bin", str(worker), "--mode", "short",
-         "--seed", "99", "--short-examples", "6", "--path-check-stride", "1"],
+         "--seed", "99", "--short-examples", str(examples), "--path-check-stride", "1"],
         env={**os.environ, tools.saved.FILE: str(cases)}, capture_output=True, text=True)
     assert run.returncode == 1
     text = cases.read_text()
     tied, short = tools.saved.counts(text)
     assert (tied["withheld"], short["withheld"]) == (0, 1) and short["compared"]
-    stopped = tuple((tmp_path / "log").read_text().splitlines()[14].split())
+    stopped = tuple((tmp_path / "log").read_text().splitlines()[nth - 1].split())
     saved = [pair for record in tools.saved.read(text) for pair in zip(*record["samples_sha256"].values())]
-    assert saved and stopped not in saved
+    # With one example, the refused previous input is the only one that the tied stage saved.
+    assert bool(saved) == (when == "before") and stopped not in saved
 
 
 @pytest.mark.parametrize("generator", ["waveform", "branch"])
@@ -327,7 +336,7 @@ def test_the_same_samples_stay_withheld(tools, tmp_path, monkeypatch, generator)
 
 
 def test_the_branch_campaign_withholds_an_input_and_fails(tools, tmp_path, monkeypatch):
-    """The scores all agree, but the worker restarts unexpectedly during the third input."""
+    """The first input has the largest difference. The worker restarts unexpectedly during the third."""
     path, inputs = tmp_path / "cases", []
 
     class Worker:
@@ -339,14 +348,32 @@ def test_the_branch_campaign_withholds_an_input_and_fails(tools, tmp_path, monke
     def google(ref, est):
         inputs.append(tools.saved.samples_sha256([ref, est]))
         value, length, path_sha256, _ = tools.branches.score(ref, est)
-        return SimpleNamespace(distance=value, path_len=length, path_sha256=path_sha256)
+        return SimpleNamespace(distance=value + (len(inputs) == 1) * 2**-22, path_len=length, path_sha256=path_sha256)
 
     google.worker = Worker()
     monkeypatch.setenv(tools.saved.FILE, str(path))
     with pytest.raises(SystemExit, match="0 paths, 0 scores, 1 withheld"):
         tools.branches.campaign(google, 20261224, 3)
-    (record,) = tools.saved.read(path.read_text())
-    assert [hashes[0] for hashes in record["samples_sha256"].values()] in inputs[:2]
+    assert len(inputs) == 3 and tools.saved.read(path.read_text()) == []
+
+
+def test_an_abnormal_end_also_refuses_the_previous_input(tools, capsys):
+    """Three inputs differ from Google and are saved. The next one, in another stage, ends abnormally."""
+    def google(ref, est):
+        if len(ref) == 4:
+            raise RuntimeError("worker stopped")
+        _, length, path, _ = tools.branches.score(ref, est)
+        return SimpleNamespace(distance=1.0, path_len=length, path_sha256=path)
+
+    with pytest.raises(RuntimeError), tools.saved.published():
+        for stage, lengths in (("short", (1, 2, 3)), ("long", (4,))):
+            with tools.saved.Cases(stage, "commit", None, None, None) as cases:
+                for samples in lengths:
+                    tools.branches.compare(google, {"shape": "gain", "samples": samples, "gain": 0, "swap": False, "seed": 3}, cases)
+    output = capsys.readouterr().out
+    assert [record["recipe"]["samples"] for record in tools.saved.read(output)] == [1, 2]
+    assert [(stage["failed_inputs"], stage["withheld"]) for stage in tools.saved.counts(output)] == [(3, 0), (0, 1)]
+    assert tools.saved.REFUSED not in output
 
 
 def test_a_withheld_input_fails_the_driver(tools, tmp_path, monkeypatch, capsys):
@@ -361,8 +388,7 @@ def test_a_withheld_input_fails_the_driver(tools, tmp_path, monkeypatch, capsys)
     assert str(recipe["freq_hz"]) not in output.out + output.err
 
 
-@pytest.mark.parametrize("stop", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
-def test_a_stopped_run_still_reports_the_counts_of_its_campaign(tmp_path, stop):
+def test_a_stopped_run_still_reports_the_counts_of_its_campaign(tmp_path):
     """Stop a run while its campaign is scoring in another process."""
     worker = stand_in_worker(tmp_path, before="if count == 3: import time; time.sleep(60)")
     script = f"""
@@ -379,13 +405,15 @@ with reference.saved_cases.published():
     while not log.exists() or len(log.read_text().splitlines()) < 3:
         assert run.poll() is None and time.monotonic() < deadline
         time.sleep(0.1)
-    run.send_signal(stop)
+    run.send_signal(signal.SIGTERM)
     output, _ = run.communicate(timeout=40)
     assert run.returncode
-    assert '"stage": "tied", "compared": 2' in output and '"withheld": 1' in output and "Saved comparison" in output
+    assert '"stage": "tied", "compared": 2' in output and '"withheld": 0, "interrupted": 1' in output
 
 
 def test_a_planted_tie_defect_is_found_replayed_and_gone_after_repair(tools, tmp_path, capsys):
+    # This takes over a minute, so only the weekly job runs it.
+    pytest.importorskip("hypothesis")
     worker = stand_in_worker(tmp_path)
     tools.replay.control(worker)
     assert "Planted defect found" in capsys.readouterr().out

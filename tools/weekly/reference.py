@@ -37,7 +37,7 @@ def explain(log, returncode, difference=False, restarts=0):
     def raised(names):
         return re.search(rf"^[\s|+]*(?:[\w.]+\.)?(?:{names})\b", log, re.M)
 
-    # A saved failure counts even if the driver then hangs or crashes.
+    # A difference counts even if the driver then hangs or crashes.
     if difference or re.search(r"^STAGE_DONE .*\babove_thresh=[1-9]", log, re.M):
         return "numerical difference"
     if returncode is None or raised("WorkerTimeoutError"):
@@ -55,8 +55,11 @@ def explain(log, returncode, difference=False, restarts=0):
 
 
 def differed(saved, before):
-    """Say whether a failed comparison was saved since the campaign began."""
-    return any(record and record["failed"] for record in saved_cases.read(saved.read_text()[before:]))
+    """Say whether a comparison failed since the campaign began, even if we later refused its input."""
+    text = saved.read_text()[before:]
+    text = text[:text.rfind("\n") + 1]  # The campaign may be writing the last line.
+    return (any(record and record["failed"] for record in saved_cases.read(text))
+            or any(stage["failed_inputs"] for stage in saved_cases.counts(text)))
 
 
 def watch(child, saved, before, mode):
@@ -64,7 +67,7 @@ def watch(child, saved, before, mode):
     announced, deadline = False, time.monotonic() + LIMITS[mode]
     while child.poll() is None:
         if not announced and differed(saved, before):
-            print("Difference found in", mode, "and saved. The campaign continues.", flush=True)
+            print("Difference found in", mode, "campaign, which continues", flush=True)
             announced = True
         if time.monotonic() > deadline:
             return None

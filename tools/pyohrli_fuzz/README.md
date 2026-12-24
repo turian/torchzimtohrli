@@ -46,7 +46,7 @@ Whenever `|torch - cpp|` exceeds the triage threshold (`--abs-tol`), we compare 
 
 ## Saved comparisons
 
-The weekly log keeps the first five failing inputs of each stage and the largest difference of every stage, including stages that pass. Each `Saved comparison` line holds the recipe with the input's own seed, a hash of the generator's source, SHA-256 hashes of the samples, both scores and paths, and the versions used. We save no samples and no campaign seed. We withhold an input if any of its scores is nonfinite or its comparison did not end normally, because it may be security-relevant. We only count it, as `withheld`, and the run then fails.
+The weekly log keeps the first five failing inputs of each stage and the largest difference of every stage, including stages that pass. Each `Saved comparison` line holds the recipe with the input's own seed, a hash of the generator's source, SHA-256 hashes of the samples, both scores and paths, and the versions used. We save no samples and no campaign seed. We withhold an input if any of its scores is nonfinite or its comparison did not end normally, because it may be security-relevant. We only count it, as `withheld`, and the run then fails. If the run is stopped, for example by its time limit, we count the input in progress as `interrupted` instead.
 
 To score the saved inputs again with the scorer in this checkout, save the job log to a file and run:
 
@@ -58,7 +58,7 @@ We print one line per record: `PASS`, `FAIL` or `NOT MEASURED`. An input passes 
 
 Each stage also prints a `Comparisons` line with the number of scores compared, distinct inputs, exactly tied inputs and excused tie flips, also when the stage fails or the run is asked to terminate. The weekly job fails unless all nine stages compared something and withheld nothing.
 
-When a campaign of [`reference.py`](../weekly/reference.py) fails, the job prints one line. `FAIL numerical difference` (exit 1) means the engines disagreed. `NOT MEASURED` (exit 2) names a setup failure, timeout, worker error, failed control or incomplete coverage. A worker error means that the reference program crashed, broke its protocol or rejected an input. `NOT MEASURED run stopped` means that the whole run was stopped, usually by its 43-minute limit. We announce the first saved difference of a campaign at once, so a later time limit cannot hide it. The line never repeats an error message, because one could describe a private input. We withhold an input that crashes or hangs the worker, so we cannot replay it.
+When a campaign of [`reference.py`](../weekly/reference.py) fails, the job prints one line. `FAIL numerical difference` (exit 1) means the engines disagreed. `NOT MEASURED` (exit 2) names a setup failure, timeout, worker error, failed control or incomplete coverage. A worker error means that the reference program crashed, broke its protocol or rejected an input. `NOT MEASURED run stopped` means that the whole run was stopped, usually by its 43-minute limit. We announce the first difference of a campaign at once, unless we withhold its input, so a later time limit cannot hide it. The line never repeats an error message, because one could describe a private input. We withhold an input that crashes or hangs the worker, so we cannot replay it.
 
 ## Exactly tied alignment costs
 

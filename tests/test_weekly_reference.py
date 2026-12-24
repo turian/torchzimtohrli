@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -67,6 +68,15 @@ class WeeklyReference(unittest.TestCase):
             code, output = self.run_driver(STAGE + saved % failed + "time.sleep(60)")
             self.assertEqual(code, expected, output)
             self.assertEqual("Difference found in short" in output, failed == "true", output)
+
+    def test_difference_counts_after_its_input_is_refused(self):
+        pair = {"reference": ["a"], "estimate": ["b"]}
+        lines = ("Saved comparison " + json.dumps({"failed": True, "samples_sha256": pair}),
+                 "Refused comparison hashes " + json.dumps([["a", "b"]]),
+                 "Comparisons " + json.dumps({"failed_inputs": 1}))
+        body = STAGE + CRASH + f"open(os.environ['GOOGLE_CASES'], 'a').write({chr(10).join(lines) + chr(10)!r})\n"
+        code, output = self.run_driver(body + "raise ProtocolError(sys.argv)")
+        self.assertEqual(code, 1, output)
 
     def test_driver_still_prints_what_we_read(self):
         source = (ROOT / "tools/pyohrli_fuzz/fuzz_driver.py").read_text()
