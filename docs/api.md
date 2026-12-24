@@ -165,6 +165,14 @@ unrolling recurrences or contracting floating-point operations. No global
 precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
 
+On PyTorch 2.8 to 2.11, do not compile a `torch.func.jacrev` call whose function
+has a graph break followed by more arithmetic, as with our score inside a larger
+loss. It can return an all-zero Jacobian without an error, and later compiled
+`jacrev` calls in the same process then return zero too. The error is in PyTorch
+and also appears without our package. We measured it on CPU with
+`backend="aot_eager"` on 2.8.0, 2.9.1, 2.10.0 and 2.11.0. Versions 2.12.1 to
+2.16.0 were right, and we did not measure versions before 2.8.0.
+
 ## Shapes and units
 
 We require matching dense `torch.float32` tensors on one CPU or CUDA device.
@@ -485,6 +493,12 @@ affects calls made from backward hooks. Any
 `torch.autograd.Function.backward` also sees an active graph task and skips
 persistent state updates (`forward` still returns the batch mean, while
 `update` is a no-op).
+
+This guard covers only counting a batch. `merge_state`, `reset` and
+`load_state_dict` calls inside a checkpointed function run again during
+recomputation, so we call them outside it. Reading a saved tensor outside
+backward, for example `loss.grad_fn._saved_self`, also recomputes the region.
+The check does not catch that case, and the metric counts the batch again.
 
 Our [mixed-precision and distributed checks](../tests/test_metric_distributed.py)
 exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype

@@ -178,6 +178,43 @@ class WeeklyReference(unittest.TestCase):
                 self.assertNotIn("outer", output.getvalue())
                 self.assertNotIn(str(SEED), output.getvalue())
 
+    def run_steps(self, call, **modules):
+        """Run a step of the weekly comparison with stand-in modules and return its exit and output."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cases, output = Path(tmp) / "cases", io.StringIO()
+            cases.touch()
+            with (mock.patch.dict(os.environ, {reference.saved_cases.FILE: str(cases)}),
+                  mock.patch.dict(sys.modules, modules), redirect_stdout(output), redirect_stderr(output),
+                  self.assertRaises(SystemExit) as stopped):
+                call()
+        return stopped.exception.code, output.getvalue()
+
+    def test_restarted_branch_worker_fails(self):
+        worker = mock.MagicMock(unexpected_restart_count=1)
+        worker.__enter__.return_value = worker
+        driver = mock.Mock(PersistentPyohrliWorker=mock.Mock(return_value=worker))
+        code, output = self.run_steps(lambda: reference.branch_campaigns("worker", "tmp", {"fixed": 1}),
+                                      branches=mock.Mock(), fuzz_driver=driver)
+        self.assertEqual(code, 2, output)
+        self.assertIn("NOT MEASURED worker error in branches, fixed seed", output)
+
+    def test_names_failures_in_main_and_in_the_replay_control(self):
+        build, replay = mock.Mock(WORKER_BIN="worker"), mock.Mock()
+        build.build_cpp_stage_command.side_effect = ValueError()
+        code, output = self.run_steps(reference.main, modal_fuzz=build, replay=replay)
+        self.assertEqual(code, 2, output)
+        self.assertIn("NOT MEASURED driver error in the weekly comparison", output)
+
+        build.build_cpp_stage_command.side_effect = None
+        build.build_worker_link_command.return_value = "true"
+        build.build_cpp_stage_command.return_value = "true"
+        replay.control.side_effect = AssertionError()
+        with (mock.patch.object(reference, "campaign"), mock.patch.object(reference, "branch_campaigns"),
+              mock.patch.object(reference.subprocess, "run", return_value=mock.Mock(returncode=0))):
+            code, output = self.run_steps(reference.main, modal_fuzz=build, replay=replay)
+        self.assertEqual(code, 2, output)
+        self.assertIn("NOT MEASURED failed control or internal check in the replay control", output)
+
     def test_saved_failure_outranks_a_later_hang(self):
         saved = "open(os.environ['GOOGLE_CASES'], 'a').write('Saved comparison {\"stage\": \"short\", \"failed\": %s}\\n')\n"
         for failed, expected in (("true", 1), ("false", 2)):
