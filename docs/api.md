@@ -165,13 +165,28 @@ unrolling recurrences or contracting floating-point operations. No global
 precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
 
-On PyTorch 2.8 to 2.11, do not compile a `torch.func.jacrev` call whose function
-has a graph break followed by more arithmetic, as with our score inside a larger
-loss. It can return an all-zero Jacobian without an error, and later compiled
-`jacrev` calls in the same process then return zero too. The error is in PyTorch
-and also appears without our package. We measured it on CPU with
-`backend="aot_eager"` on 2.8.0, 2.9.1, 2.10.0 and 2.11.0. Versions 2.12.1 to
-2.16.0 were right, and we did not measure versions before 2.8.0.
+**Known limit: before PyTorch 2.12, a compiled Jacobian can be silently zero.**
+On these versions, do not apply `torch.compile` to a `torch.func.jacrev` or
+`torch.func.vjp` call that reaches our score. Use PyTorch 2.12 or later, leave
+that call uncompiled, or take the gradient of a scalar loss with
+`torch.func.grad`.
+
+- With more arithmetic after the score, as in
+  `torch.compile(torch.func.jacrev(lambda a: 1 - zimtohrli(a, target)))`, the
+  result is all zeros, with no error.
+- With the score alone, or a model followed by the score, the result is right, also
+  when we call the same compiled function again.
+- After any compiled `jacrev` that reaches our score, including a right one,
+  `jacrev` functions compiled later in the same process can return zeros for
+  inputs of the same shape, even for `x ** 2`. `torch._dynamo.reset()` restored
+  them.
+
+The fault is in PyTorch, where a graph break inside such a call can trigger it
+without our package. We raise no error. While our score runs, we cannot see
+whether arithmetic follows it, so an error would also stop calls that return
+the right result, and it would not protect later calls. We measured on CPU with
+`backend="aot_eager"`: 2.6.0, 2.7.1 and 2.8.0 to 2.11.0 showed the limit and
+2.12.0 and 2.13.0 did not. We did not measure CUDA or versions before 2.6.0.
 
 ## Shapes and units
 
