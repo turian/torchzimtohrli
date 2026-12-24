@@ -4,6 +4,9 @@
 OMP_NUM_THREADS ?= 1
 MKL_NUM_THREADS ?= 1
 PYTEST_ARGS ?= -q -rfEs
+# pytest-xdist processes, each on OMP_NUM_THREADS threads. A fixed number, since auto takes every
+# core of a shared machine. 0 runs the suite in one process.
+PYTEST_WORKERS ?= 4
 
 help:
 	@echo "make test and make verify (alias check) wait for the GitHub CPU and distribution checks."
@@ -24,13 +27,15 @@ box-test:
 	test -n "$${UV_PYTHON:-}" || uv python install
 	uv sync --locked --extra metrics
 	@uv run --locked --offline --no-sync python -I -c 'import platform, torch; print("Python", platform.python_version(), "(.python-version $(shell cat .python-version)) Torch", torch.__version__)'
-	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest $(PYTEST_ARGS) || { echo "FAIL make box-test: pytest exit $$?" >&2; exit 1; }
+	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest -n $(PYTEST_WORKERS) $(PYTEST_ARGS) || { echo "FAIL make box-test: pytest exit $$?" >&2; exit 1; }
 
 deploy:
 	@echo "BLOCKED publication requires independent qualification and approval" >&2; exit 2
 
 .PHONY: decision-margins
 decision-margins: PYTEST_ARGS = -q -s tests/test_decision_margins.py
+# xdist discards what -s would print.
+decision-margins: PYTEST_WORKERS = 0
 decision-margins: box-test
 	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" uv run --locked --offline --no-sync python -m tools.decision_margins $(MARGIN_ARGS)
 
