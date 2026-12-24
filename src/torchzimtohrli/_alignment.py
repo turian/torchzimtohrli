@@ -133,27 +133,34 @@ def _fused_chunks(reference: Tensor, estimate: Tensor, *, fused: bool) -> tuple[
     return chunks
 
 
-def _chunked_walk(
-    reference: Tensor, estimate: Tensor, chunks: tuple[int, ...]
-) -> tuple[Tensor, Tensor]:
+def _kernel_sum(device: torch.device):
+    """Return a sum of squares that runs in the walker's module on this device."""
     from ._cuda_fused import _check_not_capturing, _kernels
 
-    lanes, frames, _ = reference.shape
-    with torch.cuda.device(reference.device):
-        _check_not_capturing(reference.device)
-        _, local_sum = _kernels(reference.device, walk=True)
+    with torch.cuda.device(device):
+        _check_not_capturing(device)
+        _, local_sum = _kernels(device, walk=True)
 
     def add(diff):
         diff = diff.contiguous()
         sums = diff.new_empty(diff.shape[:-1])
         cells = sums.numel()
-        with torch.cuda.device(diff.device):
+        with torch.cuda.device(device):
             local_sum(
                 grid=((cells + 255) // 256, 1, 1), block=(256, 1, 1),
                 args=[diff, sums, cells],
             )
         return sums
 
+    return add
+
+
+def _chunked_walk(
+    reference: Tensor, estimate: Tensor, chunks: tuple[int, ...]
+) -> tuple[Tensor, Tensor]:
+    lanes, frames, _ = reference.shape
+    # CPU tensors reach this route only with a replaced walker.
+    add = _kernel_sum(reference.device) if reference.is_cuda else _google_sum
     if len(chunks) == 1:
         grid = reference.new_empty((lanes, frames, frames), dtype=torch.float64)
         _delta_pass(reference, estimate, once=True, grid=grid, add=add)
