@@ -4,7 +4,7 @@
 # ///
 """Run the tests of one public commit on a rented GPU, one attempt per invocation.
 
-Modal (default): one ephemeral sandbox, one A100-40GB (or ``--gpu none``),
+Modal (default): one ephemeral sandbox, one A100-40GB (or another ``--gpu``),
 at most two CPU cores, 16 GiB and 600 seconds, always terminated. Hugging Face
 Jobs (``--platform hf``): one job on ``--flavor`` with a ten-minute timeout;
 it takes no ``--gpu``. Without a GPU (``--gpu none`` or a ``cpu-`` flavor) the
@@ -16,6 +16,7 @@ See docs/cuda-alignment.md.
 """
 
 import argparse
+import json
 import re
 import shlex
 import subprocess
@@ -36,10 +37,31 @@ TESTS = ("tests/test_cuda_stress.py", "tests/test_cuda.py", "tests/test_cuda_ali
 # need two devices, and the execution contracts are selected after "--".
 NOT_DEFAULT = ("tests/test_cuda_audit_guards.py", "tests/test_cuda_exec_contracts.py",
                "tests/test_cuda_multigpu.py", "tests/test_cuda_multigpu_audit.py")
+# Requested Modal GPU: compute capability, device names, substitutes and the GiB
+# band of the named device. A listed substitute, always an 80 GiB card, runs with a
+# warning. The names mirror the verifier's matrix and the bands torch2fmodel's:
+# https://github.com/turian/verifyzimtohrli/blob/main/scripts/gpu-matrix.yaml
+# https://github.com/turian/torch2fmodel/blob/main/experiments/cuda/check_wheel.py
+SUBSTITUTE_GIB = (77, 81)
+GPUS = {
+    "T4": ((7, 5), ("Tesla T4", "NVIDIA T4"), (), (14, 16)),
+    "A10": ((8, 6), ("NVIDIA A10", "NVIDIA A10G"), (), (21, 24)),
+    "A100-40GB": ((8, 0), ("NVIDIA A100-SXM4-40GB", "NVIDIA A100-PCIE-40GB"),
+                  ("NVIDIA A100 80GB PCIe", "NVIDIA A100-SXM4-80GB"), (37, 41)),
+    "L40S": ((8, 9), ("NVIDIA L40S",), (), (43, 48)),
+    "H200": ((9, 0), ("NVIDIA H200",), ("NVIDIA H100 80GB HBM3", "NVIDIA H100 PCIe"), (137, 142)),
+    "B200": ((10, 0), ("NVIDIA B200",), (), (176, 192)),
+    "B300": ((10, 3), ("NVIDIA B300 SXM6 AC",), (), (264, 288)),
+    "RTX-PRO-6000": ((12, 0), ("NVIDIA RTX PRO 6000 Blackwell Server Edition",), (), (93, 96)),
+}
+# L40S:2 rents the pair that the multi-GPU tests need.
+CHOICES = (*GPUS, "L40S:2", "none")
 SOURCE = "https://codeload.github.com/turian/torchzimtohrli/tar.gz/"
 # Print the device, driver, runtime, build and the precision and determinism flags in force.
+# On a GPU run EXPECTED_GPU holds what was rented. CUDA-only tests skip and pytest
+# exits 0 without a device, so we stop here unless the request was met.
 ENVIRONMENT = r"""
-import json, platform, torch
+import json, os, platform, torch
 r = {"python": platform.python_version(), "torch": torch.__version__,
      "cuda_build": torch.version.cuda, "cudnn": torch.backends.cudnn.version(),
      "fp32_precision": torch.backends.fp32_precision,
@@ -60,11 +82,45 @@ if torch.cuda.is_available():
              matmul_fp32=torch.backends.cuda.matmul.fp32_precision,
              cudnn_fp32=torch.backends.cudnn.fp32_precision)
 print("CUDA_STRESS_ENVIRONMENT " + json.dumps(r), flush=True)
+expected = json.loads(os.environ.get("EXPECTED_GPU", "null"))
+if expected is not None:
+    if not torch.cuda.is_available():
+        raise SystemExit("GPU_CHECK FAILED: CUDA is unavailable, the CUDA tests would skip")
+    if not r["fused_available"]:
+        raise SystemExit("GPU_CHECK FAILED: the fused kernels are unavailable on this device")
+    if "names" in expected:
+        if torch.cuda.device_count() != expected["count"]:
+            raise SystemExit(f"GPU_CHECK FAILED: {torch.cuda.device_count()} devices, "
+                             f"expected {expected['count']}")
+        for index in range(expected["count"]):
+            name = torch.cuda.get_device_name(index)
+            capability = list(torch.cuda.get_device_capability(index))
+            if name not in expected["names"] + expected["substitutes"] or capability != expected["capability"]:
+                raise SystemExit(f"GPU_CHECK FAILED: device {index} is {name} {capability}")
+            low, high = expected["substitute_gib" if name in expected["substitutes"] else "gib"]
+            memory = torch.cuda.get_device_properties(index).total_memory
+            if not low * 2**30 <= memory <= high * 2**30:
+                raise SystemExit(f"GPU_CHECK FAILED: device {index} {name} has {memory} bytes, "
+                                 f"expected {low} to {high} GiB")
+            if name in expected["substitutes"]:
+                print(f"GPU_CHECK WARN: {name} substitutes for the requested device", flush=True)
 """
 WORKER = ('exec 2>&1; nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader '
           '|| echo "nvidia-smi unavailable"; '
           'python -m pip install -q --no-deps --no-build-isolation --no-index -e .; '
           'python -c "$ENVIRONMENT_PROBE"; exec python -u -m pytest -q -rs -s -p no:cacheprovider "$@"')
+
+
+def expectation(gpu):
+    """Return the shell export that tells the worker which device we rented."""
+    expected = {}
+    if gpu is not None:
+        name, _, count = gpu.partition(":")
+        capability, names, substitutes, gib = GPUS[name]
+        expected = {"count": int(count or 1), "capability": capability,
+                    "names": names, "substitutes": substitutes,
+                    "gib": gib, "substitute_gib": SUBSTITUTE_GIB}
+    return f"export EXPECTED_GPU={shlex.quote(json.dumps(expected))}; "
 
 
 def stage(commit, directory):
@@ -102,7 +158,8 @@ def modal_run(args, archive, tests):
             print(f"app={app.app_id} sandbox={sandbox.object_id} modal={modal.__version__} "
                   f"gpu={args.gpu} image={IMAGE} commit={args.commit}", flush=True)
             script = ("set -eu; mkdir /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
-                      f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {args.exports}{WORKER}")
+                      f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {args.exports}"
+                      f"{'' if gpu is None else expectation(gpu)}{WORKER}")
             process = sandbox.exec("sh", "-c", script, "worker", *tests)
             for line in process.stdout:
                 print(line, end="", flush=True)
@@ -113,11 +170,13 @@ def modal_run(args, archive, tests):
 
 def hf_command(args, tests):
     # The job downloads the public commit itself, so the commit must be pushed.
+    # A cpu- flavor is a dry run, so it expects no GPU.
+    expected = "" if args.flavor.startswith("cpu-") else expectation(None)
     script = (f"set -eu; export PIP_BREAK_SYSTEM_PACKAGES=1; cd /tmp; python -c 'import sys, urllib.request; "
               f"urllib.request.urlretrieve(sys.argv[1], \"s.tgz\")' {SOURCE}{args.commit}; "
               "mkdir repo; tar xzf s.tgz -C repo --strip-components=1; cd repo; "
               f"python -m pip install -q {' '.join(PACKAGES)}; "
-              f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {args.exports}{WORKER}")
+              f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {args.exports}{expected}{WORKER}")
     return ["hf", "jobs", "run", "--flavor", args.flavor, "--timeout", "10m",
             f"docker.io/{IMAGE}", "sh", "-c", script, "worker", *tests]
 
@@ -126,8 +185,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--platform", choices=("modal", "hf"), default="modal")
-    parser.add_argument("--gpu", choices=("A100-40GB", "none"),
-                        help="Modal GPU (default A100-40GB), or none for CPU only")
+    parser.add_argument("--gpu", choices=CHOICES,
+                        help="Modal GPU (default A100-40GB), or none for CPU only. The run "
+                             "fails unless that device appears")
     parser.add_argument("--flavor", default="t4-small", help="Hugging Face Jobs flavor")
     parser.add_argument("--env", action="append", default=[], metavar="TORCHZIMTOHRLI_X=1",
                         help="Opt-in test switch; repeatable. No other variables are passed.")
