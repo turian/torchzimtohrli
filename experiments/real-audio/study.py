@@ -10,7 +10,9 @@ https://github.com/turian/torchzimtohrli/issues/426#issuecomment-8001067130
 CLIPS and ROWS stay private. Only the printed averages may be published.
 """
 
+import contextlib
 import hashlib
+import io
 import json
 import math
 import multiprocessing
@@ -75,7 +77,7 @@ def job(task):
         cents = draw.choice((-1, 1)) * math.exp(draw.uniform(math.log(10), math.log(600)))
         return row | {"pair": extra} | orientation(arm, clip["source"], clip["context"], cents, draw.uniform(1, 12))
     target = clip["source"][MIDDLE]
-    start = (clip["processed"] | damage(target, seed))[extra]
+    start = (clip["processed"] | damage(target, seed))[extra].clamp(-1, 1)
     x, faults = descend(arm, start, target, clip["context"], rate, steps=steps)
     return row | {"damage": extra} | faults | outcome(x, start, target, clip["context"])
 
@@ -153,7 +155,7 @@ def report(rows):
         offers.append("2f straight-through")
     for arm, (gain, error) in whole.items():
         # Without the training aid itself, there is no combination of it to offer.
-        if gain[1] > 0 and error[2] < 0 and ("straight-through" not in arm or offers):
+        if gain[1] > 0 and error[2] < 0 and ("straight-through" not in arm or "2f straight-through" in offers):
             offers.append(arm)
     print("offer:", ", ".join(offers) or "nothing", flush=True)
     return offers
@@ -169,20 +171,21 @@ def report_orientation(rows):
                 for r in mine:
                     cells[r["family"]][r["original"]].append(r["right"][key] == 1)
                 label = f"{arm}, {key}" + {None: "", True: ", raised", False: ", lowered"}[raised]
-                if not mine:
-                    print(f"{label}: no pairs", flush=True)
+                if len(cells) < 3:
+                    print(f"{label}: withheld, {len(cells)} families", flush=True)
                     continue
                 value = interval([np.mean([np.mean(v) for v in originals.values()]) for _, originals in sorted(cells.items())])
-                ties = np.mean([r["right"][key] == 0 for r in mine])
-                print(f"{label}: {show(value)}, {len(mine)} pairs in {len(cells)} families, ties {ties:.3f}", flush=True)
+                ties, unscored = (np.mean([r["right"][key] == v for r in mine]) for v in (0, None))
+                print(f"{label}: {show(value)}, {len(mine)} pairs in {len(cells)} families, "
+                      f"ties {ties:.3f}, unscored {unscored:.3f}", flush=True)
 
 
 def run(path, output, steps=STEPS, pairs=PAIRS):
     clips = load(path)
-    frames = [int(torch2fmodel.two_f_model_details(reference=w, degraded=w).active_frames)
+    frames = [int(torch2fmodel.two_f_model_details(reference=w, degraded=w, return_coverage=True)[1].modulation_eligible_frames)
               for w in (torch.cat((c["context"], c["source"][MIDDLE])) for c in clips)]
-    print("2f frames after the modulation delay, fewest:", min(frames) - 24, flush=True)
-    if min(frames) <= 24:
+    print("2f frames that count modulation, fewest:", min(frames), flush=True)
+    if min(frames) <= 0:
         raise ValueError("2f cannot count modulation on every original")
     tuning, held = ([c for c in clips if c["tuning"] == flag] for flag in (True, False))
     workers = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
@@ -268,9 +271,13 @@ def check():
         ({mix: (1, 0)}, []),
         ({mix: (0, -1)}, []),
         ({aided: (1, -1)}, []),
+        ({"2f released + spectral": (1, -1), aided: (1, -1)}, ["2f released + spectral"]),
         ({aid: (1, 0), aided: (1, -1)}, [aid, aided]),
     ):
-        assert report(planted(effects)) == offered, effects
+        # Keep planted results out of the log that carries the real ones.
+        with contextlib.redirect_stdout(io.StringIO()):
+            got = report(planted(effects))
+        assert got == offered, (effects, got)
     print("study checks pass", flush=True)
 
 

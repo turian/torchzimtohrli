@@ -18,6 +18,8 @@ import torchzimtohrli
 from torchzimtohrli import _api
 
 RATE, STEPS = 48000, 50
+# The 2f package rejects its own nonfinite arithmetic with the first, Zimtohrli with the second.
+REJECTED = (ValueError, FloatingPointError)
 LEARNING_RATES = (1e-5, 3e-5, 1e-4, 3e-4)
 SCORERS = ("2f released", "2f straight-through", "zimtohrli")
 ARMS = ("spectral", *SCORERS, *(f"{name} + spectral" for name in SCORERS))
@@ -115,7 +117,7 @@ def descend(arm, start, target, context, rate, steps=STEPS, sign=1.0):
             if name != "spectral":
                 try:
                     parts.append(torch.autograd.grad(scorer_loss(name, x, target, context), x)[0])
-                except ValueError:
+                except REJECTED:
                     # The input is finite and in range, so the scorer rejected its own arithmetic.
                     bad = 1
                     break
@@ -145,7 +147,7 @@ def outcome(x, start, y, context):
     def change(score):
         try:
             return (score(x) - score(start)).item()
-        except ValueError:
+        except REJECTED:
             return math.nan
     with torch.no_grad():
         return {
@@ -184,7 +186,7 @@ def moved(source, cents, level):
 def orientation(name, source, context, cents, level, loss=scorer_loss):
     """Does the scorer point from a shifted excerpt back toward the original?
 
-    Return 1 for right, -1 for wrong and 0 for a tie. We raise the level only if no
+    Return 1 for right, -1 for wrong, 0 for a tie and None for a rejected score. We raise the level only if no
     shifted excerpt would leave [-1, 1], and otherwise lower it. Any rest is clipped.
     """
     zero = torch.tensor(0.0, dtype=torch.float64)
@@ -199,15 +201,25 @@ def orientation(name, source, context, cents, level, loss=scorer_loss):
         return loss(name, moved(source, c, db).clamp(-1, 1), target, context)
 
     at = [torch.tensor(v, dtype=torch.float64, requires_grad=True) for v in (cents, level)]
-    near = score(*at)
-    slopes = torch.autograd.grad(near, at)
-    out = {key: int(torch.sign(slope * value)) for key, slope, value in zip(("pitch", "level"), slopes, (cents, level), strict=True)}
+
+    def sign(value):
+        return int(torch.sign(value)) if value.isfinite() else None
+
+    try:
+        near = score(*at)
+        slopes = torch.autograd.grad(near, at)
+    except REJECTED:
+        return {"raised": fits, "right": dict.fromkeys(("pitch", "level", "pitch 30", "pitch 600", "level 2", "level 10"))}
+    out = {key: sign(slope * value) for key, slope, value in zip(("pitch", "level"), slopes, (cents, level), strict=True)}
     with torch.no_grad():
         for axis, sizes in (("pitch", (30, 600)), ("level", (2, 10))):
             for size in sizes:
                 step = [v.detach().clone() for v in at]
                 step[axis == "level"] += math.copysign(size, cents if axis == "pitch" else level)
-                out[f"{axis} {size}"] = int(torch.sign(score(*step) - near))
+                try:
+                    out[f"{axis} {size}"] = sign(score(*step) - near)
+                except REJECTED:
+                    out[f"{axis} {size}"] = None
     return {"raised": fits, "right": out}
 
 
@@ -257,12 +269,13 @@ def controls():
     original = globals()["zimt"]
 
     def reject(*_):
-        raise ValueError("nonfinite")
+        raise FloatingPointError("nonfinite")
     globals()["zimt"] = reject
     try:
         kept, faults = descend("zimtohrli", x, y, context, 1e-5)
         assert faults["nonfinite"] == 1 and torch.equal(kept, x)
         assert math.isnan(outcome(x, x, y, context)["zimtohrli change"])
+        assert set(orientation("zimtohrli", source, context, 100.0, 6.0)["right"].values()) == {None}
     finally:
         globals()["zimt"] = original
 
