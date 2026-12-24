@@ -119,8 +119,9 @@ def compare(a, b, other_a, other_b):
         certain = guaranteed(gap, allowed)
         paths = [t.paths[lane, : t.lengths[lane]].tolist() for t in (one, two)]
         first = next((k for k, pair in enumerate(zip(*paths)) if pair[0] != pair[1]), None)
-        if first is not None and certain[:first].all():
-            raise AssertionError("A path changed where every choice was guaranteed")
+        # Both walks share every position before this one, so step first - 1 chose differently.
+        if first is not None and certain[first - 1]:
+            raise AssertionError("A guaranteed choice changed")
         record = {
             "decisions": length - 1,
             "open": (~certain).nonzero().flatten().tolist(),

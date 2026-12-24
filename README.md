@@ -180,7 +180,7 @@ separately from the training limits below.
 - **Rounding can change the alignment.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
   an earlier CPU build returned 0.00958 where Google returned 0.01363.
   Our regression checks Google’s scores and paths in both argument orders.
-  See [how often rounding could change a path and how far the score moves](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md#can-rounding-change-the-path-and-does-the-score-move).
+  See [how often rounding could change a path and how far the score moves](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md).
 - **Backpropagation is experimental, short-window, and can produce misleading gradients.**
   With gradients enabled, we accept
   [at most 16,384 primal samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits),

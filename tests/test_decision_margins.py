@@ -23,8 +23,8 @@ def test_condition_is_strict():
 
 
 def test_one_error_bound_is_not_enough():
-    # The reference-only cost rises by about k while the estimate-only cost
-    # falls by about 3k. The gap is about 4k and the winner changes.
+    # The reference-only cost rises and the estimate-only cost falls, each by
+    # about 1.9k. The gap is about 2.6k, so the winner changes.
     k = 2.0**-12
     a, b = _frames([0, 0, 4 - 4 * k, 0]), _frames([0, 3, 1, 1])
     other = _frames([0, 0, 4 - k, 0]), _frames([0, 3, 1 - 3 * k, 1])
@@ -55,8 +55,41 @@ def test_separated_path_is_guaranteed_and_a_planted_flip_is_seen(monkeypatch):
         return result
 
     monkeypatch.setattr("tools.decision_margins.alignment_trace", planted)
-    with pytest.raises(AssertionError, match="every choice was guaranteed"):
+    with pytest.raises(AssertionError, match="guaranteed choice changed"):
         compare(a, b, *other)
+
+
+def test_guaranteed_flip_is_seen_after_an_inconclusive_step(monkeypatch):
+    # The first two steps lie in identical silence, so step 1 is a tie.
+    a, b = _frames([0, 0, 0, 4, 9]), _frames([0, 0, 0, 4.5, 9])
+    other = torch.nextafter(a, a.new_tensor(100.0)), b
+    (record,), trace = compare(a, b, *other)
+    assert 1 in record["open"] and 2 not in record["open"]
+    assert trace.paths[0, 3].tolist() == [3, 3]
+
+    def planted(x, y):
+        result = alignment_trace(x, y)
+        if x is other[0]:
+            result.paths[0, 3, 1] -= 1
+        return result
+
+    monkeypatch.setattr("tools.decision_margins.alignment_trace", planted)
+    with pytest.raises(AssertionError, match="guaranteed choice changed"):
+        compare(a, b, *other)
+
+
+def test_rounding_allowance_covers_a_reordered_sum():
+    # Reordering the bands leaves each exact cost unchanged. Only the rounding
+    # of the binary64 sum differs, so a zero allowance must fail here. Bands of
+    # similar size sum exactly, so we spread them over 16 powers of two.
+    g = torch.Generator().manual_seed(5)
+    scale = 2.0 ** torch.linspace(0, -16, 128)
+    a, b = (scale * torch.randn(4, 40, 128, generator=g) for _ in range(2))
+    order = torch.randperm(128, generator=g)
+    trace = alignment_trace(a, b)
+    moved = (trace.costs - alignment_trace(a[..., order], b[..., order]).costs).abs()
+    assert moved.max() > 0
+    assert (moved <= cost_error(a, b, a, b, trace)).all()
 
 
 def test_cost_bound_covers_differences_and_rejects_a_halved_one(monkeypatch):

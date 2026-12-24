@@ -84,7 +84,9 @@ A few moved it by several percent or more. Two builds can compute slightly diffe
 prefix costs. If the two cheapest successors are close enough, they can choose
 different steps. We compare the gap between them with **twice** a bound on the
 cost difference, because one cost can rise while the other falls. A larger gap
-guarantees the step. A smaller one is inconclusive: the step may still agree.
+guarantees the step, assuming each binary64 power is accurate to four units in
+the last place on both sides. A smaller one is inconclusive: the step may still
+agree.
 This is the condition in the verifier's
 [stability theorem](https://github.com/turian/verifyzimtohrli/blob/v0.9.5/VerifyZimtohrli.lean#L1426-L1438),
 which models costs as whole numbers, assumes one bound for the grid and leaves
@@ -160,8 +162,7 @@ periodic impulses.
 These rates describe generated audio on one CPU build. We did not run a GPU or
 Google's scorer here. In a [separate weekly check](https://github.com/turian/torchzimtohrli/actions/runs/50873204009)
 all 99 channel paths matched Google's on generated pairs, although ten of the
-scores were not bit-identical. The rounding bound assumes each binary64
-power is accurate to four units in the last place. On a Linux devbox we repeat
+scores were not bit-identical. On a Linux devbox we repeat
 the measurement with `make decision-margins`, adding
 `MARGIN_ARGS=--samples=480000` for the longer clips. The
 [regression checks](../tests/test_decision_margins.py) cover ties, equality at
