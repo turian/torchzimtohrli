@@ -11,19 +11,23 @@ import json
 import os
 import subprocess
 import sys
+import warnings
 from contextlib import contextmanager
 from functools import cache
 
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from test_cuda import _decisions
+from test_gradient_identities import _first_order_sqrt, _hvp_residual, _leave_forward_mode_off, _signs
 from test_gradient_direction import _advanced_noise, _clipped_tone, _sign_step, chirp, noise, tones
-from torchzimtohrli import _alignment, _api, _cuda_fused
+from tools.probe_gradients import waveform_pair
+from torchzimtohrli import _alignment, _api, _cuda_fused, _nsim
 from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._api import _diagnose, _score
 from torchzimtohrli._inputs import prepare_pair
-from torchzimtohrli.functional import zimtohrli
+from torchzimtohrli.functional import zimtohrli, zimtohrli_details
 
 DEVICE = os.environ.get("TORCHZIMTOHRLI_STRESS_DEVICE", "cuda")
 FUSED = DEVICE == "cuda"
@@ -401,6 +405,183 @@ def test_vmap_fails_with_the_cpu_error_on_the_device():
     with pytest.raises(ValueError, match=r"vmap.*zimtohrli_details") as error:
         per_example(estimate.to(DEVICE), reference.to(DEVICE))
     _emit("vmap", error=str(error.value)[:120])
+
+
+def _derivative_inputs():
+    """[B, C, T] pairs by name. The first two cross a frame boundary."""
+    a, x = waveform_pair(600)
+    r = noise()[:600]
+    g = torch.Generator().manual_seed(442)
+    clipped = (3 * r + 0.1 * torch.randn(600, generator=g)).clamp(-1, 1)
+    short_a, short_x = waveform_pair(96)
+    silence = torch.zeros(96)
+    return {
+        "mono batch": (torch.stack([a, r])[:, None], torch.stack([x, clipped])[:, None]),
+        "stereo batch": (torch.stack([a, r, r, a]).reshape(2, 2, -1),
+                         torch.stack([x, clipped, r / 2, x.flip(0)]).reshape(2, 2, -1)),
+        "full scale": (torch.stack([_signs(96, 3), short_a])[:, None], torch.stack([_signs(96, 4), -_signs(96, 3)])[:, None]),
+        "silent row": (torch.stack([silence, short_a])[:, None], torch.stack([silence, short_x])[:, None]),
+        "silent estimate": (short_a[None, None], silence[None, None]),
+        "31 samples": tuple(v[None, None] for v in waveform_pair(31)),
+        "one sample": (torch.full((1, 1, 1), 0.5), torch.full((1, 1, 1), 0.25)),
+    }
+
+
+def _derivatives(reference, estimate):
+    """Derivatives of every order and mode that we support, on the inputs' device."""
+    rows = len(reference)
+    u, v = (_signs(estimate.numel(), seed).reshape(estimate.shape).to(estimate) for seed in (1, 2))
+    weight = torch.linspace(1, 2, rows).to(estimate)
+
+    def score(e):
+        return distance_batch(reference, e) @ weight
+
+    def push(f, direction):
+        return lambda e: torch.func.jvp(f, (e,), (direction,))[1]
+
+    def leaf():
+        return estimate.clone().requires_grad_()
+
+    e = leaf()
+    value = distance_batch(reference, e)
+    (first,) = torch.autograd.grad(value @ weight, e, create_graph=True)
+    (second,) = torch.autograd.grad((first * v).sum(), e, create_graph=True)
+    (third,) = torch.autograd.grad((second * u).sum(), e)
+    out = {"distance": value, "first": first, "second": second, "third": third}
+    e = leaf()
+    (each,) = torch.autograd.grad(
+        distance_batch(reference, e), e, torch.eye(rows).to(e), is_grads_batched=True, create_graph=True
+    )
+    (out["second after batched first"],) = torch.autograd.grad((each * v).sum(), e)
+    out["batched first"] = each
+    for reentrant in (False, True):
+        e = leaf()
+        checkpoint(score, e, use_reentrant=reentrant).backward()
+        out[f"checkpoint, reentrant={reentrant}"] = e.grad
+    out["forward"] = push(score, v)(estimate)
+    out["forward over forward"] = push(push(score, v), u)(estimate)
+    out["forward over reverse"] = push(torch.func.grad(score), v)(estimate)
+    return {name: value.detach().cpu().double() for name, value in out.items()}
+
+
+def _derivative_gaps(actual, expected):
+    """Return {name: (gap relative to the largest entry, limit)}, with zero results compared exactly."""
+    limits = {"second": 1e-4, "third": 1e-3, "second after batched first": 1e-4,
+              "forward over forward": 1e-4, "forward over reverse": 1e-4}
+    gaps = {}
+    for name, want in expected.items():
+        got, scale = actual[name], want.abs().max()
+        if not (got.isfinite().all() and want.isfinite().all()):
+            gap = float("inf")
+        elif name == "distance":
+            gap = float((got - want).abs().max())
+        elif scale == 0:
+            gap = float("inf") if got.any() else 0.0
+        else:
+            gap = float((got - want).abs().max() / scale)
+        gaps[name] = gap, ATOL if name == "distance" else limits.get(name, 2e-5)
+    return gaps
+
+
+@pytest.mark.parametrize("case", list(_derivative_inputs()))
+def test_every_derivative_order_and_mode_matches_cpu(monkeypatch, case):
+    # The CPU side uses the hand-derived adjoints for first derivatives. CUDA always records the graph.
+    pair = _derivative_inputs()[case]
+    expected = _derivatives(*pair)
+
+    def outside():
+        gaps = _derivative_gaps(_derivatives(*(v.to(DEVICE) for v in pair)), expected)
+        return gaps, [name for name, (gap, limit) in gaps.items() if not gap <= limit]
+
+    gaps, failures = outside()
+    _emit("derivatives", case=case, gaps={k: str(g) for k, (g, _) in gaps.items()},
+          scale={k: str(float(v.abs().max())) for k, v in expected.items()})
+    assert failures == [], gaps
+    if case == "mono batch":
+        assert all(v.any() for v in expected.values())
+        with monkeypatch.context() as patch:  # Control: a square root without its curvature.
+            patch.setattr(_nsim, "_sqrt", _first_order_sqrt)
+            assert "second" in outside()[1]
+        with monkeypatch.context() as patch:  # Control: nested forward mode without our workaround.
+            _leave_forward_mode_off(patch)
+            assert "forward over forward" in outside()[1]
+
+
+def test_second_derivative_matches_a_difference_of_gradients_on_the_device(monkeypatch):
+    # The limits of test_gradient_identities, which runs this on CPU.
+    a, x = (v.to(DEVICE) for v in waveform_pair(96))
+    v = _signs(96, 1).to(DEVICE)
+    residual = _hvp_residual(a, x, v)
+    monkeypatch.setattr(_nsim, "_sqrt", _first_order_sqrt)
+    fault = _hvp_residual(a, x, v)
+    _emit("hvp-difference", residual=residual, fault=fault)
+    assert residual < 0.02 and fault > 0.5
+
+
+def test_vmap_refuses_under_other_transforms_on_the_device():
+    reference, estimate = (torch.stack(p).to(DEVICE) for p in zip(*list(_fixtures().values())[:2]))
+    vmap, grad, jvp = torch.func.vmap, torch.func.grad, torch.func.jvp
+    for call in (
+        lambda: vmap(zimtohrli)(estimate, reference),
+        lambda: vmap(lambda e, r: zimtohrli_details(reference=r, degraded=e).distance)(estimate, reference),
+        lambda: grad(lambda e: vmap(zimtohrli)(e, reference).sum())(estimate),
+        lambda: vmap(lambda e, r: jvp(lambda x: zimtohrli(x, r), (e,), (e,))[1])(estimate, reference),
+        lambda: vmap(zimtohrli, in_dims=(None, 0))(estimate[0], reference),
+    ):
+        with pytest.raises(ValueError, match="vmap"):
+            call()
+
+
+@fused_only
+@pytest.mark.parametrize("fault", ["none", "driver", "compiler version", "frontend source", "walk source", "binary"])
+def test_a_real_kernel_failure_falls_back_to_the_cpu_result(monkeypatch, fault):
+    # The compiler and driver themselves reject the two bad sources and the bad binary.
+    from cuda.bindings import driver, nvrtc
+    from torch.cuda import _utils
+
+    names, reference, estimate = _stack()
+    expected = distance_batch(reference, estimate, reduction="none")
+    reference, estimate = reference.cuda(), estimate.cuda()
+    load = _utils._cuda_load_module
+
+    def broken(*args):
+        raise RuntimeError("binding fault")
+
+    def corrupt(binary, names):
+        return load(binary[:64] + bytes(len(binary) - 64), names)
+
+    monkeypatch.delenv(_cuda_fused._STRICT_ENV, raising=False)
+    try:
+        _cuda_fused._available_cache_clear()
+        _cuda_fused._kernels_cache_clear()
+        with monkeypatch.context() as patch:
+            if fault == "driver":
+                patch.setattr(driver, "cuDriverGetVersion", broken)
+            elif fault == "compiler version":
+                patch.setattr(nvrtc, "nvrtcVersion", broken)
+            elif fault == "frontend source":
+                patch.setattr(_cuda_fused, "_FIR", "not C")
+            elif fault == "walk source":
+                patch.setattr(_alignment, "_WALK_SOURCE", "not C")
+            elif fault == "binary":
+                patch.setattr(_utils, "_cuda_load_module", corrupt)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                scores = [distance_batch(reference, estimate, reduction="none").cpu() for _ in range(2)]
+            x = estimate[8:9, :, :600].clone().requires_grad_()
+            (gradient,) = torch.autograd.grad(distance_batch(reference[8:9, :, :600], x).sum(), x)
+        messages = [str(w.message) for w in caught if "falling back" in str(w.message)]
+        _emit("fallback", fault=fault, gap=float((scores[0] - expected).abs().max()), warnings=messages)
+        assert torch.equal(*scores)
+        assert (scores[0] - expected).abs().max() <= ATOL
+        assert gradient.any() and gradient.isfinite().all()
+        # The ctypes route still finds the driver version when only the binding fails.
+        assert len(messages) == (fault not in ("none", "driver"))
+        # Control: scores from the wrong rows exceed the tolerance.
+        assert (scores[0].roll(1, 0) - expected).abs().max() > ATOL
+    finally:
+        _cuda_fused._available_cache_clear()
+        _cuda_fused._kernels_cache_clear()
 
 
 def _call(backend, grad=False):
