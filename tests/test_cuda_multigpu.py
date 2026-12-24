@@ -371,6 +371,8 @@ def test_cuda1_execution_restores_current_device_and_matches_reference():
         drive_b0, energy_b0 = _cuda_fused.frontend(pcm1.to(dev0))
         assert torch.equal(drive1.cpu(), drive_b0.cpu())
         assert torch.equal(energy1.cpu(), energy_b0.cpu())
+    else:
+        print("CUDA_MULTIGPU_SKIPPED cross-device bitwise parity: capabilities differ", flush=True)
 
 
 @multigpu
@@ -813,6 +815,19 @@ print("ok")
 # ---------------------------------------------------------------------------
 
 
+def _assert_reversed_uuids(parent: list[str], child: list[str]) -> None:
+    """Fail on a missing or repeated UUID instead of skipping the order check."""
+    assert all(parent) and len(set(parent)) == 2, f"expected 2 distinct GPU UUIDs, got {parent}"
+    assert child == parent[::-1], f"expected reversed GPU UUIDs {parent[::-1]}, got {child}"
+
+
+def test_reversed_uuid_check_fails_closed():
+    _assert_reversed_uuids(["a", "b"], ["b", "a"])
+    for parent, child in ((["", ""], ["", ""]), (["a", "a"], ["a", "a"]), (["a", "b"], ["a", "b"])):
+        with pytest.raises(AssertionError, match="GPU UUIDs"):
+            _assert_reversed_uuids(parent, child)
+
+
 @multigpu
 def test_reversed_cuda_visible_devices_subprocess():
     parent_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -919,10 +934,7 @@ print("REVERSED_VISIBLE_OK " + json.dumps({
     assert payload["CUDA_VISIBLE_DEVICES"] == reversed_visible
 
     child_uuids = [payload["devices"]["0"]["uuid"], payload["devices"]["1"]["uuid"]]
-    if parent_uuids[0] and parent_uuids[1] and parent_uuids[0] != parent_uuids[1]:
-        assert child_uuids == [parent_uuids[1], parent_uuids[0]], (
-            f"expected reversed GPU UUIDs {[parent_uuids[1], parent_uuids[0]]}, got {child_uuids}"
-        )
+    _assert_reversed_uuids(parent_uuids, child_uuids)
 
 
 # ---------------------------------------------------------------------------

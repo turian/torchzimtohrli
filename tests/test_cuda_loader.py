@@ -805,16 +805,16 @@ def test_real_cuda_loads_sass_cubin_for_frontend_and_walk(monkeypatch):
     monkeypatch.setattr(_utils, "_cuda_load_module", spy_load)
     frontend_kernels = fused._kernels.__wrapped__(device, walk=False)
     walk_kernels = fused._kernels.__wrapped__(device, walk=True)
-    assert len(frontend_kernels) == 3 and len(walk_kernels) == 1
+    assert len(frontend_kernels) == 3 and len(walk_kernels) == 2
     assert len(seen) == 2
     for binary, expected_names in zip(
-        (seen[0][0], seen[1][0]), (["fir", "resonate", "bank"], ["walk"]), strict=True
+        (seen[0][0], seen[1][0]), (["fir", "resonate", "bank"], ["walk", "local_sum"]), strict=True
     ):
         assert isinstance(binary, bytes)
         assert binary.startswith(b"\x7fELF"), "expected ELF SASS CUBIN, not PTX"
         assert b"\x00" in binary, "expected binary ELF CUBIN with embedded NUL bytes"
     assert seen[0][1] == ["fir", "resonate", "bank"]
-    assert seen[1][1] == ["walk"]
+    assert seen[1][1] == ["walk", "local_sum"]
     print(
         "CUDA_CUBIN_LOADER "
         + json.dumps({

@@ -33,9 +33,10 @@ a tie. On CPU we add in the order of Google’s SSE2 build: every fourth square
 goes to one of four totals $t_0,\ldots,t_3$, then we form
 $(t_0+t_2)+(t_1+t_3)$. Google’s other builds can differ. SSE4 and 128-bit NEON
 use the same order, AVX2 keeps eight totals and AVX-512 keeps sixteen. CUDA
-keeps Torch’s own sum. We have not measured whether CPU and CUDA agree on
-such ties. We only know constructed frames that trigger a difference, not a
-recording.
+adds in the same order: a small kernel on the fused route and ordinary Torch
+additions elsewhere. The CUDA power can still differ from the CPU power in the
+last bit of an equal sum, so CPU and CUDA can take different paths through a
+[tie](https://github.com/turian/torchzimtohrli/issues/491).
 
 For example, take one-bin frames $a=(0,0,8)$ and $b=(0,0,0)$, already
 scaled. From $(1,1)$ we choose $(1,2)$ at zero cost and stop. Tracing back
@@ -282,6 +283,16 @@ Replacing the last estimate by $1-2^{-24}$ makes $(1,2)$ cheaper by
 about $3.85\times10^{-8}$. As a planted mistake, we deliberately round the
 interior prefix costs to binary32 before walking. That restores the tie, and
 our transition check rejects the changed successor at $(1,1)$.
+
+We compare the walk kernel with eager Torch, and time both, on a staged CUDA
+worker from the checkout. `--batch` takes 16 or 32 stereo pairs.
+
+```sh
+uv run --locked --offline --no-sync python -m benchmarks.cuda_walk --batch 16
+```
+
+A missing device, or an environment that cannot compile the kernel, prints
+`BLOCKED` and exits 2.
 
 With `tests/test_cuda_walk.py` we compare every CUDA prefix on supplied
 costs, then check the path on supplied frames. We shift one reversal

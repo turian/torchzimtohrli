@@ -6,7 +6,7 @@ import torch
 from benchmarks.cuda_walk import _check, _time
 from test_alignment import _prefix, _walk
 from test_cuda import _DeviceWatch
-from torchzimtohrli import _alignment
+from torchzimtohrli import _alignment, _cuda_fused
 from torchzimtohrli._alignment import _cuda_walk as cuda_walk
 from torchzimtohrli._alignment import align, alignment_trace
 
@@ -32,6 +32,22 @@ def test_gate_rejects_changed_successor_with_equal_lengths_and_endpoints():
         cuda_walk(trace.deltas)
     with pytest.raises(ValueError, match="bounded walk"):
         cuda_walk(torch.zeros(1, 1448, 2, dtype=torch.float64))
+
+
+def test_gate_gives_no_successor_hint_in_path_padding():
+    trace = _ties()
+    expected = trace.paths, trace.lengths, trace.costs
+    lane = trace.lengths.argmin().item()
+    length = trace.lengths[lane].item()
+    assert length + 1 < trace.paths.size(1)
+    # The first padding cell follows the last corner, which has no successors anyway.
+    # Later padding cells follow a zero cell, so they would invite a misleading hint.
+    for step in range(length, trace.paths.size(1)):
+        wrong = trace.paths.clone()
+        wrong[lane, step] = 1
+        with pytest.raises(RuntimeError, match=rf"path mismatch at \({lane}, {step}, 0\)") as error:
+            _check(expected, (wrong, trace.lengths, trace.costs))
+        assert "successors" not in str(error.value)
 
 
 def test_walk_caps_grid_before_materializing_any_broadcast_view():
@@ -120,3 +136,41 @@ def test_all_prefixes_and_first_edge_against_scalar_walk(rows, cols):
         assert lengths[lane] == len(path)
         assert paths[lane, :len(path)].tolist() == path
         assert not paths[lane, len(path):].any()
+
+
+def _order_tie():
+    """Frames where adding the same squares in another order changes the path."""
+    words = """
+        3f28a547 3ec5a511 415ac7f9 4156927d 419e917f 4052d0bd 3ff7f212 40949ae5
+        3faf69c5 3fe43997 41759af1 412a2b9b 3f576be2 4182b317 41934cce 40c5cd8d
+        418c0ece 416c39f0 410c2c0a 413fe5d6 40a91c69 40913d4c 404800da 40611538
+    """.split()
+    palette = torch.tensor([int(word, 16) for word in words]).int().view(torch.float32).view(3, 8)
+    palette = torch.nn.functional.pad(palette, (0, 120))
+    return palette[[1, 0, 1, 0, 1]][None], palette[[1, 1, 2, 2, 1]][None]
+
+
+@cuda
+@pytest.mark.parametrize("fused", [False, True])
+def test_addition_order_tie_follows_the_cpu_path(fused):
+    a, b = _order_tie()
+    paths, lengths = align(a.cuda(), b.cuda(), fused=fused)
+    assert paths[0, : lengths[0]].tolist() == [[0, 0], [1, 1], [2, 1], [3, 2], [4, 3]]
+
+
+@cuda
+def test_both_cuda_sums_add_in_googles_order():
+    generator = torch.Generator().manual_seed(491)
+    diff = (torch.rand((3, 40, 128), generator=generator) * 30 - 15).double()
+    squares = diff.square()
+    totals = [squares[..., lane].clone() for lane in range(4)]
+    for k in range(4, 128):
+        totals[k % 4] += squares[..., k]
+    expected = (totals[0] + totals[2]) + (totals[1] + totals[3])
+    _, local_sum = _cuda_fused._kernels(torch.device("cuda", torch.cuda.current_device()), walk=True)
+    kernel_input, kernel = diff.cuda(), diff.new_empty((3, 40)).cuda()
+    local_sum(grid=(1, 1, 1), block=(256, 1, 1), args=[kernel_input, kernel, 120])
+    assert torch.equal(kernel.cpu(), expected)
+    assert torch.equal(_alignment._google_sum(diff.cuda()).cpu(), expected)
+    # Torch's own sum differs on these cells, so the check can fail.
+    assert not torch.equal(squares.cuda().sum(dim=-1).cpu(), expected)

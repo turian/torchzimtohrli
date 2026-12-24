@@ -13,7 +13,9 @@ thread budget and transfer scope before comparing timings.
 
 ## Which code and settings ran?
 
-We hash the benchmark file as `harness_sha256`. In Torch runs we record
+We hash `benchmarks/measure.py` as `harness_sha256`. The digest covers that
+file alone, not the modules it imports, `compare_timings.py` or the other
+runners. In Torch runs we record
 the imported Torch version, its Git revision, the SHA-256 of
 `torch.__config__.show()`, and the installed scorer version. To reproduce
 `scorer_sha256` we visit the installed package’s top-level Python files in
