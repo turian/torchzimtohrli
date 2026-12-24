@@ -52,7 +52,7 @@ slope, but its one-sided residual was −0.003235 against a budget of
 0.002838. Both updates lowered the distance.
 
 For all four cases we use the same provisional
-thresholds of [directional-f32-v4](https://github.com/turian/verifyzimtohrli/blob/0bb09b75f078ff8721f3b062ab0c008d37283062/docs/gradient.md).
+thresholds of [directional-f32-v4](https://github.com/turian/verifyzimtohrli/blob/4994d313ff6d429084f18da81a1faacc13fe9c1f/docs/gradient.md).
 For each step from 2⁻⁸ through 2⁻¹¹ we compare the distance slope with the
 gradient projected onto the actual rounded sample difference. We require the
 two smallest steps to agree within their combined budgets and each slope to
@@ -69,8 +69,8 @@ gap and its budget under `one_sided`. Excess disagreement is `UNRESOLVED`.
 When a sample plus or minus h times the direction rounds in float32, the gap
 also picks up a linear term, which can cancel a real kink. At the two smallest
 steps we therefore require every perturbed sample to be exact. Otherwise a
-sweep that would agree or be unresolved is `INEXACT_DISPLACEMENT`, which is no
-evidence for or against the gradient.
+sweep whose branches hold is `INEXACT_DISPLACEMENT`, which is no evidence for
+or against the gradient.
 
 For each completed sweep we list the failed checks in `directional_reasons`.
 An empty list means the sweep agreed. We keep the overall verdict separate.
@@ -87,7 +87,8 @@ An empty list means the sweep agreed. We keep the overall verdict separate.
 
 If convergence, the one-sided check or resolution fails, we keep
 `UNRESOLVED` even when the projection also exceeds its budget. We report
-`MISMATCH` only when the finite differences resolve the derivative.
+`MISMATCH` only when the finite differences resolve the derivative and both
+small steps are exact.
 
 For example, both ½ + t + 64t² and ½ + t + 64t² + |t|/8 give a centered
 slope of one at every step. The latter has one-sided slopes of ⅞ and 9⁄8
