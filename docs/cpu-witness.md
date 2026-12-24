@@ -41,9 +41,37 @@ covariance.
 
 ## Which coefficients differ?
 
-Across [eight CPU jobs](https://github.com/turian/torchzimtohrli/issues/21#issuecomment-7730291153)
+The answer depended on the scorer revision. Across
+[eight CPU jobs](https://github.com/turian/torchzimtohrli/issues/21#issuecomment-7730291153)
 we saw identical drive hashes but two groups of coefficient and energy
-hashes. Both groups included AVX512 jobs. We retain the combined
+hashes, and both groups included AVX512 jobs. Those jobs ran a scorer
+that evaluated the filter-boundary square roots, the rotations and the
+window exponential with PyTorch's binary32 kernels. We now evaluate all
+three in binary64 and round once to binary32, so those two groups do not
+describe the current coefficients.
+
+We re-measured on one AMD Ryzen 9 7950X3D host with PyTorch 2.14.1+cpu,
+setting `ATEN_CPU_CAPABILITY` to `default`, `avx2` and `avx512` in turn.
+All three gave these digests.
+
+| Field | SHA-256 |
+| --- | --- |
+| `coefficients` | `38ad9b6f1d7415b20ae0a24706f4678049789a2a8b47e3e14db21b71d5b280f0` |
+| `decay` | `a24f184385387463a425ef27cbdd3869f85534ec45039a17496f4ee8ef44060b` |
+| `gain` | `54583500eb2971926b3f81b32b9dc227aab7d3f14b1efa8ba44ead47e7420579` |
+| `cosine` | `9b6408637c0be0c65af7ac44c3d65355c5d73f32c8d5b3bf0f373a050c14e35f` |
+| `negative_sine` | `362c4984a4e097bf56038f8a435394d97f2be7d98c594919fa66b5551cd1a3c9` |
+| `weight` | `fa41277f6ff4940e18a30a8894c370b0d9dbcc81bc112d3dc4806ac65349c944` |
+| `complement` | `a3c3581391cd494a94a4fdf2d896c05a4719faa10c1b0c4093bf43b75bffbeea` |
+
+The `weight` and `complement` digests are those of Google's pinned build,
+which the [filterbank test](../tests/test_filterbank.py) requires. One
+host cannot show that hosted runners agree. The capability setting
+selects PyTorch's kernels and leaves the processor and C library fixed,
+and we have not compared runners since the change. Each CPU job prints its
+record, so we can compare them.
+
+We retain the combined
 `coefficients` digest in [field order](../src/torchzimtohrli/_filterbank.py)
 and compare the six full digests in `coefficient_components` separately.
 We regenerate them after scoring and require exact agreement within a run.

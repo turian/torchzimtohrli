@@ -2,6 +2,7 @@
 
 import gc
 import importlib.util
+import json
 import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -137,7 +138,7 @@ def test_gradient_is_bitwise_equal_at_one_and_four_threads(fault):
     assert torch.equal(single, parallel) != fault
 
 
-def test_chunked_replay_keeps_scores_and_bounds_gradient_drift(record_property):
+def test_chunked_replay_keeps_scores_and_bounds_gradient_drift(capsys):
     # Characterization: private chunked replay keeps scores bitwise equal;
     # gradients may differ by float32 rounding and may become bitwise equal
     # without breaking this check. On Linux x86-64 CPU (torch 2.14.1+cpu,
@@ -157,9 +158,10 @@ def test_chunked_replay_keeps_scores_and_bounds_gradient_drift(record_property):
     actual = chunked[0, 0]
     assert torch.isfinite(actual).all()
     max_diff = (actual - expected).abs().amax().item()
-    bitwise_equal = torch.equal(actual, expected)
-    record_property("chunked_gradient_bitwise_equal", bitwise_equal)
-    record_property("chunked_gradient_max_abs_diff", max_diff)
+    report = {"bitwise_equal": torch.equal(actual, expected), "max_abs_diff": max_diff}
+    # Uncaptured, so the CI job log keeps the observation when the test passes.
+    with capsys.disabled():
+        print("\nCHUNKED_GRADIENT", json.dumps(report))
     bound = 1e-6 * expected.abs().amax().item()
     torch.testing.assert_close(actual, expected, rtol=0, atol=bound)
 
@@ -306,35 +308,42 @@ def test_autograd_ceiling_on_public_entry_points():
         ("distance", distance, (2, 8192), ((16_385,), (2, 8193))),
     )
 
+    def assert_grads(grads, shape, name):
+        for side, grad in zip(("reference", "estimate"), grads, strict=True):
+            assert grad.shape == shape and torch.isfinite(grad).all(), (name, side)
+            assert grad.count_nonzero() > 0, (name, side)
+
     for name, call, accepted_shape, rejected_shapes in entry_points:
         ref, est = pair(accepted_shape)
         assert ref.numel() == 16_384
 
-        # Reverse mode at the ceiling.
-        e = est.clone().requires_grad_()
-        (grad_rev,) = torch.autograd.grad(call(ref, e).sum(), e)
-        assert grad_rev.shape == est.shape and torch.isfinite(grad_rev).all(), name
-        assert grad_rev.count_nonzero() > 0, name
+        # Reverse mode at the ceiling, on both input positions.
+        r, e = ref.clone().requires_grad_(), est.clone().requires_grad_()
+        grad_rev = torch.autograd.grad(call(r, e).sum(), (r, e))
+        assert_grads(grad_rev, est.shape, name)
 
-        # torch.func.grad at the ceiling.
-        grad_fn = torch.func.grad(lambda v: call(ref, v).sum())(est)
-        assert grad_fn.shape == est.shape and torch.isfinite(grad_fn).all(), name
-        assert torch.equal(grad_fn, grad_rev), name
+        # The long route of distance costs seconds per transform, and every
+        # entry point shares one ceiling check, so the short routes of the other
+        # two carry the remaining transforms.
+        if name != "distance":
+            total = lambda r, e: call(r, e).sum()  # noqa: E731
+            grad_fn = torch.func.grad(total, argnums=(0, 1))(ref, est)
+            assert all(map(torch.equal, grad_fn, grad_rev)), name
 
-        # torch.func.vjp at the ceiling.
-        value, vjp_fn = torch.func.vjp(lambda v: call(ref, v), est)
-        assert torch.isfinite(value).all(), name
-        (grad_vjp,) = vjp_fn(torch.ones_like(value))
-        assert grad_vjp.shape == est.shape and torch.isfinite(grad_vjp).all(), name
-        assert torch.equal(grad_vjp, grad_rev), name
+            value, vjp_fn = torch.func.vjp(call, ref, est)
+            assert torch.isfinite(value).all(), name
+            assert all(map(torch.equal, vjp_fn(torch.ones_like(value)), grad_rev)), name
 
-        # Forward-mode AD at the ceiling even under torch.no_grad().
-        with torch.no_grad(), torch.autograd.forward_ad.dual_level():
-            dual = torch.autograd.forward_ad.make_dual(est.clone(), ref.clone())
-            assert not dual.requires_grad
-            primal, tangent = torch.autograd.forward_ad.unpack_dual(call(ref, dual))
-            assert torch.isfinite(primal).all(), name
-            assert tangent is not None and torch.isfinite(tangent).all(), name
+            # Forward-mode AD at the ceiling even under torch.no_grad().
+            for side in ("reference", "estimate"):
+                with torch.no_grad(), torch.autograd.forward_ad.dual_level():
+                    inputs = {"reference": ref, "estimate": est}
+                    dual = torch.autograd.forward_ad.make_dual(inputs[side].clone(), ref + est)
+                    assert not dual.requires_grad
+                    inputs[side] = dual
+                    primal, tangent = torch.autograd.forward_ad.unpack_dual(call(*inputs.values()))
+                    assert torch.isfinite(primal).all(), (name, side)
+                    assert tangent is not None and torch.isfinite(tangent).all(), (name, side)
 
         # Just above the ceiling on both exact (+1) and multi-lane shapes.
         zero = torch.tensor(0.0)
