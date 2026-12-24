@@ -52,6 +52,11 @@ that `Zimtohrli` returns around a manual `sync()`, its totals after an
 interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
 `load_state_dict()` do while the metric is synced.
 
+We use `observe_metric_dist_sync.py` with `verify_wheel.py` to start two `gloo`
+ranks and record what `forward()` and `compute()` return under
+`dist_sync_on_step=True` after one rank rejects a batch and carries on, beside
+each pair's own distance.
+
 We use `observe_compiled_jacobian.py` with `verify_wheel.py` to record what a
 compiled `torch.func.jacrev` returns for a function of the score, and for `a**2`
 before and after it. PyTorch before 2.12 returns zeros without an error.
