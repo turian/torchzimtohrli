@@ -3,7 +3,7 @@
 from collections.abc import Callable, KeysView, Mapping
 from contextlib import AbstractContextManager, nullcontext
 import copy
-from functools import wraps
+from functools import partial, wraps
 import math
 from typing import Any
 
@@ -39,9 +39,14 @@ from .functional import (
 )
 
 
-def _exit_inference() -> AbstractContextManager[None]:
-    """Leave inference mode only when active so non-inference calls avoid the C++ guard."""
-    return torch.inference_mode(False) if torch.is_inference_mode_enabled() else nullcontext()
+# Leaves inference mode for the duration of a ``with`` block. This is the C++ guard,
+# built by a C callable so no Python frame ever holds it: releasing it restores the
+# caller's modes, and an interrupt releases it as it unwinds. An interrupt inside a
+# Python wrapper such as torch.inference_mode leaves the guard referenced by the
+# traceback, which would switch the thread back into inference mode after the
+# caller's own block had ended. Outside inference mode it only puts back the grad
+# mode it found.
+_exit_inference = partial(torch._C._InferenceMode, False)
 
 
 def _unwrapped(value: Any) -> Any:
@@ -728,7 +733,8 @@ class Zimtohrli(Metric):
             )
 
         normalized: dict[str, Any] = dict(raw_state)
-        for key in self._defaults:
+        # A subclass's own states keep their dtypes for TorchMetrics to reduce.
+        for key in ("sum_distance", "total"):
             normalized[key] = self._canonicalize_state_tensor(
                 key,
                 raw_state[key],
@@ -830,10 +836,6 @@ class Zimtohrli(Metric):
             else:
                 # Strip reverse/forward AD and inference mode from persistent state.
                 # Compute both replacements before changing either running total.
-                # Enter inference_mode(False) only when inference mode is active:
-                # inside TorchMetrics' set_grad_enabled(False) wrapper, an orphaned
-                # _InferenceMode guard's destructor would otherwise restore grad=False
-                # after _RestoreOnError restores the caller's grad=True.
                 with _exit_inference():
                     primal_batch = torch.autograd.forward_ad.unpack_dual(batch_sum).primal.detach()
                     new_sum = (self.sum_distance.detach() + primal_batch).to(self.sum_distance).clone()

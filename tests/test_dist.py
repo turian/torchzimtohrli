@@ -221,6 +221,24 @@ class DistributionChecks(unittest.TestCase):
                     self.assertNotEqual(bad.returncode, 0)
                     self.assertIn("installed version changed", bad.stderr)
 
+            marker = pkg / "py.typed"
+            (root / "empty").write_bytes(b"")
+            for case, plant in (
+                ("missing", lambda: None),
+                ("not empty", lambda: marker.write_bytes(b"partial\n")),
+                ("symlink", lambda: marker.symlink_to(root / "empty")),
+            ):
+                with self.subTest(marker=case):
+                    marker.unlink()
+                    plant()
+                    bad = run_with_installed_version("0.9.5")
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertIn("missing or invalid PEP 561 py.typed marker", bad.stderr)
+                    marker.unlink(missing_ok=True)
+                    marker.write_bytes(b"")
+            restored = run_with_installed_version("0.9.5")
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+
     def test_count_only_executed_installed_tests(self):
         cases = (
             '<testcase classname="test_api" name="mono"/>'

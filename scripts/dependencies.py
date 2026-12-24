@@ -35,7 +35,9 @@ _PEP723_START_RE = re.compile(r"(?m)^" + r"# /// script$")
 _PEP723_BLOCK_RE = re.compile(r"(?ms)^" + r"# /// script\n(.*?)^# ///$")
 _LAUNCHER_PACKAGE_NAMES = frozenset({"PACKAGES", "PIP_PACKAGES"})
 _PACKAGE_VAR_RE = re.compile(r"^[A-Z0-9_]*PACKAGES$")
-_INLINE_PIP_INSTALL_RE = re.compile(r"\bpip(?:3)?\s+install\b")
+# Installers also ship as pip3, pip3.12 and pip-3.12.
+_PIP = r"pip(?:-?\d+(?:\.\d+)*)?"
+_INLINE_PIP_INSTALL_RE = re.compile(rf"\b{_PIP}\s+install\b")
 _INLINE_PIP_STOP_RE = re.compile(r"(?:&&|\|\||[;\n])")
 _PIP_VALUE_FLAGS = frozenset({
     "-i", "--index-url", "--extra-index-url", "--python",
@@ -235,32 +237,57 @@ def _package_join(node, declared):
             or (isinstance(receiver, ast.Name) and receiver.id == "shlex"))
 
 
+def _added_terms(node):
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return [*_added_terms(node.left), *_added_terms(node.right)]
+    return [node]
+
+
+def _command_text(parts, declared):
+    """Spell a shell command with a placeholder for every part we cannot read."""
+    text = []
+    for part in parts:
+        formatted = isinstance(part, ast.FormattedValue)
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            text.append(part.value)
+        elif ((not formatted or (part.conversion == -1 and part.format_spec is None))
+              and _package_join(part.value if formatted else part, declared)):
+            text.append("{declared}")
+        else:
+            text.append("{dynamic}")
+    return "".join(text)
+
+
+def _check_pip_argv(items, filename):
+    words = [item.value if isinstance(item, ast.Constant) and isinstance(item.value, str)
+             else None for item in items]
+    for i, word in enumerate(words):
+        if word and re.fullmatch(_PIP, word.rsplit("/", 1)[-1]):
+            require("install" not in words[i+1:], f"Un-audited pip-install argv in {filename}")
+
+
 def _check_launcher_command(node, filename, declared):
     # Keep interpolations in position. Looking at the literal fragments alone
     # would see an empty install in f"pip install {package}".
     if isinstance(node, ast.JoinedStr):
-        command = []
-        for part in node.values:
-            if isinstance(part, ast.Constant):
-                command.append(part.value)
-            elif (part.conversion == -1 and part.format_spec is None
-                  and _package_join(part.value, declared)):
-                command.append("{declared}")
-            else:
-                command.append("{dynamic}")
-        _check_inline_pip_string("".join(command), filename, joined=True)
+        _check_inline_pip_string(_command_text(node.values, declared), filename, joined=True)
     elif isinstance(node, (ast.List, ast.Tuple)):
         # Direct argv installs bypass checks on complete shell strings. Use
         # an audited pip_install(*PACKAGES) call or static shell form instead.
-        words = [item.value if isinstance(item, ast.Constant) and isinstance(item.value, str)
-                 else None for item in node.elts]
-        for i, word in enumerate(words):
-            if word and word.rsplit("/", 1)[-1] in {"pip", "pip3"}:
-                require("install" not in words[i+1:], f"Un-audited pip-install argv in {filename}")
+        _check_pip_argv(node.elts, filename)
     elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         if (isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)
                 and _INLINE_PIP_INSTALL_RE.search(node.left.value)):
             require(_package_join(node.right, declared), f"Un-audited pip-install expression in {filename}")
+        # A command or argv can also be assembled from several added pieces.
+        terms = _added_terms(node)
+        if any(isinstance(term, (ast.List, ast.Tuple)) for term in terms):
+            _check_pip_argv([item for term in terms for item in
+                             (term.elts if isinstance(term, (ast.List, ast.Tuple)) else [term])], filename)
+        else:
+            parts = [part for term in terms for part in
+                     (term.values if isinstance(term, ast.JoinedStr) else [term])]
+            _check_inline_pip_string(_command_text(parts, declared), filename, joined=True)
 
 
 def extract_script_packages(text, filename, *, check_inline_pip=False):
@@ -531,8 +558,6 @@ def _github_tags(name):
         "User-Agent": "torchzimtohrli-dependencies-audit",
     }
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     url = f"https://api.github.com/repos/{name}/tags?per_page=100"
     tags = []
     seen = set()
@@ -541,6 +566,9 @@ def _github_tags(name):
         require(url not in seen, f"Repeated GitHub pagination URL: {url}")
         seen.add(url)
         req = Request(url, headers=headers)
+        if token:
+            # urllib copies ordinary headers to wherever a redirect points.
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
         with urlopen(req, timeout=30) as response:
             page = json.load(response)
             require(isinstance(page, list), f"Unexpected GitHub tags response for {name}")
