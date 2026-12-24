@@ -3,12 +3,12 @@
 Part of https://github.com/turian/torchzimtohrli/issues/246.
 
 We verify:
-1. Static signed 32-bit index bounds, 48 KiB shared-memory budget (with a
-   negative control), and filterbank ``gain**2`` float32 underflow margin on
+1. Static signed 32-bit index bounds, the 48 KiB shared-memory budget (with a
+   compiled negative control) and filterbank ``gain**2`` float32 underflow margin on
    CPU without a GPU.
 2. Offline NVRTC compilation of both ``frontend.cu`` and ``walk.cu`` with
    production ``--fmad=false`` across every architecture reported by
-   ``nvrtcGetSupportedArchs()``, plus SASS disassembly checks (when
+   ``nvrtcGetSupportedArchs()``, plus SASS disassembly checks of each one (when
    ``cuobjdump`` or ``nvdisasm`` is on PATH) and a ``--fmad=true`` negative
    control.
 3. Live CUDA parity for silence and zero-padded waveforms through public
@@ -67,7 +67,7 @@ def test_frontend_signed_int32_index_bounds(pair_lanes: int, samples: int):
     assert packed_lanes * frames * 128 < _INT32_LIMIT
 
 
-def test_walk_shared_memory_fits_48kib_with_negative_control():
+def test_walk_shared_memory_fits_48kib():
     assert f"#define MAX_FRAMES {_alignment._MAX_FRAMES}\n" in _alignment._WALK_SOURCE
     assert "__shared__ double ring[3][MAX_FRAMES];" in _alignment._WALK_SOURCE
 
@@ -77,10 +77,6 @@ def test_walk_shared_memory_fits_48kib_with_negative_control():
     assert _alignment._MAX_FRAMES == 1447
     assert ring_bytes(_alignment._MAX_FRAMES) == 34_728
     assert ring_bytes(_alignment._MAX_FRAMES) <= _DEFAULT_SHARED_MEM_BYTES
-
-    # Negative control: 2048 fills 48 KiB exactly; 2049 exceeds default static shared memory.
-    assert ring_bytes(2048) == _DEFAULT_SHARED_MEM_BYTES
-    assert ring_bytes(2049) > _DEFAULT_SHARED_MEM_BYTES
 
 
 def test_walk_grid_and_path_signed_int32_index_bounds():
@@ -304,53 +300,54 @@ def test_sass_disassembly_forbids_unintended_fma_with_negative_control():
     if shutil.which("cuobjdump") is None and shutil.which("nvdisasm") is None:
         pytest.skip("neither cuobjdump nor nvdisasm is available on PATH")
 
-    arch = archs[-1]
-    if torch.cuda.is_available():
-        major, minor = torch.cuda.get_device_capability()
-        device_arch = 10 * major + minor
-        if device_arch in archs:
-            arch = device_arch
-
     frontend_source = _cuda_fused._FIR + _cuda_fused._RESONATE + _cuda_fused._BANK
-    arch_flag = f"--gpu-architecture=sm_{arch}".encode()
 
-    # Production --fmad=false: zero FFMA in fir and resonate, zero DFMA in walk.
-    frontend_cubin = _nvrtc_compile(
-        nvrtc, frontend_source, b"frontend.cu", [arch_flag, b"--fmad=false"], cubin=True
-    )
-    assert frontend_cubin.startswith(b"\x7fELF")
-    frontend_ops = _disassemble_opcodes_by_function(frontend_cubin)
-    for name in ("fir", "resonate", "bank"):
-        assert name in frontend_ops and len(frontend_ops[name]) > 0, (
-            f"failed to parse SASS for {name} on sm_{arch}"
-        )
-    assert "FFMA" not in frontend_ops["fir"]
-    assert "FFMA" not in frontend_ops["resonate"]
-    # bank uses explicit __fmaf_rn, confirming the parser observes real FFMA opcodes.
-    assert "FFMA" in frontend_ops["bank"]
+    def opcodes(source, filename, arch, fmad):
+        flags = [f"--gpu-architecture=sm_{arch}".encode(), fmad]
+        cubin = _nvrtc_compile(nvrtc, source, filename, flags, cubin=True)
+        assert cubin.startswith(b"\x7fELF")
+        return _disassemble_opcodes_by_function(cubin)
 
-    walk_cubin = _nvrtc_compile(
-        nvrtc, _alignment._WALK_SOURCE, b"walk.cu", [arch_flag, b"--fmad=false"], cubin=True
-    )
-    assert walk_cubin.startswith(b"\x7fELF")
-    walk_ops = _disassemble_opcodes_by_function(walk_cubin)
-    assert "walk" in walk_ops and len(walk_ops["walk"]) > 0
-    assert "DFMA" not in walk_ops["walk"]
+    for arch in archs:
+        # Production --fmad=false: zero FFMA in fir and resonate, zero DFMA in walk.
+        frontend_ops = opcodes(frontend_source, b"frontend.cu", arch, b"--fmad=false")
+        for name in ("fir", "resonate", "bank"):
+            assert frontend_ops.get(name), f"failed to parse SASS for {name} on sm_{arch}"
+        assert "FFMA" not in frontend_ops["fir"], f"sm_{arch}"
+        assert "FFMA" not in frontend_ops["resonate"], f"sm_{arch}"
+        # bank uses explicit __fmaf_rn, confirming the parser observes real FFMA opcodes.
+        assert "FFMA" in frontend_ops["bank"], f"sm_{arch}"
+        walk_ops = opcodes(_alignment._WALK_SOURCE, b"walk.cu", arch, b"--fmad=false")
+        assert walk_ops.get("walk"), f"failed to parse SASS for walk on sm_{arch}"
+        assert "DFMA" not in walk_ops["walk"], f"sm_{arch}"
 
-    # Fail-closed negative control: --fmad=true must introduce FFMA in fir/resonate
-    # (and DFMA in walk) and be caught by the same check.
-    frontend_fmad_cubin = _nvrtc_compile(
-        nvrtc, frontend_source, b"frontend.cu", [arch_flag, b"--fmad=true"], cubin=True
-    )
-    frontend_fmad_ops = _disassemble_opcodes_by_function(frontend_fmad_cubin)
-    assert "FFMA" in frontend_fmad_ops["fir"]
-    assert "FFMA" in frontend_fmad_ops["resonate"]
+        # Fail-closed negative control: --fmad=true must introduce FFMA in fir/resonate
+        # (and DFMA in walk) and be caught by the same check.
+        fused_ops = opcodes(frontend_source, b"frontend.cu", arch, b"--fmad=true")
+        assert "FFMA" in fused_ops["fir"], f"sm_{arch}"
+        assert "FFMA" in fused_ops["resonate"], f"sm_{arch}"
+        fused_walk = opcodes(_alignment._WALK_SOURCE, b"walk.cu", arch, b"--fmad=true")
+        assert "DFMA" in fused_walk["walk"], f"sm_{arch}"
 
-    walk_fmad_cubin = _nvrtc_compile(
-        nvrtc, _alignment._WALK_SOURCE, b"walk.cu", [arch_flag, b"--fmad=true"], cubin=True
-    )
-    walk_fmad_ops = _disassemble_opcodes_by_function(walk_fmad_cubin)
-    assert "DFMA" in walk_fmad_ops["walk"]
+
+def test_nvrtc_rejects_a_walk_ring_beyond_shared_memory():
+    """Negative control for the static shared-memory budget, compiled rather than computed."""
+    nvrtc, archs = _load_nvrtc_or_skip()
+    if not _has_cubin_api(nvrtc):
+        pytest.skip("NVRTC CUBIN API unavailable")
+    define = f"#define MAX_FRAMES {_alignment._MAX_FRAMES}\n"
+    assert _alignment._WALK_SOURCE.count(define) == 1
+
+    def compile_walk(frames, arch):
+        source = _alignment._WALK_SOURCE.replace(define, f"#define MAX_FRAMES {frames}\n")
+        flags = [f"--gpu-architecture=sm_{arch}".encode(), b"--fmad=false"]
+        return _nvrtc_compile(nvrtc, source, b"walk.cu", flags, cubin=True)
+
+    # Three binary64 diagonals: 2048 frames fill 48 KiB exactly, 2049 exceed it.
+    for arch in archs:
+        assert compile_walk(2048, arch).startswith(b"\x7fELF"), f"sm_{arch}"
+        with pytest.raises(RuntimeError, match="NVRTC returned"):
+            compile_walk(2049, arch)
 
 
 # ---------------------------------------------------------------------------
