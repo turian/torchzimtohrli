@@ -144,6 +144,7 @@ class EvalSnapshot:
     distance: float
     path_len: int
     path_sha256: str
+    tied: bool = False
 
 
 @dataclass(frozen=True)
