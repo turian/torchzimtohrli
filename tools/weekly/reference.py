@@ -181,6 +181,8 @@ def branch_campaigns(binary, directory, seeds, count=200):
                     raise SystemExit("The reference worker restarted unexpectedly")
 
 
+# Each step that reads private inputs names its own failure, so the rest may show a traceback.
+@named("the weekly comparison", public=True)
 def main():
     import modal_fuzz as build
     import replay
@@ -206,6 +208,5 @@ def main():
 
 
 if __name__ == "__main__":
-    # Each step that reads private inputs names its own failure, so the rest may show a traceback.
-    with saved_cases.published(), named("the weekly comparison", public=True):
+    with saved_cases.published():
         main()
