@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import torchzimtohrli.functional as F
-from torchzimtohrli import distance_batch
+from torchzimtohrli._api import distance_batch
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA required", allow_module_level=True)
