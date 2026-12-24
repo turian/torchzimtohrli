@@ -155,7 +155,11 @@ def test_driver_cuda_version_prefers_bindings_and_falls_back_to_ctypes(monkeypat
     ):
         driver.cuDriverGetVersion = query
         assert fused._driver_cuda_version() == (12, 8)
+    driver.cuDriverGetVersion = _raising(RuntimeError("CUDA out of memory"))
+    with pytest.raises(RuntimeError, match="out of memory"):
+        fused._driver_cuda_version()
 
+    driver.cuDriverGetVersion = _raising(RuntimeError("driver fault"))
     monkeypatch.setattr(ctypes, "CDLL", _raising(OSError("missing libcuda")))
     assert fused._driver_cuda_version() is None
 
@@ -1157,8 +1161,12 @@ def test_mocked_older_driver_ptx_and_unsupported_arch_fallback_warning_and_stric
         fused._kernels_cache_clear()
 
 
-@pytest.mark.parametrize("fault", ["compiler raises", "compiler status", "driver raises", "driver malformed"])
-def test_binding_error_while_probing_falls_back_in_auto_and_raises_when_explicit(monkeypatch, fault):
+@pytest.mark.parametrize("once", [False, True], ids=["persistent", "once"])
+@pytest.mark.parametrize("fault", [
+    "compiler raises", "compiler status", "compiler malformed", "device raises",
+    "driver raises", "driver malformed",
+])
+def test_binding_error_while_probing_falls_back_in_auto_and_raises_when_explicit(monkeypatch, fault, once):
     from torchzimtohrli import _api
 
     target = torch.device("cuda", 0)
@@ -1194,26 +1202,39 @@ def test_binding_error_while_probing_falls_back_in_auto_and_raises_when_explicit
         fused.available.cache_clear()
         assert _api._forward_backend(pcm, None) == "cuda_fused"
 
-        fused.available.cache_clear()
-        if fault == "compiler raises":
-            nvrtc.nvrtcVersion = _raising(RuntimeError("binding fault"))
-            reason = "binding fault"
-        elif fault == "compiler status":
-            nvrtc.nvrtcVersion = lambda: (6, 0, 0)
-            reason = "NVRTC returned 6"
-        else:
-            driver.cuDriverGetVersion = (
-                _raising(RuntimeError("binding fault")) if fault == "driver raises"
-                else lambda: (0, "unknown")
-            )
-            reason = "could not determine the host CUDA driver version"
+        broken = _raising(RuntimeError("binding fault"))
+        owner, name, bad, reason = {
+            "compiler raises": (nvrtc, "nvrtcVersion", broken, "binding fault"),
+            "compiler status": (nvrtc, "nvrtcVersion", lambda: (6, 0, 0), "NVRTC returned 6"),
+            "compiler malformed": (
+                nvrtc, "nvrtcVersion", lambda: (0, "unknown", 0), "could not read the NVRTC version",
+            ),
+            "device raises": (torch.cuda, "get_device_capability", broken, "binding fault"),
+            "driver raises": (
+                driver, "cuDriverGetVersion", broken, "could not determine the host CUDA driver version",
+            ),
+            "driver malformed": (
+                driver, "cuDriverGetVersion", lambda: (0, "unknown"),
+                "could not determine the host CUDA driver version",
+            ),
+        }[fault]
+        good = getattr(owner, name)
+        attempts = 0
 
+        def faulty(*args):
+            nonlocal attempts
+            attempts += 1
+            return good(*args) if once and attempts > 1 else bad(*args)
+
+        monkeypatch.setattr(owner, name, faulty)
+        fused.available.cache_clear()
         with pytest.warns(UserWarning, match=reason) as caught:
             assert _api._forward_backend(pcm, None) == "torch"
             assert _api._forward_backend(pcm, None) == "torch"
         assert len(caught) == 1
 
-        # An explicit request and strict automatic mode must both report the fault.
+        # An explicit request and strict automatic mode must both report the fault,
+        # even if the bindings have recovered since we cached it.
         with pytest.raises(RuntimeError, match=reason):
             fused.frontend(pcm)
         with pytest.raises(RuntimeError, match=reason):
@@ -1221,7 +1242,17 @@ def test_binding_error_while_probing_falls_back_in_auto_and_raises_when_explicit
         monkeypatch.setenv(fused._STRICT_ENV, "1")
         with pytest.raises(RuntimeError, match=reason):
             _api._forward_backend(pcm, None)
-        assert calls == []
+        assert attempts == 1 and calls == []
+
+        # The same holds when an explicit or strict request is the first to see the fault.
+        for request in (lambda: fused.frontend(pcm), lambda: _api._forward_backend(pcm, None)):
+            fused.available.cache_clear()
+            attempts = 0
+            with pytest.raises(RuntimeError, match=reason):
+                request()
+        if once:
+            fused.available.cache_clear()
+            assert _api._forward_backend(pcm, None) == "cuda_fused"
     finally:
         fused._available_cache_clear()
         fused._kernels_cache_clear()

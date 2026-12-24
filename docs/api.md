@@ -113,7 +113,7 @@ release needs no PTX JIT step.
 
 Before any module load, we compare `cuDriverGetVersion` against
 `nvrtcVersion` and inspect `nvrtcGetSupportedArchs`. `backend="auto"` falls
-back in three cases.
+back with a warning in four cases.
 
 - The host driver is incompatible. This covers an older CUDA major release for
   SASS/CUBIN, an older major.minor release on PTX fallback, or an unreadable
@@ -121,10 +121,15 @@ back in three cases.
 - NVRTC does not support the GPU architecture (`sm_XY`).
 - A non-OOM NVRTC compilation or module load failure occurs, for either the
   front-end kernels or the separate alignment walk kernel.
+- The device, driver or NVRTC query itself fails, or NVRTC returns a malformed
+  version.
 
-In each case `backend="auto"` caches the failure per normalized device, emits a single
-`UserWarning` naming the driver version, NVRTC version and architecture, and
-falls back cleanly to the eager `"torch"` CUDA path. Explicit
+In each case `backend="auto"` caches the first failure per normalized device, emits a
+single `UserWarning` with the reason, and falls back cleanly to the eager
+`"torch"` CUDA path. The warning names the driver version, NVRTC version and
+architecture where we could read them. After a query failure it gives the
+query's error instead. A failure that occurs once also stays cached until the
+process restarts. Explicit
 `backend="cuda_fused"` and direct private calls always raise a `RuntimeError`.
 Set `TORCHZIMTOHRLI_STRICT_CUDA_FUSED=1` to make `backend="auto"` fail closed
 with a `RuntimeError` instead of falling back, for example in CI or
