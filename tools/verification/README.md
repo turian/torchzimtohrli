@@ -36,6 +36,11 @@ recipe. Each score matrix uses references as rows and predictions as columns.
 We also return one scalar call and a permuted batch for each matrix. We keep
 the witnesses, wheel edits and verdicts in [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/issues/399).
 
+We use `observe_metric_sync_reset.py` with `verify_wheel.py` to record the means
+that `Zimtohrli` returns around a manual `sync()`, its totals after an
+interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
+`load_state_dict()` do while the metric is synced.
+
 ## Replay controls from inputs alone
 
 We use `observe_controls.py` and `observe_resonator.py` with `verify_wheel.py`
