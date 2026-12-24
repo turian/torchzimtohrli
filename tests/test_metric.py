@@ -4,14 +4,13 @@ import inspect
 import shutil
 import sys
 import warnings
-
 from functools import partial
 
 import pytest
 import torch
+import torch.utils.checkpoint
 from torch.utils.checkpoint import (CheckpointPolicy, checkpoint,
                                     create_selective_checkpoint_contexts)
-import torch.utils.checkpoint
 
 pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
 
@@ -1846,19 +1845,23 @@ def test_forward_differentiates_the_target_alone():
 def test_selective_checkpoint_around_the_metric_keeps_the_gradient(region):
     # Selective checkpointing hands saved results to operations by their order. A
     # recomputation that runs fewer operations than the forward pass gives the
-    # later ones another operation's result, and the gradient changes silently.
+    # caller's later operations the metric's results. Each policy saves one kind of
+    # operation whose result the scorer does not modify in place.
+    saved = {
+        "update": torch.ops.aten._local_scalar_dense.default,  # .item()
+        "forward": torch.ops.aten.clone.default,
+        "compute": torch.ops.aten.div.Tensor,
+    }[region]
     generator = torch.Generator().manual_seed(0)
     target = (torch.rand(2, 4096, generator=generator) - 0.5) * 0.5
     preds = target + (torch.rand(2, 4096, generator=generator) - 0.5) * 0.2
 
     def policy(context, op, *args, **kwargs):
-        return CheckpointPolicy.MUST_SAVE
+        return CheckpointPolicy.MUST_SAVE if op == saved else CheckpointPolicy.PREFER_RECOMPUTE
 
     def later(x):
-        y = x * x
-        y = (y.clone() * x + x).detach() * x + y
-        count = (x.double().sum() + 1).item()
-        return (y / (x.abs().sum() + 1)).sum() + count * x.square().mean()
+        energy = x.square().sum()
+        return (x.clone() * x).sum() * energy.item() + energy / x.abs().sum() * energy
 
     def body(metric, x):
         if region == "update":
@@ -1880,6 +1883,11 @@ def test_selective_checkpoint_around_the_metric_keeps_the_gradient(region):
         else:
             out = body(metric, x)
         out.backward()
-        results.append((out.detach(), x.grad, metric.sum_distance, metric.total))
-    for plain, got in zip(*results):
-        assert torch.equal(plain, got), (plain, got)
+        results.append({
+            "output": out.detach(), "gradient": x.grad, "sum_distance": metric.sum_distance,
+            "total": metric.total, "update_count": torch.tensor(metric.update_count),
+            "compute": metric.compute(),
+        })
+    plain, got = results
+    differ = [name for name in plain if not torch.equal(plain[name], got[name])]
+    assert not differ, differ

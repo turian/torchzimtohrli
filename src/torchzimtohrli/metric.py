@@ -356,16 +356,16 @@ def _refuse_while_synced(metric: "Zimtohrli", call: str) -> None:
 def _run_wrapped_update(
     metric: "Zimtohrli", counted: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> None:
-    # A checkpoint recomputes the region during backward. We run the same operations
-    # as in the forward pass, then roll the totals back. Selective checkpointing hands
-    # saved results to operations by their order, so a skipped update would hand ours
-    # to the caller's later operations and change the gradient without an error.
-    recomputing = not metric._enable_grad and _in_autograd_backward()
+    if not metric._enable_grad and _in_autograd_backward():
+        return
     _refuse_while_synced(metric, "update")
     # An interrupt can arrive after update has replaced the totals,
     # so we restore the totals together with the count and cache.
-    guard = _RestoreOnError(metric, always_restore=True) if recomputing else metric._restore_on_error()
-    with metric._device_guard(), guard:
+    # Selective checkpointing hands saved results to operations by their order, and the
+    # recomputation returns above. A direct update carries no derivative, so we keep it
+    # out of sight in the forward pass too. Inside forward() both passes run it.
+    modes = nullcontext() if metric._inside_forward else _outside_dispatch_modes()
+    with modes, metric._device_guard(), metric._restore_on_error():
         counted(*args, **kwargs)
 
 
@@ -473,11 +473,13 @@ class Zimtohrli(Metric):
         self._scope_defaults()
 
     def _copy_state_dict(self) -> dict[str, Any]:
-        with self._device_guard(), _exit_inference():
+        # A recomputation must copy the current totals, not receive the copies that
+        # selective checkpointing saved in the forward pass.
+        with _outside_dispatch_modes(), self._device_guard(), _exit_inference():
             return super()._copy_state_dict()
 
     def _detach_state(self) -> None:
-        with _outside_dispatch_modes(), self._device_guard(), _exit_inference():
+        with self._device_guard(), _exit_inference():
             primal_sum = torch.autograd.forward_ad.unpack_dual(self.sum_distance).primal
             self.sum_distance = primal_sum.detach().clone()
             self.total = self.total.detach().clone()
@@ -829,15 +831,14 @@ class Zimtohrli(Metric):
             raise TypeError(
                 f"Expected incoming 'total' state to be a torch.Tensor, got {type(inc_total).__name__}"
             )
-        with _outside_dispatch_modes():
-            _check_state_addition(
-                self.sum_distance,
-                self.total,
-                inc_sum,
-                inc_total,
-                operation="state reduction",
-            )
-            super()._reduce_states(incoming_state)
+        _check_state_addition(
+            self.sum_distance,
+            self.total,
+            inc_sum,
+            inc_total,
+            operation="state reduction",
+        )
+        super()._reduce_states(incoming_state)
 
     @_keeps_state_unwrapped
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
@@ -894,17 +895,13 @@ class Zimtohrli(Metric):
             )
             batch_sum = values.sum(dtype=self.sum_distance.dtype)
             count = values.numel()
-            # The totals differ between a forward pass and its recomputation, so we
-            # keep their checks out of sight of selective checkpointing.
-            if self._enable_grad or not _in_autograd_backward():
-                with _outside_dispatch_modes():
-                    _check_state_addition(
-                        self.sum_distance,
-                        self.total,
-                        batch_sum,
-                        count,
-                        operation="update",
-                    )
+            _check_state_addition(
+                self.sum_distance,
+                self.total,
+                batch_sum,
+                count,
+                operation="update",
+            )
             if self._enable_grad:
                 # Forward call: preserve reverse/forward AD for batch compute() only.
                 new_sum = (self.sum_distance + batch_sum).to(self.sum_distance)
