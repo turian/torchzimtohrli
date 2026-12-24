@@ -18,7 +18,7 @@ Because this harness drives Google's C++ code with adversarial inputs, any refer
 
 ## Pinned reference and guardrails
 
-- **Compiler and flags:** GCC 14.2.0 (`gcc:14.2.0-bookworm`) with `-std=c++17 -O3 -march=x86-64 -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC`.
+- **Compiler and flags:** GCC 14.2.0 (`gcc:14.2.0-bookworm`) with `-std=c++17 -O3 -march=x86-64 -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC`. The Modal run uses this image. The weekly workflow uses the hosted runner's own `g++`.
 - **SHA-256 verified inputs:** `google/zimtohrli@bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94`, `google/highway@7fff3c667fb62475cdfb2b6c441452c8223c1a67`, and `cpython-3.13.9+20251014` standalone runtime matching [`verifyzimtohrli/adapters/reference/pins.json`](https://github.com/turian/verifyzimtohrli/blob/main/adapters/reference/pins.json).
 - **Startup SSE2 verification:** [`worker.cc`](worker.cc) enforces `static_assert(HWY_TARGETS == HWY_SSE2)` and `static_assert(HWY_STATIC_TARGET == HWY_SSE2)` at compile time and emits the active target and mask (`0x4000`) in its `READY` handshake. [`protocol.py`](protocol.py) fails closed on any non-`SSE2` target, unexpected mask, or commit mismatch.
 - **Resource and IPC isolation:** [`worker.cc`](worker.cc) and [`protocol.py`](protocol.py) enforce `RLIMIT_AS` (4 GiB default), monitor stderr size limits during execution, bound stdout line length, reject truncated EOF lines without a trailing newline, verify exact echoed request IDs, clean up child processes and temporary files on `BaseException`, and cleanly reap and restart terminated workers while recording unexpected restarts.
@@ -66,7 +66,7 @@ We therefore added `tied_clicks`: quiet clicks on frame boundaries, which tie ab
 
 Google's own result on a tied input depends on how its program is built, because the C library sets the last bits of `cosf`, `sinf`, `logf` and `expf`. Zig links its own copies of these functions. A Clang build through Zig took another path than glibc on six tied inputs we checked, and changed four of the scores by up to `0.0011`. With glibc, Google matched our scores and paths on all six. Each saved comparison therefore names the compiler, the C library and a hash of these four functions' results. Compare those before treating a difference as a scorer bug.
 
-The weekly job compares only the six known inputs. To search fresh ones, run `fuzz_driver.py --worker-bin BIN --mode tied --tied-examples 300 --seed 77`. With glibc 2.41, those 300 followed Google's path and differed by at most `6e-8`. On [4,096 others](https://github.com/turian/torchzimtohrli/issues/421), one path differed, and Google's own AVX2 build also differed on one. A difference there can be a rounding difference rather than a bug.
+The weekly job compares only the six known inputs. To search fresh ones, run `fuzz_driver.py --worker-bin BIN --mode tied --tied-examples 300 --seed 77`. With glibc 2.41, those 300 followed Google's path and differed by at most `6e-8`. Fresh tied inputs may still fail about once in 4,000, depending on how Google's program was built. On [4,096 others](https://github.com/turian/torchzimtohrli/issues/421), our scorer and Google's own AVX2 build both left the path of Google's SSE2 build on the same one.
 
 ## Usage
 
