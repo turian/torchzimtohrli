@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 from dataclasses import replace
 import json
 from pathlib import Path
 import shlex
+import subprocess
 
 import pytest
 import torch
@@ -468,23 +470,32 @@ def test_modal_launcher_refuses_other_gpus(gpu, monkeypatch):
     assert refusal.value.code == 2
 
 
-def _probe(monkeypatch, gpu, *, devices, fused=True):
+def _probe(monkeypatch, gpu, *, devices, fused=True, lane="current", driver=None, substitutes=True,
+           drivers=("580.95.05",), torch_version="2.14.1+cu130"):
     """Run the worker's environment probe against a described machine."""
     import sys
     from types import SimpleNamespace
 
     import torchzimtohrli
 
-    none = SimpleNamespace(fp32_precision="none")
+    def nvidia_smi(command, **_):
+        assert command[0] == "nvidia-smi"
+        if drivers is None:
+            raise OSError("no nvidia-smi")
+        return SimpleNamespace(stdout="".join(f"{version}\n" for version in drivers))
+
+    monkeypatch.setattr(subprocess, "run", nvidia_smi)
+    # The floor PyTorch has no fp32_precision settings.
+    precision = {} if lane == "floor" else {"fp32_precision": "none"}
+    none = SimpleNamespace(**precision)
     fake = SimpleNamespace(
-        __version__="fake", version=SimpleNamespace(cuda="13.0"),
+        __version__=torch_version, version=SimpleNamespace(cuda="13.0"),
         get_float32_matmul_precision=lambda: "highest",
         are_deterministic_algorithms_enabled=lambda: False,
         device=lambda *a: a,
         backends=SimpleNamespace(
-            fp32_precision="none",
-            cudnn=SimpleNamespace(version=lambda: 0, deterministic=False, benchmark=False,
-                                  fp32_precision="none"),
+            **precision,
+            cudnn=SimpleNamespace(version=lambda: 0, deterministic=False, benchmark=False, **precision),
             cuda=SimpleNamespace(matmul=none)),
         cuda=SimpleNamespace(
             is_available=lambda: bool(devices), device_count=lambda: len(devices),
@@ -493,7 +504,7 @@ def _probe(monkeypatch, gpu, *, devices, fused=True):
             get_device_properties=lambda i: SimpleNamespace(total_memory=devices[i][2] * 2**30)))
     monkeypatch.setitem(sys.modules, "torch", fake)
     monkeypatch.setattr(torchzimtohrli, "_cuda_fused", SimpleNamespace(available=lambda _: fused))
-    export = modal_cuda.expectation(gpu)
+    export = modal_cuda.expectation(gpu, lane=lane, driver=driver, substitutes=substitutes)
     monkeypatch.setenv("EXPECTED_GPU", shlex.split(export.removesuffix("; "))[1].split("=", 1)[1])
     exec(modal_cuda.ENVIRONMENT, {})
 
@@ -503,7 +514,6 @@ L40S = ("NVIDIA L40S", (8, 9), 45)
 
 @pytest.mark.parametrize("gpu, devices, fused", (
     ("L40S", [], True),
-    (None, [], True),
     ("L40S", [L40S], False),
     ("L40S", [("Tesla T4", (7, 5), 15)], True),
     ("L40S", [("NVIDIA L40S", (8, 6), 45)], True),
@@ -522,10 +532,170 @@ def test_gpu_run_fails_without_the_requested_device(gpu, devices, fused, monkeyp
     ("L40S", [L40S]),
     ("L40S:2", [L40S, L40S]),
     ("A100-40GB", [("NVIDIA A100 80GB PCIe", (8, 0), 80)]),
-    (None, [L40S]),
 ))
 def test_gpu_run_accepts_the_requested_device(gpu, devices, monkeypatch):
     _probe(monkeypatch, gpu, devices=devices)
+
+
+H200 = ("NVIDIA H200", (9, 0), 140)
+T4 = ("Tesla T4", (7, 5), 15)
+
+
+@pytest.mark.parametrize("driver, drivers", (
+    ("580", ("580.95.05",)),
+    ("580.95.05", ("580.95.05",)),
+    ("580", ("580",)),
+))
+def test_gpu_run_accepts_the_requested_driver(driver, drivers, monkeypatch):
+    _probe(monkeypatch, "H200", devices=[H200], driver=driver, drivers=drivers, substitutes=False)
+
+
+@pytest.mark.parametrize("driver, drivers", (
+    ("580", ("595.112.13",)),
+    ("58", ("580.95.05",)),
+    ("580.9", ("580.95.05",)),
+    ("580", ("580.95.05", "595.112.13")),
+    ("580", ()),
+    ("580", None),
+))
+def test_gpu_run_fails_on_another_driver(driver, drivers, monkeypatch):
+    with pytest.raises(SystemExit, match="GPU_CHECK FAILED: driver"):
+        _probe(monkeypatch, "H200", devices=[H200], driver=driver, drivers=drivers)
+
+
+def test_floor_lane_accepts_the_floor_torch_with_eager_scoring(monkeypatch):
+    _probe(monkeypatch, "T4", devices=[T4], lane="floor", torch_version="2.4.0+cu124", fused=False)
+
+
+@pytest.mark.parametrize("torch_version, fused, message", (
+    ("2.14.1+cu130", False, "torch 2.14.1"),
+    ("2.4.1+cu124", False, "torch 2.4.1"),
+    ("2.4.0+cu124", True, "fused kernels available is True"),
+))
+def test_floor_lane_fails_on_another_runtime(torch_version, fused, message, monkeypatch):
+    with pytest.raises(SystemExit, match=f"GPU_CHECK FAILED: {message}"):
+        _probe(monkeypatch, "T4", devices=[T4], lane="floor", torch_version=torch_version, fused=fused)
+
+
+def _hf_job(monkeypatch, capsys, *flags):
+    """Return the exit status and the worker script of a Hugging Face run."""
+    jobs = []
+    monkeypatch.setattr(modal_cuda, "require_public_commit", lambda _: None)
+    monkeypatch.setattr(modal_cuda.subprocess, "run",
+                        lambda command: jobs.append(command) or subprocess.CompletedProcess(command, 0))
+    monkeypatch.setattr("sys.argv", ["modal_cuda.py", "--commit", "0" * 40, "--platform", "hf",
+                                     "--run", *flags])
+    status = modal_cuda.main()
+    (command,) = jobs
+    return status, command[command.index("-c") + 1]
+
+
+def _expected_gpu(script):
+    words = shlex.split(script)
+    (value,) = [word for word in words if word.startswith("EXPECTED_GPU=")]
+    return json.loads(value.removeprefix("EXPECTED_GPU=").removesuffix(";"))
+
+
+def test_hugging_face_job_checks_the_device_memory_and_driver(monkeypatch, capsys):
+    status, script = _hf_job(monkeypatch, capsys, "--flavor", "h200", "--driver", "580")
+    assert status == 0
+    expected = _expected_gpu(script)
+    assert expected == {"count": 1, "capability": [9, 0], "names": ["NVIDIA H200"], "substitutes": [],
+                        "gib": [137, 142], "substitute_gib": [77, 81], "fused": True, "driver": "580"}
+
+
+@pytest.mark.parametrize("flags", (
+    ["--platform", "hf", "--flavor", "h200"],
+    ["--platform", "hf", "--flavor", "a100-large", "--driver", "580"],
+    ["--platform", "hf", "--driver", "580", "--lane", "floor"],
+    ["--platform", "hf", "--driver", "580; true"],
+    ["--lane", "floor", "--gpu", "L40S"],
+    ["--gpu", "none", "--driver", "580"],
+))
+def test_launcher_refuses_an_unchecked_request(flags, monkeypatch):
+    monkeypatch.setattr(modal_cuda, "stage", lambda *_: pytest.fail("staged"))
+    monkeypatch.setattr(modal_cuda.subprocess, "run", lambda *_, **__: pytest.fail("rented"))
+    monkeypatch.setattr("sys.argv", ["modal_cuda.py", "--commit", "0" * 40, *flags])
+    with pytest.raises(SystemExit) as refusal:
+        modal_cuda.main()
+    assert refusal.value.code == 2
+
+
+@pytest.mark.parametrize("lane, gpu", (("floor", "T4"), ("floor", "A10"), ("current", "A100-40GB")))
+def test_modal_lane_rents_its_own_image_and_tests(lane, gpu, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    seen = {"installed": []}
+
+    class Image:
+        @staticmethod
+        def from_registry(name):
+            seen["image"] = name
+            return Image()
+
+        def env(self, _):
+            return self
+
+        def pip_install(self, *packages):
+            seen["installed"] += packages
+            return self
+
+        def add_local_file(self, *_, **__):
+            return self
+
+    class App:
+        app_id = "app"
+
+        def __init__(self, *_):
+            pass
+
+        def run(self):
+            return contextlib.nullcontext()
+
+    class Sandbox:
+        object_id = "sandbox"
+        stdout = ()
+
+        @staticmethod
+        def create(*_, **options):
+            seen["gpu"] = options["gpu"]
+            return Sandbox()
+
+        def exec(self, _sh, _c, script, _name, *tests):
+            seen.update(script=script, tests=tests)
+            return self
+
+        def wait(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "modal", SimpleNamespace(
+        __version__="fake", Image=Image, App=App, Sandbox=Sandbox, enable_output=contextlib.nullcontext))
+    monkeypatch.setattr(modal_cuda, "require_public_commit", lambda _: None)
+    monkeypatch.setattr(modal_cuda, "stage", lambda *_: SimpleNamespace(stat=lambda: SimpleNamespace(st_size=1)))
+    monkeypatch.setattr("sys.argv", ["modal_cuda.py", "--commit", "0" * 40, "--lane", lane,
+                                     "--gpu", gpu, "--run"])
+    assert modal_cuda.main() == 0
+    floor = lane == "floor"
+    assert seen["gpu"] == gpu
+    assert seen["image"] == (modal_cuda.FLOOR_IMAGE if floor else modal_cuda.IMAGE)
+    assert seen["tests"] == (modal_cuda.FLOOR_TESTS if floor else modal_cuda.TESTS)
+    newer = [] if floor else list(modal_cuda.PIP_PACKAGES)
+    assert seen["installed"] == [*modal_cuda.PACKAGES, *newer]
+    expected = _expected_gpu(seen["script"])
+    assert expected["fused"] is not floor
+    assert expected.get("torch") == ("2.4.0" if floor else None)
+
+
+def test_floor_lane_runs_the_lowest_supported_torch():
+    project = (REPO_ROOT / "pyproject.toml").read_text()
+    smoke = (REPO_ROOT / ".github/workflows/platform-smoke.yml").read_text()
+    assert f'"torch>={modal_cuda.FLOOR_TORCH}; ' in project
+    assert f'torch: "{modal_cuda.FLOOR_TORCH}"' in smoke
+    assert all((REPO_ROOT / test.partition("::")[0]).is_file() for test in modal_cuda.FLOOR_TESTS)
 
 
 @pytest.mark.parametrize("launcher", ("modal_cuda", "cuda_audit"))

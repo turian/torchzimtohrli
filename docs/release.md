@@ -139,8 +139,8 @@ execution, we run four standalone GPU checks and record their run IDs and
 environments alongside the qualification receipts:
 
 1. **Multi-architecture SASS/CUBIN sweep.** We run
-   `tools/modal_cuda.py --gpu <T4|A10|A100-40GB|L40S|H200|B200|RTX-PRO-6000>`
-   across the target architectures (`sm_75` through `sm_120`), verifying
+   `tools/modal_cuda.py --gpu <T4|A10|A100-40GB|L40S|H200|B200|B300|RTX-PRO-6000>`
+   across the target architectures (`sm_75` through `sm_120`, with `sm_103` advisory), verifying
    `\x7fELF` CUBIN module loads and fused-versus-eager parity across
    `tests/test_cuda_*.py`.
 2. **Older-driver / newer-NVRTC compatibility.** We test a host driver older
@@ -154,6 +154,35 @@ environments alongside the qualification receipts:
    on a multi-GPU host (`2×L40S` via `--gpu L40S:2 -- tests/test_cuda_multigpu.py`) with CUPTI device and
    stream-ID assertions. Our recorded pairs (L4 and L40S) have no NVLink, so NVLink
    pairs with peer access enabled are untested.
+
+### Which gates have run?
+
+No gate below has run on a wheel of the next release. The entries marked 0.9.5
+or 0.9.4 are [earlier evidence](support-matrix.md#cuda) and qualify no new bytes.
+The wheel has three kernel modules: the forward front end (`fir`, `resonate`,
+`bank`), the gradient module (`resonate_adjoint`, `bank_adjoint`) and the
+alignment `walk`. The gradient module is newer than 0.9.5.
+
+| Architecture | Matrix device | Front end and walk | Gradient module |
+| --- | --- | --- | --- |
+| `sm_75` | T4 | Run on 0.9.5 | Not yet run |
+| `sm_80` | A100-40GB | Run on 0.9.5 | Not yet run |
+| `sm_86` | A10 | Run on 0.9.5 | Not yet run |
+| `sm_89` | L40S | Run on 0.9.5 | Not yet run |
+| `sm_90` | H200 | Run on 0.9.5 | Not yet run |
+| `sm_100` | B200 | Run on 0.9.5 | Not yet run |
+| `sm_103` | B300 (advisory) | Not yet run | Not yet run |
+| `sm_120` | RTX PRO 6000 | Run on 0.9.5 | Not yet run |
+
+We [timed the gradient module](filterbank.md#cuda-backward) on an L4, which is
+outside the matrix and is no release run.
+
+| Gate | Device | State |
+| --- | --- | --- |
+| Older driver than NVRTC, with the two controls | H200, driver 580 (`--platform hf --flavor h200 --driver 580`) | Last run on driver 580 with 0.9.4. Not yet run with the launcher's device and driver check |
+| Sanitizers | L40S | Run on 0.9.5, without the gradient module |
+| Two-device isolation | 2×L40S | Run on 0.9.5, without the gradient module |
+| Lowest supported PyTorch, eager CUDA | T4 or A10 (`--lane floor`) | Not yet run. We have not decided whether each release requires it |
 
 We keep restricted inputs, predictions and private worker details out of public artifacts.
 

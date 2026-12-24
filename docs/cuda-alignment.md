@@ -61,15 +61,27 @@ image. Without `--run` it only stages the commit.
 git fetch origin pull/219/head   # --run needs a commit public on GitHub
 uv run --script tools/modal_cuda.py --commit "$(git rev-parse FETCH_HEAD)" --run
 uv run --script tools/modal_cuda.py --commit "$sha" --gpu none --run   # CPU dry run
-uv run --script tools/modal_cuda.py --commit "$sha" --platform hf --flavor t4-small --run
+uv run --script tools/modal_cuda.py --commit "$sha" --platform hf --flavor h200 --driver 580 --run
+uv run --script tools/modal_cuda.py --commit "$sha" --lane floor --gpu T4 --run
 ```
 
 Arguments after `--` replace the default selection of CUDA test files. The
 default leaves out the CPU guards, the execution contracts and the two
 multi-GPU files. `--gpu` accepts the release matrix's devices, `L40S:2` or `none`. The worker
 stops before the tests unless CUDA, the fused kernels and the requested device
-name, compute capability, memory size and count are present. A Hugging Face job checks CUDA
-and the fused kernels only. We have
+name, compute capability, memory size and count are present. `--driver` adds the
+NVIDIA driver to that list, by full version or leading parts.
+
+A Hugging Face job rents the `--flavor` hardware. We check the same properties
+for the flavor's device, accept no substitute and require `--driver`, so a run
+about driver 580 fails on any other. We accept only flavors with one device of the
+release matrix.
+
+`--lane floor` runs PyTorch 2.4.0+cu124, the lowest version we support, on a
+Modal T4 or A10 from its own pinned image. That image ships no `cuda.bindings`,
+so the worker requires the fused kernels to be unavailable and we run the eager
+CUDA tests of public scoring and alignment. It says nothing about the fused
+kernels. We have
 not timed the default selection since the stream, chunking and invariant files
 joined it, so it may not fit the 600-second sandbox.
 
@@ -77,8 +89,7 @@ joined it, so it may not fit the 600-second sandbox.
 header pins the Modal client to 1.7.0, and `make check-deps` scans it. Each
 invocation is one metered attempt, so we record its app or job ID, exit
 status and the printed environment line with the result. The Hugging Face
-route downloads the pushed public commit. It rents the `--flavor` hardware and
-refuses `--gpu`. The
+route downloads the pushed public commit and refuses `--gpu`. The
 [CUDA stress catalog](https://github.com/turian/torchzimtohrli/issues/229)
 holds the measured receipts.
 
