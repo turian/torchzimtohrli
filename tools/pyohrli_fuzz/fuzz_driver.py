@@ -11,6 +11,7 @@ harness, not an approved release tolerance or verification verdict.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -1390,7 +1391,6 @@ def _evaluate_channel_comparison(
 
     # Exceeded discovery triage threshold: run ±1 ULP tie-flip classifier.
     cls, torch_snap = classify_fn(torch_snap)
-    stats["nonfinite_probes"] += cls.any_nonfinite_probe
     safe_probes = [
         {
             **p,
@@ -1473,6 +1473,7 @@ def _evaluate_pair(
     verify_paths_enabled: bool = True,
     has_cuda_fused: bool | None = None,
     recipe: dict[str, Any] | None = None,
+    excuse_tie_flips: bool = True,
 ) -> None:
     import torch
     from torchzimtohrli._api import distance as public_distance
@@ -1489,13 +1490,16 @@ def _evaluate_pair(
         backends.append(("cpu", "torch"))
 
     cases = stats["cases_log"]
-    failures_before, private_before = _count_stage_failures(stats), stats["nonfinite_probes"]
+    failures_before, excused_before = _count_stage_failures(stats), _count_tie_flips(stats)
+    # Every score taken for this input. One nonfinite score withholds the input.
+    scores: list[float] = []
     rows: list[dict[str, Any]] = []
     cpp_results: list[CppEvalResult] = []
     for ch in range(channels):
         cpp_results.append(
             _eval_cpp_channel(worker, tmp_dir, ref_ct[ch], est_ct[ch], tag=f"ch{ch}")
         )
+        scores.append(cpp_results[-1].distance)
 
     for dev, bkn in backends:
         bkey = f"{dev}/{bkn}"
@@ -1520,6 +1524,8 @@ def _evaluate_pair(
                     d_rms = public_distance(ref_t, est_t, reduction="rms")
                     exp_mean = float(d_none.mean().item())
                     exp_rms = float((d_none.square().mean()).double().sqrt().float().item())
+                    public_none = [float(x) for x in d_none.cpu().tolist()]
+                    scores += [*public_none, float(d_mean.item()), float(d_rms.item()), exp_mean, exp_rms]
                     parity_findings = _check_stereo_and_backend_parity(
                         case_label=case_label,
                         family=family,
@@ -1528,7 +1534,7 @@ def _evaluate_pair(
                         samples=samples,
                         channels=channels,
                         got_vals=got_vec,
-                        public_none_vals=[float(x) for x in d_none.cpu().tolist()],
+                        public_none_vals=public_none,
                         public_mean=float(d_mean.item()),
                         public_rms=float(d_rms.item()),
                         expected_public_backend=expected_pub_bkn,
@@ -1547,6 +1553,7 @@ def _evaluate_pair(
                         if len(stats["above_threshold_divergences"]) < 50:
                             stats["above_threshold_divergences"].append(finding)
 
+        scores += got_vec
         for ch in range(channels):
             cpp_r = cpp_results[ch]
             val = got_vec[ch]
@@ -1563,6 +1570,7 @@ def _evaluate_pair(
                 c: int = ch, d: str = dev, b: str = bkn, r: dict[str, Any] = row
             ) -> EvalSnapshot:
                 snap = _torch_eval_channel_with_path(ref_ct[c], est_ct[c], device=d, backend=b)
+                scores.append(snap.distance)
                 r["torch"].update(path_length=snap.path_len, path_sha256=snap.path_sha256)
                 if cases is not None:
                     cases.ties(snap.tied, bool(snap.tied and ref_ct[c].any() and est_ct[c].any()))
@@ -1575,7 +1583,7 @@ def _evaluate_pair(
                 b: str = bkn,
                 cr: CppEvalResult = cpp_r,
             ) -> tuple[DivergenceClassification, EvalSnapshot]:
-                return _classify_channel_divergence(
+                result, snap = _classify_channel_divergence(
                     worker,
                     tmp_dir,
                     ref_ct[c],
@@ -1586,6 +1594,10 @@ def _evaluate_pair(
                     abs_tol=abs_tol,
                     baseline_torch=snap,
                 )
+                scores.extend(p[name] for p in result.probes for name in ("cpp_dist", "torch_dist"))
+                if result.classification == "dtw_tie_flip" and not excuse_tie_flips:
+                    result = replace(result, classification="path_divergence")
+                return result, snap
 
             def _hashes(c: int = ch) -> tuple[str, str, str]:
                 return (
@@ -1621,7 +1633,8 @@ def _evaluate_pair(
             est_ct,
             rows,
             failed=_count_stage_failures(stats) > failures_before,
-            private=stats["nonfinite_probes"] > private_before,
+            scores=scores,
+            excused=_count_tie_flips(stats) - excused_before,
         )
 
 
@@ -1641,7 +1654,6 @@ def _new_stats(cases=None) -> dict[str, Any]:
         "by_backend": {},
         "tie_flip_samples": [],
         "above_threshold_divergences": [],
-        "nonfinite_probes": 0,
         "cases_log": cases,
     }
 
@@ -1699,36 +1711,37 @@ def run_adversarial_suite(
     )
     cases.extend(plateau_specs)
 
-    for label, fam, n, ch, sd, asym, eager in cases:
-        recipe = dict(
-            family=fam,
-            samples=n,
-            channels=ch,
-            seed=sd,
-            amp=0.85,
-            freq_hz=1001.04,
-            shift=23,
-            noise_level=0.12,
-            asymmetric_right_mode=asym,
-        )
-        ref, est = _make_waveform_pair(**recipe)
-        stats["cases"] += 1
-        stats["by_family"][fam] = stats["by_family"].get(fam, 0) + 1
-        _evaluate_pair(
-            worker,
-            tmp_dir,
-            ref,
-            est,
-            case_label=label,
-            family=fam,
-            has_cuda=has_cuda,
-            run_eager=eager,
-            abs_tol=abs_tol,
-            stats=stats,
-            verify_path=True,
-            verify_paths_enabled=True,
-            recipe=recipe,
-        )
+    with stats["cases_log"]:
+        for label, fam, n, ch, sd, asym, eager in cases:
+            recipe = dict(
+                family=fam,
+                samples=n,
+                channels=ch,
+                seed=sd,
+                amp=0.85,
+                freq_hz=1001.04,
+                shift=23,
+                noise_level=0.12,
+                asymmetric_right_mode=asym,
+            )
+            ref, est = _make_waveform_pair(**recipe)
+            stats["cases"] += 1
+            stats["by_family"][fam] = stats["by_family"].get(fam, 0) + 1
+            _evaluate_pair(
+                worker,
+                tmp_dir,
+                ref,
+                est,
+                case_label=label,
+                family=fam,
+                has_cuda=has_cuda,
+                run_eager=eager,
+                abs_tol=abs_tol,
+                stats=stats,
+                verify_path=True,
+                verify_paths_enabled=True,
+                recipe=recipe,
+            )
 
     stats["comparisons"] = stats.pop("cases_log").finish()
     stats["seconds"] = round(time.perf_counter() - t0, 3)
@@ -1742,7 +1755,7 @@ def run_adversarial_suite(
 # With AVX2 or AVX-512, published 0.9.0 to 0.9.5 score these wrongly, because equal costs
 # differed by tensor position.
 KNOWN_TIED_SEEDS = (5135, 10862, 11432, 14276, 14440, 18345)
-# About 2% of fresh tied inputs still differ from Google, so we search them only on request.
+# A rare fresh tie can follow a last-bit difference in the loudness frames, so we search on request.
 DEFAULT_TIED_EXAMPLES = 0
 
 
@@ -1781,21 +1794,23 @@ def run_tied_suite(
     stats = _new_stats(_start_cases("tied", worker, scorer_commit))
     t0 = time.perf_counter()
     fresh = np.random.default_rng([seed, FRAME_HOP]).integers(2**31, size=num_examples).tolist()
-    for number in (*KNOWN_TIED_SEEDS, *fresh):
-        recipe = tied_recipe(number)
-        stats["cases"] += 1
-        _evaluate_pair(
-            worker,
-            tmp_dir,
-            *_make_waveform_pair(**recipe),
-            case_label=f"tied_{number}",
-            family="tied_clicks",
-            has_cuda=has_cuda,
-            run_eager=True,
-            abs_tol=abs_tol,
-            stats=stats,
-            recipe=recipe,
-        )
+    with stats["cases_log"]:
+        for number in (*KNOWN_TIED_SEEDS, *fresh):
+            recipe = tied_recipe(number)
+            stats["cases"] += 1
+            _evaluate_pair(
+                worker,
+                tmp_dir,
+                *_make_waveform_pair(**recipe),
+                case_label=f"tied_{number}",
+                family="tied_clicks",
+                has_cuda=has_cuda,
+                run_eager=True,
+                abs_tol=abs_tol,
+                stats=stats,
+                recipe=recipe,
+                excuse_tie_flips=number not in KNOWN_TIED_SEEDS,
+            )
     stats["by_family"]["tied_clicks"] = stats["cases"]
     stats["comparisons"] = stats.pop("cases_log").finish()
     if not stats["comparisons"]["tied_with_sound_in_both"]:
@@ -1939,11 +1954,12 @@ def run_hypothesis_campaign(
                 f"paths_checked={stats['paths_checked']} "
                 f"path_mismatches={stats['within_tol_path_mismatches']} "
                 f"above_thresh={len(stats['above_threshold_divergences'])} "
-                f"tie_flips={sum(b['dtw_tie_flips'] for b in stats['by_backend'].values())}",
+                f"tie_flips={_count_tie_flips(stats)}",
                 flush=True,
             )
 
-    run_one()
+    with stats["cases_log"]:
+        run_one()
     stats["comparisons"] = stats.pop("cases_log").finish()
     stats["seconds"] = round(time.perf_counter() - t0, 3)
     stats["seed"] = seed
@@ -1988,6 +2004,10 @@ def collect_environment(worker_bin: Path) -> dict[str, Any]:
         env["gpu_capability"] = list(torch.cuda.get_device_capability(0))
         env["cuda_fused_available"] = _cuda_fused.available(dev)
     return env
+
+
+def _count_tie_flips(stage_data: dict[str, Any]) -> int:
+    return sum(int(b.get("dtw_tie_flips", 0)) for b in stage_data.get("by_backend", {}).values())
 
 
 def _count_stage_failures(stage_data: dict[str, Any]) -> int:
@@ -2073,10 +2093,7 @@ def build_public_summary(
             ),
             "stereo_mono_replay_mismatches": stage_data.get("stereo_mono_replay_mismatches", 0),
             "above_threshold_divergence_count": _count_stage_failures(stage_data),
-            "tie_flip_count": sum(
-                int(b.get("dtw_tie_flips", 0))
-                for b in stage_data.get("by_backend", {}).values()
-            ),
+            "tie_flip_count": _count_tie_flips(stage_data),
             "comparisons": stage_data.get("comparisons"),
             "by_family": stage_data.get("by_family", {}),
             "by_backend": stage_data.get("by_backend", {}),
@@ -2253,7 +2270,7 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
 
-            # The short mode runs these too, so each fresh seed adds fresh ties.
+            # The short mode compares the known tied inputs too.
             if args.mode in ("all", "tied", "short"):
                 print("STAGE tied: exactly tied alignment costs...", flush=True)
                 report["tied"] = run_tied_suite(

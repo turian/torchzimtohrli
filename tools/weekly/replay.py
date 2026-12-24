@@ -2,10 +2,12 @@
 
 replay.py FILE reads a job log or a cases file. We compare with the saved Google
 results. Pass --worker BINARY to run Google again too. We exit 0 if every case now
-agrees, 1 if one still differs and 2 if we could not measure one.
+follows Google's path with a score within the tolerance, 1 if one does not and 2 if we
+could not measure one. A replay excuses no tie flips.
 """
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -18,7 +20,41 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools/pyohrli_fuzz"), str(ROOT / "tools/weekly")]
 import saved_cases
 
+BACKENDS = ("cpu/torch", "cuda/torch", "cuda/cuda_fused")
+PINS = ("scorer_commit", "google_zimtohrli", "highway", "google_compiler")
 LABELS = {0: "PASS", 1: "FAIL", 2: "NOT MEASURED"}
+
+
+class Unreadable(ValueError):
+    """We cannot rebuild this record."""
+
+
+def check(record):
+    """Reject a record we cannot read or that asks for more samples than the scorer accepts."""
+    import fuzz_driver
+
+    try:
+        if record["schema"] != saved_cases.SCHEMA:
+            raise Unreadable("It uses another schema. Replay it from the commit that saved it.")
+        recipe, limit = record["recipe"], fuzz_driver.MAX_PUBLIC_SAMPLES
+        channels = recipe.get("channels", 1)
+        if type(recipe["samples"]) is not int or not 1 <= recipe["samples"] <= limit or channels not in (1, 2):
+            raise Unreadable(f"We replay one or two channels of at most {limit} samples.")
+        rows = {(row["backend"], row["channel"]) for row in record["results"]}
+        backends = {backend for backend, _ in rows}
+        words = [row[name]["score"] for row in record["results"] for name in ("google", "torch")]
+        if (not rows or not backends <= set(BACKENDS) or rows != {(b, c) for b in backends for c in range(channels)}
+                or not all(math.isfinite(saved_cases.number(word)) for word in words)
+                or not isinstance(record["stage"], str) or not math.isfinite(record["difference"])
+                or not all(isinstance(record["versions"][key], (str, type(None))) for key in PINS)
+                or any(set(row[name]) != {"score", "path_length", "path_sha256"}
+                       for row in record["results"] for name in ("google", "torch"))):
+            raise Unreadable("Its results are incomplete.")
+        return rebuild(record)
+    except Unreadable:
+        raise
+    except Exception as error:
+        raise Unreadable(f"It is malformed ({type(error).__name__}).") from None
 
 
 def rebuild(record):
@@ -36,7 +72,7 @@ def rebuild(record):
     if hashes != record["samples_sha256"]:
         cause = ("this Python environment" if current == record["generator"]
                  else f"the generator, which changed since {record['versions']['scorer_commit']}")
-        raise ValueError(f"The rebuilt samples differ from the saved ones because of {cause}.")
+        raise Unreadable(f"The rebuilt samples differ from the saved ones because of {cause}.")
     return reference, estimate
 
 
@@ -46,31 +82,35 @@ def replay(record, worker=None):
 
     import fuzz_driver
 
-    reference, estimate = rebuild(record)
+    reference, estimate = check(record)
     saved = {(row["backend"], row["channel"]): row for row in record["results"]}
     cuda = any(backend.startswith("cuda") for backend, _ in saved)
     if cuda and not torch.cuda.is_available():
         return 2, "This case needs a CUDA device."
     now = record["versions"] | {"scorer_commit": "replay"}
-    cases = saved_cases.Cases("replay", *(now[k] for k in ("scorer_commit", "google_zimtohrli", "highway", "google_compiler")))
+    if worker:
+        now["google_compiler"] = worker.ready_info.compiler_version
+    cases = saved_cases.Cases("replay", *(now[key] for key in PINS))
     stats = fuzz_driver._new_stats(cases)
     with TemporaryDirectory() as tmp:
         fuzz_driver._evaluate_pair(
             worker or saved_cases.SavedGoogle(record), Path(tmp), reference, estimate, case_label="replay",
             family="replay", has_cuda=cuda, run_eager=any(backend != "cuda/cuda_fused" for backend, _ in saved),
             abs_tol=fuzz_driver.DEFAULT_ABS_TOL, stats=stats, recipe=record["recipe"],
+            excuse_tie_flips=False,
         )
-    if cases.worst is None:
-        return 1, "The replay reached a nonfinite score. Investigate it privately."
+    if cases.withheld:
+        return 1, None
     rows = {(row["backend"], row["channel"]): row for row in cases.worst["results"]}
     if any(rows[key]["google"] != row["google"] for key, row in saved.items()):
-        return 2, "Google's program no longer returns the saved result."
+        return 2, (f"This build of Google's program ({now['google_compiler']}) no longer returns the result "
+                   f"saved from {record['versions']['google_compiler']}.")
 
     def same(old, new):
         return all(old[key] in (None, new[key]) for key in old)
 
     changed = [key for key, value in cases.worst["versions"].items()
-               if key != "scorer_commit" and value != record["versions"][key]]
+               if key != "scorer_commit" and value != record["versions"].get(key)]
     unchanged = all(same(row["torch"], rows[key]["torch"]) for key, row in saved.items())
     path = all(row["google"]["path_sha256"] == rows[key]["torch"]["path_sha256"] for key, row in saved.items())
     detail = (f"difference {cases.worst['difference']:.3g} (saved {record['difference']:.3g}), "
@@ -82,12 +122,16 @@ def replay(record, worker=None):
 
 def replay_all(records, worker=None):
     statuses = []
-    for record in records:
+    for position, record in enumerate(records, 1):
         try:
             status, detail = replay(record, worker)
-        except ValueError as error:
-            status, detail = 2, str(error)
-        print(LABELS[status], record["stage"], json.dumps(record["recipe"]), detail, flush=True)
+            name = f"{record['stage']} {json.dumps(record['recipe'])}"
+        except Unreadable as error:
+            status, name, detail = 2, f"record {position}", str(error)
+        if detail is None:
+            # We name no input here, because the output may be public.
+            name, detail = f"record {position}", "A score is nonfinite. Investigate it privately."
+        print(LABELS[status], name, detail, flush=True)
         statuses.append(status)
     if not statuses:
         print("NOT MEASURED no saved comparison found")

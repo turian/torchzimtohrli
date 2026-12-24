@@ -7,7 +7,7 @@
 // checking bit-exact equality against Zimtohrli::Distance.
 //
 // IPC contract (line-oriented tab-delimited text over stdin/stdout):
-//   Startup: READY\t<hwy_target>\t<hwy_static_hex>\t<hwy_targets_hex>\t<gcc_version>\t<google_commit>
+//   Startup: READY\t<hwy_target>\t<hwy_static_hex>\t<hwy_targets_hex>\t<compiler_and_libc>\t<google_commit>
 //   Request: PING\t<req_id>
 //   Reply:   PONG\t<req_id>
 //   Request: EVAL\t<req_id>\t<ref_f32_path>\t<est_f32_path>\t<num_samples>
@@ -26,6 +26,9 @@
 #include "hwy/targets.h"
 #include "zimt/zimtohrli.h"
 
+#if defined(__GLIBC__)
+#include <gnu/libc-version.h>
+#endif
 #include <sys/resource.h>
 
 #include <array>
@@ -36,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -268,14 +272,37 @@ bool ApplyRlimitAsMb(uint64_t limit_mb, std::string& err) {
   return true;
 }
 
+// Hashes this build's own math results. The C library, or a toolchain that links
+// its own copies, changes the last bits of Google's scores and can change a path.
+uint32_t MathFingerprint() {
+  uint32_t hash = 2166136261u;
+  for (int i = 0; i < 4096; ++i) {
+    // volatile keeps the compiler from folding the calls.
+    volatile float small = 0.001f * i, power = 7e5f + 977.0f * i;
+    for (float value : {std::cos(small), std::sin(small), std::exp(small), std::log(power)}) {
+      uint32_t bits;
+      std::memcpy(&bits, &value, sizeof(bits));
+      hash = (hash ^ bits) * 16777619u;
+    }
+  }
+  return hash;
+}
+
+// Names the compiler, the running C library and its math results.
 std::string CompilerVersion() {
-#if defined(__GNUC__)
   std::ostringstream oss;
+#if defined(__clang__)
+  oss << "clang-" << __clang_major__ << "." << __clang_minor__ << "." << __clang_patchlevel__;
+#elif defined(__GNUC__)
   oss << "gcc-" << __GNUC__ << "." << __GNUC_MINOR__ << "." << __GNUC_PATCHLEVEL__;
-  return oss.str();
 #else
-  return "unknown";
+  oss << "unknown";
 #endif
+#if defined(__GLIBC__)
+  oss << " glibc-" << gnu_get_libc_version();
+#endif
+  oss << " math-" << std::hex << std::setw(8) << std::setfill('0') << MathFingerprint();
+  return oss.str();
 }
 
 }  // namespace

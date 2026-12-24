@@ -1,9 +1,9 @@
 """Save Google comparisons as short records that rebuild their inputs exactly.
 
 A record holds the recipe of a synthetic input, hashes of its samples, both
-results and the versions used. It never holds samples or a campaign seed. We save
-finite results only. A nonfinite score may be security-relevant, so we count it
-as withheld and leave the campaign to report the kind of failure.
+results and the versions used. It never holds samples or a campaign seed. A nonfinite
+score may be security-relevant, so we withhold an input if any of its scores is
+nonfinite. We count it and leave the campaign to report the kind of failure.
 """
 from contextlib import contextmanager
 from functools import lru_cache
@@ -87,11 +87,17 @@ class SavedGoogle:
 
 
 def read(text):
-    """Return the records in a job log or cases file, ignoring other lines."""
+    """Return the records in a job log or cases file, ignoring other lines.
+
+    An unreadable record becomes None, so the ones after it still replay.
+    """
     lines = [line.partition(SAVED)[2] for line in text.splitlines() if SAVED in line]
-    records = [json.loads(line) for line in lines] or ([json.loads(text)] if text.lstrip().startswith("{") else [])
-    if any(record.get("schema") != SCHEMA for record in records):
-        raise ValueError("The saved comparison uses another schema. Replay it from the commit that saved it.")
+    records = []
+    for line in lines or ([text] if text.lstrip().startswith("{") else []):
+        try:
+            records.append(json.loads(line))
+        except (ValueError, RecursionError):
+            records.append(None)
     return records
 
 
@@ -102,28 +108,44 @@ def write(line):
 
 
 class Cases:
-    """Count one stage's comparisons and keep its failures and largest difference."""
+    """Count one stage's comparisons and keep its failures and largest difference.
+
+    Use it as a context manager, so a stage reports its counts however it ends.
+    """
 
     def __init__(self, stage, *pins):
         self.stage, self.pins = stage, pins
         self.compared = self.failures = self.withheld = self.tie_checked = self.tied = self.tied_sound = 0
+        self.excused = 0
         self.inputs, self.saved, self.worst, self.rank = set(), [], None, (False, -1.0)
+        self.summary = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.finish()
 
     def ties(self, tied, tied_with_sound):
         self.tie_checked += 1
         self.tied += tied
         self.tied_sound += tied_with_sound
 
-    def add(self, generator, recipe, reference, estimate, rows, *, failed, private=False):
-        """Record [channels, samples] inputs with one result pair per backend and channel."""
+    def add(self, generator, recipe, reference, estimate, rows, *, failed, scores=(), excused=0):
+        """Record [channels, samples] inputs with one result pair per backend and channel.
+
+        `scores` holds every other score taken for this input, whichever call returned it.
+        """
         hashes = {"reference": samples_sha256(reference), "estimate": samples_sha256(estimate)}
         self.compared += len(rows)
         self.failures += failed
+        self.excused += excused
         self.inputs.add(json.dumps(hashes))
-        largest = max(map(difference, rows))
-        if private or not math.isfinite(sum(map(difference, rows))):
+        scores = [*scores, *(number(row[name]["score"]) for row in rows for name in ("google", "torch"))]
+        if not all(map(math.isfinite, scores)):
             self.withheld += 1
             return
+        largest = max(map(difference, rows))
         record = {
             "schema": SCHEMA, "stage": self.stage, "failed": failed, "difference": largest,
             "generator": generator, "recipe": recipe, "samples_sha256": hashes, "results": rows,
@@ -142,22 +164,31 @@ class Cases:
 
     def finish(self):
         """Save the largest difference, even when every comparison agreed."""
+        if self.summary is not None:
+            return self.summary
         if self.worst is not None and self.worst not in self.saved:
             self._save(self.worst)
-        summary = {
+        self.summary = {
             "stage": self.stage, "compared": self.compared, "distinct_inputs": len(self.inputs),
             "failed_inputs": self.failures, "withheld": self.withheld,
+            "excused_tie_flips": self.excused,
             "largest_difference": None if self.worst is None else self.rank[1],
             "checked_for_ties": self.tie_checked, "tied": self.tied, "tied_with_sound_in_both": self.tied_sound,
         }
-        write(COUNTED + json.dumps(summary, allow_nan=False))
-        return summary
+        write(COUNTED + json.dumps(self.summary, allow_nan=False))
+        return self.summary
 
 
-def compared(text):
-    """Return how many comparisons finished stages report in a cases file."""
-    return sum(json.loads(line[len(COUNTED):])["compared"]
-               for line in text.splitlines() if line.startswith(COUNTED))
+def counts(text):
+    """Return the counts that each stage reported in a cases file."""
+    return [json.loads(line[len(COUNTED):]) for line in text.splitlines() if line.startswith(COUNTED)]
+
+
+def require_stages(expected):
+    """Fail unless exactly these stages reported, in order, and each compared something."""
+    ran = [stage["stage"] for stage in counts(Path(os.environ[FILE]).read_text(encoding="utf-8")) if stage["compared"]]
+    if ran != list(expected):
+        raise SystemExit(f"Expected comparisons in {', '.join(expected)} but got {', '.join(ran) or 'none'}")
 
 
 @contextmanager
@@ -173,5 +204,5 @@ def published():
             del os.environ[FILE]
             text = path.read_text(encoding="utf-8")
             print(text, end="", flush=True)
-        if not compared(text):
+        if not sum(stage["compared"] for stage in counts(text)):
             raise SystemExit("No comparison with Google ran")

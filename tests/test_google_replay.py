@@ -1,4 +1,6 @@
 """Check that a saved Google comparison replays exactly, with a stand-in for Google's program."""
+from dataclasses import replace
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -77,11 +79,160 @@ def test_a_replay_refuses_other_samples_and_an_empty_file(tools, tmp_path, monke
     assert tools.replay.replay_all(tools.saved.read("no record here")) == 2
 
 
-def test_a_nonfinite_result_is_counted_but_never_saved(tools, tmp_path, monkeypatch):
-    records, summary = compare(tools, tmp_path, monkeypatch, float("nan"))
-    assert records == [] and summary["withheld"] == 1
-    text = (tmp_path / "cases").read_text()
-    assert str(STEREO["freq_hz"]) not in text
+NAN = float("nan")
+
+
+def nan_alone(tools, patch):
+    """Return a nonfinite score only when one channel is scored by itself."""
+    real = tools.driver._torch_eval_channel_with_path
+    patch.setattr(tools.driver, "_torch_eval_channel_with_path",
+                  lambda *a, **k: replace(real(*a, **k), distance=NAN))
+
+
+def nan_in(reduction):
+    def plant(tools, patch):
+        from torchzimtohrli import _api
+        real = _api.distance
+        patch.setattr(_api, "distance", lambda *a, **k: real(*a, **k) * (NAN if k.get("reduction") == reduction else 1))
+    return plant
+
+
+def nan_in_batch(tools, patch):
+    from torchzimtohrli import functional
+    real = functional.zimtohrli
+    patch.setattr(functional, "zimtohrli", lambda x, *a, **k: real(x, *a, **k) * (NAN if x.ndim > 1 else 1))
+
+
+def nan_in_probe(side):
+    def plant(tools, patch):
+        real = tools.driver._classify_channel_divergence
+
+        def classify(*args, **kwargs):
+            result, snap = real(*args, **kwargs)
+            probe = {"cpp_dist": 0.0, "torch_dist": 0.0, "abs_diff": NAN, side: NAN}
+            return replace(result, probes=[probe]), snap
+        patch.setattr(tools.driver, "_classify_channel_divergence", classify)
+    return plant
+
+
+@pytest.mark.parametrize("plant,change", [
+    (lambda tools, patch: None, NAN), (nan_alone, 0.0), (nan_in("none"), 0.0), (nan_in("mean"), 0.0),
+    (nan_in("rms"), 0.0), (nan_in_batch, 0.0), (nan_in_probe("cpp_dist"), 2e-6), (nan_in_probe("torch_dist"), 2e-6),
+], ids=["google", "alone", "none", "mean", "rms", "batch", "google probe", "our probe"])
+def test_any_nonfinite_score_withholds_the_input(tools, tmp_path, monkeypatch, plant, change):
+    with monkeypatch.context() as patch:
+        plant(tools, patch)
+        records, summary = compare(tools, tmp_path, patch, change)
+    assert records == [] and summary["withheld"] == summary["failed_inputs"] == 1
+    assert str(STEREO["freq_hz"]) not in (tmp_path / "cases").read_text()
+
+
+@pytest.mark.parametrize("distance,saved,withheld", [(NAN, 0, 1), (None, 0, 0), (1.0, 1, 0)],
+                         ids=["nonfinite", "crash", "finite"])
+def test_a_failure_while_shortening_reports_counts_and_hides_the_longer_case(
+        tools, tmp_path, monkeypatch, distance, saved, withheld):
+    calls = 0
+
+    def google(ref, est):
+        nonlocal calls
+        calls += 1
+        value, length, path, _ = tools.branches.score(ref, est)
+        if calls > 60:
+            if distance is None:
+                raise RuntimeError("worker stopped")
+            value = distance
+        return SimpleNamespace(distance=value, path_len=length, path_sha256=path)
+
+    path = tmp_path / "cases"
+    monkeypatch.setenv(tools.saved.FILE, str(path))
+    with pytest.raises((SystemExit, RuntimeError)):
+        tools.branches.campaign(google, 20261224, 60)
+    (summary,) = tools.saved.counts(path.read_text())
+    assert calls == 61 and summary["compared"] == 60 + (distance is not None) and summary["withheld"] == withheld
+    records = tools.saved.read(path.read_text())
+    assert len(records) == saved and all(record["failed"] for record in records)
+
+
+@pytest.mark.parametrize("suite", ["adversarial", "tied", "short"])
+def test_a_stage_that_stops_early_still_reports_its_counts(tools, tmp_path, monkeypatch, suite):
+    path, calls = tmp_path / "cases", []
+
+    def evaluate(*args, stats, **kwargs):
+        calls.append(1)
+        raise RuntimeError("worker stopped")
+
+    monkeypatch.setenv(tools.saved.FILE, str(path))
+    monkeypatch.setattr(tools.driver, "_evaluate_pair", evaluate)
+    options = dict(has_cuda=False, abs_tol=1e-6)
+    with pytest.raises(RuntimeError):
+        if suite == "adversarial":
+            tools.driver.run_adversarial_suite(Google(tools), tmp_path, **options)
+        elif suite == "tied":
+            tools.driver.run_tied_suite(Google(tools), tmp_path, seed=1, num_examples=0, **options)
+        else:
+            pytest.importorskip("hypothesis")
+            tools.driver.run_hypothesis_campaign(Google(tools), tmp_path, tier="short", num_examples=2, seed=1,
+                                                 eager_max_samples=0, eager_stride=0, **options)
+    (summary,) = tools.saved.counts(path.read_text())
+    assert calls and summary["stage"] == suite and summary["compared"] == 0
+
+
+def excuse(tools, patch):
+    """Make the tie-flip rule excuse every difference on another path."""
+    real = tools.driver._classify_channel_divergence
+
+    def classify(*args, **kwargs):
+        result, snap = real(*args, **kwargs)
+        return replace(result, classification="dtw_tie_flip"), snap
+    patch.setattr(tools.driver, "_classify_channel_divergence", classify)
+
+
+def test_a_replay_never_excuses_a_tie_flip(tools, tmp_path, monkeypatch, capsys):
+    excuse(tools, monkeypatch)
+    google = Google(tools, 1e-3)
+    (record,), summary = compare(tools, tmp_path, monkeypatch, 1e-3)
+    assert not record["failed"] and summary["excused_tie_flips"] == 2
+    for worker in (None, google):
+        assert tools.replay.replay_all([record], worker) == 1
+    # A different path with an equal score fails too.
+    for row in record["results"]:
+        row["google"] = {**row["torch"], "path_sha256": "0" * 64}
+    assert tools.replay.replay_all([record]) == 1
+    assert "PASS" not in capsys.readouterr().out
+
+
+def test_known_tied_inputs_are_never_excused(tools, tmp_path, monkeypatch):
+    excuse(tools, monkeypatch)
+    monkeypatch.setattr(tools.driver, "KNOWN_TIED_SEEDS", tools.driver.KNOWN_TIED_SEEDS[:1])
+    stats = tools.driver.run_tied_suite(Google(tools, 1e-3), tmp_path, seed=1, num_examples=1, has_cuda=False, abs_tol=1e-6)
+    assert stats["comparisons"]["failed_inputs"] == 1 and stats["comparisons"]["excused_tie_flips"] == 2
+
+
+def test_an_unreadable_record_is_reported_and_the_next_one_replays(tools, tmp_path, monkeypatch, capsys):
+    (good,), _ = compare(tools, tmp_path, monkeypatch, 0.0)
+    bad = [
+        {**good, "schema": 0}, {**good, "generator": {"name": "other"}}, {"schema": 1}, [], {**good, "results": []},
+        {**good, "recipe": {**STEREO, "samples": 10**12}}, {**good, "recipe": {**STEREO, "channels": 10**6}},
+        {**good, "recipe": {**STEREO, "extra": 1}}, {**good, "versions": {}},
+        {**good, "generator": {"name": "branch"}},
+    ]
+    lines = [tools.saved.SAVED + text for text in ["{cut", *map(json.dumps, bad), json.dumps(good)]]
+    path = tmp_path / "log"
+    path.write_text("\n".join(lines))
+    assert tools.replay.replay_all(tools.saved.read(path.read_text())) == 2
+    output = capsys.readouterr().out.splitlines()
+    assert [line.split(" ")[0] for line in output] == ["NOT"] * (len(bad) + 1) + ["PASS"]
+    assert sum("at most 816000 samples" in line for line in output) == 2
+
+
+def test_a_missing_stage_fails(tools, tmp_path, monkeypatch):
+    path = tmp_path / "cases"
+    monkeypatch.setenv(tools.saved.FILE, str(path))
+    path.write_text("".join(f'{tools.saved.COUNTED}{json.dumps({"stage": name, "compared": count})}\n'
+                            for name, count in (("short", 2), ("long", 0))))
+    tools.saved.require_stages(["short"])
+    with pytest.raises(SystemExit, match="Expected comparisons in short, long but got short"):
+        tools.saved.require_stages(["short", "long"])
 
 
 def test_a_planted_tie_defect_is_found_replayed_and_gone_after_repair(tools, tmp_path, capsys):

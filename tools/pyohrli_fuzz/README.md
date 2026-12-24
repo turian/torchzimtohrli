@@ -31,7 +31,7 @@ Because this harness drives Google's C++ code with adversarial inputs, any refer
 - [`fuzz_driver.py`](fuzz_driver.py): Runs startup/state-leakage/816,001-rejection gates, two differential planted controls against Google C++ (`+1e-4` distance bias and off-by-one sample shift), a separate candidate-vs-unmodified-candidate CUDA `--fmad=true` contraction check (on GPU), deterministic boundary/DTW-plateau/stereo checks (`1..816,000` samples), and `Hypothesis` short (`0.01 s–1 s` plus `1..4,097` and `564 ± 1` boundaries) and long (`1 s–17 s`, up to `815,999` and `816,000` samples) discovery campaigns.
 - [`branches.py`](../weekly/branches.py): Steers short inputs toward exact alignment ties, silence, onsets at frame edges, gains down to the smallest subnormal and single frames. We fail if a named branch is never reached, a path differs or a score differs by more than the triage threshold. We otherwise shorten the worst case and save it. We run it in the [weekly workflow](../../.github/workflows/weekly.yml), where GitHub's runner supplies the compiler and Google's source.
 - [`saved_cases.py`](saved_cases.py): Saves comparisons as recipes that rebuild their inputs, and counts the comparisons that ran.
-- [`replay.py`](../weekly/replay.py): Rebuilds saved comparisons and scores them again. The weekly job also uses it to plant a past bug, find it, replay it in a new process and confirm that the real scorer passes.
+- [`replay.py`](../weekly/replay.py): Rebuilds saved comparisons and scores them again. The weekly job also uses it to plant a wrong tie-break, find it, replay it in a new process and confirm that the real scorer passes.
 - [`modal_fuzz.py`](modal_fuzz.py): Modal launcher (`uv run --script tools/pyohrli_fuzz/modal_fuzz.py`). Dry-runs staging unless `--run` is passed.
 
 ## Tie-flip classification
@@ -46,7 +46,7 @@ Whenever `|torch - cpp|` exceeds the triage threshold (`--abs-tol`), we compare 
 
 ## Saved comparisons
 
-The weekly log keeps the first five failing inputs of each stage and the largest difference of every stage, including stages that pass. Each `Saved comparison` line holds the recipe with the input's own seed, a hash of the generator's source, SHA-256 hashes of the samples, both scores and paths, and the versions used. We save no samples and no campaign seed. We never save an input with a nonfinite score, because it may be security-relevant. We count it as `withheld`.
+The weekly log keeps the first five failing inputs of each stage and the largest difference of every stage, including stages that pass. Each `Saved comparison` line holds the recipe with the input's own seed, a hash of the generator's source, SHA-256 hashes of the samples, both scores and paths, and the versions used. We save no samples and no campaign seed. We withhold an input if any of its scores is nonfinite, because it may be security-relevant. We only count it, as `withheld`.
 
 To score the saved inputs again with the scorer in this checkout, save the job log to a file and run:
 
@@ -54,19 +54,19 @@ To score the saved inputs again with the scorer in this checkout, save the job l
 make google-replay CASE=weekly.log
 ```
 
-Each input passes (exit 0), still differs from Google (exit 1) or could not be measured (exit 2). We first rebuild the samples and stop if any hash differs. We compare with the saved Google scores, so the replay needs no C++ compiler. To run Google's program again too, build the worker and pass `--worker` to `replay.py`.
+We print one line per record: `PASS`, `FAIL` or `NOT MEASURED`. An input passes only if it follows Google's path and its score is within the triage threshold, so a replay never excuses a tie flip. `replay.py` exits 0 if all pass, 1 if one fails and 2 if one could not be measured. `make` turns 1 into 2, so read the printed lines. We first rebuild the samples and skip the record if any hash differs, it cannot be read or it asks for more samples than the scorer accepts. We compare with the saved Google scores, so the replay needs no C++ compiler. To run Google's program again too, build the worker and pass `--worker` to `replay.py`.
 
-Each stage also prints a `Comparisons` line with the number of scores compared, distinct inputs and exactly tied inputs. A run that compared nothing fails.
+Each stage also prints a `Comparisons` line with the number of scores compared, distinct inputs, exactly tied inputs and excused tie flips, also when the stage fails. The weekly job fails unless all nine stages compared something.
 
 ## Exactly tied alignment costs
 
 When two alignment steps cost exactly the same, one rounding difference can choose another path and change the score. In 800 inputs from the branch campaign, 157 had an exact tie on the path and 88 of those had sound in both clips. That campaign still missed the position bug of published `0.9.0` to `0.9.5` when we planted it, so ties alone do not expose such a bug.
 
-We therefore added `tied_clicks`: quiet clicks on frame boundaries, which tie about half the time, followed by loud clicks that turn a wrong path into a wrong score. Six of its first 20,000 seeds expose the position bug. Every run compares those six with Google. The weekly job also plants a wrong tie-break in a copy of the scorer, checks that they find it, replays the saved inputs in a new process and checks that they pass on the real scorer.
+We therefore added `tied_clicks`: quiet clicks on frame boundaries, which tie about half the time, followed by loud clicks that turn a wrong path into a wrong score. Six of its first 20,000 seeds expose the position bug. The weekly job compares those six with Google and never excuses them as tie flips. The weekly job also plants a wrong tie-break in a copy of the scorer, checks that they find it, replays the saved inputs in a new process and checks that they pass on the real scorer.
 
-Fresh tied inputs found another difference. In 300 of them, 5 took a different path from Google and 3 of those changed the score, by up to `0.00098`. An earlier run found one of `0.0011`. Given Google's own loudness frames, our alignment chose Google's path for every one. The frames themselves differ by up to three float32 steps, mostly because `torch.addcmul` rounds once on AVX2 and AVX-512 where Google's SSE2 build rounds twice. A few bins still differ without it, and we have not found why. We measured this with a Clang build of Google's program, not the GCC build that the weekly job uses.
+Google's own result on a tied input depends on how its program is built, because the C library sets the last bits of `cosf`, `sinf`, `logf` and `expf`. Zig links its own copies of these functions. A Clang build through Zig took another path than glibc on six tied inputs we checked, and changed four of the scores by up to `0.0011`. With glibc, Google matched our scores and paths on all six. Each saved comparison therefore names the compiler, the C library and a hash of these four functions' results. Compare those before treating a difference as a scorer bug.
 
-Until the frames agree, the weekly job compares only the six known inputs. To search fresh ones, which can fail for this reason, run `fuzz_driver.py --worker-bin BIN --mode tied --tied-examples 300 --seed 77`.
+The weekly job compares only the six known inputs. To search fresh ones, run `fuzz_driver.py --worker-bin BIN --mode tied --tied-examples 300 --seed 77`. With glibc 2.41, those 300 followed Google's path and differed by at most `6e-8`. On [4,096 others](https://github.com/turian/torchzimtohrli/issues/421), one path differed, and Google's own AVX2 build also differed on one. A difference there can be a rounding difference rather than a bug.
 
 ## Usage
 

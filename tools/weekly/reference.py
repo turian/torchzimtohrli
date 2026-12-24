@@ -13,7 +13,11 @@ sys.path[:0] = [str(HARNESS), str(Path(__file__).resolve().parent)]
 import modal_fuzz as build
 import branches
 import replay
+import saved_cases
 from fuzz_driver import DEFAULT_RLIMIT_AS_MB, PersistentPyohrliWorker, build_worker_command
+
+# The stages that must report comparisons, in the order main() runs them.
+STAGES = ("adversarial", "tied", "short", "long", "tied", "short", "long", "branches", "branches")
 
 
 def campaign(directory, binary, mode, seed, short, long):
@@ -63,11 +67,10 @@ def main():
             if worker.unexpected_restart_count:
                 raise SystemExit("The reference worker restarted unexpectedly")
         replay.control(binary)
+        saved_cases.require_stages(STAGES)
         print("Completed CPU campaign replay seed", rotating)
 
 
 if __name__ == "__main__":
-    from saved_cases import published
-
-    with published():
+    with saved_cases.published():
         main()

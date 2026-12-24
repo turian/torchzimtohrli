@@ -110,7 +110,7 @@ def compare(google, case, cases=None):
             "backend": "cpu/torch", "channel": 0,
             "google": saved_cases.result(float32_to_hex(expected.distance), expected.path_len, expected.path_sha256),
             "torch": saved_cases.result(float32_to_hex(value), length, path),
-        }], failed=not same_path or not difference <= DEFAULT_ABS_TOL)
+        }], failed=not same_path or not difference <= DEFAULT_ABS_TOL, scores=(value, expected.distance))
     return difference, same_path, hit
 
 
@@ -135,29 +135,32 @@ def campaign(google, seed, count):
     worst, largest, reached, failed, exact = None, -1.0, Counter(), Counter(), 0
     pins = (os.environ.get("GITHUB_SHA", "local"), GOOGLE_ZIMTOHRLI_COMMIT, HIGHWAY_COMMIT,
             getattr(google, "compiler", None))
-    cases = saved_cases.Cases("branches", *pins)
-    for index in range(count):
-        case = recipe(seed, index)
-        difference, same_path, hit = compare(google, case, cases)
-        reached.update(hit)
-        cases.ties("exact tie" in hit, "exact tie with sound in both" in hit)
-        exact += difference == 0
-        failed["path"] += not same_path
-        # Written so that a nonfinite difference also fails.
-        failed["score"] += not difference <= DEFAULT_ABS_TOL
-        if difference > largest:
-            worst, largest = case, difference
-    if failed.total():
-        cases.finish()
-        raise SystemExit(f"Branch campaign failed ({failed['path']} paths, {failed['score']} scores). "
-                         "Saved comparisons replay finite failures. Investigate the rest privately.")
-    missing = [name for name in BRANCHES if not reached[name]]
-    if missing:
-        cases.finish()
-        raise SystemExit(f"Branch campaign never reached: {', '.join(missing)}")
-    print("branch examples", count, "exact scores", exact, "reached", json.dumps(reached), flush=True)
-    worst, largest = minimize(google, worst, largest, cases)
-    cases.finish()
+    with saved_cases.Cases("branches", *pins) as cases:
+        for index in range(count):
+            case = recipe(seed, index)
+            difference, same_path, hit = compare(google, case, cases)
+            reached.update(hit)
+            cases.ties("exact tie" in hit, "exact tie with sound in both" in hit)
+            exact += difference == 0
+            failed["path"] += not same_path
+            # Written so that a nonfinite difference also fails.
+            failed["score"] += not difference <= DEFAULT_ABS_TOL
+            if difference > largest:
+                worst, largest = case, difference
+        if failed.total():
+            raise SystemExit(f"Branch campaign failed ({failed['path']} paths, {failed['score']} scores). "
+                             "Saved comparisons replay finite failures. Investigate the rest privately.")
+        missing = [name for name in BRANCHES if not reached[name]]
+        if missing:
+            raise SystemExit(f"Branch campaign never reached: {', '.join(missing)}")
+        print("branch examples", count, "exact scores", exact, "reached", json.dumps(reached), flush=True)
+        try:
+            worst, largest = minimize(google, worst, largest, cases)
+        except BaseException:
+            # Only a finite failure may name the longer case that we were shortening.
+            if cases.withheld or not cases.failures:
+                cases.worst = None
+            raise
     print("Worst branch case", json.dumps({"difference_in_2^-24": largest * 2**24, **worst}), flush=True)
     return worst, largest
 
