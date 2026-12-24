@@ -124,6 +124,21 @@ drive SHA-256 was `73a381c85384143a01911f8cc58bf5120e4883a5b057dde49f94c1b8d4378
 and the coefficient SHA-256 was `7d46e98f126d99063aed0ba9b491cf5371ca71669b646abcf24f2ce1a3366d71`.
 These two observations leave other inputs and dispatch modes untested.
 
+## Grouping the resonator's two products
+
+The resonator multiplies its two state vectors separately. We test whether one
+[grouped call](../benchmarks/resonator_products.py) is faster, on synthetic
+operands, without changing the scorer:
+
+```sh
+uv run --locked --offline --no-sync python -m benchmarks.resonator_products --device cpu
+```
+
+The run requires bit-identical state traces (exit 1 otherwise) and exits 2 when
+CUDA is requested but unavailable. It reports raw timings for both methods and
+keeps the speedup verdict blocked. It says nothing about FIR, filterbank or
+scoring throughput.
+
 ## Timing an excerpt
 
 ```sh

@@ -16,9 +16,6 @@ supported-markers = [
 exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
 exclude-newer-span = "P14D"
 
-[manifest]
-constraints = [{ name = "torchmetrics", specifier = "==1.9.0" }]
-
 [[package]]
 name = "filelock"
 version = "4.3.2"

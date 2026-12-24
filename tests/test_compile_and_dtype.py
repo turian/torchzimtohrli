@@ -209,6 +209,94 @@ for name, expected_fn, fn in [
 """
 
 
+# The limit docs/api.md documents: before PyTorch 2.12 a compiled jacrev or vjp over our score
+# can return zeros. These are observations of PyTorch, pinned so that that page stays accurate.
+_COMPILED_JACOBIAN_LIMIT_SCRIPT = r"""
+import torch
+from torchzimtohrli import zimtohrli
+
+idx = torch.arange(1200, dtype=torch.float32)
+target = 0.3 * torch.sin(idx * 0.13)
+preds = target * 0.8 + 0.01 * torch.sin(idx * 0.57)
+
+def score(x):
+    return zimtohrli(x, target)
+
+affected = torch.torch_version.TorchVersion(torch.__version__) < "2.12"
+
+def vjp(f):
+    def pullback(x):
+        value, pull = torch.func.vjp(f, x)
+        return pull(torch.ones_like(value))[0]
+    return pullback
+
+def compiled(f):
+    return torch.compile(f, backend="aot_eager")
+
+def check(name, got, want, zero):
+    assert want.any(), f"{name}: eager result is zero"
+    if zero:
+        assert not got.any(), f"{name}: expected the documented zeros, got max {got.abs().max()}"
+    else:
+        assert torch.allclose(got, want, rtol=1e-6, atol=0), f"{name}: differs from eager"
+
+def later(name, zero):
+    # A function without our package, compiled afterwards, on an input of the same shape.
+    check(name, compiled(torch.func.jacrev(lambda a: a**2))(preds), torch.func.jacrev(lambda a: a**2)(preds), zero)
+
+def more(x):
+    return 3 - score(x) * 2 + x.square().mean()
+
+# Uncompiled transforms leave nothing behind.
+torch.func.jacrev(more)(preds)
+later("after an eager jacrev", zero=False)
+
+def model_then_score(x):
+    return score((x * 0.9).clamp(-0.875, 0.875))
+
+# The score alone, or after a model, is right on every call. Later compiled calls are not.
+for name, f in (("the score alone", score), ("a model then the score", model_then_score)):
+    torch._dynamo.reset()
+    eager = torch.func.jacrev(f)
+    fn = compiled(eager)
+    for call in ("first", "second"):
+        check(f"{call} jacrev of {name}", fn(preds), eager(preds), zero=False)
+    later(f"after jacrev of {name}", zero=affected)
+    torch._dynamo.reset()
+    later("after torch._dynamo.reset()", zero=False)
+
+for name, transform, zero in (
+    ("jacrev", torch.func.jacrev, affected),
+    ("vjp", vjp, affected),
+    ("grad", torch.func.grad, False),
+):
+    torch._dynamo.reset()
+    check(f"{name} with arithmetic after the score", compiled(transform(more))(preds), transform(more)(preds), zero)
+
+# After such a call, a newly compiled jacrev of the score alone can return zeros too.
+torch._dynamo.reset()
+compiled(torch.func.jacrev(more))(preds)
+alone = torch.func.jacrev(score)
+check("jacrev of the score alone after damage", compiled(alone)(preds), alone(preds), zero=affected)
+
+# The damage reaches any other compiled jacrev, also one compiled earlier and new ones on another
+# input shape. torch._dynamo.reset() clears it, until the next compiled jacrev over our score.
+longer = (torch.cat([preds, preds[:300]]), torch.cat([target, target[:300]]))
+seven = torch.linspace(0.5, 1.5, 7)
+for stage in ("in a fresh compiler", "after torch._dynamo.reset()"):
+    torch._dynamo.reset()
+    square = torch.func.jacrev(lambda a: a**2)
+    early = compiled(square)
+    check(f"{stage}: jacrev compiled before our score", early(preds), square(preds), zero=False)
+    for x, y in ((preds, target), longer):
+        eager = torch.func.jacrev(lambda a: zimtohrli(a, y))
+        check(f"{stage}: jacrev of the score on {x.numel()} samples", compiled(eager)(x), eager(x), zero=False)
+    check(f"{stage}: the same earlier jacrev", early(preds), square(preds), zero=affected)
+    new = torch.func.jacrev(lambda a: a**2)
+    check(f"{stage}: a new jacrev on 7 samples", compiled(new)(seven), new(seven), zero=affected)
+"""
+
+
 _METRIC_COMPILE_SCRIPT = r"""
 import inspect
 import sys
@@ -324,14 +412,86 @@ def test_public_entries_carry_compiler_disable_marker():
         assert getattr(fn, "_torchdynamo_disable", False) is True, f"{fn!r} missing compiler.disable"
         assert getattr(fn, "_torchdynamo_disable_msg", None) == _COMPILE_DISABLE_REASON
         assert getattr(fn, "_torchdynamo_disable_recursive", False) is True
-        orig = getattr(fn, "_torchdynamo_orig_callable", None)
-        assert callable(orig) and orig is not fn
+        # torch.compile(fn) would follow this attribute and trace the scorer.
+        assert not hasattr(fn, "_torchdynamo_orig_callable")
 
 
 @_REQUIRES_COMPILE
 def test_torch_compile_aot_eager_and_fullgraph_functional_with_planted_control():
     """Outer compiled ops around zimtohrli/distance/distance_batch match eager bitwise and reject fullgraph."""
     _run_compile_subprocess(_FUNCTIONAL_COMPILE_SCRIPT)
+
+
+@_REQUIRES_COMPILE
+@pytest.mark.skipif(
+    torch.torch_version.TorchVersion(torch.__version__) < "2.6",
+    reason="the compiled Jacobian limit is unmeasured before PyTorch 2.6",
+)
+def test_compiled_jacobian_limit_is_as_documented():
+    _run_compile_subprocess(_COMPILED_JACOBIAN_LIMIT_SCRIPT)
+
+
+_DIRECT_COMPILE_SCRIPT = r"""
+import torch
+from torchzimtohrli import zimtohrli, zimtohrli_details
+from torchzimtohrli._api import distance, distance_batch
+
+ref = torch.linspace(-0.75, 0.75, 16, dtype=torch.float32)
+est = (ref.roll(5) * 0.65).contiguous()
+
+graphs = []
+
+def backend(graph_module, example_inputs):
+    graphs.append(graph_module)
+    return graph_module.forward
+
+# Passing an entry point itself to torch.compile must not trace its internals.
+# With dynamic=True the traced scorer also raised a RecursionError.
+# With fullgraph=True there is no frame to compile. PyTorch 2.13 refuses that,
+# and 2.7 to 2.12 run the function eagerly. Before 2.7, torch.compile cannot skip
+# our wrapper's frame, so it rejects the disabled function the wrapper calls.
+version = tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2])
+refuses = version >= (2, 13)
+rejects = version < (2, 7)
+
+for dynamic in (False, True):
+    for name, fn, args, kwargs in [
+        ("zimtohrli", zimtohrli, (est, ref), {}),
+        ("zimtohrli_details", zimtohrli_details, (), {"reference": ref, "degraded": est}),
+        ("distance", distance, (ref, est), {}),
+        ("distance_batch", distance_batch, (ref[None, None], est[None, None]), {}),
+    ]:
+        torch._dynamo.reset()
+        out = torch.compile(fn, backend=backend, dynamic=dynamic)(*args, **kwargs)
+        want = fn(*args, **kwargs)
+        if name == "zimtohrli_details":
+            out, want = out.distance, want.distance
+        assert torch.equal(out, want), name
+        assert not graphs, f"{name}: torch.compile traced {len(graphs)} graphs inside the scorer"
+
+        torch._dynamo.reset()
+        whole = torch.compile(fn, backend=backend, dynamic=dynamic, fullgraph=True)
+        try:
+            out = whole(*args, **kwargs)
+        except RuntimeError as exc:
+            if rejects:
+                assert isinstance(exc, torch._dynamo.exc.Unsupported), f"{name}: {exc!r}"
+                # distance and distance_batch are reported under their own names.
+                assert f"<function {name} at" in str(exc), f"{name}: {exc!r}"
+            else:
+                assert refuses and "found no compiled frames" in str(exc), f"{name}: {exc!r}"
+        else:
+            assert not (refuses or rejects), f"{name}: expected RuntimeError from fullgraph=True"
+            if name == "zimtohrli_details":
+                out = out.distance
+            assert torch.equal(out, want), name
+        assert not graphs, f"{name}: fullgraph=True traced {len(graphs)} graphs inside the scorer"
+"""
+
+
+@_REQUIRES_COMPILE
+def test_compiling_an_entry_point_itself_traces_nothing():
+    _run_compile_subprocess(_DIRECT_COMPILE_SCRIPT)
 
 
 def test_compiler_disable_preserves_torch_func_and_forward_ad():

@@ -152,7 +152,8 @@ environments alongside the qualification receipts:
    fail-closed out-of-bounds negative control.
 4. **Multi-GPU device and stream isolation.** We run `tests/test_cuda_multigpu.py`
    on a multi-GPU host (`2×L40S` via `--gpu L40S:2`) with CUPTI device and
-   stream-ID assertions.
+   stream-ID assertions. Our recorded pairs (L4 and L40S) have no NVLink, so NVLink
+   pairs with peer access enabled are untested.
 
 We keep restricted inputs, predictions and private worker details out of public artifacts.
 

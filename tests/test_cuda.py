@@ -58,7 +58,7 @@ def _compare_decisions(cpu, cuda, order):
         assert n == m, f"{where} path length CPU={n} CUDA={m}"
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, CUDA parity checks remain unmeasured")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, CUDA parity checks remain unmeasured: https://github.com/turian/torchzimtohrli/issues/22")
 def test_cuda_public_batch_has_no_fallback_or_per_frame_scalar_reads():
     a, x = waveform_pair(1137)
     device = torch.device("cuda", torch.cuda.current_device())
@@ -96,7 +96,7 @@ def test_cuda_public_batch_has_no_fallback_or_per_frame_scalar_reads():
         )
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, CUDA parity checks remain unmeasured")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable, CUDA parity checks remain unmeasured: https://github.com/turian/torchzimtohrli/issues/22")
 @torch.no_grad()
 def test_cuda_strided_stereo_matches_standalone_cpu_and_preserves_operand_roles():
     device = torch.device("cuda", torch.cuda.current_device())

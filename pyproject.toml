@@ -44,9 +44,6 @@ test = ["pytest==9.2.0", "packaging==26.4"]
 
 [tool.uv]
 exclude-newer = "14 days"
-constraint-dependencies = [
-    "torchmetrics==1.9.0",
-]
 environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64' and python_version >= '3.12'",
     "sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.12'",

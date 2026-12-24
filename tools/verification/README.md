@@ -52,6 +52,10 @@ that `Zimtohrli` returns around a manual `sync()`, its totals after an
 interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
 `load_state_dict()` do while the metric is synced.
 
+We use `observe_metric_transforms.py` with `verify_wheel.py` to record whether
+`Zimtohrli` state written inside `torch.func.grad` or `jvp` still holds
+transform wrappers, and whether the metric can then be copied and pickled.
+
 ## Replay controls from inputs alone
 
 We use `observe_controls.py` and `observe_resonator.py` with `verify_wheel.py`
@@ -65,6 +69,15 @@ the environment. For the resonator we supply `waveforms` and the split `widths`
 and return both FIRs, both states and the drive. In a separate run we supply
 `drives`, `widths` and alternate last samples as `tails`, and return the whole
 and split frame energies and the carry before the last sample.
+
+## Score pairs with pinned Google
+
+We use `observe_google_scores.py` to score supplied mono pairs with the Google
+build that [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/issues/399)
+prepares. We pass the build directory, the pair directory and the pair names.
+We return the path and SHA-256 digest of both loaded Google modules and one
+score per pair, without clipping. We refuse nonfinite samples. The verifier
+checks the digests against its build and compares the scores.
 
 ## Observe a public gradient
 
