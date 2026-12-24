@@ -43,6 +43,15 @@ rolling matrix and path walk. NSIM includes the gather. The fold computes
 one minus similarity, checks finiteness and restores the public shape.
 We keep channels separate. CPU transfers can be no-ops.
 
+The three source digests cover different files. `stages_sha256` hashes
+`benchmarks/stages.py`. `harness_sha256` hashes `benchmarks/measure.py`, which
+supplies the inputs and the public control. `scorer_sha256` hashes the names
+and contents of the top-level Python files of the installed `torchzimtohrli`
+package, including `_cuda_fused.py` with its CUDA kernel source. None of the
+three covers Torch's compiled libraries or identifies the wheel, so we need
+the wheel digest as well. In a `benchmarks/measure.py` record,
+`harness_sha256` covers that one file.
+
 We synchronize CUDA at both edges of each wall timer. We check stage dtype,
 device and finiteness outside the timers. We report the extra peak allocated
 CUDA bytes above each stage’s entry value, including temporary tensors.
