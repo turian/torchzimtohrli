@@ -3,10 +3,13 @@
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 import zipfile
 from pathlib import Path
@@ -155,9 +158,91 @@ class Promotion(unittest.TestCase):
         self.assertTrue(all(step > 0 for step in sleeps))
         self.assertEqual(sleeps, sorted(sleeps), "backoff delays should be non-decreasing")
         self.assertGreaterEqual(sum(sleeps), 180)
-        self.assertIn('elif [[ "$code" != 404 ]]; then exit 1; fi', served)
         self.assertIn('test "$code" = 200', served)
         self.assertIn("jq -e '.urls | length == 2' index.json", served)
+
+    def run_served(self, answers, *, changed_wheel=False):
+        """Run the served script against a fake PyPI. Repeat the last answer once the rest are used."""
+        workflow = (dist.ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
+        served = workflow.partition("\n  served:\n")[2]
+        script = textwrap.dedent(served.partition("        run: |\n")[2])
+        files = {name: f"bytes of {name}".encode() for name in dist.ARCHIVES}
+        index = {"urls": [
+            {"filename": name, "digests": {"sha256": digest(data)}, "yanked": False,
+             "url": f"https://files.pythonhosted.org/{name}"}
+            for name, data in files.items()
+        ]}
+        sdist, wheel = (next(n for n in files if n.endswith(end)) for end in (".tar.gz", ".whl"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "answers").write_text("\n".join(answers) + "\n")
+            (root / "full.json").write_text(json.dumps(index))
+            (root / "partial.json").write_text(json.dumps({"urls": index["urls"][:1]}))
+            for name, data in files.items():
+                (root / f"served-{name}").write_bytes(
+                    b"changed" if changed_wheel and name == wheel else data
+                )
+            (root / "bin").mkdir()
+            stubs = {
+                "curl": '''
+                    [[ " $* " == *" --max-time "* ]] || { echo "curl has no time limit" >&2; exit 99; }
+                    while (( $# )); do
+                      case "$1" in
+                        -o) out=$2; shift ;;
+                        https://*) url=$1 ;;
+                      esac
+                      shift
+                    done
+                    if [[ "$url" == https://files.pythonhosted.org/* ]]; then
+                      cp "served-${url##*/}" "$out"; exit
+                    fi
+                    answer=$(head -n 1 answers)
+                    if (( $(wc -l < answers) > 1 )); then
+                      tail -n +2 answers > rest; mv rest answers
+                    fi
+                    case "$answer" in
+                      timeout) printf 000; exit 28 ;;
+                      full|partial) cp "$answer.json" "$out"; printf 200 ;;
+                      *) echo '<html>' > "$out"; printf '%s' "$answer" ;;
+                    esac
+                ''',
+                "sleep": 'echo "$1" >> sleeps',
+            }
+            for name, body in stubs.items():
+                stub = root / "bin" / name
+                stub.write_text("#!/usr/bin/env bash\n" + textwrap.dedent(body))
+                stub.chmod(0o755)
+            (root / "sleeps").touch()
+            # GitHub runs `shell: bash` steps with these options.
+            result = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                cwd=root, capture_output=True, text=True, timeout=60,
+                env={"PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                     "SDIST": digest(files[sdist]), "WHEEL": digest(files[wheel])},
+            )
+            sleeps = [int(value) for value in (root / "sleeps").read_text().split()]
+        return result, sleeps
+
+    @unittest.skipUnless(sys.platform == "linux", "the publishing script needs GNU sha256sum")
+    def test_served_check_retries_temporary_errors_and_rejects_wrong_results(self):
+        workflow = (dist.ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
+        delays = [int(v) for v in re.search(r"delays=\(([^)]+)\)", workflow).group(1).split()][:-1]
+        for answers in (["full"], ["503", "full"], ["timeout", "404", "502", "partial", "full"]):
+            with self.subTest(answers=answers):
+                result, sleeps = self.run_served(answers)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(sleeps, delays[: len(answers) - 1])
+        # An outage, a missing release or a missing file outlasts the window and fails.
+        for answer in ("503", "404", "timeout", "partial"):
+            with self.subTest(answer=answer):
+                result, sleeps = self.run_served([answer])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(sleeps, delays)
+        # Any other status fails at once, and changed bytes are never accepted.
+        result, sleeps = self.run_served(["403", "full"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(sleeps, [])
+        self.assertNotEqual(self.run_served(["full"], changed_wheel=True)[0].returncode, 0)
 
     def test_staging_provenance_binds_workflow_path_run_attempt_and_artifact_name(self):
         repo = "turian/torchzimtohrli"

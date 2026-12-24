@@ -15,6 +15,8 @@ from torchzimtohrli import zimtohrli
 
 _SENTINEL_SIZE = 0xFFFFFFFF
 _WAVE_FORMAT_PCM = 1
+_WAVE_FORMAT_EXTENSIBLE = 0xFFFE
+_PCM_SUBFORMAT = bytes.fromhex("0100000000001000800000aa00389b71")
 _SAMPLE_RATE = 48_000
 _MAX_FRAMES = 816_000
 _MAX_FILE_BYTES = 512 * 1024 * 1024
@@ -130,12 +132,19 @@ def read_pcm16(path: Path | str) -> torch.Tensor:
             format_tag, channels, sample_rate, byte_rate, block_align, bits_per_sample = (
                 struct.unpack_from("<HHIIHH", payload, 0)
             )
+            if format_tag == _WAVE_FORMAT_EXTENSIBLE:
+                if chunk_size != 40 or struct.unpack_from("<H", payload, 16)[0] != 22:
+                    raise ValueError(f"{wav_path}: invalid extensible fmt chunk")
+                if payload[24:40] == _PCM_SUBFORMAT:
+                    if struct.unpack_from("<H", payload, 18)[0] != bits_per_sample:
+                        raise ValueError(f"{wav_path}: valid bits differ from the sample size")
+                    format_tag = _WAVE_FORMAT_PCM
+            elif format_tag == _WAVE_FORMAT_PCM and chunk_size not in (16, 18):
+                raise ValueError(f"{wav_path}: invalid fmt chunk size {chunk_size}")
             if format_tag != _WAVE_FORMAT_PCM or channels not in (1, 2) or bits_per_sample != 16:
                 raise ValueError(f"{wav_path}: expected uncompressed mono or stereo PCM16")
             if sample_rate != _SAMPLE_RATE:
                 raise ValueError(f"{wav_path}: expected 48000 Hz")
-            if chunk_size not in (16, 18):
-                raise ValueError(f"{wav_path}: invalid fmt chunk size {chunk_size}")
             if chunk_size == 18 and struct.unpack_from("<H", payload, 16)[0] != 0:
                 raise ValueError(f"{wav_path}: non-zero cbSize in PCM fmt chunk")
             expected_block_align = channels * 2

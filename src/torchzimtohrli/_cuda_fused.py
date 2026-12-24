@@ -183,19 +183,23 @@ def _normalize_device(device: torch.device) -> torch.device:
 
 
 def _decode_cuda_version(version: int) -> tuple[int, int] | None:
-    if version <= 0:
+    # A value outside CUDA's 1000 * major + 10 * minor encoding is unreadable.
+    if not 0 < version < 100_000:
         return None
     return version // 1000, (version % 1000) // 10
 
 
 def _nvrtc_version(nvrtc) -> tuple[int, int]:
-    major, minor = _checked(nvrtc.nvrtcVersion())
-    return int(major), int(minor)
+    try:
+        major, minor = _checked(nvrtc.nvrtcVersion())
+        return int(major), int(minor)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"cuda_fused could not read the NVRTC version: {exc}") from exc
 
 
 def _driver_cuda_version() -> tuple[int, int] | None:
     """Return the host CUDA driver version as (major, minor), or None if unavailable."""
-    missing: tuple[type[BaseException], ...] = (ImportError, OSError)
+    missing: tuple[type[BaseException], ...] = (ImportError, OSError, RuntimeError)
     try:
         from cuda.pathfinder import DynamicLibNotFoundError
     except (ImportError, OSError):
@@ -207,18 +211,20 @@ def _driver_cuda_version() -> tuple[int, int] | None:
             missing = (*missing, DynamicLibNotFoundError)
     try:
         from cuda.bindings import driver
-    except missing:
+    except missing as exc:
+        if _is_oom_error(exc):
+            raise
         driver = None
     if driver is not None:
         query = getattr(driver, "cuDriverGetVersion", None)
         if callable(query):
             try:
                 status, version = query()
-            except missing:
-                pass
-            else:
                 if status == 0:
                     return _decode_cuda_version(int(version))
+            except (*missing, TypeError, ValueError) as exc:
+                if _is_oom_error(exc):
+                    raise
     try:
         lib = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
         raw = ctypes.c_int()
@@ -339,12 +345,24 @@ def _unavailable_reason(device: torch.device) -> str | None:
         return str(exc)
     except (ImportError, OSError, DynamicLibNotFoundError):
         return _UNAVAILABLE
+    except RuntimeError as exc:
+        if _is_oom_error(exc):
+            raise
+        # Automatic dispatch warns and falls back. An explicit request raises this reason.
+        return f"cuda_fused could not check the CUDA device, driver and NVRTC ({exc})"
     return None
+
+
+# Hand the reason from a probe to the cache on the same thread. A second query
+# might succeed and lose it. The uncached probe leaves every cache unchanged.
+_probe_result = threading.local()
 
 
 def _probe_available(device: torch.device) -> bool:
     """Check compiler and launcher availability without compiling a kernel."""
-    return _unavailable_reason(device) is None
+    reason = _unavailable_reason(device)
+    _probe_result.reason = reason
+    return reason is None
 
 
 class _CacheInfo(NamedTuple):
@@ -420,8 +438,12 @@ def _available_cached(device: torch.device) -> bool:
             with _available_locks_guard:
                 _available_hits += 1
             return cached
+        _probe_result.reason = None
         result = _probe_available(device)
+        reason = _probe_result.reason
         with _available_locks_guard:
+            if not result and reason is not None and reason != _UNAVAILABLE:
+                _load_failure_cache[device] = reason
             _available_cache[device] = result
             _available_misses += 1
         return result
