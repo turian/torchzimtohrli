@@ -12,9 +12,8 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from . import _resonator
 from ._nsim import _sqrt_f32
-from ._resonator import _plain_reverse, _private_saves, _refuse_inner_graph
+from ._resonator import _adjoint_operands, _saved_tensors_hooks_active
 
 _BLOCK = 564
 # Samples per group in the adjoint. Whole frames made temporaries large enough
@@ -275,14 +274,9 @@ def frame_energy(drive: Tensor, *, chunk_size: int | None = None) -> Tensor:
     if type(chunk_size) is not int or chunk_size < 1:
         raise ValueError("chunk_size must be a positive integer")
     coeff = _coefficients(drive.device)
-    with _private_saves(drive) as latest:
-        # The adjoint holds the coefficients constant.
-        if _plain_reverse(drive) and not any(c.requires_grad for c in coeff):
-            if latest is None:
-                return _FrameEnergy.apply(drive, coeff, chunk_size)
-            with torch.autograd.graph.saved_tensors_hooks(_resonator._same, latest):
-                return _UntapedFrameEnergy.apply(drive, coeff, chunk_size)
-        energy = _run(drive, coeff, chunk_size)
-        if latest is not None:
-            _refuse_inner_graph(energy)
-        return energy
+    operands = _adjoint_operands(drive)
+    # The adjoint holds the coefficients constant.
+    if operands is None or any(c.requires_grad for c in coeff):
+        return _run(drive, coeff, chunk_size)
+    node = _UntapedFrameEnergy if _saved_tensors_hooks_active() else _FrameEnergy
+    return node.apply(*operands, coeff, chunk_size)
