@@ -17,7 +17,7 @@ import torch
 from torch import Tensor
 
 from . import _filterbank, _resonator
-from ._inputs import _needs_grad, check_extent
+from ._inputs import _compiler_disable, _needs_grad, check_extent
 
 # One thread per output sample. Preserve the four groups of eight products,
 # including the right-hand zero padding within each individual waveform.
@@ -883,6 +883,7 @@ class _Frontend(torch.autograd.Function):
         return signal, energy
 
     @staticmethod
+    @_compiler_disable
     def backward(ctx, grad_signal, grad_energy):
         pcm, signal = ctx.saved_tensors
         create_graph = torch.is_grad_enabled()

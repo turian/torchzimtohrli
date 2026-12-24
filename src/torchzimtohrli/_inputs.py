@@ -1,6 +1,8 @@
 """Validate waveforms before any scoring allocation or change of shape."""
 
 from contextlib import AbstractContextManager, nullcontext
+from functools import wraps
+import sys
 
 import torch
 from torch import Tensor
@@ -14,6 +16,50 @@ _MAX_GRAD_LANE_SAMPLES = 16_384
 _is_functorch_wrapped = getattr(torch._C._functorch, "is_functorch_wrapped_tensor", lambda _: False)
 _is_batched = getattr(torch._C._functorch, "is_batchedtensor", lambda _: False)
 _get_unwrapped = getattr(torch._C._functorch, "get_unwrapped", lambda _: None)
+
+
+_COMPILE_DISABLE_REASON = (
+    "torchzimtohrli executes eagerly to preserve its exact numerical profile "
+    "and CUDA kernel dispatch"
+)
+
+
+def _skip_code_recursively(code) -> None:
+    """Skip wrapper and callees in C++ eval_frame without importing torch._dynamo."""
+    dynamo_c = getattr(torch._C, "_dynamo", None)
+    eval_frame = getattr(dynamo_c, "eval_frame", None)
+    set_strategy = getattr(eval_frame, "set_code_exec_strategy", None)
+    strategy_cls = getattr(eval_frame, "_FrameExecStrategy", None)
+    action_cls = getattr(eval_frame, "_FrameAction", None)
+    if set_strategy is not None and strategy_cls is not None and action_cls is not None:
+        set_strategy(code, strategy_cls(action_cls.SKIP, action_cls.SKIP))
+
+
+def _compiler_disable(fn):
+    """Disable TorchDynamo lazily so importing torchzimtohrli never imports torch._dynamo."""
+    disabled = None
+
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        nonlocal disabled
+        if sys.modules.get("torch._dynamo") is not None:
+            target = disabled
+            if target is None:
+                try:
+                    target = torch.compiler.disable(fn, reason=_COMPILE_DISABLE_REASON)
+                except TypeError:
+                    target = torch.compiler.disable(fn)
+                disabled = target
+            return target(*args, **kwargs)
+        return fn(*args, **kwargs)
+
+    _skip_code_recursively(wrapper.__code__)
+    # Do not set _torchdynamo_orig_callable. torch.compile(entry_point) follows it
+    # past this wrapper and traces the scorer that the wrapper keeps eager.
+    wrapper._torchdynamo_disable = True  # type: ignore[attr-defined]
+    wrapper._torchdynamo_disable_msg = _COMPILE_DISABLE_REASON  # type: ignore[attr-defined]
+    wrapper._torchdynamo_disable_recursive = True  # type: ignore[attr-defined]
+    return wrapper
 
 
 def _cuda_device_guard(device: torch.device) -> AbstractContextManager[None]:
