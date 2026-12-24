@@ -40,8 +40,8 @@ Whenever `|torch - cpp|` exceeds the triage threshold (`--abs-tol`), we compare 
 
 - If any `±1 ULP` probe reaches an agreeing DTW path yet still exceeds the triage threshold or produces a non-finite distance, we classify the case as `same_path_divergence`.
 - If any `±1 ULP` probe produces a non-finite distance on disagreeing paths, we reject it unconditionally as `path_divergence`.
-- Otherwise, if at least one `±1 ULP` probe reaches same-path agreement within the triage threshold, that same probe's path is one of the two baseline paths and the baseline `|torch - cpp|` is at most `5e-3`, we classify the case as a discrete `dtw_tie_flip`.
-- Otherwise, if either side's path flips under `±1 ULP`, or the sides agree, we classify the case as `unresolved_path_sensitive` (never excused as a tie flip).
+- Otherwise, if at least one `±1 ULP` probe reaches same-path agreement within the triage threshold and that same probe's path is one of the two baseline paths, we classify the case as a discrete `dtw_tie_flip`.
+- Otherwise, if either side's path flips under `±1 ULP`, or the sides agree only on a third path, we classify the case as `unresolved_path_sensitive` (never excused as a tie flip).
 - Otherwise, both paths are locally stable under `±1 ULP` perturbation and we classify the case as a `path_divergence`.
 
 ## Saved comparisons

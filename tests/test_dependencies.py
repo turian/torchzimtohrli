@@ -1115,6 +1115,8 @@ def test_declared_versioned_and_concatenated_pip_commands_pass(command):
     ('cmd = [sys.executable, "-m", "pip"] + verb + ["install", extra]', "pip-install argv"),
     ('cmd = "pip install -r /tmp/other.txt"', "Un-audited requirements file"),
     ('cmd = "pip install --requirement requirements.lock"', "Un-audited requirements file"),
+    ('cmd = "pip install --requirement=/tmp/other.txt"', "Attached or abbreviated"),
+    ('cmd = "pip install -r/tmp/other.txt"', "Attached or abbreviated"),
     ('cmd = "pip install /tmp/wheel/other-*.whl"', "inline pip-install package"),
     ('cmd = "pip " + "install extra==2"', "inline pip-install package"),
     ('cmd = "set -e; " + "pip install " + extra', "inline pip-install package"),
