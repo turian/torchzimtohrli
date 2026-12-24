@@ -44,6 +44,14 @@ PUBLIC_SUITES = ("test_api", "test_metric", "test_wav")
 # Runnable without arguments, before and after installing the metrics extra.
 TORCH_EXAMPLES = ("examples/long_clips.py", "examples/resample.py", "examples/train.py")
 METRIC_EXAMPLES = ("examples/evaluate.py", "examples/tensors.py")
+BATCH_EXAMPLE = "examples/batched_backward.py"
+# TorchMetrics brings the NumPy that this example reads its saved batch with.
+WRITE_BATCH = """
+import numpy as np
+t = np.arange(96, dtype=np.float32) / 48_000
+target = np.tile(0.5 * np.sin(2 * np.pi * 440 * t), (16, 2, 1)).astype(np.float32)
+np.savez("batch.npz", preds=0.6 * np.roll(target, 23, axis=-1), target=target)
+"""
 
 
 @contextmanager
@@ -429,7 +437,8 @@ def _stage_installed_tests(work: Path, commit: str, *, standalone: bool) -> None
     paths = ["examples/score_wav.py", *(f"tests/{suite}.py" for suite in PUBLIC_SUITES)]
     if not standalone:
         paths.extend((
-            *TORCH_EXAMPLES, *METRIC_EXAMPLES, "tools/installed_tie.py", "tests/test_installed_tie.py",
+            *TORCH_EXAMPLES, *METRIC_EXAMPLES, BATCH_EXAMPLE,
+            "tools/installed_tie.py", "tests/test_installed_tie.py",
             "tools/probe_gradients.py", "tests/test_public_api_snapshot.py",
         ))
 
@@ -545,6 +554,8 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
     uv("pip", "check", "--python", python)
     for example in METRIC_EXAMPLES:
         uv(*run, example)
+    uv(*run, "-c", WRITE_BATCH)
+    uv(*run, BATCH_EXAMPLE, "batch.npz")
 
     uv(*deps, "--inexact", "--extra", "metrics", "--group", "test")
     uv(*run, "-c", PROBE, json.dumps(receipt["module_sha256"]), "1", VERSION)

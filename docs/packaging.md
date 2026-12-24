@@ -138,11 +138,11 @@ injects the checkout to confirm rejection. With Torch alone, it verifies that
 [long clip](../examples/long_clips.py) examples run and that accessing
 `Zimtohrli` raises `ModuleNotFoundError` naming
 `torchzimtohrli[metrics]`. It then installs the locked `metrics` extra and runs
-the [tensor](../examples/tensors.py) and [evaluation](../examples/evaluate.py)
-examples before adding test dependencies. We do not run two examples here.
-[Batched backward](../examples/batched_backward.py) needs NumPy, and the
-[two-rank evaluation](../examples/distributed_eval.py) needs the loopback
-interface, which is down in the offline job's network namespace. The
+the [tensor](../examples/tensors.py), [evaluation](../examples/evaluate.py) and
+[batched backward](../examples/batched_backward.py) examples before adding test
+dependencies. We write a small generated batch for the last one. We do not run the
+[two-rank evaluation](../examples/distributed_eval.py) here, because it needs the
+loopback interface, which is down in the offline job's network namespace. The
 [platform workflow](../.github/workflows/platform-smoke.yml) runs the two-rank
 example on Linux and macOS with a separate installation built from the same commit.
 We then add the locked test group and check the
