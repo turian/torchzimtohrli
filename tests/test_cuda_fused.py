@@ -200,7 +200,8 @@ def test_missing_overlap_changes_the_tail_and_restoration_recovers(monkeypatch):
 
 @cuda
 @torch.no_grad()
-def test_cuda_fused_energy_matches_cpu_bit_exact_and_catches_f32_exp_revert(monkeypatch):
+def test_cuda_fused_energy_matches_cpu_bit_exact_and_catches_a_window_exp_step(monkeypatch):
+    from test_filterbank import nudged_window_exp
     from torchzimtohrli import _cuda_fused, _filterbank
     from torchzimtohrli._resonator import drive as cpu_drive
 
@@ -217,10 +218,10 @@ def test_cuda_fused_energy_matches_cpu_bit_exact_and_catches_f32_exp_revert(monk
     assert torch.equal(observed_drive.cpu().view(torch.int32), expected_drive.view(torch.int32))
     assert torch.equal(observed_energy.cpu().view(torch.int32), expected_energy.view(torch.int32))
 
-    # Planted negative control: reverting _exp_f32 to float32 exp breaks
+    # Planted negative control: a one-step error in the window exponential breaks
     # bit-exact CPU parity in _cuda_fused.frontend energy, and restoring recovers it.
     with monkeypatch.context() as patch:
-        patch.setattr(_filterbank, "_exp_f32", lambda value: value.exp())
+        patch.setattr(_filterbank, "_exp_f32", nudged_window_exp)
         drifted_drive, drifted_energy = _cuda_fused.frontend(pcm.cuda())
     assert torch.equal(drifted_drive.cpu().view(torch.int32), expected_drive.view(torch.int32))
     assert not torch.equal(drifted_energy.cpu().view(torch.int32), expected_energy.view(torch.int32))
