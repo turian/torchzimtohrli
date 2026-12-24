@@ -812,6 +812,19 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
         return drive.T, energy
 
 
+# is_grads_batched=True uses PyTorch's older vmap, which no transform check sees.
+# Without this private helper every backward pass uses the recorded operations.
+_is_legacy_batched = getattr(torch._C._functorch, "is_legacy_batchedtensor", lambda _: True)
+
+
+def _plain_cotangent(grad: Tensor) -> bool:
+    """Whether a kernel can read this cotangent and needs to track nothing."""
+    return (
+        not _is_legacy_batched(grad)
+        and torch.autograd.forward_ad.unpack_dual(grad).tangent is None
+    )
+
+
 def reverse_only(pcm: Tensor) -> bool:
     """Whether first-order reverse mode is the only derivative of this call.
 
@@ -873,11 +886,12 @@ class _Frontend(torch.autograd.Function):
     def backward(ctx, grad_signal, grad_energy):
         pcm, signal = ctx.saved_tensors
         create_graph = torch.is_grad_enabled()
-        dual = any(
-            torch.autograd.forward_ad.unpack_dual(g).tangent is not None
-            for g in (grad_signal, grad_energy)
-        )
-        if not (create_graph or dual or _resonator._transforms_active()):
+        if (
+            not create_graph
+            and not _resonator._transforms_active()
+            and _plain_cotangent(grad_signal)
+            and _plain_cotangent(grad_energy)
+        ):
             return _frontend_adjoint(signal, grad_signal, grad_energy)
         # create_graph=True, a batched cotangent or a tangent: a kernel cannot
         # follow these, so differentiate the recorded operations instead.
