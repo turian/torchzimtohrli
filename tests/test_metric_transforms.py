@@ -1,0 +1,96 @@
+"""torch.func wrappers must not survive in Zimtohrli metric state."""
+
+from __future__ import annotations
+
+import copy
+import pickle
+
+import pytest
+import torch
+
+from torchzimtohrli import zimtohrli
+
+pytest.importorskip("torchmetrics")
+
+from torchzimtohrli.metric import Zimtohrli  # noqa: E402
+
+
+def _pair() -> tuple[torch.Tensor, torch.Tensor]:
+    reference = torch.linspace(-0.75, 0.75, 1024, dtype=torch.float32)
+    return (reference.roll(5) * 0.65).contiguous(), reference
+
+
+def _source() -> Zimtohrli:
+    metric = Zimtohrli()
+    metric.update(*_pair())
+    return metric
+
+
+_OPERATIONS = {
+    "construct": lambda metric: Zimtohrli(),
+    "update": lambda metric: metric.update(*_pair()),
+    "forward": lambda metric: metric(*_pair()),
+    "compute": lambda metric: metric.compute(),
+    "reset": lambda metric: (metric.reset(), metric.update(*_pair())),
+    "merge": lambda metric: metric.merge_state(_source()),
+    "cast": lambda metric: metric.to(torch.float32),
+}
+
+_TRANSFORMS = {
+    "grad": lambda body: torch.func.grad(body)(torch.tensor(0.0)),
+    "jvp": lambda body: torch.func.jvp(body, (torch.tensor(0.0),), (torch.tensor(1.0),)),
+}
+
+
+def _assert_plain(metric: Zimtohrli) -> None:
+    states = [
+        metric.sum_distance,
+        metric.total,
+        *metric._defaults.values(),
+        metric._computed,
+        metric._forward_cache,
+    ]
+    for state in states:
+        if isinstance(state, torch.Tensor):
+            assert not torch._C._functorch.is_functorch_wrapped_tensor(state)
+    copy.deepcopy(metric)
+    pickle.dumps(metric)
+    metric.compute().numpy()
+
+
+@pytest.mark.parametrize("operation", _OPERATIONS)
+@pytest.mark.parametrize("transform", _TRANSFORMS)
+def test_state_written_inside_a_transform_holds_no_wrappers(transform, operation):
+    metric = Zimtohrli()
+    metric.update(*_pair())
+    made = []
+
+    def body(value):
+        made.append(_OPERATIONS[operation](metric))
+        return value * 2
+
+    _TRANSFORMS[transform](body)
+    if operation == "construct":
+        metric = made[0]
+        metric.update(*_pair())
+    _assert_plain(metric)
+
+
+def test_forward_keeps_its_derivative_inside_transforms():
+    estimate, reference = _pair()
+    leaf = estimate.clone().requires_grad_()
+    (expected,) = torch.autograd.grad(zimtohrli(leaf, reference), leaf)
+    assert expected.any()
+
+    metric = Zimtohrli()
+    actual = torch.func.grad(lambda x: metric(x, reference))(estimate)
+    assert torch.equal(actual, expected)
+    _assert_plain(metric)
+
+    direction = torch.ones_like(estimate)
+    _, tangent = torch.func.jvp(
+        lambda x: metric(x, reference), (estimate,), (direction,)
+    )
+    torch.testing.assert_close(tangent, expected.sum(), rtol=1e-4, atol=1e-7)
+    _assert_plain(metric)
+    assert metric.total.item() == 2
