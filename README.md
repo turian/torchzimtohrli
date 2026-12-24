@@ -3,13 +3,13 @@
 **torchzimtohrli implements the Zimtohrli full-reference psychoacoustic dissimilarity score in native PyTorch.**
 For inputs shaped `[..., time]`, `zimtohrli(preds, target)` returns one lower-is-closer `float32` score per waveform pair, shaped `[...]` on the input device.
 It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training).
-See the [0.9.4 hardware and dependency matrix](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md)
+See the [0.9.5 hardware and dependency matrix](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md)
 for the tested CPU, CUDA and multi-GPU configurations.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
 ## Upgrading from 0.9.4
 
-[0.9.5](https://github.com/turian/torchzimtohrli/issues/402) keeps
+[0.9.5](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5) keeps
 the same public names, argument order and defaults as
 [0.9.4](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.4).
 We keep `zimtohrli(preds, target)` and `Zimtohrli()(preds, target)`
@@ -66,7 +66,7 @@ maps the 0.9.3 call forms to their 0.9.4 replacements.
 
 ## What we plan to keep stable in 1.x
 
-We propose to keep the [published 0.9.4 API](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.4)
+We propose to keep the [published 0.9.5 API](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5)
 for scoring. The [compatibility policy](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md)
 starts at 1.0.0. It covers documented top-level calls and result fields.
 Internal modules can change in any release.
@@ -167,12 +167,12 @@ and executable tests to find discrepancies between the paper,
 Google’s reference code, and downstream practitioner assumptions (such as
 whether the dissimilarity score satisfies mathematical metric axioms).
 
-For [the published 0.9.4 files](https://pypi.org/project/torchzimtohrli/0.9.4/#files),
-we compared [210 ODAQ trials against Google’s reference](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-7878203306).
+For [the published 0.9.5 files](https://pypi.org/project/torchzimtohrli/0.9.5/#files),
+we compared [210 ODAQ trials against Google’s reference](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-7903882779).
 The largest absolute differences on CPU and CUDA were 2⁻²⁴ per channel and
-3.09 × 10⁻⁸ for stereo RMS. We [reinstalled the PyPI wheel](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-7879848849)
+3.09 × 10⁻⁸ for stereo RMS. We [reinstalled the PyPI wheel](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-7904095780)
 and checked tensors, stereo WAV input and the optional metric. We report
-[the paired verification results](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.4)
+[the paired verification results](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.5)
 separately from the training limits below.
 
 ### Known limitations of torchzimtohrli
@@ -180,6 +180,7 @@ separately from the training limits below.
 - **Rounding can change the alignment.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
   an earlier CPU build returned 0.00958 where Google returned 0.01363.
   Our regression checks Google’s scores and paths in both argument orders.
+  See [how often rounding could change a path and how far the score moves](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md).
 - **Backpropagation is experimental, short-window, and can produce misleading gradients.**
   With gradients enabled, we accept
   [at most 16,384 primal samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits),

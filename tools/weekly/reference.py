@@ -8,8 +8,11 @@ import sys
 from tempfile import TemporaryDirectory
 
 HARNESS = Path(__file__).resolve().parents[1] / "pyohrli_fuzz"
-sys.path.insert(0, str(HARNESS))
+# Isolated mode leaves out the script directory.
+sys.path[:0] = [str(HARNESS), str(Path(__file__).resolve().parent)]
 import modal_fuzz as build
+import branches
+from fuzz_driver import DEFAULT_RLIMIT_AS_MB, PersistentPyohrliWorker, build_worker_command
 
 
 def campaign(directory, binary, mode, seed, short, long):
@@ -51,6 +54,13 @@ def main():
         rotating = secrets.randbits(63)
         campaign(directory, binary, "short", rotating, 32, 3)
         campaign(directory, binary, "long", rotating, 32, 3)
+        command = build_worker_command(binary, rlimit_as_mb=DEFAULT_RLIMIT_AS_MB)
+        with PersistentPyohrliWorker(command) as worker:
+            google = branches.native(worker, directory)
+            for seed in (20261224, rotating):
+                branches.campaign(google, seed, 200)
+            if worker.unexpected_restart_count:
+                raise SystemExit("The reference worker restarted unexpectedly")
         print("Completed CPU campaign replay seed", rotating)
 
 

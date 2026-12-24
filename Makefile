@@ -3,7 +3,7 @@
 
 OMP_NUM_THREADS ?= 1
 MKL_NUM_THREADS ?= 1
-PYTEST_ARGS ?= -q
+PYTEST_ARGS ?= -q -rfEs
 
 help:
 	@echo "make test and make verify (alias check) wait for the GitHub CPU and distribution checks."
@@ -26,9 +26,15 @@ box-test:
 deploy:
 	@echo "BLOCKED publication requires independent qualification and approval" >&2; exit 2
 
+.PHONY: decision-margins
+decision-margins: PYTEST_ARGS = -q -s tests/test_decision_margins.py
+decision-margins: box-test
+	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" uv run --locked --offline --no-sync python -m tools.decision_margins $(MARGIN_ARGS)
+
 .PHONY: maintenance-help
 help: maintenance-help
 maintenance-help:
+	@echo "make decision-margins measures on a Linux devbox how often rounding could change the alignment path."
 	@echo "make lock refreshes uv.lock with the reviewed installer."
 	@echo "make check-deps checks update rules. make audit queries GitHub and OSV for advisories."
 	@echo "make cite prints BibTeX for this commit. make update-citation refreshes the citation."

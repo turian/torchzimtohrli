@@ -697,7 +697,7 @@ def test_extract_script_packages_audits_all_repo_remote_launchers():
         ("PyPI", "packaging", "26.4"),
         ("PyPI", "numpy", "2.5.5"),
         ("PyPI", "scipy", "1.18.1"),
-        ("PyPI", "uv-build", "0.13.10"),
+        ("PyPI", "uv-build", "0.13.13"),
         ("PyPI", "pyyaml", "6.0.4"),
         ("PyPI", "uv", "0.13.10"),
     }

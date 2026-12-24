@@ -425,6 +425,25 @@ def test_multigpu_required_env_hard_fails_when_under_2_gpus(monkeypatch):
         _require_two_distinct_gpus()
 
 
+@pytest.mark.parametrize("cells", ["", " , "])
+def test_audit_refuses_an_empty_cell_list(monkeypatch, capsys, cells):
+    spec = importlib.util.spec_from_file_location("multigpu_audit_cli", AUDIT_SCRIPT)
+    audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit)
+    ran = []
+    monkeypatch.setattr(audit, "run_worker", lambda selected, **options: ran.append(selected) or 0)
+    monkeypatch.setattr(sys, "argv", ["multigpu_audit.py", "--worker", "--cells", cells])
+    with pytest.raises(SystemExit) as stopped:
+        audit.main()
+    assert stopped.value.code == 2 and ran == []
+    assert "check nothing" in capsys.readouterr().err
+    # A named cell, or the packaging check on its own, still reaches the worker.
+    for arguments, selected in ((["--cells", "p0_3"], ["p0_3"]), (["--cells", cells, "--check-dist"], [])):
+        monkeypatch.setattr(sys, "argv", ["multigpu_audit.py", "--worker", *arguments])
+        assert audit.main() == 0
+        assert ran.pop() == selected
+
+
 def test_p0_1_device_context_differential_sweep_and_vjp():
     _require_two_distinct_gpus()
     if not HAS_TORCHMETRICS:

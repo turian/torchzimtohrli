@@ -7,9 +7,9 @@ tracks scope and dependencies. Each linked work item holds its acceptance
 criteria and current results.
 
 We [migrate reference-first calls](../COMPATIBILITY.md#upgrading-from-093-to-094)
-before upgrading to [the published 0.9.4 files](https://pypi.org/project/torchzimtohrli/0.9.4/#files).
-The [release notes](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.4)
-identify the archives and the [paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.4).
+before upgrading to [the published 0.9.5 files](https://pypi.org/project/torchzimtohrli/0.9.5/#files).
+The [release notes](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5)
+identify the archives and the [paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.5).
 We propose to keep the [public scoring API](../README.md#what-we-plan-to-keep-stable-in-1x)
 in 1.x. [Training](../README.md#what-changes-for-training) remains experimental.
 Alignment can leave part of the prediction unexamined, and clipping can
@@ -19,7 +19,7 @@ suppress gradients.
 
 | Question | Work items |
 | --- | --- |
-| Which Python, Torch, CPU and GPU configurations did we test? | [0.9.4 support matrix and 1.0 checks](support-matrix.md) |
+| Which Python, Torch, CPU and GPU configurations did we test? | [0.9.5 support matrix and 1.0 checks](support-matrix.md) |
 | What do the caller and the reference agree on? | [Tensor contract](https://github.com/turian/torchzimtohrli/issues/2) and [Profile comparison](https://github.com/turian/verifyzimtohrli/issues/15) |
 | Where does the baseline spend its time? | [Native baselines](https://github.com/turian/torchzimtohrli/issues/15), [Filterbank prototype](https://github.com/turian/torchzimtohrli/issues/16) and [Alignment prototype](https://github.com/turian/torchzimtohrli/issues/17) |
 | How do samples become perceptual frames? | [Input validation](https://github.com/turian/torchzimtohrli/issues/18), [Rotators](https://github.com/turian/torchzimtohrli/issues/3), [Resonator](https://github.com/turian/torchzimtohrli/issues/19) and [Perceptual mapping](https://github.com/turian/torchzimtohrli/issues/4) |
@@ -98,7 +98,7 @@ Use `make lock` to resolve with uv 0.13.10. We pin the installer in CI and
 check its version before running the maintenance commands. Dependabot uses
 its own uv to propose changes. A direct `uv lock` skips the Makefile version
 check. We check the resulting lock with the pinned installer in CI.
-We use `uv_build` 0.13.10 to build the package in CI and on GPU workers.
+We use `uv_build` 0.13.13 to build the package in CI and on GPU workers.
 
 We run `make check-deps` in CI to check weekly Dependabot coverage, the
 14-day cooldown for routine proposals and consistent GitHub Action pins.

@@ -1,6 +1,7 @@
 """TorchMetrics Audio conventions exercised through the installed package."""
 
 import inspect
+import shutil
 import sys
 import warnings
 
@@ -566,7 +567,15 @@ _HAS_CHECKPOINT_EARLY_STOP = (
         (True, {}, True),
         (True, {}, False),
         (False, {}, True),
-        (False, {"debug": True}, True),
+        pytest.param(
+            False,
+            {"debug": True},
+            True,
+            marks=pytest.mark.skipif(
+                sys.platform == "linux" and shutil.which("addr2line") is None,
+                reason="checkpoint debug=True needs addr2line from binutils to symbolize tracebacks",
+            ),
+        ),
         (False, {}, False),
         pytest.param(
             False,

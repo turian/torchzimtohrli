@@ -2,10 +2,12 @@
 
 We identify each tested archive by its SHA-256 and keep the source commit and
 lock digest alongside it, because a version string alone can refer to many
-builds. We are preparing [0.9.5](https://github.com/turian/torchzimtohrli/issues/402).
-The [citation](../CITATION.cff) identifies the development version.
+builds. The latest release is [0.9.5](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5)
+([PyPI files](https://pypi.org/project/torchzimtohrli/0.9.5/#files)), and the
+[citation](../CITATION.cff) names it. Main can contain later changes under
+the same version string until the next version bump.
 Each published tag retains its own build backend and archive hashes.
-The [0.9.4 results](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.4)
+The [0.9.5 results](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5)
 apply only to those archives. The
 [installed-distribution checks](https://github.com/turian/torchzimtohrli/issues/10)
 cover the Python package. The
@@ -20,8 +22,8 @@ installed `bakery ci-wait` and GitHub read access. We can also inspect the
 workflow directly on GitHub. We use `make help` to see the available targets.
 We leave deployment disabled.
 
-We pin both the uv installer and the
-[build backend](https://docs.astral.sh/uv/concepts/build-backend/) to 0.13.10.
+We pin the uv installer to 0.13.10 and the
+[build backend](https://docs.astral.sh/uv/concepts/build-backend/) to 0.13.13.
 We pin Torch separately for Python 3.15 and keep TorchMetrics at 1.9.0.
 We run the same source suite, package build and offline installation checks
 for both formats in every job on GitHub-hosted Ubuntu 24.04 x86-64.
