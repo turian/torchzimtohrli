@@ -299,8 +299,11 @@ def zimtohrli(
     ordinary reverse mode. CPU, shorter clips, and other derivatives use
     ``"torch"``. Explicit ``"cuda_fused"`` requires CUDA and rejects gradient
     tracking. Under ``torch.compile``, scoring executes
-    eagerly across a clean graph break (``fullgraph=True`` raises an
-    unsupported graph-break error).
+    eagerly across a clean graph break. With ``fullgraph=True``, compiled
+    code that calls this function raises ``torch._dynamo.exc.Unsupported``.
+    Compiling this function itself raises ``RuntimeError`` from PyTorch 2.13,
+    runs eagerly from 2.7 to 2.12 and raises ``torch._dynamo.exc.Unsupported``
+    before 2.7.
     """
     _check_channel_reduction(channel_reduction)
     _check_backend(backend)
