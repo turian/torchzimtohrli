@@ -10,6 +10,7 @@ import re
 import weakref
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from functools import cache
 from itertools import chain
 from typing import NamedTuple
 
@@ -60,10 +61,8 @@ _DEFAULT_CHUNK = 2048
 # is active. _plain_reverse then always selects the slower recorded graph.
 _transforms_active = getattr(torch._C, "_are_functorch_transforms_active", lambda: True)
 _is_functorch_wrapped = getattr(torch._C._functorch, "is_functorch_wrapped_tensor", lambda _: True)
-
-
-# Without this helper we record every call, so both passes of a checkpoint agree.
-_DETECTS_WRAPPERS = hasattr(torch._C._functorch, "is_functorch_wrapped_tensor")
+_unwrap = getattr(torch._C._functorch, "get_unwrapped", None)
+_top_hooks = getattr(torch._C._autograd, "_top_saved_tensors_default_hooks", lambda _: None)
 
 
 def _same(tensor: Tensor) -> Tensor:
@@ -100,13 +99,17 @@ def _frame_of(pack: Callable) -> tuple[object | None, bool]:
     return None, False
 
 
+@cache
 def _reads_frames() -> bool:
-    """Whether this PyTorch lets both passes of a checkpoint find the same object."""
+    """Whether this PyTorch lets both passes of a checkpoint find the same object.
+
+    PyTorch loads its compiler to build these hooks, so we wait until a checkpoint
+    has loaded it. Importing this package must stay fast.
+    """
     try:
         frame = _checkpoint._CheckpointFrame(None, True, None, None)
         first = _checkpoint._checkpoint_hook(frame).pack_hook
         second = _checkpoint._recomputation_hook(weakref.ref(frame), 0).pack_hook
-        torch._C._autograd._top_saved_tensors_default_hooks(False)
         torch._C._len_torch_dispatch_stack()
         return _frame_of(first) == (frame, True) and _frame_of(second) == (frame, False)
     except (AttributeError, RuntimeError, TypeError, ValueError):
@@ -114,11 +117,15 @@ def _reads_frames() -> bool:
 
 
 # Otherwise calls under hooks keep the recorded graph and the hooks see it.
-_HIDES_SAVES = _recomputes_nested(torch.__version__) and _reads_frames()
+_HIDES_SAVES = (
+    _recomputes_nested(torch.__version__)
+    and hasattr(torch._C._functorch, "is_functorch_wrapped_tensor")
+    and _unwrap is not None
+)
 
 
 def _top_pack() -> Callable | None:
-    hooks = torch._C._autograd._top_saved_tensors_default_hooks(False)
+    hooks = _top_hooks(False)
     return hooks and hooks[0]
 
 
@@ -132,7 +139,7 @@ def _checkpoint_hides_saves() -> bool:
     saved-tensor hooks, such as save_on_cpu, see the recorded graph.
     """
     frame, forward = _frame_of(_top_pack())
-    if frame is None:
+    if frame is None or not _reads_frames():
         return False
     if forward and not hasattr(frame, "_torchzimtohrli_hides"):
         frame._torchzimtohrli_hides = torch._C._len_torch_dispatch_stack() == 0
@@ -190,7 +197,7 @@ def _match_recomputation(drive: Tensor, tracked: slice) -> None:
     frame, forward = _frame_of(pack)
     with torch.no_grad():
         while _is_functorch_wrapped(drive):
-            drive = torch._C._functorch.get_unwrapped(drive)
+            drive = _unwrap(drive)
         drive = torch.autograd.forward_ad.unpack_dual(drive).primal.detach()
         if forward:
             vars(frame).setdefault("_torchzimtohrli_drives", []).append((drive, tracked))
@@ -246,7 +253,7 @@ def _refuse_inner_graph(recorded: Tensor, source: Tensor) -> None:
     adjoint. An inner backward that records its own graph would save different
     tensors in each, so we raise instead of trusting the checkpoint to notice.
     """
-    if _DETECTS_WRAPPERS and _is_functorch_wrapped(source) and recorded.requires_grad:
+    if _is_functorch_wrapped(source) and recorded.requires_grad:
         recorded.register_hook(_check_inner_graph)
 
 
@@ -346,8 +353,8 @@ class _Resonate(torch.autograd.Function):
 class _CheckpointedResonate(_Resonate):
     """Keep torch.compile from tracing the loop that create_graph=True records.
 
-    Tracing it took 22 to 52 seconds. Checkpoints load the compiler anyway, but
-    this wrapper would load it on the first ordinary backward.
+    Tracing it took up to 77 seconds. This wrapper loads the compiler, which a
+    checkpoint has already done, so ordinary calls do not use it.
     """
 
     backward = staticmethod(torch._disable_dynamo(_Resonate.backward))

@@ -9,6 +9,8 @@ in a different order and agree within a stated rounding bound.
 
 import inspect
 import math
+import subprocess
+import sys
 import warnings
 
 import pytest
@@ -424,6 +426,18 @@ def test_checkpoints_use_the_adjoint_exactly_when_nesting_works(monkeypatch):
     forward = len(calls)
     out.sum().backward()
     assert (forward > 0) == (len(calls) > forward) == RECOMPUTES_NESTED
+
+
+def test_importing_the_package_does_not_load_the_compiler():
+    script = f"""
+import sys
+sys.path[:0] = {sys.path!r}
+import torch
+before = "torch._dynamo" in sys.modules
+import torchzimtohrli
+assert before == ("torch._dynamo" in sys.modules)
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 @pytest.mark.parametrize("version,expected", [
