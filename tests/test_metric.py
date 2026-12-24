@@ -828,6 +828,28 @@ def test_reentrant_checkpoint_inside_nonreentrant_checkpoint_counts_once(guarded
     assert torch.equal(metric.sum_distance, times * ref_metric.sum_distance)
 
 
+@pytest.mark.parametrize("use_reentrant", [True, False], ids=["reentrant", "nonreentrant"])
+def test_checkpoint_in_compiled_caller_counts_once(use_reentrant):
+    preds, target = pairs()
+    ref_metric = Zimtohrli()
+    y_ref = preds.clone().requires_grad_()
+    ref_metric(y_ref, target).square().backward()
+
+    metric = Zimtohrli()
+
+    @torch.compile(backend="eager")
+    def step(x):
+        return torch.utils.checkpoint.checkpoint(
+            lambda a: metric(a, target).square(), x, use_reentrant=use_reentrant
+        )
+
+    y = preds.clone().requires_grad_()
+    step(y).backward()
+    assert torch.equal(y.grad, y_ref.grad)
+    assert metric.total.item() == 3 and metric.update_count == 1
+    assert torch.equal(metric.sum_distance, ref_metric.sum_distance)
+
+
 def test_backward_hook_returns_score_without_accumulating_documented_tradeoff():
     # Documented trade-off of torch._C._current_graph_task_id() != -1:
     # calls inside a backward hook still return the batch score, while skipping
