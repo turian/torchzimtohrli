@@ -9,8 +9,6 @@ from functools import partial
 import pytest
 import torch
 import torch.utils.checkpoint
-from torch.utils.checkpoint import (CheckpointPolicy, checkpoint,
-                                    create_selective_checkpoint_contexts)
 
 pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
 
@@ -1841,13 +1839,24 @@ def test_forward_differentiates_the_target_alone():
     torch.testing.assert_close(reference.grad, direct.grad)
 
 
-@pytest.mark.parametrize("region", ["update", "forward", "compute"])
+@pytest.mark.parametrize("region", ["update", "forward", "synced_forward", "compute",
+                                    "compute_then_divide"])
 def test_selective_checkpoint_around_the_metric_keeps_the_gradient(region):
     # Selective checkpointing hands saved results to operations by their order. A
     # recomputation that runs fewer operations than the forward pass gives the
     # caller's later operations the metric's results. Each policy saves one kind of
     # operation whose result the scorer does not modify in place.
-    saved = torch.ops.aten.div.Tensor if region == "compute" else torch.ops.aten.clone.default
+    if not hasattr(torch.utils.checkpoint, "CheckpointPolicy"):
+        pytest.skip("this Torch has no selective activation checkpointing")
+    from torch.utils.checkpoint import (CheckpointPolicy, checkpoint,
+                                        create_selective_checkpoint_contexts)
+
+    saved = (torch.ops.aten.div.Tensor if region.startswith("compute")
+             else torch.ops.aten.clone.default)
+    # TorchMetrics then scores twice in forward(), first without the derivative.
+    settings = {} if region != "synced_forward" else {
+        "dist_sync_on_step": True, "distributed_available_fn": lambda: True,
+        "dist_sync_fn": lambda value, group=None: [value]}
     generator = torch.Generator().manual_seed(0)
     target = (torch.rand(2, 4096, generator=generator) - 0.5) * 0.5
     preds = target + (torch.rand(2, 4096, generator=generator) - 0.5) * 0.2
@@ -1863,13 +1872,18 @@ def test_selective_checkpoint_around_the_metric_keeps_the_gradient(region):
         if region == "update":
             metric.update(x, target)
             return later(x)
-        if region == "forward":
+        if region.endswith("forward"):
             return metric(x, target) * later(x)
-        return metric.compute() * later(x)
+        if region == "compute":
+            return metric.compute() * later(x)
+        mean = metric.compute()
+        # A float64 division, like the metric's own, fails silently without the fix.
+        quotient = x.double().square().sum() / x.numel()
+        return quotient.square() * mean
 
     results = []
     for checkpointed in (False, True):
-        metric = Zimtohrli()
+        metric = Zimtohrli(**settings)
         metric.update(preds[:1], target[:1])
         x = preds.clone().requires_grad_()
         if checkpointed:
@@ -1887,3 +1901,23 @@ def test_selective_checkpoint_around_the_metric_keeps_the_gradient(region):
     plain, got = results
     differ = [name for name in plain if not torch.equal(plain[name], got[name])]
     assert not differ, differ
+
+
+def test_draft_export_of_an_update_still_returns():
+    # Leaving every dispatch mode, not only selective checkpointing, breaks export.
+    if not hasattr(torch.export, "draft_export"):
+        pytest.skip("this Torch has no draft_export")
+    target = torch.rand(2, 4096, generator=torch.Generator().manual_seed(0)) - 0.5
+
+    class Update(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.metric = Zimtohrli()
+
+        def forward(self, x):
+            self.metric.update(x, target)
+            return x * 2
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        torch.export.draft_export(Update(), (target * 0.5,))

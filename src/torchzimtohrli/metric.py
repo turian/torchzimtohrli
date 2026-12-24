@@ -9,7 +9,11 @@ from typing import Any
 
 import torch
 from torch import Tensor
-from torch.utils._python_dispatch import _disable_current_modes, _len_torch_dispatch_stack
+from torch.utils import checkpoint as torch_checkpoint
+from torch.utils._python_dispatch import (
+    _disable_current_modes,
+    _get_current_dispatch_mode_stack,
+)
 
 try:
     from torchmetrics import Metric
@@ -111,11 +115,21 @@ def _outside_func_transforms() -> AbstractContextManager[Any]:
     return temporarily_clear_interpreter_stack()
 
 
-def _outside_dispatch_modes() -> AbstractContextManager[Any]:
-    """Suspend dispatch modes, such as selective checkpointing, for state bookkeeping."""
-    if not (_len_torch_dispatch_stack() or torch._ops._len_torch_dispatch_stack_pre_dispatch()):
-        return nullcontext()
-    return _disable_current_modes()
+def _outside_selective_checkpoint() -> AbstractContextManager[Any]:
+    """Hide operations from selective activation checkpointing, when it is active.
+
+    It hands saved results to operations by their order, so work that differs between
+    the forward pass and its recomputation must stay out of its sight. We leave every
+    other dispatch mode alone: export needs its own to run its fake tensors.
+    """
+    checkpoint_modes = tuple(
+        mode
+        for name in ("_CachingTorchDispatchMode", "_CachedTorchDispatchMode")
+        if (mode := getattr(torch_checkpoint, name, None)) is not None
+    )
+    if any(isinstance(mode, checkpoint_modes) for mode in _get_current_dispatch_mode_stack()):
+        return _disable_current_modes()
+    return nullcontext()
 
 
 def _in_autograd_backward() -> bool:
@@ -312,7 +326,7 @@ def _run_wrapped_compute(
 ) -> Tensor:
     # A cached value makes a recomputation skip these operations. The totals carry no
     # derivative outside forward(), so selective checkpointing need not see them.
-    modes = nullcontext() if metric._inside_forward else _outside_dispatch_modes()
+    modes = nullcontext() if metric._inside_forward else _outside_selective_checkpoint()
     with modes, metric._device_guard():
         # After a manual sync() the totals are global. The cached local mean must not
         # answer for them, and the global mean must not be cached for the local totals.
@@ -363,8 +377,10 @@ def _run_wrapped_update(
     # so we restore the totals together with the count and cache.
     # Selective checkpointing hands saved results to operations by their order, and the
     # recomputation returns above. A direct update carries no derivative, so we keep it
-    # out of sight in the forward pass too. Inside forward() both passes run it.
-    modes = nullcontext() if metric._inside_forward else _outside_dispatch_modes()
+    # out of sight in the forward pass too. An update that carries the derivative runs in
+    # both passes. forward() with full_state_update or dist_sync_on_step also makes one
+    # that does not, so we choose by the same flag as the early return.
+    modes = nullcontext() if metric._enable_grad else _outside_selective_checkpoint()
     with modes, metric._device_guard(), metric._restore_on_error():
         counted(*args, **kwargs)
 
@@ -475,7 +491,7 @@ class Zimtohrli(Metric):
     def _copy_state_dict(self) -> dict[str, Any]:
         # A recomputation must copy the current totals, not receive the copies that
         # selective checkpointing saved in the forward pass.
-        with _outside_dispatch_modes(), self._device_guard(), _exit_inference():
+        with _outside_selective_checkpoint(), self._device_guard(), _exit_inference():
             return super()._copy_state_dict()
 
     def _detach_state(self) -> None:
@@ -529,7 +545,7 @@ class Zimtohrli(Metric):
                 self._inside_forward = False
             if not recomputing:
                 # Skipped on recomputation, so selective checkpointing must not see it.
-                with _outside_dispatch_modes():
+                with _outside_selective_checkpoint():
                     if isinstance(self._forward_cache, Tensor):
                         self._forward_cache = self._forward_cache.detach()
                     self._detach_state()

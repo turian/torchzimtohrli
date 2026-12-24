@@ -531,9 +531,10 @@ persistent state updates (`forward` still returns the batch mean, while
 `update` is a no-op).
 
 Selective activation checkpointing (`context_fn`) hands saved results to
-operations by their order. We run a direct `update`, `compute()` outside
-`forward` and the copies of the running totals outside dispatch modes, so the
-policy does not see them, and neither does any other `TorchDispatchMode`. The
+operations by their order. While it is active, we run a direct `update`,
+`compute()` outside `forward` and the copies of the running totals outside
+dispatch modes, so the policy does not see them. Your own `TorchDispatchMode`
+does not see them either during that time. The
 scorer in `forward` stays visible to the policy and modifies some of its own
 tensors in place. A policy that saves those raises an error in backward.
 
