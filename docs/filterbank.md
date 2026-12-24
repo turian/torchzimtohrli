@@ -72,7 +72,7 @@ the eager path when tracking gradients, chunking or running on unsupported setup
 The sample order remains serial. With $L$
 lanes we carry eight arrays of $128L$ floats for the accumulators and
 overlap, plus one shared phase pair per band. This excludes temporaries,
-input, output and autograd history. The backward graph grows with the
+input, output and autograd history. The memory for backward grows with the
 number of samples even when we split the input.
 
 These stage tests do not measure native state residuals, fusion or device
@@ -80,6 +80,37 @@ differences, long-run drift, throughput or peak memory. We still need a
 [native state control](https://github.com/turian/verifyzimtohrli/issues/5). We report
 [measured CPU drift](recurrence.md#measured-cpu-drift) and
 [forward timings](streaming.md#automatic-cuda-forward-scoring).
+
+## CPU backward
+
+Recording every small tensor operation dominated the cost of a CPU gradient.
+For ordinary reverse mode on CPU we now record each filter as one graph node.
+The forward operations are unchanged. We keep only the injected phase and the
+third accumulator at each sample, then run the transposed recurrence backward
+in time. The resonator is linear and needs no saved state. We accumulate in
+autograd's order, and on our signals the first derivatives agree
+[bit for bit](../tests/test_fast_backward.py) with the recorded graph. The
+tests plant a dropped carry, a lost overlap, a missing decay and reversed
+operands in the adjoint, and reject each one.
+
+With `create_graph=True`, forward-mode tangents, `torch.func` transforms or
+CUDA inputs we differentiate the original operations. The outer pass of a
+Hessian product also crosses the adjoint. It sums in a different order and
+agreed with the recorded graph to 1.2e-6 relative error.
+
+We timed one 16,384-sample mono pair on an eight-vCPU AVX-512 Linux box with
+PyTorch 2.14.1 and one thread, differentiating the estimate. Each entry is the
+median of three calls. Memory is the growth in resident size after the third
+forward call.
+
+| Path | Forward s | Backward s | Total s | Memory before backward MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Recorded graph | 0.83 | 1.47 | 2.31 | 425 |
+| Adjoint | 0.50 | 0.31 | 0.81 | 78 |
+| No gradient | 0.39 | | 0.39 | |
+
+The serial forward loop is now the largest cost. Even a free backward pass
+could not take the total below the last row without a faster forward loop.
 
 ## Subnormal decay on Intel CPUs
 

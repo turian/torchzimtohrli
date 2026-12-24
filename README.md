@@ -451,7 +451,9 @@ throughput `RTF = B × D / wall_s` and reported GPU memory, all `MEASURED` in
 
 We parallelize the [filter states](https://github.com/turian/torchzimtohrli/blob/main/docs/recurrence.md) across channels and
 pairs. Within each channel we preserve sample order. The CUDA forward
-kernels keep only the running state. For derivatives we use the original
+kernels keep only the running state. For ordinary CPU gradients we run a
+[hand-derived adjoint](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md#cpu-backward)
+of both filters. Other derivatives and CUDA gradients use the original
 differentiable operations so PyTorch can retain the required intermediates.
 
 For training we can [backpropagate through short windows](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows).
