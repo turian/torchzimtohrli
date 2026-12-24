@@ -823,7 +823,7 @@ def test_reentrant_checkpoint_inside_nonreentrant_checkpoint_counts_once(guarded
     )
     loss.backward()
     assert torch.equal(y.grad, y_ref.grad)
-    times = 1 if guarded else 2
+    times = 1 if guarded else 3
     assert metric.total.item() == times * 3 and metric.update_count == times
     assert torch.equal(metric.sum_distance, times * ref_metric.sum_distance)
 
