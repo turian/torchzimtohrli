@@ -53,6 +53,9 @@ def _refuse_compiled_pullback() -> None:
         return
     pullback, compiled = False, None
     frame = sys._getframe(1)
+    while frame.f_code.co_filename != eval_frame.__file__:
+        frame = frame.f_back
+    frame = frame.f_back  # Leave our own torch.compiler.disable, which called us.
     while frame is not None:
         # PyTorch renames the functions it splits, to torch_dynamo_resume_in_NAME_at_LINE.
         name = frame.f_code.co_name.removeprefix("torch_dynamo_resume_in_").split("_at_")[0]
@@ -76,18 +79,23 @@ def _compiler_disable(fn):
     """Disable TorchDynamo lazily so importing torchzimtohrli never imports torch._dynamo."""
     disabled = None
 
+    # The check runs in here because PyTorch before 2.7 traces the wrapper below.
+    @wraps(fn)
+    def checked(*args, **kwargs):
+        if _LOSES_PULLBACK and torch._C._functorch.peek_interpreter_stack() is not None:
+            _refuse_compiled_pullback()
+        return fn(*args, **kwargs)
+
     @wraps(fn)
     def wrapper(*args, **kwargs):
         nonlocal disabled
         if sys.modules.get("torch._dynamo") is not None:
-            if _LOSES_PULLBACK and torch._C._functorch.peek_interpreter_stack() is not None:
-                _refuse_compiled_pullback()
             target = disabled
             if target is None:
                 try:
-                    target = torch.compiler.disable(fn, reason=_COMPILE_DISABLE_REASON)
+                    target = torch.compiler.disable(checked, reason=_COMPILE_DISABLE_REASON)
                 except TypeError:
-                    target = torch.compiler.disable(fn)
+                    target = torch.compiler.disable(checked)
                 disabled = target
             return target(*args, **kwargs)
         return fn(*args, **kwargs)
