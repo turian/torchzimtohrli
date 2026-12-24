@@ -83,7 +83,7 @@ def test_rounded_steps_cannot_certify_a_sweep():
     x = torch.tensor([0.5, 2.0**-100])
     for direction, expected in (
         ([1.0, 0.0], True),
-        ([1.0, 2.0**-14], False),  # The small step rounds away above 1/2.
+        ([2.0**-14, 0.0], False),  # The small step rounds away above 1/2.
         ([0.0, 1.0], False),  # float64 also rounds 2**-100 + h.
     ):
         d = torch.tensor(direction)
