@@ -150,6 +150,29 @@ samples intact. [Moving fixed work outside the loop](https://github.com/turian/t
 preserved the observed state and gradient words on our controls. A change
 to the arithmetic order needs its own [drift checks](recurrence.md).
 
+## Long recordings as overlapping segments
+
+Can we train on a recording longer than the gradient limit? The
+[segment average example](../examples/long_clips.py) scores overlapping
+segments and accumulates their gradients one at a time. It is experimental,
+lives outside the installed package and is not the whole-clip score.
+
+We cut both signals at the same samples and leave the audio unmodified.
+Segments start every `hop` samples, half a segment by default. We move the
+last one back to end at the last sample, so only a recording shorter than
+one segment gives a short segment. Periodic Hann windows at half overlap
+sum to one wherever two segments cover a sample. Each sample splits one
+unit of weight between its covering segments in proportion to their windows,
+which also settles both ends. A segment's weight is the sum of its shares.
+
+Every segment restarts the auditory filters, finds its own two maxima for
+scaling and starts a new alignment at `(0, 0)`. A delay that the whole-clip
+alignment could follow may therefore count differently. The
+[tests](../tests/test_long_clips.py) check the weights and compare the
+accumulated gradient with one graph over all segments. We have not measured
+rank agreement or bias against whole-clip scores on speech or music, so we
+[keep that question open](https://github.com/turian/torchzimtohrli/issues/425).
+
 ## Backward on short windows
 
 We limit each autograd call to `B * C * T <= 16,384` primal channel samples
