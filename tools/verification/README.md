@@ -94,6 +94,8 @@ slope, tolerance or verdict here. We measure CPU only.
 We use `observe_front_end_gradient.py` with `verify_wheel.py` to record the waveform
 gradient of the filter drive and the frame energies. The JSON recipe on stdin holds
 `cases`, each with a `waveform` and one weight per drive sample and per frame and band.
+The CUDA front end takes lanes in pairs, so on CUDA we send each case beside its reversal
+in time and report the gradient of the case's lane.
 We differentiate the weighted sum once in ordinary reverse mode and once under a
 non-reentrant checkpoint, and list the graph nodes of each run. An optional argument
 such as `cuda:0` selects a GPU. The checkpoint stands alone, with no other hook around
