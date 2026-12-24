@@ -40,6 +40,9 @@ def to_48k(preds: Tensor, target: Tensor, fs: int) -> tuple[Tensor, Tensor]:
     """Return the aligned pair at 48 kHz with every leading axis kept."""
     if preds.shape != target.shape:
         raise ValueError("preds and target must be aligned and have the same shape")
+    # An integer filter kernel is all zeros, which would score PCM as silence.
+    if not (preds.is_floating_point() and target.is_floating_point()):
+        raise TypeError("preds and target must be floating-point waveforms in [-1, 1]")
     if fs == 48_000:
         return preds, target
     if fs != 44_100:
