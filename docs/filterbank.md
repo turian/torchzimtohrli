@@ -169,8 +169,10 @@ lane, about 1.1 MiB, so 64 clips take 143 MiB where the recorded graph took 34.
 The 16,384-sample autograd cap keeps this bounded: at the 256-sample minimum it
 allows at most 64 mono clips.
 
-We ran these checks on one GPU. We have not run the gradient kernels on a
-machine with several GPUs.
+The kernels follow the inputs' device. On two L4s we
+[compared gradients](../tests/test_cuda_multigpu.py) with the recorded graph for
+inputs on either device while the other was current, and from two threads at
+once. Nothing was allocated on the other device.
 
 ## Subnormal decay on Intel CPUs
 
