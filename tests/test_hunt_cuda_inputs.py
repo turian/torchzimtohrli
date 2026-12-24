@@ -100,6 +100,7 @@ def test_views(name, backend):
     r, e = _pair(SAMPLES[backend])
     (rv, dim), (ev, _) = _views(r)[name], _views(e)[name]
     assert torch.equal(rv.movedim(dim, 1), r) and torch.equal(ev.movedim(dim, 1), e)
+    assert rv.is_neg() == name.startswith("neg") == ev.is_neg()
     expected = _all(r, e, backend)
     _check(expected, _all(rv, ev, backend, dim))
     _check(expected, _all(r, ev.movedim(dim, 1), backend))
@@ -307,30 +308,51 @@ def test_metric_under_ambient(name):
         assert total.item() == pytest.approx(mean, abs=1e-7)
 
 
-@pytest.mark.parametrize("mistake", ["ignores-strides", "ignores-negation"])
-@pytest.mark.parametrize("backend", [FUSED, TORCH])
-def test_planted_mistake_is_caught(backend, mistake, monkeypatch):
-    """A scorer that misreads a view must fail the same comparison."""
-    original = F._prepare_lanes
+def _ignore_strides(x):
+    if x.is_contiguous():
+        return x
+    strides = torch.empty(x.shape, device="meta").stride()
+    return x.as_strided(x.shape, strides, x.storage_offset())
 
-    def misread(x):
-        if mistake == "ignores-negation":
-            return -x if x.is_neg() else x
-        if x.is_contiguous():
-            return x
-        strides = torch.empty(x.shape, device="meta").stride()
-        return x.as_strided(x.shape, strides, x.storage_offset())
+
+def _ignore_negation(x):
+    """Read the raw values of a negated view, with the gradient passed straight through."""
+    return (-x).detach() + (x - x.detach()) if x.is_neg() else x
+
+
+def _plant(monkeypatch, misread):
+    original = F._prepare_lanes
 
     def broken(preds, target, fs, **kwargs):
         return original(misread(preds), misread(target), fs, **kwargs)
 
-    r, e = _pair(SAMPLES[backend])
-    view = "neg" if mistake == "ignores-negation" else "step2"
-    rv, ev = _views(r)[view][0], _views(e)[view][0]
-    expected = _all(r, e, backend)
     monkeypatch.setattr(F, "_prepare_lanes", broken)
+
+
+@pytest.mark.parametrize("backend", [FUSED, TORCH])
+def test_planted_stride_mistake_is_caught(backend, monkeypatch):
+    """A scorer that misreads a view must fail the same comparison."""
+    r, e = _pair(SAMPLES[backend])
+    ev = _views(e)["step2"][0]
+    expected = _all(r, e, backend)
+    _plant(monkeypatch, _ignore_strides)
     found = _differences(expected, _all(r, ev, backend))
-    print("CONTROL", mistake, backend, found[:3])
+    print("CONTROL strides", backend, found[:3])
     assert found
     with pytest.raises(AssertionError):
-        _check(expected, _all(rv, ev, backend))
+        _check(expected, _all(r, ev, backend))
+
+
+@pytest.mark.parametrize("backend", ["auto", TORCH])
+@pytest.mark.parametrize("name", ["step2", "neg"])
+def test_planted_gradient_mistake_is_caught(name, backend, monkeypatch):
+    """The score ignores a clip's sign, so only the gradient can show a lost negation."""
+    r, e = _pair(GRAD_SAMPLES)
+    expected = _grads(r, e, backend)
+    leaves = [_views(x)[name][0].detach().requires_grad_() for x in (r, e)]
+    _plant(monkeypatch, _ignore_strides if name == "step2" else _ignore_negation)
+    y = F.zimtohrli(leaves[1], leaves[0], channel_dim=1, backend=backend)
+    y.sum().backward()
+    found = _differences(expected, {"score": y, "dr": leaves[0].grad, "de": leaves[1].grad})
+    print("CONTROL gradient", name, backend, found)
+    assert any(line.startswith("de:") for line in found)
