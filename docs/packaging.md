@@ -125,8 +125,9 @@ Installing it directly from the lock lets us build offline without a cached
 package index. We compare the original project file and the backend’s
 TOML 1.0 transcription in the source archive.
 
-We audit both archives against an explicit list of modules, notices, licenses
-and metadata. We check that an added recording would fail. We install each
+We audit both archives against an explicit list of modules, notices, licenses,
+the empty [PEP 561](https://peps.python.org/pep-0561/) `py.typed` typing marker,
+the GPU capability manifest and metadata. We check that an added recording would fail. We install each
 archive in its own temporary environment outside the checkout. We remove
 the sdist build backend before exercising the installed code. The
 [installation probe](../tools/check_dist.py) checks the import location and

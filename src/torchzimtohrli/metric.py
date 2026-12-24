@@ -1,7 +1,8 @@
 """Stateful mean over independently scored waveforms."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, KeysView, Mapping
 from contextlib import AbstractContextManager, nullcontext
+import copy
 from functools import wraps
 import math
 from typing import Any
@@ -12,6 +13,7 @@ from torch import Tensor
 try:
     from torchmetrics import Metric
     from torchmetrics.utilities.distributed import gather_all_tensors
+    from torchmetrics.utilities.exceptions import TorchMetricsUserError
 except ModuleNotFoundError as exc:
     if exc.name == "torchmetrics" or (exc.name is not None and exc.name.startswith("torchmetrics.")):
         raise ModuleNotFoundError(
@@ -143,6 +145,49 @@ def _check_state_addition(
         )
 
 
+class _ScopedKeysView(KeysView[str]):
+    """KeysView that matches another KeysView only when metric semantics match."""
+
+    __slots__ = ("_scope",)
+
+    def __init__(self, mapping: "_ScopedDefaults", scope: tuple[Any, ...]) -> None:
+        super().__init__(mapping)
+        self._scope = scope
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _ScopedKeysView):
+            return self._scope == other._scope and super().__eq__(other)
+        if isinstance(other, KeysView):
+            return False
+        return super().__eq__(other)
+
+
+class _ScopedDefaults(dict[str, Any]):
+    """State-default dict that prevents MetricCollection from grouping mismatched semantics."""
+
+    __slots__ = ("_scope",)
+
+    def __init__(self, scope: tuple[Any, ...], *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._scope = scope
+
+    def keys(self) -> _ScopedKeysView:  # type: ignore[override]
+        return _ScopedKeysView(self, self._scope)
+
+    def copy(self) -> "_ScopedDefaults":
+        return _ScopedDefaults(self._scope, self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_ScopedDefaults":
+        copied = _ScopedDefaults(self._scope)
+        memo[id(self)] = copied
+        for key, value in self.items():
+            copied[copy.deepcopy(key, memo)] = copy.deepcopy(value, memo)
+        return copied
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_ScopedDefaults, (self._scope, dict(self)))
+
+
 class _RestoreOnError:
     """Restore local metric state and grad mode on exception or requested rollback."""
 
@@ -167,7 +212,7 @@ class _RestoreOnError:
             "_dtype", "_device",
         ):
             previous[name] = getattr(metric, name)
-        previous["_defaults"] = dict(metric._defaults)
+        previous["_defaults"] = metric._defaults.copy()
         self._previous = previous
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -184,7 +229,10 @@ def _run_wrapped_compute(
     metric: "Zimtohrli", synced: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> Tensor:
     with metric._device_guard():
-        dist_sync = _distributed_sync_active(metric)
+        # After a manual sync() the totals are global. The cached local mean must not
+        # answer for them, and the global mean must not be cached for the local totals.
+        manual_sync = metric._is_synced
+        dist_sync = manual_sync or _distributed_sync_active(metric)
         if not dist_sync and (metric._computed is not None or not metric._to_sync):
             return synced(*args, **kwargs)
         # A failed gather can leave a partial sync cache even when
@@ -195,7 +243,27 @@ def _run_wrapped_compute(
         with metric._restore_on_error():
             if dist_sync:
                 metric._computed = None
-            return synced(*args, **kwargs)
+            should_unsync = metric._should_unsync
+            try:
+                if manual_sync:
+                    # TorchMetrics would unsync as compute() returns, so a second
+                    # compute() would silently give the local mean.
+                    metric._should_unsync = False
+                result = synced(*args, **kwargs)
+            finally:
+                metric._should_unsync = should_unsync
+            if manual_sync:
+                metric._computed = None
+            return result
+
+
+def _refuse_while_synced(metric: "Zimtohrli", call: str) -> None:
+    # unsync() restores the earlier local totals, so it would silently drop this change.
+    if metric._is_synced:
+        raise TorchMetricsUserError(
+            f"The Metric shouldn't be synced when performing ``{call}``. "
+            "HINT: Did you forget to call ``unsync``?"
+        )
 
 
 @_compiler_disable
@@ -204,6 +272,7 @@ def _run_wrapped_update(
 ) -> None:
     if not metric._enable_grad and _in_autograd_backward():
         return
+    _refuse_while_synced(metric, "update")
     # An interrupt can arrive after update has replaced the totals,
     # so we restore the totals together with the count and cache.
     with metric._device_guard(), metric._restore_on_error():
@@ -262,6 +331,7 @@ class Zimtohrli(Metric):
                 "sum_distance", default=torch.tensor(0.0, dtype=torch.float64), dist_reduce_fx="sum"
             )
             self.add_state("total", default=torch.tensor(0, dtype=torch.int64), dist_reduce_fx="sum")
+        self._scope_defaults()
         self._dtype = torch.float64
 
     def _apply(self, fn: Callable, *args: Any, **kwargs: Any) -> Any:
@@ -284,6 +354,17 @@ class Zimtohrli(Metric):
             return _cuda_device_guard(state.device)
         return nullcontext()
 
+    def _scope_defaults(self) -> None:
+        # Metrics pickled by old releases can lack some of these settings.
+        settings = ("fs", "channel_dim", "channel_reduction", "backend", "sync_on_compute", "dist_sync_on_step")
+        scope = (type(self), *(getattr(self, name, None) for name in settings))
+        self._defaults = _ScopedDefaults(scope, self._defaults)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        # Metrics pickled by 0.9.5 or earlier have plain defaults.
+        self._scope_defaults()
+
     def _copy_state_dict(self) -> dict[str, Any]:
         with self._device_guard(), _exit_inference():
             return super()._copy_state_dict()
@@ -295,7 +376,8 @@ class Zimtohrli(Metric):
             self.total = self.total.detach().clone()
 
     def reset(self) -> None:
-        with self._device_guard(), _exit_inference():
+        # An interrupted reset must not leave a zero sum beside the old count.
+        with self._device_guard(), _exit_inference(), self._restore_on_error():
             super().reset()
 
     def _check_metric_device(self, preds: Tensor, target: Tensor) -> None:
@@ -367,6 +449,11 @@ class Zimtohrli(Metric):
                 raise OverflowError("Accumulated 'total' overflows int64 during sync")
             if not math.isfinite(_scalar_float(self.sum_distance)):
                 raise OverflowError("Accumulated 'sum_distance' overflows float64 during sync")
+
+    def unsync(self, should_unsync: bool = True) -> None:
+        """Return to the local totals, or stay synced if interrupted."""
+        with self._device_guard(), self._restore_on_error():
+            super().unsync(should_unsync)
 
     def _restore_on_error(self) -> _RestoreOnError:
         return _RestoreOnError(self)
@@ -508,6 +595,8 @@ class Zimtohrli(Metric):
                     key, state_dict[name], assign=assign
                 )
 
+        if canonical:
+            _refuse_while_synced(self, "load_state_dict")
         next_sum = canonical.get(prefix + "sum_distance", self.sum_distance)
         next_total = canonical.get(prefix + "total", self.total)
         _validate_state_pair(next_sum, next_total, context="loaded")
@@ -563,7 +652,8 @@ class Zimtohrli(Metric):
             )
 
         normalized: dict[str, Any] = dict(raw_state)
-        for key in self._defaults:
+        # A subclass's own states keep their dtypes for TorchMetrics to reduce.
+        for key in ("sum_distance", "total"):
             normalized[key] = self._canonicalize_state_tensor(
                 key,
                 raw_state[key],
@@ -605,6 +695,7 @@ class Zimtohrli(Metric):
 
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
         """Merge incoming running totals onto this metric's device without mutating the source."""
+        _refuse_while_synced(self, "merge_state")
         # TorchMetrics adds one state at a time, and PyTorch promotes 0-D CPU + CUDA
         # sums onto CUDA. Validate and normalize incoming state tensors onto self's
         # device first, inside _restore_on_error so any invalid input, overflow,

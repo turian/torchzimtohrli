@@ -36,9 +36,14 @@ class _Diagnostics:
     step_similarity: Tensor
 
 
+# Training repeats one shape many times, and the recorded graph costs about
+# 0.8 ms per sample at any batch size, so the kernels soon repay their compilation.
+_MIN_GRADIENT_SAMPLES = 256
+
+
 def _forward_backend(pcm: Tensor, chunk_size: int | None) -> str:
-    """Avoid compilation for small calls and preserve both modes of autograd."""
-    if not pcm.is_cuda or pcm.shape[-1] < 4096 or chunk_size is not None:
+    """Avoid compilation for small calls and for derivatives the kernels cannot track."""
+    if not pcm.is_cuda or chunk_size is not None:
         return "torch"
     from ._cuda_fused import (
         _UNAVAILABLE,
@@ -47,9 +52,13 @@ def _forward_backend(pcm: Tensor, chunk_size: int | None) -> str:
         _warn_fallback_once,
         available,
         needs_grad,
+        reverse_only,
     )
 
-    if needs_grad(pcm):
+    tracked = needs_grad(pcm)
+    if pcm.shape[-1] < (_MIN_GRADIENT_SAMPLES if tracked else 4096):
+        return "torch"
+    if tracked and not reverse_only(pcm):
         return "torch"
     if not available(pcm.device):
         reason = _unavailable_reason(pcm.device)
@@ -85,13 +94,17 @@ def _score(
                 _record_load_failure,
                 _strict_cuda_fused,
                 _warn_fallback_once,
+                differentiable_frontend,
                 frontend,
+                needs_grad,
             )
 
             if chunk_size is not None:
                 raise ValueError("cuda_fused requires complete waveforms")
             try:
-                signal, energy = frontend(combined)
+                # An explicit request still refuses gradients, inside frontend.
+                launch = differentiable_frontend if auto and needs_grad(combined) else frontend
+                signal, energy = launch(combined)
             except _KernelLoadError as exc:
                 if not auto or _strict_cuda_fused():
                     raise

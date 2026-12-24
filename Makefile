@@ -31,9 +31,16 @@ decision-margins: PYTEST_ARGS = -q -s tests/test_decision_margins.py
 decision-margins: box-test
 	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" uv run --locked --offline --no-sync python -m tools.decision_margins $(MARGIN_ARGS)
 
+.PHONY: google-replay
+google-replay:
+	@test -n "$(CASE)" || { echo "BLOCKED set CASE to a weekly job log or a file with its saved comparison lines" >&2; exit 2; }
+	@uv sync --quiet --locked --extra metrics
+	@OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -I tools/weekly/replay.py "$(CASE)"
+
 .PHONY: maintenance-help
 help: maintenance-help
 maintenance-help:
+	@echo "make google-replay CASE=FILE scores the saved Google comparisons in a weekly job log again."
 	@echo "make decision-margins measures on a Linux devbox how often rounding could change the alignment path."
 	@echo "make lock refreshes uv.lock with the reviewed installer."
 	@echo "make check-deps checks update rules. make audit queries GitHub and OSV for advisories."
