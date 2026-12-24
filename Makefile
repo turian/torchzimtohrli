@@ -3,7 +3,7 @@
 
 OMP_NUM_THREADS ?= 1
 MKL_NUM_THREADS ?= 1
-PYTEST_ARGS ?= -q
+PYTEST_ARGS ?= -q -rs
 
 help:
 	@echo "make test and make verify (alias check) wait for the GitHub CPU and distribution checks."

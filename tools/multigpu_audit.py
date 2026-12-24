@@ -1888,6 +1888,8 @@ def main() -> int:
     unknown = [c for c in cells if c not in ALL_CELLS]
     if unknown:
         parser.error(f"Unknown cell(s): {unknown}; expected subset of {ALL_CELLS}")
+    if not (cells or args.run_pytest or args.check_dist):
+        parser.error("--cells names no cell, so the audit would check nothing")
 
     if args.worker:
         return run_worker(cells, run_pytest=args.run_pytest, check_dist=args.check_dist)

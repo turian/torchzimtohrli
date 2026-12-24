@@ -183,7 +183,8 @@ def _normalize_device(device: torch.device) -> torch.device:
 
 
 def _decode_cuda_version(version: int) -> tuple[int, int] | None:
-    if version <= 0:
+    # A value outside CUDA's 1000 * major + 10 * minor encoding is unreadable.
+    if not 0 < version < 100_000:
         return None
     return version // 1000, (version % 1000) // 10
 
@@ -195,7 +196,7 @@ def _nvrtc_version(nvrtc) -> tuple[int, int]:
 
 def _driver_cuda_version() -> tuple[int, int] | None:
     """Return the host CUDA driver version as (major, minor), or None if unavailable."""
-    missing: tuple[type[BaseException], ...] = (ImportError, OSError)
+    missing: tuple[type[BaseException], ...] = (ImportError, OSError, RuntimeError)
     try:
         from cuda.pathfinder import DynamicLibNotFoundError
     except (ImportError, OSError):
@@ -214,11 +215,10 @@ def _driver_cuda_version() -> tuple[int, int] | None:
         if callable(query):
             try:
                 status, version = query()
-            except missing:
-                pass
-            else:
                 if status == 0:
                     return _decode_cuda_version(int(version))
+            except (*missing, TypeError, ValueError):
+                pass
     try:
         lib = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
         raw = ctypes.c_int()
@@ -339,6 +339,11 @@ def _unavailable_reason(device: torch.device) -> str | None:
         return str(exc)
     except (ImportError, OSError, DynamicLibNotFoundError):
         return _UNAVAILABLE
+    except RuntimeError as exc:
+        if _is_oom_error(exc):
+            raise
+        # Automatic dispatch warns and falls back. An explicit request raises this reason.
+        return f"cuda_fused could not query the CUDA bindings ({exc})"
     return None
 
 
