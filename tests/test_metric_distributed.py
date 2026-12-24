@@ -1032,6 +1032,28 @@ def _out_of_step_worker(rank: int, store: str) -> None:
         # The counts can agree again, but the refusal stays on both ranks.
         assert_refused(rejected, (lambda: rejected(preds, target)) if rank == 0 else rejected.compute)
 
+        # The rejected batch is the last one: rank 1 goes straight to compute() while
+        # rank 0 is still in forward(), so the counts alone agree.
+        last = Zimtohrli(dist_sync_on_step=True)
+        last(preds, target)
+        if rank == 1:
+            with pytest.raises(ValueError, match="finite"):
+                last(bad, target)
+        assert_refused(last, (lambda: last(preds, target)) if rank == 0 else last.compute)
+
+        # A refusal that only one rank holds reaches the others.
+        one_sided = Zimtohrli(dist_sync_on_step=True)
+        one_sided._out_of_step = rank == 1
+        assert_refused(one_sided, one_sided.compute)
+
+        # Calls made while the metric reports no process group are not counted.
+        enabled = [False]
+        quiet = Zimtohrli(dist_sync_on_step=True, distributed_available_fn=lambda: enabled[0])
+        if rank == 0:
+            quiet(preds, target)
+        enabled[0] = True
+        quiet(preds, target)
+
         # Known miss: rank 1 skips a batch without calling forward(), so one step
         # pairs wrongly before the counts differ.
         skipped = Zimtohrli(dist_sync_on_step=True)
