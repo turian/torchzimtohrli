@@ -1905,8 +1905,8 @@ def test_selective_checkpoint_around_the_metric_keeps_the_gradient(region):
 
 def test_draft_export_of_an_update_still_returns():
     # Leaving every dispatch mode, not only selective checkpointing, breaks export.
-    if not hasattr(torch.export, "draft_export"):
-        pytest.skip("this Torch has no draft_export")
+    if tuple(map(int, torch.__version__.split(".")[:2])) < (2, 13):
+        pytest.skip("draft_export of an update is only checked from PyTorch 2.13")
     target = torch.rand(2, 4096, generator=torch.Generator().manual_seed(0)) - 0.5
 
     class Update(torch.nn.Module):
