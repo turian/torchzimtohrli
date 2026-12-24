@@ -257,7 +257,9 @@ the eager route for singleton grids, larger single-lane grids, inputs
 above 28 lanes beyond 681 frames, gradients that do not use the
 [CUDA gradient kernels](filterbank.md#cuda-backward), and other layouts.
 For example, at 1,030 or 1,447 frames we split 28 lanes into two 14-lane
-CUDA walks.
+CUDA walks. The 681- and 1,447-frame limits are the
+[input limits](../README.md#inputs-and-limits) of 384,000 and 816,000 samples,
+at one frame per 564 samples rounded up.
 
 ## Checking the walk
 
