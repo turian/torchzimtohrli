@@ -1823,7 +1823,11 @@ def test_missing_pathfinder_is_named_on_request_and_silent_in_auto(monkeypatch, 
         assert "could not import cuda.pathfinder" in reason
         assert reason.startswith(fused._UNAVAILABLE)
         # An explicit request raises the named reason.
-        pcm = torch.zeros(2, 8)
+        # CPU runners have no CUDA tensor, so we supply what frontend reads before the check.
+        pcm = SimpleNamespace(
+            is_cuda=True, ndim=2, dtype=torch.float32, shape=(2, 8), device=device,
+            is_contiguous=lambda: True,
+        )
         monkeypatch.setattr(fused, "needs_grad", lambda pcm: False)
         monkeypatch.setattr(fused, "available", lambda device: False)
         monkeypatch.setattr(fused, "_unavailable_reason", lambda device: reason)
