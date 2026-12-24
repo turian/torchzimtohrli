@@ -5,7 +5,7 @@
 """Run the tests of one public commit on a rented GPU, one attempt per invocation.
 
 Modal (default): one ephemeral sandbox, one A100-40GB (or ``--gpu none``),
-at most two CPU cores, 16 GiB and 300 seconds, always terminated. Hugging Face
+at most two CPU cores, 16 GiB and 600 seconds, always terminated. Hugging Face
 Jobs (``--platform hf``): one job on ``--flavor`` with a ten-minute timeout.
 Without ``--run`` we only stage and print the plan. Arguments after ``--``
 replace the default pytest selection. Run with ``uv run --script``.
@@ -77,8 +77,8 @@ def modal_run(args, archive, tests):
     app = modal.App("torchzimtohrli-cuda-stress")
     gpu = None if args.gpu == "none" else args.gpu
     with modal.enable_output(), app.run():
-        sandbox = modal.Sandbox.create("sleep", "300", app=app, image=image, gpu=gpu,
-                                       cpu=(2, 2), memory=(16384, 16384), timeout=300)
+        sandbox = modal.Sandbox.create("sleep", "600", app=app, image=image, gpu=gpu,
+                                       cpu=(2, 2), memory=(16384, 16384), timeout=600)
         try:
             print(f"app={app.app_id} sandbox={sandbox.object_id} modal={modal.__version__} "
                   f"gpu={args.gpu} image={IMAGE} commit={args.commit}", flush=True)
