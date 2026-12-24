@@ -640,9 +640,18 @@ def _subcell_p0_1() -> dict[str, Any]:
 # a loop over indices does not add one replay per index.
 _VIEW_POSITIONS = {"aten.select.int": (2,), "aten.slice.Tensor": (2, 3)}
 
-# Profiler ops that compute nothing. TorchDispatchMode does not see them, so each is
-# accepted only when the profiler shows no ATen child that would do work.
-_IDLE_PROFILER_OPS = frozenset({"aten::empty", "aten::to", "aten::detach_", "aten::_reshape_alias"})
+# Allocation, conversion and view helpers. TorchDispatchMode does not see them, so one is
+# accepted unrecorded, and a call to one never shows that its caller only wraps other ops.
+_IDLE_PROFILER_OPS = frozenset(
+    {"aten::empty", "aten::to", "aten::detach_", "aten::reshape", "aten::_reshape_alias"}
+)
+
+# Backward formulas write these in place. Under TorchDispatchMode autograd runs the
+# out-of-place twin, so the census records that and replays the in-place form on its operands.
+_BACKWARD_IN_PLACE = {
+    "aten.scatter.src": ("scatter_", "src"),
+    "aten.scatter_add.default": ("scatter_add_", "default"),
+}
 
 
 def _signature(op_name: str, args: Any, kwargs: Any) -> tuple[Any, ...]:
@@ -715,36 +724,52 @@ def _unrecorded_profiler_ops(events: Any, recorded: set[str]) -> list[str]:
     """Return the profiler's ATen ops that the dispatch census did not record.
 
     A profiler event is covered when it, or an ATen call around it, was recorded, or when
-    it only wraps ATen calls that are covered. The rest must be in ``_IDLE_PROFILER_OPS``
-    or be the autograd engine's in-place gradient accumulation (``aten::add_``), which
-    the census replays separately.
+    it calls ops outside ``_IDLE_PROFILER_OPS`` and all of those are covered. An inner
+    helper such as ``aten::to`` says nothing about the work of the op around it. The rest
+    must be in ``_IDLE_PROFILER_OPS``, or be a
+    write that autograd does in place and the census replays separately: the engine's
+    gradient accumulation (``aten::add_``) and, inside a backward node, the in-place form
+    of a recorded ``_BACKWARD_IN_PLACE`` op.
     """
     seen = {"aten::" + op.split(".")[1] for op in recorded if op.startswith("aten.")}
+    in_place = {
+        "aten::" + name for twin, (name, _) in _BACKWARD_IN_PLACE.items() if twin in recorded
+    }
     events = list(events)
     children: dict[int, list[Any]] = {}
     for event in events:
         if event.cpu_parent is not None and event.name.startswith("aten::"):
             children.setdefault(id(event.cpu_parent), []).append(event)
 
-    def under_recorded(event: Any) -> bool:
-        while event is not None:
-            if event.name in seen:
-                return True
+    def ancestors(event: Any) -> Any:
+        while event.cpu_parent is not None:
             event = event.cpu_parent
-        return False
+            yield event.name
 
     def covered(event: Any) -> bool:
-        if under_recorded(event):
+        if event.name in seen or any(name in seen for name in ancestors(event)):
             return True
-        inner = children.get(id(event), [])
+        inner = [c for c in children.get(id(event), []) if c.name not in _IDLE_PROFILER_OPS]
         if inner:
-            return all(covered(child) for child in inner)
+            return all(map(covered, inner))
         if event.name == "aten::add_":
-            parent = event.cpu_parent
-            return parent is not None and parent.name.startswith("autograd::engine::")
+            return next(ancestors(event), "").startswith("autograd::engine::")
+        if event.name in in_place:
+            return any(n.startswith("autograd::engine::") for n in ancestors(event))
         return event.name in _IDLE_PROFILER_OPS
 
     return sorted({e.name for e in events if e.name.startswith("aten::") and not covered(e)})
+
+
+def _backward_in_place_replays(aten_samples: dict[tuple[Any, ...], tuple[Any, Any, Any]]) -> Any:
+    """Yield the in-place form of every recorded ``_BACKWARD_IN_PLACE`` call."""
+    import torch
+
+    for sig, (_, args, kwargs) in aten_samples.items():
+        if sig[0] in _BACKWARD_IN_PLACE:
+            name, overload = _BACKWARD_IN_PLACE[sig[0]]
+            func = getattr(getattr(torch.ops.aten, name), overload)
+            yield f"aten.{name}.{overload}", func, args, kwargs
 
 
 def _replay_aten_signature(
@@ -966,6 +991,13 @@ def _subcell_p0_2_census_and_replay() -> dict[str, Any]:
             failures.append(failure)
         else:
             replayed += 1
+
+    for op_name, func, c_args, c_kwargs in _backward_in_place_replays(aten_samples):
+        failure = _replay_aten_signature(
+            func, c_args, c_kwargs, op_name=op_name, dev0=dev0, dev1=dev1
+        )
+        if failure is not None:
+            failures.append(failure)
 
     # Clean control: aten.add.Tensor replayed through the exact same oracle helper
     a1 = torch.linspace(0.1, 1.0, 64, device=dev1)

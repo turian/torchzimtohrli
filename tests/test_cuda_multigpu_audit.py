@@ -465,17 +465,22 @@ def test_replay_clone_keeps_layout_and_shared_storage():
 
 
 def test_profiler_ops_are_all_recorded_by_the_dispatch_census():
-    """Calibrate the census diff on the eager CPU VJP, then plant an unrecorded op."""
+    """Calibrate the census diff on the eager CPU VJP, then plant unrecorded ops."""
     from torch.profiler import ProfilerActivity, profile
     from torch.utils._python_dispatch import TorchDispatchMode
 
     audit = _load_audit()
+    samples: dict = {}
     recorded: set[str] = set()
 
     class _Census(TorchDispatchMode):
         def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
             recorded.add(str(func))
-            return func(*args, **(kwargs or {}))
+            if str(func) in audit._BACKWARD_IN_PLACE:
+                signature = audit._signature(str(func), args, kwargs)
+                samples[signature] = (func, *audit._clone_call(args, kwargs))
+            return func(*args, **kwargs)
 
     generator = torch.Generator().manual_seed(7)
     estimate, target = torch.rand(2, 2, 512, generator=generator) - 0.5
@@ -491,9 +496,30 @@ def test_profiler_ops_are_all_recorded_by_the_dispatch_census():
     events = prof.events()
     assert audit._unrecorded_profiler_ops(events, recorded) == []
 
-    assert "aten.addcmul.default" in recorded
-    missed = audit._unrecorded_profiler_ops(events, recorded - {"aten.addcmul.default"})
-    assert "aten::addcmul" in missed, missed
+    # gather, clamp, le and where each call an idle op such as aten::to inside.
+    for op in ("addcmul.default", "gather.default", "clamp.default", "le.Scalar", "where.self"):
+        name = op.split(".")[0]
+        kept = {r for r in recorded if not r.startswith(f"aten.{name}.")}
+        assert kept != recorded, op
+        missed = audit._unrecorded_profiler_ops(events, kept)
+        assert f"aten::{name}" in missed, (op, missed)
+
+    # Without its recorded twin, an in-place backward write is reported too.
+    for twin, (name, _) in audit._BACKWARD_IN_PLACE.items():
+        missed = audit._unrecorded_profiler_ops(events, recorded - {twin})
+        assert f"aten::{name}" in missed, (twin, missed)
+
+    # The census replays those in-place forms on the operands of the twins.
+    replayed = set()
+    for op_name, func, args, kwargs in audit._backward_in_place_replays(samples):
+        twin = next(t for t, (n, _) in audit._BACKWARD_IN_PLACE.items() if f".{n}." in op_name)
+        out_args, out_kwargs = audit._clone_call(args, kwargs)
+        out = getattr(getattr(torch.ops.aten, twin.split(".")[1]), twin.split(".")[2])(
+            *out_args, **out_kwargs
+        )
+        assert torch.equal(func(*audit._clone_call(args, kwargs)[0], **kwargs), out), op_name
+        replayed.add(op_name)
+    assert replayed == {"aten.scatter_.src", "aten.scatter_add_.default"}
 
 
 # ---------------------------------------------------------------------------
