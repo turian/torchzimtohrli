@@ -1847,11 +1847,7 @@ def test_selective_checkpoint_around_the_metric_keeps_the_gradient(region):
     # recomputation that runs fewer operations than the forward pass gives the
     # caller's later operations the metric's results. Each policy saves one kind of
     # operation whose result the scorer does not modify in place.
-    saved = {
-        "update": torch.ops.aten._local_scalar_dense.default,  # .item()
-        "forward": torch.ops.aten.clone.default,
-        "compute": torch.ops.aten.div.Tensor,
-    }[region]
+    saved = torch.ops.aten.div.Tensor if region == "compute" else torch.ops.aten.clone.default
     generator = torch.Generator().manual_seed(0)
     target = (torch.rand(2, 4096, generator=generator) - 0.5) * 0.5
     preds = target + (torch.rand(2, 4096, generator=generator) - 0.5) * 0.2
