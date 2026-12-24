@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import math
@@ -27,12 +28,11 @@ from typing import Any, Callable, Sequence
 HERE = Path(__file__).resolve().parent
 
 
-def _load_protocol():
-    module_name = "_pyohrli_fuzz_protocol"
+def _load_sibling(module_name, filename):
     existing = sys.modules.get(module_name)
     if existing is not None:
         return existing
-    spec = importlib.util.spec_from_file_location(module_name, HERE / "protocol.py")
+    spec = importlib.util.spec_from_file_location(module_name, HERE / filename)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
@@ -40,7 +40,8 @@ def _load_protocol():
     return module
 
 
-_protocol = _load_protocol()
+_protocol = _load_sibling("_pyohrli_fuzz_protocol", "protocol.py")
+saved_cases = _load_sibling("saved_cases", "saved_cases.py")
 DEFAULT_ABS_TOL = _protocol.DEFAULT_ABS_TOL
 DEFAULT_MAX_NON_BIT_EXACT_WITNESSES = _protocol.DEFAULT_MAX_NON_BIT_EXACT_WITNESSES
 DEFAULT_RLIMIT_AS_MB = _protocol.DEFAULT_RLIMIT_AS_MB
@@ -166,6 +167,16 @@ def _torch_eval_channel_public(ref_1d, est_1d, *, device: str, backend: str) -> 
         return float(zimtohrli(est_t, ref_t, backend=backend).item())
 
 
+def exact_tie(reference, estimate) -> bool:
+    """Return whether two lowest alignment costs tie anywhere on one scaled pair's path."""
+    from torchzimtohrli import _alignment
+
+    trace = _alignment.alignment_trace(reference, estimate)
+    steps = int(trace.lengths[0]) - 1
+    best, margin = trace.successors[0, :steps].amin(-1), trace.margins[0, :steps]
+    return bool(((margin == 0) & (best < _alignment._BORDER)).any())
+
+
 def _torch_eval_channel_with_path(ref_1d, est_1d, *, device: str, backend: str) -> EvalSnapshot:
     """Evaluate public distance + diagnostic DTW path hash for one mono channel."""
     import torch
@@ -191,7 +202,8 @@ def _torch_eval_channel_with_path(ref_1d, est_1d, *, device: str, backend: str) 
         path_len = int(trace.lengths[0].item())
         pairs = trace.paths[0, :path_len].cpu().tolist()
         path_sha = hash_alignment_path([(int(a), int(b)) for a, b in pairs])
-        return EvalSnapshot(distance=public_val, path_len=path_len, path_sha256=path_sha)
+        tied = exact_tie(trace.scaled_reference, trace.scaled_estimate)
+        return EvalSnapshot(public_val, path_len, path_sha, tied)
 
 
 def _classify_channel_divergence(
@@ -221,8 +233,9 @@ def _classify_channel_divergence(
         else:
             baseline_torch = torch_eval_fn(ref_1d, est_1d)
 
-    # Fast check: if same path or non-finite, no need to run ±1 ULP probes.
-    if (
+    # Fast check: if same path or non-finite, no need to run ±1 ULP probes. A replay
+    # against saved results has no worker to probe, so different paths stay a failure.
+    if isinstance(worker, saved_cases.SavedGoogle) or (
         baseline_cpp.path_sha256 == baseline_torch.path_sha256
         and baseline_cpp.path_len == baseline_torch.path_len
     ) or not (math.isfinite(baseline_cpp.distance) and math.isfinite(baseline_torch.distance)):
@@ -381,6 +394,25 @@ def _make_waveform_pair(
             direction = +1 if (ch_seed & 1) else -1
             for _ in range(steps):
                 est = _perturb_array_1ulp(est, direction)
+        elif family == "tied_clicks":
+            # Quiet clicks on frame boundaries tie alignment steps exactly. Later loud
+            # clicks turn a wrong choice between tied steps into a wrong score.
+            ref, est = np.zeros((2, samples))
+            half = samples // FRAME_HOP // 2
+            quiet = 2.0 ** -int(ch_rng.integers(12, 22)) * ch_rng.uniform(1.0, 2.0)
+            if ch_rng.random() < 0.5:
+                first = int(ch_rng.integers(3, half))
+                ref[[first * FRAME_HOP, (first + 1) * FRAME_HOP]] = quiet
+                est[(first - 1) * FRAME_HOP] = 2 * quiet
+            else:
+                for clip in (ref, est):
+                    blocks = ch_rng.choice(np.arange(2, half + 1), int(ch_rng.integers(1, 4)), replace=False)
+                    clip[blocks * FRAME_HOP] = quiet * ch_rng.choice([1.0, 2.0], len(blocks))
+            ref[(half + 1) * FRAME_HOP + 31] = est[(half + 1) * FRAME_HOP + 31] = amp
+            ref[(half + 2) * FRAME_HOP + 31 :: FRAME_HOP] = amp / 4
+            if ch_rng.random() < 0.5:
+                ref, est = est, ref
+            ref, est = ref.astype(np.float32), est.astype(np.float32)
         elif family == "extreme_dynamic":
             mode = ch_seed % 4
             if mode == 0:
@@ -418,6 +450,8 @@ def _make_waveform_pair(
     if asymmetric_right_mode == "silent":
         r1 = np.zeros(samples, dtype=np.float32)
         e1 = np.zeros(samples, dtype=np.float32)
+    elif asymmetric_right_mode == "copy":
+        r1, e1 = r0.copy(), e0.copy()
     elif asymmetric_right_mode == "swap":
         r1, e1 = e0.copy(), r0.copy()
     elif asymmetric_right_mode == "degraded":
@@ -428,6 +462,12 @@ def _make_waveform_pair(
     else:
         r1, e1 = make_mono(seed + 104729, min(19000.0, freq_hz * 0.63 + 211.0))
     return np.stack([r0, r1], axis=0), np.stack([e0, e1], axis=0)
+
+
+WAVEFORM_GENERATOR = {
+    "name": "waveform",
+    "sha256": saved_cases.source_sha256(_make_waveform_pair, _perturb_array_1ulp),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -1350,6 +1390,7 @@ def _evaluate_channel_comparison(
 
     # Exceeded discovery triage threshold: run ±1 ULP tie-flip classifier.
     cls, torch_snap = classify_fn(torch_snap)
+    stats["nonfinite_probes"] += cls.any_nonfinite_probe
     safe_probes = [
         {
             **p,
@@ -1431,6 +1472,7 @@ def _evaluate_pair(
     verify_path: bool = True,
     verify_paths_enabled: bool = True,
     has_cuda_fused: bool | None = None,
+    recipe: dict[str, Any] | None = None,
 ) -> None:
     import torch
     from torchzimtohrli._api import distance as public_distance
@@ -1446,6 +1488,9 @@ def _evaluate_pair(
     if run_eager or not has_cuda:
         backends.append(("cpu", "torch"))
 
+    cases = stats["cases_log"]
+    failures_before, private_before = _count_stage_failures(stats), stats["nonfinite_probes"]
+    rows: list[dict[str, Any]] = []
     cpp_results: list[CppEvalResult] = []
     for ch in range(channels):
         cpp_results.append(
@@ -1506,8 +1551,22 @@ def _evaluate_pair(
             cpp_r = cpp_results[ch]
             val = got_vec[ch]
 
-            def _mono_eval(c: int = ch, d: str = dev, b: str = bkn) -> EvalSnapshot:
-                return _torch_eval_channel_with_path(ref_ct[c], est_ct[c], device=d, backend=b)
+            row = {
+                "backend": bkey,
+                "channel": ch,
+                "google": saved_cases.result(cpp_r.dist_f32_hex, cpp_r.path_len, cpp_r.path_sha256),
+                "torch": saved_cases.result(float32_to_hex(val)),
+            }
+            rows.append(row)
+
+            def _mono_eval(
+                c: int = ch, d: str = dev, b: str = bkn, r: dict[str, Any] = row
+            ) -> EvalSnapshot:
+                snap = _torch_eval_channel_with_path(ref_ct[c], est_ct[c], device=d, backend=b)
+                r["torch"].update(path_length=snap.path_len, path_sha256=snap.path_sha256)
+                if cases is not None:
+                    cases.ties(snap.tied, bool(snap.tied and ref_ct[c].any() and est_ct[c].any()))
+                return snap
 
             def _classify(
                 snap: EvalSnapshot,
@@ -1554,8 +1613,19 @@ def _evaluate_pair(
                 stats=stats,
             )
 
+    if cases is not None:
+        cases.add(
+            WAVEFORM_GENERATOR,
+            recipe,
+            ref_ct,
+            est_ct,
+            rows,
+            failed=_count_stage_failures(stats) > failures_before,
+            private=stats["nonfinite_probes"] > private_before,
+        )
 
-def _new_stats() -> dict[str, Any]:
+
+def _new_stats(cases=None) -> dict[str, Any]:
     return {
         "cases": 0,
         "non_bit_exact_count": 0,
@@ -1571,7 +1641,15 @@ def _new_stats() -> dict[str, Any]:
         "by_backend": {},
         "tie_flip_samples": [],
         "above_threshold_divergences": [],
+        "nonfinite_probes": 0,
+        "cases_log": cases,
     }
+
+
+def _start_cases(stage: str, worker: PersistentPyohrliWorker, scorer_commit: str):
+    return saved_cases.Cases(
+        stage, scorer_commit, GOOGLE_ZIMTOHRLI_COMMIT, HIGHWAY_COMMIT, worker.ready_info.compiler_version
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1584,8 +1662,9 @@ def run_adversarial_suite(
     *,
     has_cuda: bool,
     abs_tol: float,
+    scorer_commit: str = "local",
 ) -> dict[str, Any]:
-    stats = _new_stats()
+    stats = _new_stats(_start_cases("adversarial", worker, scorer_commit))
     t0 = time.perf_counter()
 
     boundary_lengths = (
@@ -1621,7 +1700,7 @@ def run_adversarial_suite(
     cases.extend(plateau_specs)
 
     for label, fam, n, ch, sd, asym, eager in cases:
-        ref, est = _make_waveform_pair(
+        recipe = dict(
             family=fam,
             samples=n,
             channels=ch,
@@ -1632,6 +1711,7 @@ def run_adversarial_suite(
             noise_level=0.12,
             asymmetric_right_mode=asym,
         )
+        ref, est = _make_waveform_pair(**recipe)
         stats["cases"] += 1
         stats["by_family"][fam] = stats["by_family"].get(fam, 0) + 1
         _evaluate_pair(
@@ -1647,8 +1727,79 @@ def run_adversarial_suite(
             stats=stats,
             verify_path=True,
             verify_paths_enabled=True,
+            recipe=recipe,
         )
 
+    stats["comparisons"] = stats.pop("cases_log").finish()
+    stats["seconds"] = round(time.perf_counter() - t0, 3)
+    return stats
+
+
+# ---------------------------------------------------------------------------
+# Tied alignment costs
+# ---------------------------------------------------------------------------
+
+# With AVX2 or AVX-512, published 0.9.0 to 0.9.5 score these wrongly, because equal costs
+# differed by tensor position.
+KNOWN_TIED_SEEDS = (5135, 10862, 11432, 14276, 14440, 18345)
+# About 2% of fresh tied inputs still differ from Google, so we search them only on request.
+DEFAULT_TIED_EXAMPLES = 0
+
+
+def tied_recipe(seed: int) -> dict[str, Any]:
+    """Return one short input whose alignment usually ties exactly, scored as two equal channels.
+
+    Equal channels sit at different positions in the scorer's tensors. In published
+    0.9.0 to 0.9.5 that position could decide a tie.
+    """
+    return dict(
+        family="tied_clicks",
+        samples=FRAME_HOP * (10 + seed % 8),
+        channels=2,
+        seed=seed,
+        amp=1.0,
+        freq_hz=0.0,
+        shift=0,
+        noise_level=0.0,
+        asymmetric_right_mode="copy",
+    )
+
+
+def run_tied_suite(
+    worker: PersistentPyohrliWorker,
+    tmp_dir: Path,
+    *,
+    seed: int,
+    num_examples: int,
+    has_cuda: bool,
+    abs_tol: float,
+    scorer_commit: str = "local",
+) -> dict[str, Any]:
+    """Compare the known tied inputs and `num_examples` fresh ones."""
+    import numpy as np
+
+    stats = _new_stats(_start_cases("tied", worker, scorer_commit))
+    t0 = time.perf_counter()
+    fresh = np.random.default_rng([seed, FRAME_HOP]).integers(2**31, size=num_examples).tolist()
+    for number in (*KNOWN_TIED_SEEDS, *fresh):
+        recipe = tied_recipe(number)
+        stats["cases"] += 1
+        _evaluate_pair(
+            worker,
+            tmp_dir,
+            *_make_waveform_pair(**recipe),
+            case_label=f"tied_{number}",
+            family="tied_clicks",
+            has_cuda=has_cuda,
+            run_eager=True,
+            abs_tol=abs_tol,
+            stats=stats,
+            recipe=recipe,
+        )
+    stats["by_family"]["tied_clicks"] = stats["cases"]
+    stats["comparisons"] = stats.pop("cases_log").finish()
+    if not stats["comparisons"]["tied_with_sound_in_both"]:
+        raise AssertionError("The tied inputs reached no exact tie")
     stats["seconds"] = round(time.perf_counter() - t0, 3)
     return stats
 
@@ -1684,11 +1835,12 @@ def run_hypothesis_campaign(
     eager_max_samples: int,
     eager_stride: int,
     path_check_stride: int = DEFAULT_PATH_CHECK_STRIDE,
+    scorer_commit: str = "local",
 ) -> dict[str, Any]:
     import hypothesis
     from hypothesis import HealthCheck, Phase, Verbosity, given, settings, strategies as st
 
-    stats = _new_stats()
+    stats = _new_stats(_start_cases(tier, worker, scorer_commit))
     t0 = time.perf_counter()
 
     if tier == "short":
@@ -1745,7 +1897,7 @@ def run_hypothesis_campaign(
         if ch == 2:
             stereo_count["n"] += 1
 
-        ref, est = _make_waveform_pair(
+        recipe = dict(
             family=fam,
             samples=n,
             channels=ch,
@@ -1756,6 +1908,7 @@ def run_hypothesis_campaign(
             noise_level=float(spec["noise_level"]),
             asymmetric_right_mode=str(spec["asym"]),
         )
+        ref, est = _make_waveform_pair(**recipe)
         stats["cases"] += 1
         stats["by_family"][fam] = stats["by_family"].get(fam, 0) + 1
         run_eager = (n <= eager_max_samples) or (eager_stride > 0 and (idx % eager_stride == 0) and n <= 48_000)
@@ -1776,6 +1929,7 @@ def run_hypothesis_campaign(
             stats=stats,
             verify_path=verify_path,
             verify_paths_enabled=True,
+            recipe=recipe,
         )
         if (idx + 1) % (250 if tier == "short" else 20) == 0:
             elapsed = time.perf_counter() - t0
@@ -1790,6 +1944,7 @@ def run_hypothesis_campaign(
             )
 
     run_one()
+    stats["comparisons"] = stats.pop("cases_log").finish()
     stats["seconds"] = round(time.perf_counter() - t0, 3)
     stats["seed"] = seed
     stats["requested_examples"] = num_examples
@@ -1800,7 +1955,6 @@ def run_hypothesis_campaign(
 
 
 def collect_environment(worker_bin: Path) -> dict[str, Any]:
-    import hypothesis
     import numpy as np
     import torch
     from torchzimtohrli import _cuda_fused
@@ -1812,13 +1966,15 @@ def collect_environment(worker_bin: Path) -> dict[str, Any]:
         except Exception as exc:
             return f"unavailable ({exc})"
 
+    # The tied suite needs no Hypothesis.
+    has_hypothesis = importlib.util.find_spec("hypothesis") is not None
     env: dict[str, Any] = {
         "python": sys.version.split()[0],
         "gcc": first_line(["g++", "--version"]),
         "torch": torch.__version__,
         "cuda_build": torch.version.cuda,
         "cuda_available": torch.cuda.is_available(),
-        "hypothesis": hypothesis.__version__,
+        "hypothesis": importlib.metadata.version("hypothesis") if has_hypothesis else None,
         "numpy": np.__version__,
         "google_zimtohrli_commit": GOOGLE_ZIMTOHRLI_COMMIT,
         "highway_commit": HIGHWAY_COMMIT,
@@ -1900,7 +2056,7 @@ def build_public_summary(
                 entry["noop_meta_control"] = val["noop_meta_control"]
             ctrl_summary[key] = entry
         summary["planted_controls"] = ctrl_summary
-    for stage in ("adversarial", "short", "long"):
+    for stage in ("adversarial", "tied", "short", "long"):
         stage_data = report.get(stage)
         if not isinstance(stage_data, dict):
             continue
@@ -1921,6 +2077,7 @@ def build_public_summary(
                 int(b.get("dtw_tie_flips", 0))
                 for b in stage_data.get("by_backend", {}).values()
             ),
+            "comparisons": stage_data.get("comparisons"),
             "by_family": stage_data.get("by_family", {}),
             "by_backend": stage_data.get("by_backend", {}),
             "seconds": stage_data.get("seconds"),
@@ -1979,11 +2136,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=("all", "gates", "controls", "adversarial", "short", "long"),
+        choices=("all", "gates", "controls", "adversarial", "tied", "short", "long"),
         default="all",
     )
     parser.add_argument("--short-examples", type=int, default=2000)
     parser.add_argument("--long-examples", type=int, default=100)
+    parser.add_argument("--tied-examples", type=int, default=DEFAULT_TIED_EXAMPLES,
+                        help="Fresh exactly tied cases, beside the known ones")
     parser.add_argument("--seed", type=int, default=20261217)
     parser.add_argument("--abs-tol", type=float, default=DEFAULT_ABS_TOL)
     parser.add_argument(
@@ -2081,7 +2240,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.mode in ("all", "adversarial"):
                 print("STAGE adversarial: hop boundaries, DTW plateaus, stereo asymmetry, 815999/816000...", flush=True)
                 report["adversarial"] = run_adversarial_suite(
-                    worker, tmp_dir, has_cuda=has_cuda, abs_tol=args.abs_tol
+                    worker, tmp_dir, has_cuda=has_cuda, abs_tol=args.abs_tol,
+                    scorer_commit=args.scorer_commit,
                 )
                 print(
                     "STAGE_DONE adversarial",
@@ -2090,6 +2250,24 @@ def main(argv: list[str] | None = None) -> int:
                     f"paths_checked={report['adversarial']['paths_checked']} "
                     f"path_mismatches={report['adversarial']['within_tol_path_mismatches']} "
                     f"above_thresh={_count_stage_failures(report['adversarial'])}",
+                    flush=True,
+                )
+
+            # The short mode runs these too, so each fresh seed adds fresh ties.
+            if args.mode in ("all", "tied", "short"):
+                print("STAGE tied: exactly tied alignment costs...", flush=True)
+                report["tied"] = run_tied_suite(
+                    worker,
+                    tmp_dir,
+                    seed=args.seed,
+                    num_examples=args.tied_examples,
+                    has_cuda=has_cuda,
+                    abs_tol=args.abs_tol,
+                    scorer_commit=args.scorer_commit,
+                )
+                print(
+                    "STAGE_DONE tied",
+                    f"cases={report['tied']['cases']} above_thresh={_count_stage_failures(report['tied'])}",
                     flush=True,
                 )
 
@@ -2106,6 +2284,7 @@ def main(argv: list[str] | None = None) -> int:
                     eager_max_samples=args.eager_max_samples,
                     eager_stride=args.eager_stride,
                     path_check_stride=args.path_check_stride,
+                    scorer_commit=args.scorer_commit,
                 )
                 print(
                     "STAGE_DONE short",
@@ -2131,6 +2310,7 @@ def main(argv: list[str] | None = None) -> int:
                     eager_max_samples=0,
                     eager_stride=0,
                     path_check_stride=1 if args.path_check_stride > 0 else 0,
+                    scorer_commit=args.scorer_commit,
                 )
                 print(
                     "STAGE_DONE long",
@@ -2159,7 +2339,7 @@ def main(argv: list[str] | None = None) -> int:
     total_paths_matched = 0
     total_within_tol_path_mismatches = 0
     total_paths_skipped = 0
-    for stage in ("adversarial", "short", "long"):
+    for stage in ("adversarial", "tied", "short", "long"):
         stage_data = report.get(stage)
         if not isinstance(stage_data, dict):
             continue
@@ -2190,9 +2370,15 @@ def main(argv: list[str] | None = None) -> int:
         print_witnesses_unsafe=args.print_witnesses_unsafe,
     )
 
+    for tier, wanted in (("short", args.short_examples), ("long", args.long_examples)):
+        if tier in report and report[tier]["cases"] < wanted:
+            raise AssertionError(f"Ran {report[tier]['cases']} of {wanted} {tier} cases")
+    if args.mode not in ("gates", "controls") and not total_evals:
+        raise AssertionError("No comparison with Google ran")
+
     total_failures = sum(
         _count_stage_failures(report[k])
-        for k in ("adversarial", "short", "long")
+        for k in ("adversarial", "tied", "short", "long")
         if isinstance(report.get(k), dict)
     )
     unexpected_restarts = int(report.get("worker_metrics", {}).get("unexpected_restart_count", 0))

@@ -1,17 +1,20 @@
 """Steer short inputs into rare scoring branches and keep the worst Google difference.
 
-Each case is a small JSON recipe. A successful campaign prints its worst case
-after minimization. A failed one prints counts only, as the other campaigns do.
+Each case is a small JSON recipe. We save the first failing cases, or the worst
+case after minimization, as `saved_cases.py` describes. `replay.py` scores them again.
 """
 from collections import Counter
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from fuzz_driver import DEFAULT_ABS_TOL, _eval_cpp_channel, float32_to_hex, hash_alignment_path
-from torchzimtohrli import _alignment, _api, _perceptual
+from fuzz_driver import (DEFAULT_ABS_TOL, GOOGLE_ZIMTOHRLI_COMMIT, HIGHWAY_COMMIT, _eval_cpp_channel,
+                         exact_tie, float32_to_hex, hash_alignment_path)
+import saved_cases
+from torchzimtohrli import _api, _perceptual
 from torchzimtohrli.functional import zimtohrli
 
 HOP = 564
@@ -73,14 +76,12 @@ def score(ref, est):
         _, stages = _api._score(x[None, None], y[None, None], diagnostics=True, backend="torch")
         if float32_to_hex(value) != float32_to_hex(stages.distances.item()):
             raise AssertionError("Public and diagnostic scores differ")
-        trace = _alignment.alignment_trace(stages.scaled_reference, stages.scaled_estimate)
+        tie = exact_tie(stages.scaled_reference, stages.scaled_estimate)
         maxima, _ = _perceptual._maxima(stages.reference, stages.estimate)
     length = int(stages.lengths)
     path = [tuple(pair) for pair in stages.paths[0, :length].tolist()]
-    best, margin = trace.successors[0, :length - 1].amin(-1), trace.margins[0, :length - 1]
     peak_a, peak_b = maxima[0].tolist()
     tiny = np.finfo(np.float32).tiny
-    tie = bool(((margin == 0) & (best < _alignment._BORDER)).any())
     hit = {
         "exact tie": tie,
         "exact tie with sound in both": tie and bool(ref.any() and est.any()),
@@ -95,26 +96,35 @@ def score(ref, est):
     return value, length, hash_alignment_path(path), {name for name in BRANCHES if hit[name]}
 
 
-def compare(google, case):
+GENERATOR = {"name": "branch", "sha256": saved_cases.source_sha256(make, repr((HOP, LENGTHS, GAINS)))}
+
+
+def compare(google, case, cases=None):
     """Return (absolute score difference, same path, branches reached)."""
     ref, est = make(case)
     value, length, path, hit = score(ref, est)
     expected = google(ref, est)
-    difference = abs(value - expected.distance)
-    return difference, (length, path) == (expected.path_len, expected.path_sha256), hit
+    difference, same_path = abs(value - expected.distance), (length, path) == (expected.path_len, expected.path_sha256)
+    if cases is not None:
+        cases.add(GENERATOR, case, ref[None], est[None], [{
+            "backend": "cpu/torch", "channel": 0,
+            "google": saved_cases.result(float32_to_hex(expected.distance), expected.path_len, expected.path_sha256),
+            "torch": saved_cases.result(float32_to_hex(value), length, path),
+        }], failed=not same_path or not difference <= DEFAULT_ABS_TOL)
+    return difference, same_path, hit
 
 
-def minimize(google, case, difference):
+def minimize(google, case, difference, cases):
     """Shorten the case, then drop its gain, without reducing the difference."""
     for key, choices in (("samples", LENGTHS), ("gain", (0,))):
         for value in choices:
             if key == "samples" and value >= case["samples"]:
                 break
             smaller = {**case, key: value}
-            found, same_path, _ = compare(google, smaller)
-            # A nonfinite difference also fails. Keep the recipe out of the public log.
+            found, same_path, _ = compare(google, smaller, cases)
+            # A nonfinite difference also fails.
             if not same_path or not found <= DEFAULT_ABS_TOL:
-                raise SystemExit("Branch campaign failed while shortening. Investigate privately.")
+                raise SystemExit("Branch campaign failed while shortening. Saved comparisons replay finite failures.")
             if found >= difference:
                 case, difference = smaller, found
                 break
@@ -123,10 +133,14 @@ def minimize(google, case, difference):
 
 def campaign(google, seed, count):
     worst, largest, reached, failed, exact = None, -1.0, Counter(), Counter(), 0
+    pins = (os.environ.get("GITHUB_SHA", "local"), GOOGLE_ZIMTOHRLI_COMMIT, HIGHWAY_COMMIT,
+            getattr(google, "compiler", None))
+    cases = saved_cases.Cases("branches", *pins)
     for index in range(count):
         case = recipe(seed, index)
-        difference, same_path, hit = compare(google, case)
+        difference, same_path, hit = compare(google, case, cases)
         reached.update(hit)
+        cases.ties("exact tie" in hit, "exact tie with sound in both" in hit)
         exact += difference == 0
         failed["path"] += not same_path
         # Written so that a nonfinite difference also fails.
@@ -134,16 +148,23 @@ def campaign(google, seed, count):
         if difference > largest:
             worst, largest = case, difference
     if failed.total():
+        cases.finish()
         raise SystemExit(f"Branch campaign failed ({failed['path']} paths, {failed['score']} scores). "
-                         "Investigate privately.")
+                         "Saved comparisons replay finite failures. Investigate the rest privately.")
     missing = [name for name in BRANCHES if not reached[name]]
     if missing:
+        cases.finish()
         raise SystemExit(f"Branch campaign never reached: {', '.join(missing)}")
     print("branch examples", count, "exact scores", exact, "reached", json.dumps(reached), flush=True)
-    worst, largest = minimize(google, worst, largest)
+    worst, largest = minimize(google, worst, largest, cases)
+    cases.finish()
     print("Worst branch case", json.dumps({"difference_in_2^-24": largest * 2**24, **worst}), flush=True)
     return worst, largest
 
 
 def native(worker, directory):
-    return lambda ref, est: _eval_cpp_channel(worker, Path(directory), ref, est)
+    def google(ref, est):
+        return _eval_cpp_channel(worker, Path(directory), ref, est)
+
+    google.compiler = worker.ready_info.compiler_version
+    return google

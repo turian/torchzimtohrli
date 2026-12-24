@@ -29,7 +29,9 @@ Because this harness drives Google's C++ code with adversarial inputs, any refer
 - [`worker.cc`](worker.cc): Persistent C++ reference worker calling the pinned Google C++ library as Pyohrli does. It replicates `Zimtohrli::Distance`'s `RescaleToMatchEnergy + DTW + 1 - NSIM` sequence so it can emit big-endian IEEE-754 binary32 and binary64 hex distances alongside DTW alignment path length and packed `<2I` SHA-256 path digest, guarded by a `VERIFY_DISTANCE` mode checking bit-exact equality against `Zimtohrli::Distance`.
 - [`protocol.py`](protocol.py): Pure-stdlib IPC client, strict IEEE-754 hex codec, ULP distance and non-bit-exact witness helpers, order-permutation state-leakage gate, and `±1 ULP` DTW tie-flip classifier.
 - [`fuzz_driver.py`](fuzz_driver.py): Runs startup/state-leakage/816,001-rejection gates, two differential planted controls against Google C++ (`+1e-4` distance bias and off-by-one sample shift), a separate candidate-vs-unmodified-candidate CUDA `--fmad=true` contraction check (on GPU), deterministic boundary/DTW-plateau/stereo checks (`1..816,000` samples), and `Hypothesis` short (`0.01 s–1 s` plus `1..4,097` and `564 ± 1` boundaries) and long (`1 s–17 s`, up to `815,999` and `816,000` samples) discovery campaigns.
-- [`branches.py`](../weekly/branches.py): Steers short inputs toward exact alignment ties, silence, onsets at frame edges, gains down to the smallest subnormal and single frames. We fail if a named branch is never reached, a path differs or a score differs by more than the triage threshold. We otherwise shorten the worst case and print its recipe, which `make()` replays. We run it in the [weekly workflow](../../.github/workflows/weekly.yml), where GitHub's runner supplies the compiler and Google's source.
+- [`branches.py`](../weekly/branches.py): Steers short inputs toward exact alignment ties, silence, onsets at frame edges, gains down to the smallest subnormal and single frames. We fail if a named branch is never reached, a path differs or a score differs by more than the triage threshold. We otherwise shorten the worst case and save it. We run it in the [weekly workflow](../../.github/workflows/weekly.yml), where GitHub's runner supplies the compiler and Google's source.
+- [`saved_cases.py`](saved_cases.py): Saves comparisons as recipes that rebuild their inputs, and counts the comparisons that ran.
+- [`replay.py`](../weekly/replay.py): Rebuilds saved comparisons and scores them again. The weekly job also uses it to plant a past bug, find it, replay it in a new process and confirm that the real scorer passes.
 - [`modal_fuzz.py`](modal_fuzz.py): Modal launcher (`uv run --script tools/pyohrli_fuzz/modal_fuzz.py`). Dry-runs staging unless `--run` is passed.
 
 ## Tie-flip classification
@@ -41,6 +43,30 @@ Whenever `|torch - cpp|` exceeds the triage threshold (`--abs-tol`), we compare 
 - Otherwise, if at least one `±1 ULP` probe reaches positive same-path agreement within the triage threshold and either side's perturbed path matches the other's baseline path, we classify the case as a discrete `dtw_tie_flip`.
 - Otherwise, if either side's path flips under `±1 ULP` without reaching positive same-path agreement onto the other side's baseline path, we classify the case as `unresolved_path_sensitive` (never excused as a tie flip).
 - Otherwise, both paths are locally stable under `±1 ULP` perturbation and we classify the case as a `path_divergence`.
+
+## Saved comparisons
+
+The weekly log keeps the first five failing inputs of each stage and the largest difference of every stage, including stages that pass. Each `Saved comparison` line holds the recipe with the input's own seed, a hash of the generator's source, SHA-256 hashes of the samples, both scores and paths, and the versions used. We save no samples and no campaign seed. We never save an input with a nonfinite score, because it may be security-relevant. We count it as `withheld`.
+
+To score the saved inputs again with the scorer in this checkout, save the job log to a file and run:
+
+```sh
+make google-replay CASE=weekly.log
+```
+
+Each input passes (exit 0), still differs from Google (exit 1) or could not be measured (exit 2). We first rebuild the samples and stop if any hash differs. We compare with the saved Google scores, so the replay needs no C++ compiler. To run Google's program again too, build the worker and pass `--worker` to `replay.py`.
+
+Each stage also prints a `Comparisons` line with the number of scores compared, distinct inputs and exactly tied inputs. A run that compared nothing fails.
+
+## Exactly tied alignment costs
+
+When two alignment steps cost exactly the same, one rounding difference can choose another path and change the score. In 800 inputs from the branch campaign, 157 had an exact tie on the path and 88 of those had sound in both clips. That campaign still missed the position bug of published `0.9.0` to `0.9.5` when we planted it, so ties alone do not expose such a bug.
+
+We therefore added `tied_clicks`: quiet clicks on frame boundaries, which tie about half the time, followed by loud clicks that turn a wrong path into a wrong score. Six of its first 20,000 seeds expose the position bug. Every run compares those six with Google. The weekly job also plants a wrong tie-break in a copy of the scorer, checks that they find it, replays the saved inputs in a new process and checks that they pass on the real scorer.
+
+Fresh tied inputs found another difference. In 300 of them, 5 took a different path from Google and 3 of those changed the score, by up to `0.00098`. An earlier run found one of `0.0011`. Given Google's own loudness frames, our alignment chose Google's path for every one. The frames themselves differ by up to three float32 steps, mostly because `torch.addcmul` rounds once on AVX2 and AVX-512 where Google's SSE2 build rounds twice. A few bins still differ without it, and we have not found why. We measured this with a Clang build of Google's program, not the GCC build that the weekly job uses.
+
+Until the frames agree, the weekly job compares only the six known inputs. To search fresh ones, which can fail for this reason, run `fuzz_driver.py --worker-bin BIN --mode tied --tied-examples 300 --seed 77`.
 
 ## Usage
 

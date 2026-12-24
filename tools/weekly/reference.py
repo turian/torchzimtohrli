@@ -12,6 +12,7 @@ HARNESS = Path(__file__).resolve().parents[1] / "pyohrli_fuzz"
 sys.path[:0] = [str(HARNESS), str(Path(__file__).resolve().parent)]
 import modal_fuzz as build
 import branches
+import replay
 from fuzz_driver import DEFAULT_RLIMIT_AS_MB, PersistentPyohrliWorker, build_worker_command
 
 
@@ -61,8 +62,12 @@ def main():
                 branches.campaign(google, seed, 200)
             if worker.unexpected_restart_count:
                 raise SystemExit("The reference worker restarted unexpectedly")
+        replay.control(binary)
         print("Completed CPU campaign replay seed", rotating)
 
 
 if __name__ == "__main__":
-    main()
+    from saved_cases import published
+
+    with published():
+        main()
