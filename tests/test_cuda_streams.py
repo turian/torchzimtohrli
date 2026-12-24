@@ -79,7 +79,7 @@ def _force_default_stream(monkeypatch, mutant_kernel: str) -> None:
 
     def patched(device: torch.device, *, walk: bool = False):
         kernels = original(device, walk=walk)
-        names = ("walk",) if walk else ("fir", "resonate", "bank")
+        names = ("walk", "local_sum") if walk else ("fir", "resonate", "bank")
         return tuple(
             on_default(k, device) if n == mutant_kernel else k
             for n, k in zip(names, kernels, strict=True)
