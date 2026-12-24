@@ -4,6 +4,7 @@ A fresh process hides them before it imports the package, because the package
 looks them up once. We compare its results with those of this process.
 """
 
+import importlib.util
 from pathlib import Path
 import re
 import subprocess
@@ -15,14 +16,18 @@ from torch.utils.checkpoint import checkpoint
 
 import test_fast_backward as transforms
 from tools.probe_gradients import waveform_pair
+import torchzimtohrli
 from torchzimtohrli import _filterbank, _nsim, _resonator, zimtohrli, zimtohrli_details, zimtohrli_to_mos
 from torchzimtohrli._api import distance, distance_batch
 
 ACTIVE = "_are_functorch_transforms_active"
 WRAPPED = "is_functorch_wrapped_tensor"
-HELPERS = (ACTIVE, WRAPPED, "is_batchedtensor", "get_unwrapped")
+BATCHED = "is_batchedtensor"
+UNWRAP = "get_unwrapped"
+HELPERS = (ACTIVE, WRAPPED, BATCHED, UNWRAP)
 SAMPLES = _filterbank._BLOCK + 40
-REFUSED = "torch.func.vmap is not supported|data-dependent control flow|_local_scalar_dense"
+OUR_REFUSAL = "torch.func.vmap is not supported"
+PYTORCH_REFUSAL = "data-dependent control flow|_local_scalar_dense"
 
 
 def _details(reference, estimate):
@@ -43,7 +48,14 @@ def _checkpoint_in_vmap(reference, estimate, v):
     out = checkpoint(lambda e, w: distance(reference, e) + w.sin(), e, w,
                      use_reentrant=False, determinism_check="none")
     seeds = torch.tensor([1.0, -2.0])
-    return torch.func.vmap(lambda c: torch.autograd.grad(out, (e, w), c))(seeds)
+    try:
+        return torch.func.vmap(lambda c: torch.autograd.grad(out, (e, w), c))(seeds)
+    except RuntimeError as error:
+        # Torch 2.4 cannot recompute a checkpoint inside vmap, with or without the helpers.
+        refused = "transforms don't yet support saved tensor hooks" in str(error)
+        if not (refused and torch.__version__.startswith("2.4.")):
+            raise
+        return ()
 
 
 def _score_and_gradients(score):
@@ -103,14 +115,17 @@ def _mapped():
 
 
 def _check_mapped():
-    """Map each call. It must refuse, or match the same rows computed one at a time."""
-    refused = []
+    """Map each call. It must refuse, or match the same rows computed one at a time.
+
+    Return each refused call, and whether the refusal has our message or PyTorch's.
+    """
+    refused = {}
     for name, function, operands, scores in _mapped():
         try:
             actual = torch.func.vmap(function)(*operands)
         except (RuntimeError, ValueError) as error:
-            assert re.search(REFUSED, str(error)), (name, error)
-            refused.append(name)
+            refused[name] = OUR_REFUSAL in str(error)
+            assert refused[name] or re.search(PYTORCH_REFUSAL, str(error)), (name, error)
         else:
             assert not scores, f"{name} did not refuse a mapped waveform"
             rows = torch.stack([function(*row) for row in zip(*operands)])
@@ -119,10 +134,23 @@ def _check_mapped():
     return refused
 
 
+def _expected_refusals(missing):
+    """Name the calls that _check_mapped must refuse, in the same form."""
+    refused = {"nsim: grad": False}  # torch.func.grad hides the mapped lengths from our check.
+    if BATCHED in missing:
+        refused["nsim"] = False
+    for name, _, _, scores in _mapped():
+        # We look inside the wrapper that torch.func.grad adds to find the mapped tensor.
+        needed = {WRAPPED, BATCHED, UNWRAP} if name.endswith(": grad") else {WRAPPED, BATCHED}
+        recognized = not needed & set(missing)
+        # A waveform is always refused. zimtohrli_to_mos supports vmap if we recognize it.
+        if scores or (name.startswith("zimtohrli_to_mos") and not recognized):
+            refused[name] = recognized
+    return refused
+
+
 def test_mapped_calls_refuse_or_match_with_the_helpers():
-    refused = _check_mapped()
-    # Without a waveform to validate, these support vmap today.
-    assert not {"zimtohrli_to_mos", "nsim", "front end", "front end: grad"} & set(refused)
+    assert _check_mapped() == _expected_refusals(())
 
 
 @pytest.fixture(scope="module")
@@ -167,7 +195,7 @@ def _check_without(missing, expected):
     recorded = bool({ACTIVE, WRAPPED} & set(missing))
     assert _resonator._plain_reverse(x) == (not recorded)
     expected = torch.load(expected)
-    observed = _observe(DERIVATIVES if recorded else {name: DERIVATIVES[name] for name in SCORERS})
+    observed = _observe(DERIVATIVES)
     for name, actual in observed.items():
         for got, right in zip(actual, expected[name], strict=True):
             assert right.any() and right.isfinite().all(), name
@@ -176,5 +204,9 @@ def _check_without(missing, expected):
                 assert (got - right).norm() < 1e-5 * right.norm(), name
             else:
                 assert torch.equal(got, right), name
-    refused = _check_mapped()
-    print("checked", len(observed), "refused", refused)
+    if importlib.util.find_spec("torchmetrics") is not None:
+        metric = torchzimtohrli.Zimtohrli()
+        metric.load_state_dict({"sum_distance": torch.tensor(0.5, dtype=torch.float64), "total": torch.tensor(1)})
+        assert metric.compute() == 0.5
+    assert _check_mapped() == _expected_refusals(missing)
+    print("checked", len(observed))

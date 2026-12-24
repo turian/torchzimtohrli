@@ -9,6 +9,7 @@ from itertools import accumulate
 
 import torch
 from torch import Tensor
+from torch.autograd import forward_ad
 
 from ._inputs import _cuda_device_guard, _is_batched
 
@@ -73,7 +74,9 @@ class _TrailingSum(torch.autograd.Function):
     ) -> Tensor | None:
         if grad_values is None:
             return None
-        with _cuda_device_guard(grad_values.device):
+        # PyTorch turns forward mode off while it calls this method. Without it,
+        # an enclosing torch.func.jvp or jacfwd silently loses its tangent here.
+        with _cuda_device_guard(grad_values.device), forward_ad._set_fwd_grad_enabled(True):
             return _window_sum(grad_values, ctx.width, ctx.dim, leading=False)
 
 
