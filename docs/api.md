@@ -166,7 +166,9 @@ around the scorer and leaves a graph break at our call. Passing the scorer or
 metric itself to `torch.compile` changes nothing, because it still runs eagerly.
 `torch.compile(..., fullgraph=True)` around our call and `torch.export` are not
 supported, and PyTorch raises an error. Second derivatives do not work through a
-compiled function, because PyTorch does not support them there.
+compiled function, because PyTorch does not support them there. With
+`mode="reduce-overhead"` on CUDA, PyTorch reuses the memory of a compiled
+function's outputs, so call `.clone()` on any output you keep for a later step.
 `zimtohrli_to_mos` is plain tensor arithmetic and does compile. Its check for
 negative or non-finite distances then does not run. No global
 precision or determinism setting changes. See the
