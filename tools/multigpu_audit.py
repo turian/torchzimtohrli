@@ -744,18 +744,23 @@ def _unrecorded_profiler_ops(events: Any, recorded: set[str]) -> list[str]:
     def ancestors(event: Any) -> Any:
         while event.cpu_parent is not None:
             event = event.cpu_parent
-            yield event.name
+            yield event
+
+    def accepted(event: Any) -> bool:
+        if event.name == "aten::add_":
+            parent = next(ancestors(event), None)
+            return parent is not None and parent.name.startswith("autograd::engine::")
+        return event.name in in_place and any(
+            e.name.startswith("autograd::engine::") for e in ancestors(event)
+        )
 
     def covered(event: Any) -> bool:
-        if event.name in seen or any(name in seen for name in ancestors(event)):
+        # An accepted write covers what its kernel calls, such as CUDA scatter's as_strided.
+        if any(e.name in seen or accepted(e) for e in (event, *ancestors(event))):
             return True
         inner = [c for c in children.get(id(event), []) if c.name not in _IDLE_PROFILER_OPS]
         if inner:
             return all(map(covered, inner))
-        if event.name == "aten::add_":
-            return next(ancestors(event), "").startswith("autograd::engine::")
-        if event.name in in_place:
-            return any(n.startswith("autograd::engine::") for n in ancestors(event))
         return event.name in _IDLE_PROFILER_OPS
 
     return sorted({e.name for e in events if e.name.startswith("aten::") and not covered(e)})

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -495,6 +496,15 @@ def test_profiler_ops_are_all_recorded_by_the_dispatch_census():
         vjp()
     events = prof.events()
     assert audit._unrecorded_profiler_ops(events, recorded) == []
+
+    # CUDA kernels call as_strided inside the in-place writes; the CPU profile does not.
+    writes = {f"aten::{name}" for name, _ in audit._BACKWARD_IN_PLACE.values()} | {"aten::add_"}
+    inside = [
+        SimpleNamespace(name="aten::as_strided", cpu_parent=e) for e in events if e.name in writes
+    ]
+    assert {e.cpu_parent.name for e in inside} == writes
+    assert not any(op.startswith("aten.as_strided.") for op in recorded)
+    assert audit._unrecorded_profiler_ops([*events, *inside], recorded) == []
 
     # gather, clamp, le and where each call an idle op such as aten::to inside.
     for op in ("addcmul.default", "gather.default", "clamp.default", "le.Scalar", "where.self"):
