@@ -1,17 +1,16 @@
-"""Run the real-audio gradient protocol on ODAQ recordings.
+"""Run the real-audio gradient protocol on private ODAQ excerpts from stage.py.
 
 https://github.com/turian/torchzimtohrli/issues/426#issuecomment-8001067130
 
-    study.py stage CLIPS          fetch and verify ODAQ, then keep only the excerpts we need
     study.py fake CLIPS           write synthetic excerpts in the same form
     study.py run CLIPS ROWS       tune, run the held-out originals once, and print averages
-    study.py check                planted checks of the reader and the decision rules
+    study.py rehearse CLIPS ROWS  the same with one step
+    study.py check                planted checks of the reader, the split and the decision rules
 
 CLIPS and ROWS stay private. Only the printed averages may be published.
 """
 
 import hashlib
-import io
 import json
 import math
 import multiprocessing
@@ -21,17 +20,15 @@ import struct
 import sys
 import tempfile
 import time
-import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import torch
+import torch2fmodel
 from descend import (
     ARMS,
     LEARNING_RATES,
-    SAMPLES,
     SCORERS,
     STEPS,
     controls,
@@ -41,137 +38,46 @@ from descend import (
     outcome,
     synthetic,
 )
+from stage import CONTEXT, HALF, SAMPLES, cut, excerpt_start, family, read_wav, save
 
-REVISION = "64f2f2e7f8bc43a788d534a6c95a1372eacccf3b"
-AUDIO = "2024-icassp/ODAQ_listening_test"
-# A shift of 600 cents tested 600 cents further away reads twice the excerpt, plus the resampling filter.
-HALF = SAMPLES + 64
-ANCHORS = ("LP35.wav", "LP70.wav")
 PAIRS, RESAMPLES = 20, 10_000
 GUESS = ("pitch", "pitch 30", "pitch 600", "level", "level 2", "level 10")
-
-
-def ratings(documents):
-    """Return [vote count, sum] by trial and file, the form that the pinned digest covers."""
-    scores = defaultdict(list)
-    for document in documents:
-        for trial in ET.fromstring(document).iterfind("trials/trial"):
-            for result in trial.iterfind("testFile"):
-                if result.attrib["fileName"] != "reference.wav":
-                    scores[f"{trial.attrib['trialName']}/{result.attrib['fileName']}"].append(float(result.attrib["score"]))
-    return {key: [len(values), sum(values)] for key, values in sorted(scores.items())}
-
-
-def read_wav(raw):
-    """Decode 48 kHz stereo PCM16, PCM24 or float32 to float64 [samples, 2]."""
-    stream = io.BytesIO(raw)
-    riff, _, wave = struct.unpack("<4sI4s", stream.read(12))
-    chunks = {}
-    while len(head := stream.read(8)) == 8:
-        name, size = struct.unpack("<4sI", head)
-        chunks[name] = stream.read(size + size % 2)[:size]
-        if len(chunks[name]) != size:
-            raise ValueError("truncated WAV")
-    kind, channels, rate, _, _, bits = struct.unpack("<HHIIHH", chunks[b"fmt "][:16])
-    if kind == 0xFFFE:
-        kind = struct.unpack("<H", chunks[b"fmt "][24:26])[0]
-    if (riff, wave, channels, rate) != (b"RIFF", b"WAVE", 2, 48000):
-        raise ValueError("expected 48 kHz stereo WAV")
-    data = chunks[b"data"]
-    if (kind, bits) == (3, 32):
-        values = np.frombuffer(data, "<f4").astype(np.float64)
-    elif (kind, bits) == (1, 16):
-        values = np.frombuffer(data, "<i2") / 2.0**15
-    elif (kind, bits) == (1, 24):
-        padded = np.zeros((len(data) // 3, 4), np.uint8)
-        padded[:, 1:] = np.frombuffer(data, np.uint8).reshape(-1, 3)
-        values = padded.view("<i4")[:, 0] / 2.0**31
-    else:
-        raise ValueError("unexpected WAV encoding")
-    return values.reshape(-1, 2)
-
-
-def excerpt_start(left, digest):
-    """Pick a start from the hash, among those within 20 dB of the loudest excerpt and clear of both ends."""
-    energy = np.concatenate(([0.0], np.cumsum(left**2)))
-    starts = np.arange(HALF - SAMPLES // 2, len(left) - HALF - SAMPLES // 2 + 1)
-    power = energy[starts + SAMPLES] - energy[starts]
-    loud = starts[power >= power.max() / 100]
-    if not power.max() > 0:
-        raise ValueError("silent original")
-    return int(loud[int(digest[:16], 16) % len(loud)])
-
-
-def stage(output):
-    from benchmarks import odaq_collection as hub
-
-    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
-        root = Path(tmp)
-        groups = hub.download(REVISION, root)
-        cohorts = [hub.Cohort(root, key, groups[key], SimpleNamespace(ratings=ratings)) for key in ("2024-icassp", "2024-aes")]
-        votes = ratings(c.read(n) for c in cohorts for n in c.namelist() if n.endswith(".xml"))
-        originals = defaultdict(list)
-        for trial in sorted({key.split("/")[0] for key in votes}):
-            originals[trial.split("_", 1)[1]].append(trial)
-        clips = []
-        for trials in originals.values():
-            references = [read_wav((root / AUDIO / trial / "reference.wav").read_bytes()) for trial in trials]
-            if not all(np.array_equal(r, references[0]) for r in references):
-                raise ValueError("one original has different reference recordings")
-            digest = hashlib.sha256(references[0].astype("<f8").tobytes()).hexdigest()
-            left = references[0][:, 0]
-            start = excerpt_start(left, digest)
-            processed = {}
-            for trial in trials:
-                # Lowest quality means the lowest mean rating. Ties go to the first name.
-                rated = {k: v for k, v in votes.items() if k.startswith(trial + "/") and k.split("/")[1] not in ANCHORS}
-                assert len(rated) == 5 and {n for n, _ in rated.values()} == {42}, "expected five files with 42 votes each"
-                worst = min(sorted(rated), key=lambda k: rated[k][1])
-                full = read_wav((root / AUDIO / worst).read_bytes())
-                if full.shape != references[0].shape:
-                    raise ValueError("processed recording has another length")
-                processed[f"ODAQ {trial.split('_')[0]}"] = torch.from_numpy(full[start : start + SAMPLES, 0].copy())
-            middle = start + SAMPLES // 2
-            clips.append({"digest": digest, "source": torch.from_numpy(left[middle - HALF : middle + HALF].copy()), "processed": processed})
-    save(clips, output)
-
-
-def save(clips, output):
-    assert len({c["digest"] for c in clips}) == len(clips), "two originals share a recording"
-    clips.sort(key=lambda c: c["digest"])
-    for rank, clip in enumerate(clips):
-        clip["tuning"] = rank < len(clips) // 4
-    torch.save(clips, output)
-    print(f"{len(clips)} originals, {len(clips) // 4} for tuning, {sum(len(c['processed']) for c in clips)} ODAQ versions", flush=True)
+SNR, BAND = "snr gain dB", "band error change dB"
+MIDDLE = slice(HALF - SAMPLES // 2, HALF + SAMPLES // 2)
 
 
 def fake(output):
+    """Eight synthetic originals in six families, two of them with a second ODAQ version."""
     clips = []
     for seed in range(8):
-        source = synthetic(10 + seed, 2 * HALF)
-        middle = source[HALF - SAMPLES // 2 : HALF + SAMPLES // 2]
-        kernel = torch.ones(1, 1, 9, dtype=torch.float64) / 9
-        dull = torch.nn.functional.conv1d(middle[None, None], kernel, padding=4)[0, 0]
-        processed = {"ODAQ LP": dull} | ({"ODAQ PE": 0.9 * dull} if seed % 2 else {})
-        clips.append({"digest": hashlib.sha256(source.numpy().tobytes()).hexdigest(), "source": source, "processed": processed})
+        left = synthetic(10 + seed, CONTEXT + 3 * HALF).numpy()
+        dull = np.convolve(left, np.ones(9) / 9, "same")
+        processed = {"ODAQ LP": dull} | ({"ODAQ PE": 0.9 * dull} if seed in (2, 5) else {})
+        clips.append(cut(left, hashlib.sha256(left.tobytes()).hexdigest(), str(min(seed, 5)), processed))
     save(clips, output)
+
+
+def load(path):
+    with np.load(path) as arrays:
+        clips = json.loads(str(arrays["index"]))
+        for i, clip in enumerate(clips):
+            clip["context"], clip["source"] = (torch.from_numpy(arrays[f"{i}/{key}"].copy()) for key in ("context", "source"))
+            clip["processed"] = {name: torch.from_numpy(arrays[f"{i}/{name}"].copy()) for name in clip["processed"]}
+    return clips
 
 
 def job(task):
     kind, clip, arm, rate, extra, steps = task
     seed = int(clip["digest"][16:28], 16)
-    row = {"kind": kind, "original": clip["digest"], "arm": arm, "rate": rate}
+    row = {"kind": kind, "original": clip["digest"], "family": clip["family"], "arm": arm, "rate": rate}
     if kind == "orientation":
         draw = random.Random(f"{seed} {extra}")
         cents = draw.choice((-1, 1)) * math.exp(draw.uniform(math.log(10), math.log(600)))
-        level = draw.uniform(1, 12)
-        if clip["source"].abs().max() * 10 ** ((level + 10) / 20) > 1:
-            level = -level
-        return row | {"pair": extra, "right": orientation(arm, clip["source"], cents, level)}
-    target = clip["source"][HALF - SAMPLES // 2 : HALF + SAMPLES // 2]
+        return row | {"pair": extra} | orientation(arm, clip["source"], clip["context"], cents, draw.uniform(1, 12))
+    target = clip["source"][MIDDLE]
     start = (clip["processed"] | damage(target, seed))[extra]
-    x, faults = descend(arm, start, target, rate, steps=steps)
-    return row | {"damage": extra} | faults | outcome(x, start, target)
+    x, faults = descend(arm, start, target, clip["context"], rate, steps=steps)
+    return row | {"damage": extra} | faults | outcome(x, start, target, clip["context"])
 
 
 def tasks(clips, kind, arms, rates, steps, pairs=PAIRS):
@@ -181,33 +87,37 @@ def tasks(clips, kind, arms, rates, steps, pairs=PAIRS):
     return [(kind, c, arm, rate, d, steps) for c in clips for arm in arms for rate in rates[arm] for d in (*c["processed"], *names)]
 
 
-def by_original(rows, value, part=None):
-    """Average ODAQ versions first, then the four damage types, so each original counts once."""
-    cells = defaultdict(lambda: defaultdict(list))
+def by_family(rows, value, part=None):
+    """Average ODAQ versions, then damage types, then originals, so each family counts once."""
+    cells = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     for r in rows:
         real = r["damage"].startswith("ODAQ")
-        if part is None or real == (part == "real"):
-            cells[r["original"]]["ODAQ" if real else r["damage"]].append(r[value])
-    return {o: float(np.mean([np.mean(v) for v in damages.values()])) for o, damages in sorted(cells.items())}
+        if (part is None or real == (part == "real")) and not math.isnan(r[value]):
+            cells[r["family"]][r["original"]]["ODAQ" if real else r["damage"]].append(r[value])
+    return {f: float(np.mean([np.mean([np.mean(v) for v in damages.values()]) for damages in originals.values()]))
+            for f, originals in sorted(cells.items())}
 
 
 def interval(values):
+    """Return the mean and the 95% limits from resampling families."""
     values = np.asarray(values, dtype=np.float64)
+    if not len(values) or not np.isfinite(values).all():
+        raise ValueError("cannot average these values")
     picks = np.random.default_rng(426).integers(0, len(values), (RESAMPLES, len(values)))
     low, high = np.quantile(values[picks].mean(1), (0.025, 0.975))
     return float(values.mean()), float(low), float(high)
 
 
 def difference(rows, arm, base, value, part=None):
-    a, b = (by_original([r for r in rows if r["arm"] == name], value, part) for name in (arm, base))
-    assert a.keys() == b.keys(), "arms cover different originals"
-    return interval([a[o] - b[o] for o in a])
+    a, b = (by_family([r for r in rows if r["arm"] == name], value, part) for name in (arm, base))
+    assert a.keys() == b.keys(), "arms cover different families"
+    return interval([a[f] - b[f] for f in a])
 
 
 def choose(rows):
-    means = {(arm, rate): np.mean(list(by_original([r for r in rows if (r["arm"], r["rate"]) == (arm, rate)], "snr gain dB").values()))
-             for arm in ARMS for rate in LEARNING_RATES}
-    return {arm: (max(LEARNING_RATES, key=lambda rate: means[arm, rate]),) for arm in ARMS}
+    def mean(arm, rate):
+        return interval(list(by_family([r for r in rows if (r["arm"], r["rate"]) == (arm, rate)], SNR).values()))[0]
+    return {arm: (max(LEARNING_RATES, key=lambda rate: mean(arm, rate)),) for arm in ARMS}
 
 
 def show(value):
@@ -216,42 +126,64 @@ def show(value):
 
 def report(rows):
     """Print averages only, and return the options that the protocol lets us offer."""
-    snr, band = "snr gain dB", "band error change dB"
     for arm in ARMS:
         mine = [r for r in rows if r["arm"] == arm]
         better = {"2f": lambda r: r["2f change"] > 0, "zi": lambda r: r["zimtohrli change"] < 0}.get(arm[:2])
         print("arm", json.dumps({
             "arm": arm, "rate": mine[0]["rate"], "runs": len(mine),
-            **{f"{value}, {part or 'all'}": show(interval(list(by_original(mine, value, part).values())))
-               for value in (snr, band, "2f change", "zimtohrli change") for part in (None, "real", "synthetic")},
-            "score up while SNR down": float(np.mean([better(r) and r[snr] < 0 for r in mine])) if better else None,
+            **{f"{value}, {part or 'all'}": show(interval(list(by_family(mine, value, part).values())))
+               for value in (SNR, BAND, "2f change", "zimtohrli change") for part in (None, "real", "synthetic")},
+            "score up while SNR down": float(np.mean([better(r) and r[SNR] < 0 for r in mine])) if better else None,
             "runs with a zero gradient": float(np.mean([r["zero"] > 0 for r in mine])),
-            "runs with a nonfinite gradient": float(np.mean([r["nonfinite"] for r in mine])),
+            "runs with a nonfinite score or gradient": float(np.mean([r["nonfinite"] for r in mine])),
+            "runs with an unscored change": float(np.mean([math.isnan(r["2f change"]) or math.isnan(r["zimtohrli change"]) for r in mine])),
             "path changes per run": float(np.mean([r["path changes"] for r in mine])) if "zimtohrli" in arm else None,
         }), flush=True)
-    offers = []
+    whole = {}
     for arm, base in (("2f straight-through", "2f released"), *((f"{s} + spectral", "spectral") for s in SCORERS)):
         for part in (None, "real", "synthetic"):
-            gain, error = (difference(rows, arm, base, value, part) for value in (snr, band))
+            gain, error = (difference(rows, arm, base, value, part) for value in (SNR, BAND))
             print(f"{arm} minus {base}, {part or 'all'}: SNR {show(gain)} dB, band error {show(error)} dB", flush=True)
-            if part is None and gain[1] > 0 and (error[1] <= 0 if base == "2f released" else error[2] < 0):
-                offers.append(arm)
+            if part is None:
+                whole[arm] = gain, error
+    offers = []
+    gain, error = whole.pop("2f straight-through")
+    own = interval(list(by_family([r for r in rows if r["arm"] == "2f straight-through"], SNR).values()))
+    if gain[1] > 0 and own[1] > 0 and error[1] <= 0:
+        offers.append("2f straight-through")
+    for arm, (gain, error) in whole.items():
+        # Without the training aid itself, there is no combination of it to offer.
+        if gain[1] > 0 and error[2] < 0 and ("straight-through" not in arm or offers):
+            offers.append(arm)
     print("offer:", ", ".join(offers) or "nothing", flush=True)
     return offers
 
 
 def report_orientation(rows):
+    """Print the share right, by family. Only pitch has a guessing rate of 0.5, because its sign was drawn at random."""
     for arm in SCORERS:
         for key in GUESS:
-            cells = defaultdict(list)
-            for r in rows:
-                if r["arm"] == arm:
-                    cells[r["original"]].append(r["right"][key])
-            print(f"{arm}, {key}: {show(interval([np.mean(v) for _, v in sorted(cells.items())]))}", flush=True)
+            for raised in ((None,) if key.startswith("pitch") else (True, False)):
+                mine = [r for r in rows if r["arm"] == arm and (raised is None or r["raised"] == raised)]
+                cells = defaultdict(lambda: defaultdict(list))
+                for r in mine:
+                    cells[r["family"]][r["original"]].append(r["right"][key] == 1)
+                label = f"{arm}, {key}" + {None: "", True: ", raised", False: ", lowered"}[raised]
+                if not mine:
+                    print(f"{label}: no pairs", flush=True)
+                    continue
+                value = interval([np.mean([np.mean(v) for v in originals.values()]) for _, originals in sorted(cells.items())])
+                ties = np.mean([r["right"][key] == 0 for r in mine])
+                print(f"{label}: {show(value)}, {len(mine)} pairs in {len(cells)} families, ties {ties:.3f}", flush=True)
 
 
 def run(path, output, steps=STEPS, pairs=PAIRS):
-    clips = torch.load(path, weights_only=True)
+    clips = load(path)
+    frames = [int(torch2fmodel.two_f_model_details(reference=w, degraded=w).active_frames)
+              for w in (torch.cat((c["context"], c["source"][MIDDLE])) for c in clips)]
+    print("2f frames after the modulation delay, fewest:", min(frames) - 24, flush=True)
+    if min(frames) <= 24:
+        raise ValueError("2f cannot count modulation on every original")
     tuning, held = ([c for c in clips if c["tuning"] == flag] for flag in (True, False))
     workers = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     context = multiprocessing.get_context("spawn")
@@ -271,10 +203,8 @@ def run(path, output, steps=STEPS, pairs=PAIRS):
 
         rates = choose(work("tuning", tasks(tuning, "tuning", ARMS, dict.fromkeys(ARMS, LEARNING_RATES), steps)))
         print("chosen rates", json.dumps(rates), flush=True)
-        rows = work("held out", tasks(held, "held out", ARMS, rates, steps))
-        turns = work("orientation", tasks(held, "orientation", SCORERS, None, steps, pairs))
-    report(rows)
-    report_orientation(turns)
+        report(work("held out", tasks(held, "held out", ARMS, rates, steps)))
+        report_orientation(work("orientation", tasks(held, "orientation", SCORERS, None, steps, pairs)))
 
 
 def check():
@@ -294,10 +224,26 @@ def check():
         assert np.array_equal(read_wav(wav(1, 24, packed, extensible)), pcm / 2**23)
     assert np.array_equal(read_wav(wav(1, 16, (pcm // 256).astype("<i2").tobytes())), (pcm // 256) / 2**15)
     assert np.array_equal(read_wav(wav(3, 32, (pcm / 2**23).astype("<f4").tobytes())), (pcm / 2**23).astype("f4"))
-    left = np.r_[np.zeros(2 * HALF), np.ones(4 * HALF)]
+    left = np.r_[np.zeros(CONTEXT), np.ones(4 * HALF)]
     for digest in ("0" * 64, "f" * 64):
         start = excerpt_start(left, digest)
-        assert start >= 2 * HALF - SAMPLES and start + SAMPLES // 2 + HALF <= len(left)
+        assert start >= CONTEXT and start + SAMPLES // 2 + HALF <= len(left)
+    titles = ("Cosmos_remix1_LD6", "Cosmos_remix3_LD3", "speech_music_1_LD0", "speech_music_3_LD3", "Dream_LD0", "39_clapping")
+    assert [family(t) for t in titles] == ["Cosmos", "Cosmos", "speech_music", "speech_music", "Dream", "39_clapping"]
+    with tempfile.TemporaryDirectory() as tmp:
+        fake(Path(tmp) / "clips.npz")
+        clips = load(Path(tmp) / "clips.npz")
+        sides = [{c["family"] for c in clips if c["tuning"] == side} for side in (True, False)]
+        assert not sides[0] & sides[1] and [len(v) for v in sides] == [1, 5]
+        for c in clips:
+            left = next(v for v in (synthetic(10 + k, CONTEXT + 3 * HALF) for k in range(8))
+                        if hashlib.sha256(v.numpy().tobytes()).hexdigest() == c["digest"])
+            start = excerpt_start(left.numpy(), c["digest"])
+            assert torch.equal(torch.cat((c["context"], c["source"][MIDDLE])), left[start - CONTEXT : start + SAMPLES])
+
+    # One family with many originals must weigh the same as a family with one.
+    lopsided = [{"family": f, "original": o, "damage": "noise 20 dB", SNR: v} for f, o, v in (("a", "1", 0.0), ("a", "2", 0.0), ("a", "3", 0.0), ("b", "4", 1.0))]
+    assert interval(list(by_family(lopsided, SNR).values()))[0] == 0.5
 
     def planted(effects):
         noise = random.Random(1)
@@ -306,20 +252,23 @@ def check():
             for kind in ("ODAQ LP", *(("ODAQ PE",) if original == 3 else ()), "attenuation 6 dB", "noise 20 dB", "clipping 30%"):
                 for arm in ARMS:
                     gain, error = effects.get(arm, (0, 0))
-                    rows.append({"original": str(original), "arm": arm, "rate": 1e-4, "damage": kind, "zero": 0, "nonfinite": 0,
-                                 "path changes": 0, "2f change": 1.0, "zimtohrli change": -0.1,
-                                 "snr gain dB": gain + noise.gauss(0, 0.5), "band error change dB": error + noise.gauss(0, 0.5)})
+                    rows.append({"original": str(original), "family": str(min(original, 12)), "arm": arm, "rate": 1e-4, "damage": kind,
+                                 "zero": 0, "nonfinite": 0, "path changes": 0, "2f change": math.nan if original == 1 else 1.0,
+                                 "zimtohrli change": -0.1, SNR: gain + noise.gauss(0, 0.5), BAND: error + noise.gauss(0, 0.5)})
         return rows
 
-    aid, mix = "2f straight-through", "zimtohrli + spectral"
+    released, aid, mix, aided = "2f released", "2f straight-through", "zimtohrli + spectral", "2f straight-through + spectral"
     for effects, offered in (
         ({}, []),
         ({aid: (1, 0)}, [aid]),
         ({aid: (1, 1)}, []),
         ({aid: (-1, 0)}, []),
+        ({released: (-3, 0), aid: (-1, 0)}, []),
         ({mix: (1, -1)}, [mix]),
         ({mix: (1, 0)}, []),
         ({mix: (0, -1)}, []),
+        ({aided: (1, -1)}, []),
+        ({aid: (1, 0), aided: (1, -1)}, [aid, aided]),
     ):
         assert report(planted(effects)) == offered, effects
     print("study checks pass", flush=True)
@@ -328,8 +277,6 @@ def check():
 if __name__ == "__main__":
     torch.set_num_threads(1)
     match sys.argv[1:]:
-        case ["stage", clips]:
-            stage(Path(clips))
         case ["fake", clips]:
             fake(Path(clips))
         case ["run", clips, rows]:

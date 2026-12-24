@@ -12,11 +12,12 @@ import time
 
 import torch
 import torch2fmodel
+from stage import CONTEXT, HALF, SAMPLES
 
 import torchzimtohrli
 from torchzimtohrli import _api
 
-RATE, SAMPLES, STEPS = 48000, 16384, 50
+RATE, STEPS = 48000, 50
 LEARNING_RATES = (1e-5, 3e-5, 1e-4, 3e-4)
 SCORERS = ("2f released", "2f straight-through", "zimtohrli")
 ARMS = ("spectral", *SCORERS, *(f"{name} + spectral" for name in SCORERS))
@@ -61,20 +62,21 @@ def spectral_loss(x, y):
     return total / 4
 
 
-def two_f(x, y):
-    return torch2fmodel.two_f_model_details(reference=y, degraded=x).raw
+def two_f(x, y, context):
+    """Score the excerpts after the same original context, so that modulation can count."""
+    return torch2fmodel.two_f_model_details(reference=torch.cat((context, y)), degraded=torch.cat((context, x))).raw
 
 
 def zimt(x, y):
     return torchzimtohrli.zimtohrli(x.float(), y.float())
 
 
-def scorer_loss(name, x, y):
+def scorer_loss(name, x, y, context):
     """Lower is better for every arm."""
     if name == "zimtohrli":
         return zimt(x, y)
     with straight_through(name.endswith("straight-through")):
-        return -two_f(x, y)
+        return -two_f(x, y, context)
 
 
 def snr(x, y):
@@ -99,17 +101,24 @@ def band_error(x, y):
     return (levels[0] - levels[1]).abs().mean().item()
 
 
-def descend(arm, start, target, rate, steps=STEPS, sign=1.0):
+def descend(arm, start, target, context, rate, steps=STEPS, sign=1.0):
+    """Take Adam steps inside [-1, 1]. Stop at the last good audio if a score or gradient is not finite."""
     name = arm.removesuffix(" + spectral")
     combined = arm.endswith(" + spectral")
     x = start.clone().requires_grad_()
+    good = start
     optimizer = torch.optim.Adam([x], lr=rate)
     weight, zero, bad = None, 0, 0
     with recorded_paths() as paths:
         for _ in range(steps):
             parts = []
             if name != "spectral":
-                parts.append(torch.autograd.grad(scorer_loss(name, x, target), x)[0])
+                try:
+                    parts.append(torch.autograd.grad(scorer_loss(name, x, target, context), x)[0])
+                except ValueError:
+                    # The input is finite and in range, so the scorer rejected its own arithmetic.
+                    bad = 1
+                    break
             if combined or name == "spectral":
                 parts.append(torch.autograd.grad(spectral_loss(x, target), x)[0])
             if combined and weight is None:
@@ -118,22 +127,32 @@ def descend(arm, start, target, rate, steps=STEPS, sign=1.0):
             if not gradient.isfinite().all():
                 bad = 1
                 break
-            zero += not bool(gradient.any())
+            zero += not bool(parts[0].any())
+            good = x.detach().clone()
             x.grad = sign * gradient
             optimizer.step()
-    changes = sum(not torch.equal(a, b) for a, b in itertools.pairwise(paths))
+            with torch.no_grad():
+                x.clamp_(-1, 1)
+        else:
+            good = x.detach()
     if name == "zimtohrli" and not bad and len(paths) != steps:
         raise RuntimeError("missed an alignment")
-    return x.detach(), {"zero": zero, "nonfinite": bad, "path changes": changes}
+    changes = sum(not torch.equal(a, b) for a, b in itertools.pairwise(paths))
+    return good, {"zero": zero, "nonfinite": bad, "path changes": changes}
 
 
-def outcome(x, start, y):
+def outcome(x, start, y, context):
+    def change(score):
+        try:
+            return (score(x) - score(start)).item()
+        except ValueError:
+            return math.nan
     with torch.no_grad():
         return {
             "snr gain dB": snr(x, y) - snr(start, y),
             "band error change dB": band_error(x, y) - band_error(start, y),
-            "2f change": (two_f(x, y) - two_f(start, y)).item(),
-            "zimtohrli change": (zimt(x, y) - zimt(start, y)).item(),
+            "2f change": change(lambda v: two_f(v, y, context)),
+            "zimtohrli change": change(lambda v: zimt(v, y)),
         }
 
 
@@ -142,7 +161,7 @@ def damage(y, seed):
     peak = y.abs().max()
     return {
         "attenuation 6 dB": y * 10 ** (-6 / 20),
-        "noise 20 dB": y + noise * y.norm() / noise.norm() * 0.1,
+        "noise 20 dB": (y + noise * y.norm() / noise.norm() * 0.1).clamp(-1, 1),
         "clipping 30%": y.clamp(-0.3 * peak, 0.3 * peak),
     }
 
@@ -162,20 +181,34 @@ def moved(source, cents, level):
     return (source[index] * cutoff * torch.sinc(cutoff * offset) * window).sum(-1) * 10 ** (level / 20)
 
 
-def orientation(name, source, cents, level):
-    """Does the scorer point from a shifted excerpt back toward the original?"""
-    target = moved(source, torch.tensor(0.0, dtype=torch.float64), 0.0)
+def orientation(name, source, context, cents, level, loss=scorer_loss):
+    """Does the scorer point from a shifted excerpt back toward the original?
+
+    Return 1 for right, -1 for wrong and 0 for a tie. We raise the level only if no
+    shifted excerpt would leave [-1, 1], and otherwise lower it. Any rest is clipped.
+    """
+    zero = torch.tensor(0.0, dtype=torch.float64)
+    target = moved(source, zero, 0.0)
+    with torch.no_grad():
+        def peak(c, db):
+            return moved(source, zero + c, db).abs().max().item()
+        fits = max(peak(cents, level + 10), *(peak(cents + math.copysign(c, cents), level) for c in (30, 600))) <= 1
+    level = level if fits else -level
+
+    def score(c, db):
+        return loss(name, moved(source, c, db).clamp(-1, 1), target, context)
+
     at = [torch.tensor(v, dtype=torch.float64, requires_grad=True) for v in (cents, level)]
-    near = scorer_loss(name, moved(source, *at), target)
+    near = score(*at)
     slopes = torch.autograd.grad(near, at)
-    out = {key: bool(slope * value > 0) for key, slope, value in zip(("pitch", "level"), slopes, (cents, level), strict=True)}
+    out = {key: int(torch.sign(slope * value)) for key, slope, value in zip(("pitch", "level"), slopes, (cents, level), strict=True)}
     with torch.no_grad():
         for axis, sizes in (("pitch", (30, 600)), ("level", (2, 10))):
             for size in sizes:
                 step = [v.detach().clone() for v in at]
                 step[axis == "level"] += math.copysign(size, cents if axis == "pitch" else level)
-                out[f"{axis} {size}"] = bool(near < scorer_loss(name, moved(source, *step), target))
-    return out
+                out[f"{axis} {size}"] = int(torch.sign(score(*step) - near))
+    return {"raised": fits, "right": out}
 
 
 def synthetic(seed, samples=SAMPLES):
@@ -186,34 +219,78 @@ def synthetic(seed, samples=SAMPLES):
 
 
 def controls():
-    y = synthetic(1)
-    source = synthetic(2, 3 * SAMPLES)
+    y, source, context = synthetic(1), synthetic(2, 2 * HALF), synthetic(3, CONTEXT)
     zero = torch.tensor(0.0, dtype=torch.float64)
-    assert torch.allclose(moved(source, zero, 0.0), source[SAMPLES : 2 * SAMPLES], rtol=0, atol=1e-12)
-    tone = torch.cos(2 * math.pi * 1000 * (torch.arange(3 * SAMPLES, dtype=torch.float64) - 3 * SAMPLES // 2) / RATE)
+    middle = slice(HALF - SAMPLES // 2, HALF + SAMPLES // 2)
+    assert torch.allclose(moved(source, zero, 0.0), source[middle], rtol=0, atol=1e-12)
+    tone = torch.cos(2 * math.pi * 1000 * (torch.arange(2 * HALF, dtype=torch.float64) - HALF) / RATE)
     octave_up = torch.cos(2 * math.pi * 2000 * (torch.arange(SAMPLES, dtype=torch.float64) - SAMPLES // 2) / RATE)
     assert (moved(tone, zero + 1200, 0.0) - octave_up).abs().max() < 1e-2
-    assert snr(y, y) == math.inf and band_error(y, y) == 0 and band_error(damage(y, 101)["noise 20 dB"], y) > 0
     x = damage(y, 101)["noise 20 dB"]
-    with torch.no_grad(), straight_through(True):
-        surrogate = two_f(x, y)
-    assert torch.equal(surrogate, two_f(x, y)), "the surrogate changed the score"
-    toward, away = (outcome(descend("spectral", x, y, 3e-5, sign=sign)[0], x, y)["snr gain dB"] for sign in (1.0, -1.0))
+    assert snr(y, y) == math.inf and band_error(y, y) == 0 and band_error(x, y) > 0
+
+    # Modulation must count, and only with the context.
+    wave = [torch.cat((context, v)) for v in (y, x)]
+    long, short = (torch2fmodel.two_f_model_details(reference=a, degraded=b) for a, b in (wave, (y, x)))
+    assert float(long.avg_mod_diff_1b) > 0 and float(short.avg_mod_diff_1b) == 0 and int(long.active_frames) > 24
+
+    # The training aid must change the gradient and leave the score alone.
+    grads = {}
+    for name in SCORERS[:2]:
+        v = x.clone().requires_grad_()
+        value = scorer_loss(name, v, y, context)
+        grads[name] = value.detach(), torch.autograd.grad(value, v)[0]
+    released, aid = grads.values()
+    assert torch.equal(released[0], aid[0]) and not torch.equal(released[1], aid[1])
+
+    # A reversed gradient must lose SNR. Small steps must improve each arm's own score.
+    toward, away = (outcome(descend("spectral", x, y, context, 3e-5, sign=sign)[0], x, y, context)["snr gain dB"] for sign in (1.0, -1.0))
     assert toward > 0 > away, (toward, away)
+    for name, steps, better in (("2f straight-through", 5, lambda r: r["2f change"] > 0), ("zimtohrli", 3, lambda r: r["zimtohrli change"] < 0)):
+        for sign in (1.0, -1.0):
+            moves = outcome(descend(name, x, y, context, 1e-5, steps=steps, sign=sign)[0], x, y, context)
+            assert better(moves) == (sign > 0), (name, sign, moves)
+
+    # Audio at full scale stays in range, and a rejected score counts as a failure.
+    loud = (y / y.abs().max()).clamp(-1, 1)
+    assert descend("spectral", damage(loud, 5)["noise 20 dB"], loud, context, 3e-4, steps=5)[0].abs().max() <= 1
+    original = globals()["zimt"]
+
+    def reject(*_):
+        raise ValueError("nonfinite")
+    globals()["zimt"] = reject
+    try:
+        kept, faults = descend("zimtohrli", x, y, context, 1e-5)
+        assert faults["nonfinite"] == 1 and torch.equal(kept, x)
+        assert math.isnan(outcome(x, x, y, context)["zimtohrli change"])
+    finally:
+        globals()["zimt"] = original
+
+    # Measures that know pitch or level must point the right way, and their negatives the wrong way.
+    def height(v):
+        power = torch.fft.rfft(v * torch.hann_window(SAMPLES, dtype=v.dtype)).abs().square()
+        return (power * torch.arange(len(power))).sum() / power.sum()
+    ideal = {"pitch": lambda a, b: (height(a) / height(b)).log().abs(), "level": lambda a, b: (a.norm() / b.norm()).log().abs()}
+    for axis, measure in ideal.items():
+        for sign in (1, -1):
+            for cents in (100.0, -100.0):
+                for gain, raised in ((0.05, True), (0.5, False)):
+                    got = orientation("ideal", gain * tone, context, cents, 6.0, loss=lambda _n, a, b, _c, m=measure, s=sign: s * m(a, b))
+                    assert got["raised"] == raised
+                    assert {v for k, v in got["right"].items() if k.startswith(axis)} == {sign}, (axis, sign, got)
     print("controls pass", json.dumps({"toward dB": toward, "away dB": away}), flush=True)
 
 
 def timing(arm, steps=10):
-    y = synthetic(1)
+    y, context = synthetic(1), synthetic(3, CONTEXT)
     x = damage(y, 101)["attenuation 6 dB"]
-    descend(arm, x, y, 1e-4, steps=1)
+    descend(arm, x, y, context, 1e-4, steps=1)
     begin = time.perf_counter()
-    _, faults = descend(arm, x, y, 1e-4, steps=steps)
-    each = (time.perf_counter() - begin) / steps
-    record = {"arm": arm, "seconds per step": each, **faults}
+    _, faults = descend(arm, x, y, context, 1e-4, steps=steps)
+    record = {"arm": arm, "seconds per step": (time.perf_counter() - begin) / steps, **faults}
     if arm in SCORERS:
         begin = time.perf_counter()
-        orientation(arm, synthetic(2, 3 * SAMPLES), 100.0, -6.0)
+        orientation(arm, synthetic(2, 2 * HALF), context, 100.0, 6.0)
         record["seconds per orientation"] = time.perf_counter() - begin
     print("timing", json.dumps(record), flush=True)
 
