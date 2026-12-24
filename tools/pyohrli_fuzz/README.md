@@ -58,6 +58,8 @@ We print one line per record: `PASS`, `FAIL` or `NOT MEASURED`. An input passes 
 
 Each stage also prints a `Comparisons` line with the number of scores compared, distinct inputs, exactly tied inputs and excused tie flips, also when the stage fails or the run is asked to terminate. The weekly job fails unless all nine stages compared something and withheld nothing.
 
+When [`reference.py`](../weekly/reference.py) fails, it names the failure and the stage in one line. `FAIL numerical difference` (exit 1) means the engines disagreed, and names the first stage that did. `NOT MEASURED` (exit 2) names a setup failure, timeout, worker error, failed control, withheld input or incomplete coverage. A setup failure includes a worker that never started. A worker error means that the reference program crashed, broke its protocol or rejected an input. `run stopped` means that the whole run was stopped, usually by its 43-minute limit. We announce the first difference of a campaign at once, unless we withhold its input, so a later time limit cannot hide it. The line never repeats an error message, because one could describe a private input.
+
 ## Exactly tied alignment costs
 
 When two alignment steps cost exactly the same, one rounding difference can choose another path and change the score. In 800 inputs from the branch campaign, 157 had an exact tie on the path and 88 of those had sound in both clips. That campaign still missed the position bug of published `0.9.0` to `0.9.5` when we planted it, so ties alone do not expose such a bug.
