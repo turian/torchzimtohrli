@@ -42,27 +42,32 @@ _LOSES_PULLBACK = torch.torch_version.TorchVersion(torch.__version__) < "2.12"
 
 
 def _refuse_compiled_pullback() -> None:
-    """Raise if torch.compile surrounds the torch.func.vjp or jacrev that called us."""
+    """Raise if torch.compile surrounds an outermost torch.func.vjp or jacrev that reaches us."""
     from torch._dynamo import eval_frame
 
-    pullback = False
+    # While another transform is active, PyTorch does not compile the pullback, as in hessian.
+    outermost = torch._C._functorch.get_interpreter_stack()[0]
+    if outermost.key() != torch._C._functorch.TransformType.Grad:
+        return
+    pullback, compiled = False, None
     frame = sys._getframe(1)
     while frame is not None:
-        code = frame.f_code
-        if not pullback:
-            # jacrev calls _vjp_with_argnums too. PyTorch prefixes the names of split functions.
-            pullback = code.co_name.endswith("_vjp_with_argnums") or "_vjp_with_argnums_at_" in code.co_name
-        elif code.co_filename == eval_frame.__file__ and code.co_name in ("_fn", "compile_wrapper"):
+        # PyTorch renames the functions it splits, to torch_dynamo_resume_in_NAME_at_LINE.
+        name = frame.f_code.co_name.removeprefix("torch_dynamo_resume_in_").split("_at_")[0]
+        if name in ("_vjp_with_argnums", "grad_and_value_impl"):
+            pullback, compiled = name == "_vjp_with_argnums", None  # jacrev calls the first too.
+        elif compiled is None and name in ("_fn", "compile_wrapper"):
             # The nearest of torch.compile and torch.compiler.disable decides.
-            if not isinstance(frame.f_locals.get("self"), eval_frame.OptimizeContext):
-                return
-            raise RuntimeError(
-                f"PyTorch {torch.__version__} can return a zero gradient, without an error, from a compiled "
-                "torch.func.jacrev or torch.func.vjp that reaches torchzimtohrli. Use PyTorch 2.12 or later, leave "
-                "this call uncompiled, or use loss.backward() or torch.func.grad. Call torch._dynamo.reset() "
-                "before any other compiled jacrev or vjp in this process, which can be zero too."
-            )
+            if frame.f_code.co_filename == eval_frame.__file__:
+                compiled = isinstance(frame.f_locals.get("self"), eval_frame.OptimizeContext)
         frame = frame.f_back
+    if pullback and compiled:
+        raise RuntimeError(
+            f"PyTorch {torch.__version__} can return a zero gradient, without an error, from a compiled "
+            "torch.func.jacrev or torch.func.vjp that reaches torchzimtohrli. Use PyTorch 2.12 or later, leave "
+            "this call uncompiled, or use loss.backward() or torch.func.grad. Call torch._dynamo.reset() "
+            "before any other compiled jacrev or vjp in this process, which can be zero too."
+        )
 
 
 def _compiler_disable(fn):
