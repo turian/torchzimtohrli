@@ -191,9 +191,11 @@ def _cpu_cost(square: Tensor, totals: Tensor) -> Tensor:
     # Torch uses a SIMD pow on contiguous CPU memory and std::pow for leftover
     # elements. They can differ in the last bit, so equal costs would differ by
     # position. On strided memory Torch uses std::pow throughout, like Google.
-    total = square.new_empty((*a.shape, 2))[..., 0]
-    total[:] = a.add_(c).add_(b.add_(d))
-    return total.pow_(_POWER)
+    # A one-element tensor counts as contiguous whatever its stride, so we add
+    # an unused element.
+    total = square.new_zeros((a.numel() + 1, 2))[:, 0]
+    total[:-1] = a.add_(c).add_(b.add_(d)).reshape(-1)
+    return total.pow_(_POWER)[:-1].view_as(a)
 
 
 def _bins_first(frames: Tensor) -> Tensor:

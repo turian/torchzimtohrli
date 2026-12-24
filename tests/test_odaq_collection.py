@@ -3,8 +3,11 @@
 import hashlib
 import io
 import json
+import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -52,6 +55,54 @@ class TestCollection(unittest.TestCase):
         self.assertTrue(url.startswith(prefix))
         self.assertNotIn(" ", url)
         return io.BytesIO(self.files[unquote(url[len(prefix):])])
+
+    def test_reject_other_revision_before_fetching_files(self):
+        def other_revision(url, timeout):
+            info = json.load(self.open_url(url, timeout))
+            return io.BytesIO(json.dumps({**info, "sha": "2" * 40}).encode())
+
+        with patch.object(hub, "urlopen", other_revision):
+            with self.assertRaisesRegex(ValueError, "unexpected Hub revision"):
+                hub.download(self.revision, self.root)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_failed_read_cancels_queued_files_and_keeps_no_partial_download(self):
+        started = []
+        release = threading.Event()
+        first = sorted(n for n in self.files if n.startswith("2024-icassp/"))[0]
+
+        class Broken(io.BytesIO):
+            def read(self, size=-1):
+                raise OSError("connection lost")
+
+        def interrupted(url, timeout):
+            if "/resolve/" not in url:
+                return self.open_url(url, timeout)
+            name = unquote(url.partition(hub.TREE)[2])
+            started.append(name)
+            if name == first:
+                return Broken()
+            # Hold the other workers so that the remaining files stay queued.
+            release.wait(10)
+            return self.open_url(url, timeout)
+
+        class Pool(ThreadPoolExecutor):
+            def shutdown(self, *args, **kwargs):
+                release.set()
+                super().shutdown(*args, **kwargs)
+
+        importer = self.root / "importer.py"
+        importer.write_text("")
+        output = self.root / "output"
+        arguments = ["odaq_collection", self.revision, str(importer), str(output)]
+        with patch.object(hub, "urlopen", interrupted), patch.object(hub, "ThreadPoolExecutor", Pool):
+            with patch.object(sys, "argv", arguments):
+                with self.assertRaisesRegex(OSError, "connection lost"):
+                    hub.main()
+        # Four workers, one of which may take one more file before the cancellation.
+        self.assertLessEqual(len(started), 5)
+        self.assertLess(len(started), len(self.files))
+        self.assertEqual(list(self.root.iterdir()), [importer])
 
     def test_members(self):
         groups = hub.download(self.revision, self.root)

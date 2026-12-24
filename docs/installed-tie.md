@@ -82,8 +82,8 @@ digests and require the restored observations to match the original ones.
 An installation or digest failure cannot demonstrate the wrong move.
 
 Each `INSTALLED_TIE` log line contains JSON with the run label, base commit,
-archive name and SHA-256, and an `observation` object. We record the checked-out
-source `HEAD` (the pull request head in PR jobs) for all three runs.
+archive name and SHA-256, and an `observation` object. The base commit is the
+checked-out source `HEAD` (the pull request head in PR jobs) for all three runs.
 We change the comparison in a copy of the wheel without creating a commit.
 The archive and module digests distinguish it from the original.
 The observation records runtime versions, device, module location and digest, input hashes, paths,

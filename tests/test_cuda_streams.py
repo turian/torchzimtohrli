@@ -9,17 +9,18 @@ the public ``zimtohrli(..., backend="cuda_fused")`` caller, execute on
 
 Two complementary checks are included:
 
-1. Delayed-producer hazard tests (``torch.cuda._sleep`` + ``copy_`` -> kernel
-   -> ``clone()`` -> ``zero_()``) with unsynchronized cross-stream negative
-   controls. Because ``_cuda_fused.frontend`` uploads ``taps`` and ``feedback``
-   with pageable ``new_tensor`` calls that drain the current stream before
-   ``fir`` launches, a producer ``_sleep`` alone does not kill a ``fir``-only
-   ``default_stream()`` mutant.
+1. Hazard tests that do not depend on kernel duration. We keep the legacy
+   default stream busy with ``torch.cuda._sleep``, run ``frontend`` or the
+   public call on a non-default stream and capture the outputs there. A kernel
+   launched on the default stream is still queued when we capture. ``frontend``
+   and the public caller block the host (pageable host-to-device copies and
+   input-validation reads), so a delayed producer on the same stream guards
+   only ``_cuda_walk``.
 2. Driver-level CUPTI stream-ID verification via ``torch.profiler``
-   (``ProfilerActivity.CUDA``) across two distinct non-default streams, plus a
-   parametrized ``default_stream()`` mutant negative control proving that a
-   wrong-stream launch of any single kernel (``fir``, ``resonate``, ``bank``,
-   or ``walk``) fails closed.
+   (``ProfilerActivity.CUDA``) across two distinct non-default streams.
+
+Each has a ``default_stream()`` mutant negative control for every kernel
+(``fir``, ``resonate``, ``bank`` and ``walk``).
 """
 
 import json
@@ -65,6 +66,42 @@ def _local_costs(device: torch.device) -> torch.Tensor:
     return local.to(device)
 
 
+def _force_default_stream(monkeypatch, mutant_kernel: str) -> None:
+    """Launch one kernel on stream 0 whatever the current stream is."""
+    original = _cuda_fused._kernels
+
+    def on_default(fn, device: torch.device):
+        def wrapped(*args, **kwargs):
+            with torch.cuda.stream(torch.cuda.default_stream(device)):
+                return fn(*args, **kwargs)
+
+        return wrapped
+
+    def patched(device: torch.device, *, walk: bool = False):
+        kernels = original(device, walk=walk)
+        names = ("walk",) if walk else ("fir", "resonate", "bank")
+        return tuple(
+            on_default(k, device) if n == mutant_kernel else k
+            for n, k in zip(names, kernels, strict=True)
+        )
+
+    monkeypatch.setattr(_cuda_fused, "_kernels", patched)
+
+
+def _capture_behind_busy_default_stream(device: torch.device, fn) -> list[torch.Tensor]:
+    """Run fn on a non-default stream while stream 0 is stalled; copy its outputs there."""
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(torch.cuda.default_stream(device)):
+        torch.cuda._sleep(SLEEP_CYCLES)
+    with torch.cuda.stream(stream):
+        captured = [out.clone() for out in fn()]
+    stream.synchronize()
+    # If stream 0 had already drained, a stream-0 launch could have finished in time.
+    assert not torch.cuda.default_stream(device).query(), "default stream delay too short"
+    torch.cuda.synchronize(device)
+    return captured
+
+
 def _cupti_kernel_streams(device: torch.device, fn) -> list[tuple[str, int]]:
     """Record (kernel_name, cupti_stream_id) pairs observed by CUPTI."""
     torch.cuda.synchronize(device)
@@ -82,6 +119,7 @@ def _cupti_kernel_streams(device: torch.device, fn) -> list[tuple[str, int]]:
             stream_id = event.get("args", {}).get("stream")
             if isinstance(name, str) and isinstance(stream_id, int):
                 events.append((name, stream_id))
+    assert events, "CUPTI recorded no kernel activity"
     return events
 
 
@@ -131,49 +169,35 @@ def _assert_kernels_on_stream(
 @torch.no_grad()
 def test_frontend_runs_on_current_non_default_stream():
     device = _device()
-    pcm_src = _pcm_batch(device)
-    golden_drive, golden_energy = _cuda_fused.frontend(pcm_src)
-    assert torch.isfinite(golden_energy).all() and golden_energy.count_nonzero() > 0
+    pcm = _pcm_batch(device)
+    golden = _cuda_fused.frontend(pcm)
+    assert torch.isfinite(golden[1]).all() and golden[1].count_nonzero() > 0
 
-    pcm = torch.zeros_like(pcm_src)
-    torch.cuda.synchronize(device)
+    captured = _capture_behind_busy_default_stream(device, lambda: _cuda_fused.frontend(pcm))
 
-    stream_a = torch.cuda.Stream(device=device)
-    with torch.cuda.stream(stream_a):
-        torch.cuda._sleep(SLEEP_CYCLES)
-        pcm.copy_(pcm_src)
-        drive, energy = _cuda_fused.frontend(pcm)
-        captured_drive = drive.clone()
-        captured_energy = energy.clone()
-        pcm.zero_()
-    stream_a.synchronize()
-
-    assert torch.equal(captured_drive, golden_drive)
-    assert torch.equal(captured_energy, golden_energy)
+    assert all(torch.equal(a, b) for a, b in zip(captured, golden, strict=True))
 
 
 @cuda
 @torch.no_grad()
-def test_frontend_unsynced_cross_stream_negative_control():
+@pytest.mark.parametrize("mutant_kernel", ["fir", "resonate", "bank", "walk"])
+def test_busy_default_stream_check_kills_default_stream_mutant(monkeypatch, mutant_kernel):
+    # Direct kernel callers only: the public caller would index with garbage paths.
     device = _device()
-    pcm_src = _pcm_batch(device)
-    golden_drive, golden_energy = _cuda_fused.frontend(pcm_src)
-    assert torch.isfinite(golden_energy).all() and golden_energy.count_nonzero() > 0
+    pcm = _pcm_batch(device)
+    local = _local_costs(device)
+    if mutant_kernel == "walk":
+        def run():
+            return _alignment._cuda_walk(local)[:2]
+    else:
+        def run():
+            return _cuda_fused.frontend(pcm)
+    golden = run()
 
-    pcm = torch.zeros_like(pcm_src)
-    torch.cuda.synchronize(device)
+    _force_default_stream(monkeypatch, mutant_kernel)
+    captured = _capture_behind_busy_default_stream(device, run)
 
-    stream_a = torch.cuda.Stream(device=device)
-    stream_b = torch.cuda.Stream(device=device)
-    with torch.cuda.stream(stream_a):
-        torch.cuda._sleep(SLEEP_CYCLES)
-        pcm.copy_(pcm_src)
-    with torch.cuda.stream(stream_b):
-        raced_drive, raced_energy = _cuda_fused.frontend(pcm)
-    torch.cuda.synchronize(device)
-
-    assert not torch.equal(raced_drive, golden_drive)
-    assert not torch.equal(raced_energy, golden_energy)
+    assert not all(torch.equal(a, b) for a, b in zip(captured, golden, strict=True))
 
 
 @cuda
@@ -248,20 +272,9 @@ def test_public_zimtohrli_cuda_fused_runs_on_current_non_default_stream(monkeypa
     monkeypatch.setattr(_cuda_fused, "frontend", count_frontend)
     monkeypatch.setattr(_alignment, "_cuda_walk", count_walk)
 
-    preds = torch.zeros_like(preds_src)
-    target = torch.zeros_like(target_src)
-    torch.cuda.synchronize(device)
-
-    stream_a = torch.cuda.Stream(device=device)
-    with torch.cuda.stream(stream_a):
-        torch.cuda._sleep(SLEEP_CYCLES)
-        preds.copy_(preds_src)
-        target.copy_(target_src)
-        out = zimtohrli(preds, target, backend="cuda_fused")
-        captured = out.clone()
-        preds.zero_()
-        target.zero_()
-    stream_a.synchronize()
+    (captured,) = _capture_behind_busy_default_stream(
+        device, lambda: (zimtohrli(preds_src, target_src, backend="cuda_fused"),)
+    )
 
     assert seen == {"frontend": 1, "walk": 1}
     assert torch.equal(captured, golden)
@@ -316,28 +329,7 @@ def test_cupti_stream_check_kills_default_stream_mutant(monkeypatch, mutant_kern
     _cuda_fused.frontend(pcm_src)
     _alignment._cuda_walk(local_src)
 
-    orig_kernels = _cuda_fused._kernels
-
-    def force_default_stream(fn, target_device: torch.device):
-        def wrapped(*args, **kwargs):
-            with torch.cuda.stream(torch.cuda.default_stream(target_device)):
-                return fn(*args, **kwargs)
-
-        return wrapped
-
-    def patched_kernels(target_device: torch.device, *, walk: bool = False):
-        kernels = orig_kernels(target_device, walk=walk)
-        if walk:
-            if mutant_kernel == "walk":
-                return (force_default_stream(kernels[0], target_device),)
-            return kernels
-        names = ("fir", "resonate", "bank")
-        return tuple(
-            force_default_stream(k, target_device) if n == mutant_kernel else k
-            for n, k in zip(names, kernels, strict=True)
-        )
-
-    monkeypatch.setattr(_cuda_fused, "_kernels", patched_kernels)
+    _force_default_stream(monkeypatch, mutant_kernel)
     stream_a = torch.cuda.Stream(device=device)
 
     if mutant_kernel == "walk":
@@ -353,5 +345,5 @@ def test_cupti_stream_check_kills_default_stream_mutant(monkeypatch, mutant_kern
             with torch.cuda.stream(stream_a):
                 _cuda_fused.frontend(pcm_src)
 
-    with pytest.raises(AssertionError, match=mutant_kernel):
+    with pytest.raises(AssertionError, match=f"kernel '{mutant_kernel}' launched on CUPTI stream"):
         _assert_kernels_on_stream(device, stream_a, expected, _run)

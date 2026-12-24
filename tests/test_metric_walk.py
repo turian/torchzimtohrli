@@ -101,6 +101,8 @@ def _snapshot(metric: Zimtohrli) -> tuple:
 def _assert_unchanged(metric: Zimtohrli, before: tuple) -> None:
     after = _snapshot(metric)
     assert torch.equal(after[0], before[0]) and torch.equal(after[1], before[1])
+    # torch.equal ignores dtype.
+    assert after[0].dtype == before[0].dtype and after[1].dtype == before[1].dtype
     assert after[2] == before[2]
     # The cached compute and forward values are the same objects as before.
     assert after[3] is before[3] and after[4] is before[4] and after[5] is before[5]
@@ -442,13 +444,25 @@ def _trace_points(invoke, metric: Zimtohrli) -> list[tuple[str, str, int, str]]:
     return points
 
 
-@pytest.mark.parametrize("grad_enabled", [True, False], ids=["grad", "no_grad"])
-@pytest.mark.parametrize("mode", ["forward", "update", "forward_sync", "merge_state"])
-def test_interrupt_sweep_preserves_grad_mode_and_state(mode, grad_enabled, monkeypatch):
+def _modes() -> tuple[bool, bool]:
+    return torch.is_inference_mode_enabled(), torch.is_grad_enabled()
+
+
+@pytest.mark.parametrize("caller", ["grad", "no_grad", "inference"])
+@pytest.mark.parametrize(
+    "mode", ["forward", "update", "forward_sync", "merge_state", "reset", "construct"]
+)
+def test_interrupt_sweep_preserves_grad_mode_and_state(mode, caller, monkeypatch):
     # Sweeping every trace point inside metric.py and torch's grad_mode.py
     # (plus a 1-in-10 sample elsewhere) hits TorchMetrics' set_grad_enabled and
     # no_grad transitions as well as the restore path.
     # https://github.com/turian/torchzimtohrli/issues/224
+    # An inference-mode caller also reaches every exit from inference mode.
+    # The interrupt is caught outside the caller's block, where a guard that the
+    # traceback kept alive would switch the thread back into inference mode.
+    # https://github.com/turian/torchzimtohrli/issues/257
+    grad_enabled = caller != "no_grad"  # The mode around the caller's block.
+    context = torch.inference_mode if caller == "inference" else contextlib.nullcontext
     monkeypatch.setattr(metric_module, "zimtohrli", _fast_stub_score)
     preds = torch.tensor([0.2, -0.3])
     target = torch.tensor([0.0, 0.1])
@@ -473,17 +487,25 @@ def test_interrupt_sweep_preserves_grad_mode_and_state(mode, grad_enabled, monke
     elif mode == "update":
         invoke = lambda m: m.update(next_preds, next_target)  # noqa: E731
         expected_delta = (float(_fast_stub_score(next_preds, next_target)), 1, 1)
-    else:
+    elif mode == "merge_state":
         invoke = lambda m: m.merge_state(donor)  # noqa: E731
         expected_delta = (float(donor.sum_distance), int(donor.total), 0)
+    elif mode == "reset":
+        invoke = lambda m: m.reset()  # noqa: E731
+        expected_delta = (-float(donor.sum_distance), -int(donor.total), -donor.update_count)
+    else:
+        invoke = lambda m: Zimtohrli()  # noqa: E731
+        expected_delta = None  # The existing metric is not touched.
 
     saved_grad = torch.is_grad_enabled()
     try:
         torch.set_grad_enabled(grad_enabled)
         # Warm up any one-time lazy imports or caches before counting trace events.
-        invoke(make_metric())
+        with context():
+            invoke(make_metric())
         probe = make_metric()
-        points = _trace_points(invoke, probe)
+        with context():
+            points = _trace_points(invoke, probe)
         selected = [
             index
             for index, (filename, _, _, _) in enumerate(points, 1)
@@ -505,19 +527,26 @@ def test_interrupt_sweep_preserves_grad_mode_and_state(mode, grad_enabled, monke
                         raise KeyboardInterrupt
                 return interrupt
 
-            sys.settrace(interrupt)
-            raised = False
-            try:
-                invoke(metric)
-            except KeyboardInterrupt:
-                raised = True
-            finally:
-                sys.settrace(None)
-            assert raised, f"{mode}@{stop} ({points[stop - 1]}) swallowed KeyboardInterrupt"
-            assert torch.is_grad_enabled() == grad_enabled, (
-                f"{mode}@{stop} ({points[stop - 1]}) flipped grad mode"
-            )
+            kept = None
+            with context():
+                sys.settrace(interrupt)
+                try:
+                    invoke(metric)
+                except KeyboardInterrupt as error:
+                    kept = error
+                finally:
+                    sys.settrace(None)
+                inside = _modes()
+            where = f"{mode}@{stop} ({points[stop - 1]})"
+            assert kept is not None, f"{where} swallowed KeyboardInterrupt"
+            with context():
+                entry = _modes()
+            assert inside == entry, f"{where} changed (inference, grad) inside the caller's block"
+            assert _modes() == (False, grad_enabled), f"{where} left the modes changed"
+            kept = None  # The traceback can hold the last reference to a mode guard.
             gc.collect(0)
+            assert _modes() == (False, grad_enabled), f"{where} changed modes on release"
+            assert not metric.sum_distance.is_inference() and not metric.total.is_inference()
             if metric.total.item() == before[1].item():
                 _assert_unchanged(metric, before)
             else:
