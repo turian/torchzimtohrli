@@ -70,6 +70,15 @@ and return both FIRs, both states and the drive. In a separate run we supply
 `drives`, `widths` and alternate last samples as `tails`, and return the whole
 and split frame energies and the carry before the last sample.
 
+## Score pairs with pinned Google
+
+We use `observe_google_scores.py` to score supplied mono pairs with the Google
+build that [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/issues/399)
+prepares. We pass the build directory, the pair directory and the pair names.
+We return the path and SHA-256 digest of both loaded Google modules and one
+score per pair, without clipping. We refuse nonfinite samples. The verifier
+checks the digests against its build and compares the scores.
+
 ## Observe a public gradient
 
 We use `observe_gradient.py` with `verify_wheel.py` to record what the installed
