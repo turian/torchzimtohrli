@@ -130,10 +130,13 @@ jobs:
           )
           PYTHON
           # Two pytest processes side by side, each on one thread. The step fails if either does.
+          # The recipe that starts distributed ranks runs afterwards, with nothing beside it.
+          ranks=tests/test_public_api_snapshot.py::RunnableExamplesSmoke::test_distributed_eval_recipe
           log="$RUNNER_TEMP/smoke-alongside.log"
           "$SMOKE_PY" -m pytest -q -p no:cacheprovider \
             tests/test_public_api_snapshot.py \
             tests/test_compile_and_dtype.py \
+            --deselect="$ranks" \
             > "$log" 2>&1 &
           alongside=$!
           status=0
@@ -154,4 +157,5 @@ jobs:
             || status=$?
           wait "$alongside" || status=$?
           cat "$log"
+          "$SMOKE_PY" -m pytest -q "$ranks" || status=$?
           exit "$status"
