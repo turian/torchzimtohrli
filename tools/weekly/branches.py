@@ -165,7 +165,8 @@ def campaign(google, seed, count):
             if cases.withheld or not cases.failures:
                 cases.worst = None
             raise
-    print("Worst branch case", json.dumps({"difference_in_2^-24": largest * 2**24, **worst}), flush=True)
+    # The saved comparison names the case.
+    print("Worst branch case", json.dumps({"difference_in_2^-24": largest * 2**24}), flush=True)
     return worst, largest
 
 

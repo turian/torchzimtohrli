@@ -23,6 +23,7 @@ from types import SimpleNamespace
 SCHEMA = 1
 FILE = "GOOGLE_CASES"
 SAVED, COUNTED = "Saved comparison ", "Comparisons "
+REFUSED = "Refused comparison hashes "  # Only in the cases file. We never print these lines.
 FAILURES = 5  # We save the first few failures of a stage and then its largest difference.
 
 
@@ -96,7 +97,7 @@ def read(text):
 
     An unreadable record becomes None, so the ones after it still replay.
     """
-    lines = [line.partition(SAVED)[2] for line in text.splitlines() if SAVED in line]
+    lines = [line.partition(SAVED)[2] for line in publishable(text).splitlines() if SAVED in line]
     records = []
     for line in lines or ([text] if text.lstrip().startswith("{") else []):
         try:
@@ -104,6 +105,15 @@ def read(text):
         except (ValueError, RecursionError):
             records.append(None)
     return records
+
+
+def publishable(text):
+    """Leave out every record that shares samples with a refused input, and the list of those inputs."""
+    lines = text.splitlines(keepends=True)
+    refused = {tuple(pair) for line in lines if line.startswith(REFUSED) for pair in json.loads(line[len(REFUSED):])}
+    return "".join(line for line in lines if not line.startswith(REFUSED) and not (
+        refused and line.startswith(SAVED)
+        and refused & _pairs(**json.loads(line[len(SAVED):])["samples_sha256"])))
 
 
 def write(line):
@@ -118,10 +128,12 @@ class Cases:
     Use it as a context manager, so a stage reports its counts however it ends.
     """
 
+    previous = frozenset()  # The hash pairs of the last input that this process compared, in any stage.
+
     def __init__(self, stage, *pins):
         self.stage, self.pins = stage, pins
         self.compared = self.failures = self.withheld = self.tie_checked = self.tied = self.tied_sound = 0
-        self.excused = 0
+        self.excused = self.interrupted = 0
         self.inputs, self.saved, self.worst, self.rank = set(), [], None, (False, -1.0)
         self.refused = set()  # Hashes of the input pairs that we withhold.
         self.summary = None
@@ -145,17 +157,35 @@ class Cases:
             yield
             if restarts is not None:
                 worker.ping()
-        except BaseException:
-            self.withhold(reference, estimate)
+        except BaseException as error:
+            stopped = isinstance(error, KeyboardInterrupt) and getattr(worker, "unexpected_restart_count", None) == restarts
+            self._ended_abnormally(reference, estimate, stopped)
             raise
         if restarts is not None and worker.unexpected_restart_count != restarts:
+            self._ended_abnormally(reference, estimate, False)
+        else:
+            Cases.previous = _pairs(samples_sha256(reference), samples_sha256(estimate))
+
+    def _ended_abnormally(self, reference, estimate, stopped):
+        """Refuse this input, the one before it and the stage's unsaved largest difference."""
+        if stopped:
+            self.interrupted += 1
+            self._refuse(_pairs(samples_sha256(reference), samples_sha256(estimate)))
+        else:
             self.withhold(reference, estimate)
+        self._refuse(Cases.previous)
+        self.worst, self.rank = None, (False, -1.0)
 
     def withhold(self, reference, estimate):
         """Count this input once and refuse every record that shares one of its channels."""
         pairs = _pairs(samples_sha256(reference), samples_sha256(estimate))
         self.withheld += not pairs <= self.refused
-        self.refused |= pairs
+        self._refuse(pairs)
+
+    def _refuse(self, pairs):
+        if not pairs <= self.refused:
+            self.refused |= pairs
+            write(REFUSED + json.dumps(sorted(pairs)))
         if self.worst is not None and self._refuses(self.worst["samples_sha256"]):
             self.worst, self.rank = None, (False, -1.0)
 
@@ -202,7 +232,7 @@ class Cases:
             self._save(self.worst)
         self.summary = {
             "stage": self.stage, "compared": self.compared, "distinct_inputs": len(self.inputs),
-            "failed_inputs": self.failures, "withheld": self.withheld,
+            "failed_inputs": self.failures, "withheld": self.withheld, "interrupted": self.interrupted,
             "excused_tie_flips": self.excused,
             "largest_difference": None if self.worst is None else self.rank[1],
             "checked_for_ties": self.tie_checked, "tied": self.tied, "tied_with_sound_in_both": self.tied_sound,
@@ -221,6 +251,8 @@ def require_stages(expected):
     stages = counts(Path(os.environ[FILE]).read_text(encoding="utf-8"))
     if withheld := sum(stage["withheld"] for stage in stages):
         raise SystemExit(f"Withheld inputs: {withheld}. Investigate privately.")
+    if interrupted := sum(stage["interrupted"] for stage in stages):
+        raise SystemExit(f"Interrupted inputs: {interrupted}. The run did not finish.")
     ran = [stage["stage"] for stage in stages if stage["compared"]]
     if ran != list(expected):
         raise SystemExit(f"Expected comparisons in {', '.join(expected)} but got {', '.join(ran) or 'none'}")
@@ -252,7 +284,7 @@ def published():
             yield path
         finally:
             del os.environ[FILE]
-            text = path.read_text(encoding="utf-8")
+            text = publishable(path.read_text(encoding="utf-8"))
             print(text, end="", flush=True)
         if not sum(stage["compared"] for stage in counts(text)):
             raise SystemExit("No comparison with Google ran")

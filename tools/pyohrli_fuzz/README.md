@@ -46,7 +46,7 @@ Whenever `|torch - cpp|` exceeds the triage threshold (`--abs-tol`), we compare 
 
 ## Saved comparisons
 
-The weekly log keeps the first five failing inputs of each stage and the largest difference of every stage, including stages that pass. Each `Saved comparison` line holds the recipe with the input's own seed, a hash of the generator's source, SHA-256 hashes of the samples, both scores and paths, and the versions used. We save no samples and no campaign seed. We withhold an input if any of its scores is nonfinite or its comparison did not end normally, because it may be security-relevant. We only count it, as `withheld`, and the run then fails.
+The weekly log keeps the first five failing inputs of each stage and the largest difference of every stage, including stages that pass. Each `Saved comparison` line holds the recipe with the input's own seed, a hash of the generator's source, SHA-256 hashes of the samples, both scores and paths, and the versions used. We save no samples and no campaign seed. We withhold an input if any of its scores is nonfinite or its comparison did not end normally, because it may be security-relevant. We only count it, as `withheld`, and the run then fails. If the run is stopped, for example by its time limit, we count the input in progress as `interrupted` instead.
 
 To score the saved inputs again with the scorer in this checkout, save the job log to a file and run:
 
