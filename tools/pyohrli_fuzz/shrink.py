@@ -130,16 +130,20 @@ def stages(reference, estimate, backend):
     return [observed(score.item(), paths[0, : int(lengths[0])].tolist())]
 
 
-def smallest_margin(reference, estimate):
-    """Return how close the two cheapest steps came on the path, relative to their cost."""
+def margins(reference, estimate):
+    """Report an exact tie on the path, and the closest other choice relative to its cost.
+
+    We keep them apart, because an exact tie often sits on the same path as a near tie.
+    """
     from torchzimtohrli import _alignment, _perceptual
 
     trace = _alignment.alignment_trace(*_perceptual.scale_pair(reference, estimate))
     steps = int(trace.lengths[0]) - 1
-    best, margin = trace.successors[0, :steps].amin(-1), trace.margins[0, :steps]
-    real = trace.successors[0, :steps].sort(-1).values[:, 1] < _alignment._BORDER
-    relative = torch.where(margin == 0, 0.0, margin / best)[real]
-    return relative.min().item() if len(relative) else None
+    best, second = trace.successors[0, :steps].sort(-1).values[:, :2].unbind(-1)
+    real = second < _alignment._BORDER
+    near = ((second - best) / best)[real & (second > best) & (best > 0)]
+    return {"exact_tie": bool((real & (second == best)).any()),
+            "smallest_margin": near.min().item() if len(near) else None}
 
 
 class Observer:
@@ -192,7 +196,7 @@ class Observer:
                 else:
                     record["torch"][key] = public(x, y, backend)
             if surface == "spectra":
-                record["smallest_margin"] = smallest_margin(*(torch.from_numpy(x.copy())[None] for x in pair))
+                record |= margins(*(torch.from_numpy(x.copy())[None] for x in pair))
         except Exception as error:
             # The type alone: a message could quote the input.
             record["error"] = type(error).__name__
