@@ -88,20 +88,27 @@ def observe(raw):
     with tempfile.TemporaryDirectory() as directory:
         store = str(Path(directory) / "store")
         command = [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--store", store, "--rank"]
-        workers = [
-            subprocess.Popen(command + [str(rank)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            for rank in range(2)
-        ]
+        logs = [Path(directory) / f"rank{rank}.log" for rank in range(2)]
+        workers = []
         try:
-            for worker in workers:
-                worker.stdin.write(raw)
-                worker.stdin.close()
-            ranks = [json.loads(worker.stdout.read()) for worker in workers]
-            if any(worker.wait(timeout=60) for worker in workers):
-                raise RuntimeError("a rank failed")
+            for rank, log in enumerate(logs):
+                with log.open("wb") as stderr:
+                    workers.append(subprocess.Popen(
+                        command + [str(rank)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                    ))
+                workers[rank].stdin.write(raw)
+                workers[rank].stdin.close()
+            outputs = [worker.stdout.read() for worker in workers]
+            codes = [worker.wait(timeout=60) for worker in workers]
+            if any(codes):
+                tails = [log.read_text(errors="replace")[-4000:] for log in logs]
+                raise RuntimeError(f"a rank failed with exit codes {codes}; their stderr ends:\n" + "\n".join(tails))
+            ranks = [json.loads(output) for output in outputs]
         finally:
             for worker in workers:
                 worker.kill()
+                worker.wait()
+                worker.stdout.close()
     return {"scores": scores, "ranks": ranks}
 
 
@@ -127,7 +134,10 @@ def main():
     raw = sys.stdin.buffer.read()
     # A rank is our own child, started by the checked process in the same environment.
     if args.rank is not None:
-        print(json.dumps(observe_rank(json.loads(raw), args.rank, args.store), allow_nan=False))
+        # gloo prints its own messages to stdout, so we keep stdout for the result alone.
+        with os.fdopen(os.dup(sys.stdout.fileno()), "w") as result:
+            os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+            json.dump(observe_rank(json.loads(raw), args.rank, args.store), result, allow_nan=False)
         return
 
     # verify_wheel.py checks the installation around this process.
