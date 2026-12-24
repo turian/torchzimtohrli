@@ -165,6 +165,27 @@ one binary32 step in a spectral peak moved the score from 0.0136 to 0.0096.
 We fixed both causes. A tolerance on the score alone would miss a path change
 that leaves the score equal, so we compare paths directly.
 
+### How closely do we match Google?
+
+Closely, but not bit for bit. Google's own SSE2 and AVX2 builds round differently,
+and so does PyTorch on different CPUs. We compared our CPU scorer with Google's
+SSE2 build linked to glibc.
+
+| Generated pairs | Pairs | Paths changed | Largest score difference |
+| --- | ---: | ---: | ---: |
+| Ordinary, one second | 576 | 0 | 1.2 × 10⁻⁷ |
+| Constructed so that two paths tie | 4,096 | 1 | 0.0008 |
+
+When two paths tie exactly, a last-bit difference can select the other one.
+Google's AVX2 build also left the SSE2 path on that one pair, and we matched AVX2
+there. We know of no recording that triggers this.
+
+The largest CPU difference we know of on an unchanged path is 3.0 × 10⁻⁷, on a
+[271-sample pair](https://github.com/turian/verifyzimtohrli/issues/518). The
+verifier's [budget notes](https://github.com/turian/verifyzimtohrli/blob/main/docs/budgets.md#frontend-simd-fma-and-glibc-trig-rounding-floor)
+list the causes. We have not measured CUDA on the tied pairs, or a Google build
+on musl or macOS.
+
 ### What this means in use
 
 From these results we expect path changes from rounding to matter little when
@@ -174,8 +195,8 @@ clip exactly across devices or versions, compare the
 keep the device and version fixed. Both real examples above use sparse or
 periodic impulses.
 
-These rates describe generated audio on one CPU build. We did not run a GPU or
-Google's scorer here. In a [separate weekly check](https://github.com/turian/torchzimtohrli/actions/runs/50873204009)
+The path-change rates in the first table describe generated audio on one CPU
+build. We did not run a GPU or Google's scorer for them. In a [separate weekly check](https://github.com/turian/torchzimtohrli/actions/runs/50873204009)
 all 99 channel paths matched Google's on generated pairs, although ten of the
 scores were not bit-identical. On a Linux devbox we repeat
 the measurement with `make decision-margins`, adding
