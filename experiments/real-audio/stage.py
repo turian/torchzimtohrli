@@ -3,7 +3,7 @@
     python stage.py NEW_DIR
 
 NEW_DIR holds recordings under their own licenses, some of them noncommercial. Keep it
-outside every checkout, send it only to the worker, and delete it after the run.
+on the worker and outside the checkout. It is deleted with the worker.
 """
 
 import hashlib

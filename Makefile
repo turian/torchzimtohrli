@@ -55,14 +55,13 @@ lock: check-uv
 	@uv lock
 
 REAL_AUDIO := export PYTHONPATH=src:.; .venv/bin/python -W ignore experiments/real-audio
-.PHONY: real-audio-setup real-audio-check real-audio-timing real-audio real-audio-stage
+.PHONY: real-audio-setup real-audio-check real-audio-timing real-audio
 help: real-audio-help
 .PHONY: real-audio-help
 real-audio-help:
 	@echo "make real-audio-check rehearses the real-audio gradient test on synthetic audio, on a Python devbox."
 	@echo "make real-audio-timing times each arm on synthetic audio, on a Python devbox."
-	@echo "make real-audio-stage STAGE=NEW_DIR fetches ODAQ and keeps private excerpts outside the checkout, for devbox -data-in."
-	@echo "make real-audio runs the test on the private excerpts in DEVBOX_DATA_DIR. It takes hours."
+	@echo "make real-audio fetches ODAQ and runs the test, on a devbox that can read Hugging Face. It takes hours."
 
 real-audio-setup:
 	@uv sync --locked --no-dev --no-install-project
@@ -80,10 +79,8 @@ real-audio-timing: real-audio-setup
 	    ($(REAL_AUDIO)/descend.py timing $$k) & pids="$$pids $$!"; done; \
 	status=0; for pid in $$pids; do wait $$pid || status=1; done; exit $$status
 
-real-audio-stage: check-uv
-	@test -n "$(STAGE)" || { echo "set STAGE to a new private directory"; exit 2; }
-	@umask 077; PYTHONPATH=. uv run --no-project --python 3.13 --with numpy==2.5.5 python experiments/real-audio/stage.py "$(STAGE)"
-
+# The recordings and per-item results stay on the box and are deleted with it. We print only averages.
 real-audio: real-audio-setup
 	@$(REAL_AUDIO)/study.py check
-	@$(REAL_AUDIO)/study.py run "$(DEVBOX_DATA_DIR)/clips.npz" "$(DEVBOX_OUT_DIR)/rows.jsonl"
+	@umask 077; private=$$(mktemp -d); \
+	($(REAL_AUDIO)/stage.py "$$private/odaq") && ($(REAL_AUDIO)/study.py run "$$private/odaq/clips.npz" "$$private/rows.jsonl")
