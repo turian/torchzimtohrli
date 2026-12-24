@@ -729,54 +729,46 @@ def waveform_search(deadline):
     emit("waveform_search", tried=dict(tried), hits=hits, seconds=round(time.monotonic() - start))
 
 
-def verify_fix():
-    """Time the order fix against the old sum and replay the waveform witness."""
+def grid_time():
+    """Time the one-kernel cost grid against main's per-diagonal torch.sum, and compare bits."""
     from torchzimtohrli._api import _diagnose
 
-    after = _alignment._local_cost
+    new_grid, google_cost = _alignment._local_grid, _alignment._local_cost
 
-    def before(diff, add=None):
-        return diff.square_().sum(dim=-1).pow_(_alignment._POWER) if diff.is_cuda else after(diff)
+    def sum_cost(diff):
+        return diff.square_().sum(dim=-1).pow_(_alignment._POWER) if diff.is_cuda else google_cost(diff)
 
-    def cpu_pow(diff, add=_alignment._google_sum):
-        # Google-order sums with the CPU's pow, to tell the two causes apart.
-        if not diff.is_cuda:
-            return after(diff)
-        total = add(diff)
-        return total.cpu().pow_(_alignment._POWER).to(total.device)
+    def diagonals(a, b):
+        grid = a.new_full((a.shape[0], a.shape[1], a.shape[1]), torch.nan, dtype=torch.float64)
+        _alignment._delta_pass(a, b, once=True, grid=grid)
+        return grid
 
-    ref, est = torch.zeros(2, 16 * 564)
-    for x, entries in ((ref, ((1128, "0x1.dd1ff20000000p-20"), (2256, "0x1.3e154c0000000p-21"),
-                              (2820, "0x1.3e154c0000000p-21"), (4760, "0x1p0"))),
-                       (est, ((1128, "0x1.3e154c0000000p-19"), (1692, "0x1.3e154c0000000p-20"),
-                              (3384, "0x1.3e154c0000000p-20"), (4760, "0x1p0")))):
-        for index, word in entries:
-            x[index] = float.fromhex(word)
-    ref[5324::564] = 0.125
+    def main_grid(a, b):
+        _alignment._local_cost = sum_cost
+        try:
+            return diagonals(a, b)
+        finally:
+            _alignment._local_cost = google_cost
 
+    def bits(x):
+        return x.nan_to_num(nan=-1.0).view(torch.int64)
+
+    generator = torch.Generator(device="cuda").manual_seed(11)
     with torch.no_grad():
-        trace = _diagnose(ref[None, None], est[None, None])
-        a, b = trace.scaled_reference, trace.scaled_estimate
-        cpu_paths, cpu_lengths = _alignment.align(a, b)
-        n = int(cpu_lengths[0])
-        cpu_score = float(zimtohrli(est, ref, backend="torch"))
-        for name, cost in (("before", before), ("after", after), ("after_with_cpu_pow", cpu_pow)):
-            _alignment._local_cost = cost
-            same = {}
-            for route, fused in (("fused", True), ("rolling", False)):
-                paths, lengths = _alignment.align(a.cuda(), b.cuda(), fused=fused)
-                same[route] = bool(int(lengths[0]) == n and torch.equal(paths[0, :n].cpu(), cpu_paths[0, :n]))
-            emit("witness", variant=name, cuda_path_equals_cpu=same, cpu=cpu_score,
-                 cuda=float(zimtohrli(est.cuda(), ref.cuda(), backend="cuda_fused")))
-            for label, x, y in ties():
-                paths, lengths = _alignment.align(x, y)
-                want = paths[0, :lengths[0]].tolist()
-                got = {}
-                for route, fused in (("fused", True), ("rolling", False)):
-                    paths, lengths = _alignment.align(x.cuda(), y.cuda(), fused=fused)
-                    got[route] = paths[0, :lengths[0]].tolist() == want
-                emit("tie", variant=name, case=label, cuda_path_equals_cpu=got)
-        _alignment._local_cost = after
+        for label, lanes, frames, scale in (
+            ("plain", 3, 200, 30.0), ("tiny", 2, 90, 1e-20), ("subnormal", 2, 90, 1e-41),
+            ("huge", 2, 90, 1e18), ("large_batch", 28, 681, 30.0), ("two_frames", 1, 2, 30.0),
+        ):
+            a, b = (torch.rand(2, lanes, frames, 128, device="cuda", generator=generator) - 0.5) * scale
+            got = new_grid(a, b)
+            emit("bits", case=label, equal_to_per_diagonal=bool(torch.equal(bits(got), bits(diagonals(a, b)))),
+                 torch_sum_differs=int((bits(got) != bits(main_grid(a, b))).sum()))
+
+        for label, x, y in ties():
+            paths, lengths = _alignment.align(x, y)
+            want = paths[0, :lengths[0]].tolist()
+            paths, lengths = _alignment.align(x.cuda(), y.cuda(), fused=True)
+            emit("tie", case=label, cuda_path_equals_cpu=paths[0, :lengths[0]].tolist() == want)
 
     def timed(call, repeats):
         call()
@@ -789,11 +781,21 @@ def verify_fix():
             times.append(time.perf_counter() - start)
         return times
 
+    def compare(label, call, repeats):
+        times = {"main": [], "new": []}
+        for _ in range(3):
+            for name in times:
+                _alignment._local_grid = main_grid if name == "main" else new_grid
+                _alignment._local_cost = sum_cost if name == "main" else google_cost
+                times[name] += timed(call, repeats)
+        _alignment._local_grid, _alignment._local_cost = new_grid, google_cost
+        median = {k: round(sorted(v)[len(v) // 2] * 1000, 3) for k, v in times.items()}
+        emit("grid_time", case=label, median_ms=median, ratio=round(median["new"] / median["main"], 3))
+
     generator = torch.Generator().manual_seed(7)
-    for label, batch, samples, backend, grad in (
-        ("1s", 1, 48000, "cuda_fused", False), ("8s", 1, 384000, "cuda_fused", False),
-        ("batch8_1s", 8, 48000, "cuda_fused", False), ("batch28_8s", 28, 384000, "cuda_fused", False),
-        ("torch_backend_1s", 1, 48000, "torch", False), ("grad_16000", 1, 16000, "auto", True),
+    for label, batch, samples, grad in (
+        ("1s", 1, 48000, False), ("8s", 1, 384000, False), ("batch8_1s", 8, 48000, False),
+        ("batch28_8s", 28, 384000, False), ("grad_16000", 1, 16000, True),
     ):
         y = (torch.rand((batch, samples), generator=generator) - 0.5).cuda()
         z = (y + 0.01 * torch.rand((batch, samples), generator=generator).cuda()).clamp(-1, 1)
@@ -801,18 +803,15 @@ def verify_fix():
         def call():
             with torch.set_grad_enabled(grad):
                 preds = z.clone().requires_grad_(grad)
-                score = zimtohrli(preds, y, backend=backend)
+                score = zimtohrli(preds, y, backend="auto" if grad else "cuda_fused")
                 if grad:
                     score.sum().backward()
 
-        times = {"before": [], "after": []}
-        for _ in range(3):
-            for name, cost in (("before", before), ("after", after)):
-                _alignment._local_cost = cost
-                times[name] += timed(call, 3 if "28" in label else 7)
-        _alignment._local_cost = after
-        median = {k: round(sorted(v)[len(v) // 2] * 1000, 3) for k, v in times.items()}
-        emit("fix_time", case=label, median_ms=median, ratio=round(median["after"] / median["before"], 3))
+        compare(label, call, 3 if "28" in label else 7)
+
+    a, b = torch.rand(2, 8, 681, 128, device="cuda").unbind(0)
+    with torch.no_grad():
+        compare("rolling_walk_8x681", lambda: _alignment.align(a, b), 3)
 
 
 def main():
@@ -823,7 +822,7 @@ def main():
     deadline = time.monotonic() + args.budget
     emit("environment", gpu=torch.cuda.get_device_name(0), torch=torch.__version__)
     failed = 0
-    for stage in (verify_fix,):
+    for stage in (grid_time,):
         try:
             stage()
         except Exception as error:
