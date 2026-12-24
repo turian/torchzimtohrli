@@ -52,6 +52,10 @@ that `Zimtohrli` returns around a manual `sync()`, its totals after an
 interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
 `load_state_dict()` do while the metric is synced.
 
+We use `observe_compiled_jacobian.py` with `verify_wheel.py` to record what a
+compiled `torch.func.jacrev` returns for a function of the score, and for `a**2`
+before and after it. PyTorch before 2.12 returns zeros without an error.
+
 We use `observe_metric_transforms.py` with `verify_wheel.py` to record whether
 `Zimtohrli` state written inside `torch.func.grad` or `jvp` still holds
 transform wrappers, and whether the metric can then be copied and pickled.
