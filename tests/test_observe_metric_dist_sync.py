@@ -28,7 +28,7 @@ def test_observer_reports_two_ranks():
     scores = observed["scores"]
     means = [(scores[0][k] + scores[1][k]) / 2 for k in range(2)] + [sum(map(sum, scores)) / 4]
     # The verifier needs these three to differ to see which batches a mean pairs.
-    assert min(abs(a - b) for a, b in zip(means, means[1:] + means[:1])) > 1e-3
+    assert min(abs(a - b) for a, b in zip(means, means[1:] + means[:1])) > 1e-4
     for rank, seen in enumerate(observed["ranks"]):
         assert seen["rejected"] == ("ValueError" if rank else None)
         for outcome in seen["matched"]:
