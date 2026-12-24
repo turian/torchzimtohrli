@@ -126,7 +126,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--platform", choices=("modal", "hf"), default="modal")
-    parser.add_argument("--gpu", choices=("A100-40GB", "none"),
+    parser.add_argument("--gpu", choices=("A100-40GB", "L4", "none"),
                         help="Modal GPU (default A100-40GB), or none for CPU only")
     parser.add_argument("--flavor", default="t4-small", help="Hugging Face Jobs flavor")
     parser.add_argument("--env", action="append", default=[], metavar="TORCHZIMTOHRLI_X=1",
