@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import os
 import stat
 import subprocess
@@ -272,6 +273,15 @@ class DistributionChecks(unittest.TestCase):
             PACKAGE_DATA,
         )
         self.assertEqual((package / "py.typed").read_bytes(), b"")
+
+    def test_gpu_capabilities_declare_every_shipped_kernel(self):
+        package = ROOT / "src" / NAME
+        source = "".join(path.read_text() for path in package.glob("*.py"))
+        kernels = re.findall(r"__global__ void (\w+)\(", source)
+        # A kernel written any other way must not slip past the pattern above.
+        self.assertEqual(len(kernels), source.count("__global__"))
+        declared = json.loads((package / "gpu-capabilities.json").read_bytes())["kernels"]
+        self.assertEqual(declared, sorted(kernels))
 
     def test_gpu_capabilities_require_the_complete_profile(self):
         data = (ROOT / "src" / NAME / "gpu-capabilities.json").read_bytes()
