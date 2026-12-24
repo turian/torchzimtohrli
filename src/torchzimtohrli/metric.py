@@ -3,7 +3,7 @@
 from collections.abc import Callable, KeysView, Mapping
 from contextlib import AbstractContextManager, nullcontext
 import copy
-from functools import wraps
+from functools import partial, wraps
 import math
 from typing import Any
 
@@ -34,13 +34,14 @@ from .functional import (
 )
 
 
-def _exit_inference() -> AbstractContextManager[None]:
-    """Leave inference mode only when active so non-inference calls avoid the C++ guard."""
-    # We use the C++ guard directly. It restores the caller's modes when it is
-    # released. An interrupt inside torch.inference_mode's Python __enter__ or
-    # __exit__ leaves the guard referenced by the traceback, so it would switch the
-    # thread back into inference mode after the caller's own block has ended.
-    return torch._C._InferenceMode(False) if torch.is_inference_mode_enabled() else nullcontext()
+# Leaves inference mode for the duration of a ``with`` block. This is the C++ guard,
+# built by a C callable so no Python frame ever holds it: releasing it restores the
+# caller's modes, and an interrupt releases it as it unwinds. An interrupt inside a
+# Python wrapper such as torch.inference_mode leaves the guard referenced by the
+# traceback, which would switch the thread back into inference mode after the
+# caller's own block had ended. Outside inference mode it only puts back the grad
+# mode it found.
+_exit_inference = partial(torch._C._InferenceMode, False)
 
 
 def _in_autograd_backward() -> bool:
