@@ -646,19 +646,18 @@ def test_sass_cubin_refuses_older_major_driver_before_module_load(monkeypatch, w
 
 
 def test_mocked_compiles_leave_a_real_gpu_alone(monkeypatch):
-    # Pose as a GPU host, so that CPU CI also notices a mocked compile reaching CUDA.
+    # Pose as a GPU host, so that CPU CI notices if one of these four tests reaches CUDA.
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(torch.cuda, "current_stream", pytest.fail)
     monkeypatch.setattr(torch.cuda, "Event", pytest.fail)
+    # Read the parameters from the test itself, which lists the frontend case first.
+    cubin_cases = test_kernels_compile_sass_cubin_even_with_older_minor_driver.pytestmark[0].args[1]
     for walk in (False, True):
         for check, args in (
             (test_loader_decision_table, (walk, (89, 90, 120))),
             (test_concurrent_cold_kernel_load_deduplicates_with_negative_control, (walk,)),
-            (test_kernels_compile_sass_cubin_even_with_older_minor_driver, (
-                (True, b"walk.cu", ["walk"]) if walk
-                else (False, b"frontend.cu", ["fir", "resonate", "bank"])
-            )),
+            (test_kernels_compile_sass_cubin_even_with_older_minor_driver, cubin_cases[walk]),
             (test_ptx_fallback_refuses_older_minor_driver_before_module_load, (walk,)),
         ):
             with monkeypatch.context() as patch:
