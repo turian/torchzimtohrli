@@ -517,7 +517,9 @@ def test_profiler_ops_are_all_recorded_by_the_dispatch_census():
     assert audit._unrecorded_profiler_ops([*events, *inside], recorded) == []
 
     # gather, clamp, le and where each call an idle op such as aten::to inside.
-    for op in ("addcmul.default", "gather.default", "clamp.default", "le.Scalar", "where.self"):
+    # unfold_backward calls as_strided directly and then runs its own kernel.
+    dropped = ["addcmul.default", "gather.default", "clamp.default", "le.Scalar", "where.self"]
+    for op in [*dropped, "unfold_backward.default"]:
         name = op.split(".")[0]
         kept = {r for r in recorded if not r.startswith(f"aten.{name}.")}
         assert kept != recorded, op

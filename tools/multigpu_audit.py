@@ -732,8 +732,9 @@ def _unrecorded_profiler_ops(events: Any, recorded: set[str]) -> list[str]:
 
     A profiler event is covered when it, or an ATen call around it, was recorded, or when
     it calls ops outside ``_IDLE_PROFILER_OPS`` and all of those are covered. An inner
-    helper such as ``aten::to`` says nothing about the work of the op around it. The rest
-    must be in ``_IDLE_PROFILER_OPS``, or be a
+    helper such as ``aten::to`` says nothing about the work of the op around it, and an
+    op that calls ``aten::as_strided`` directly is not a mere wrapper: ``unfold_backward``
+    runs its own kernel on that view. The rest must be in ``_IDLE_PROFILER_OPS``, or be a
     write that autograd does in place and the census replays separately: the engine's
     gradient accumulation (``aten::add_``) and, inside a backward node, the in-place form
     of a recorded ``_BACKWARD_IN_PLACE`` op.
@@ -765,8 +766,9 @@ def _unrecorded_profiler_ops(events: Any, recorded: set[str]) -> list[str]:
         # An accepted write covers what its kernel calls, such as CUDA scatter's as_strided.
         if any(e.name in seen or accepted(e) for e in (event, *ancestors(event))):
             return True
-        inner = [c for c in children.get(id(event), []) if c.name not in _IDLE_PROFILER_OPS]
-        if inner:
+        calls = children.get(id(event), [])
+        inner = [c for c in calls if c.name not in _IDLE_PROFILER_OPS]
+        if inner and not any(c.name == "aten::as_strided" for c in calls):
             return all(map(covered, inner))
         return event.name in _IDLE_PROFILER_OPS
 
