@@ -154,7 +154,8 @@ As on CPU, the outer pass of a Hessian product crosses the adjoint once.
 We timed forward plus backward on one NVIDIA L4 with PyTorch 2.16.0+cu132,
 differentiating the estimate of mono clips. Entries are medians of three calls
 with the recorded graph and 15 with the kernels. Memory is the peak above the
-inputs. The first gradient call also spends about 0.2 s compiling.
+inputs. A gradient that is the first call in a process also spends about
+0.7 s compiling, of which 0.2 s is the gradient kernels.
 
 | Batch, channels, samples | Recorded graph ms | Kernels ms | Ratio | Recorded MiB | Kernels MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |

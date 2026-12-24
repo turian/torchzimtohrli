@@ -111,7 +111,7 @@ Linux `x86_64` PyTorch 2.14.1+cu130 environment and its private module loader.
 We compile the three front-end kernels together and the
 [alignment walk](alignment.md) separately, each on first use per device.
 The first gradient call also compiles the two gradient kernels.
-PyTorch's Linux wheels include the CUDA bindings from 2.10.0. On older versions scores and gradients use the slower PyTorch operations.
+With a default install on Linux x86-64, the kernels need PyTorch 2.10.0 or later and Python below 3.15. Otherwise scores and gradients use the slower PyTorch operations without a warning.
 All three modules target device SASS (CUBIN, `--gpu-architecture=sm_XY` via `nvrtcGetCUBIN`),
 so a host driver older than the bundled NVRTC within the same CUDA major
 release needs no PTX JIT step.
@@ -125,7 +125,7 @@ back with a warning in four cases.
   driver version.
 - NVRTC does not support the GPU architecture (`sm_XY`).
 - A non-OOM NVRTC compilation or module load failure occurs, for either the
-  front-end kernels or the separate alignment walk kernel.
+  front-end, gradient or alignment walk kernels.
 - The device, driver or NVRTC query itself fails, or NVRTC returns a malformed
   version.
 
@@ -292,8 +292,9 @@ and use `F` allocated frames per waveform.
   per launch up to 226.45 MiB. For up to 28 lanes above this cap, we
   split the lanes into bounded balanced chunks of `L_c` lanes and release
   each grid before the next chunk. We keep the rolling PyTorch walk for
-  inputs above 28 lanes beyond 681 frames, for gradient tracking and for
-  other layouts. A padded path can reserve `2*F-1`
+  inputs above 28 lanes beyond 681 frames, for gradients that do not use
+  the [CUDA gradient kernels](filterbank.md#cuda-backward) and for other
+  layouts. A padded path can reserve `2*F-1`
   positions per lane. Each float32 [NSIM](nsim.md) field at this capacity
   occupies about 42.5 MiB at the forward limits.
 - Reverse mode can save operands for every sample even with chunked
