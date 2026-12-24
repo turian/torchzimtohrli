@@ -4,6 +4,9 @@ We raise KeyboardInterrupt at every trace event in the listed files while the ca
 inside torch.inference_mode, and catch it outside the caller's block.
 """
 
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import gc
 import hashlib
 import json
 import sys
@@ -44,7 +47,7 @@ def _call(invoke, stop):
     return seen[0], kept
 
 
-def _after():
+def _modes():
     """Return the modes and whether a new product of a parameter still has a gradient."""
     weight = torch.ones(2, requires_grad=True)
     return (
@@ -54,24 +57,32 @@ def _after():
     )
 
 
+def _interrupt(invoke, stop):
+    """Return the modes after the caller's block, then after dropping the traceback."""
+    kept = _call(invoke, stop)[1]
+    call = "interrupted" if kept is not None else "swallowed"
+    held = _modes()
+    kept = None  # The traceback can hold the last reference to a mode guard.
+    gc.collect(0)
+    return (call, *held, *_modes())
+
+
+def _isolated(function, *args):
+    """Run in a new thread, so that a mode left behind cannot reach the next case."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(function, *args).result()
+
+
 def _operation(invoke):
-    _call(invoke, 0)  # Warm up lazy imports before counting events.
-    points = _call(invoke, 0)[0]
-    outcomes = {}
-    for stop in range(1, points + 1):
-        kept = _call(invoke, stop)[1]
-        key = ("interrupted" if kept is not None else "swallowed", *_after())
-        outcomes[key] = outcomes.get(key, 0) + 1
-        kept = None  # The traceback can hold the last reference to a mode guard.
-        if _after() != (False, True, True):
-            raise RuntimeError("releasing the traceback did not restore the modes")
+    _isolated(_call, invoke, 0)  # Warm up lazy imports before counting events.
+    points = _isolated(_call, invoke, 0)[0]
+    outcomes = Counter(_isolated(_interrupt, invoke, stop) for stop in range(1, points + 1))
+    names = ("call", "inference", "grad", "requires_grad")
+    released = ("released_inference", "released_grad", "released_requires_grad")
     return {
         "points": points,
         "outcomes": [
-            dict(
-                zip(("call", "inference", "grad", "requires_grad"), key, strict=True),
-                count=count,
-            )
+            dict(zip((*names, *released), key, strict=True), count=count)
             for key, count in sorted(outcomes.items())
         ],
     }
