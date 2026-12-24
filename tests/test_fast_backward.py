@@ -527,7 +527,7 @@ def _redraws(change, region, nested=False):
 
 
 def _one_score(reference, estimate, change):
-    return distance_batch(reference, estimate * (1 - change / 2) + change * 0.01).sum()
+    return distance_batch(reference, estimate / (1 + change) + change * 0.01).sum()
 
 
 def _two_scores(reference, estimate, change):
@@ -541,6 +541,7 @@ def _penalized(reference, estimate, change):
     return score + grad.square().sum()
 
 
+@pytest.mark.skipif(not RECOMPUTES_NESTED, reason="these versions keep the recorded graph")
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("region", [_one_score, _two_scores, _penalized])
 @pytest.mark.parametrize("size", [2**-22, 1e-3, 1.0], ids=["rounding", "half precision", "redraw"])
@@ -551,7 +552,7 @@ def test_a_changed_estimate_gives_the_recomputed_gradient(monkeypatch, region, n
     actual, passes = _redraws(change, region, nested)
     assert len(passes) > 1 and passes[-1].any()
     assert _error(actual, passes[-1]) < 1e-5
-    if RECOMPUTES_NESTED and size == 1 and region is _one_score:
+    if size == 1 and region is _one_score:
         monkeypatch.setattr(_filterbank, "_follow_recomputation", lambda drive: _resonator._same)
         mixed, passes = _redraws(change, region, nested)
         assert min(_error(mixed, p) for p in passes) > 0.1
