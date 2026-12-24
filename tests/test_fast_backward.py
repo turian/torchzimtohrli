@@ -9,6 +9,7 @@ in a different order and agree within a stated rounding bound.
 
 import inspect
 import math
+import warnings
 
 import pytest
 import torch
@@ -20,7 +21,7 @@ from torch.utils.checkpoint import (
 )
 
 from tools.probe_gradients import waveform_pair
-from torchzimtohrli import _filterbank, _perceptual, _resonator
+from torchzimtohrli import _api, _filterbank, _perceptual, _resonator
 from torchzimtohrli._api import distance, distance_batch
 
 BLOCK = _filterbank._BLOCK
@@ -463,7 +464,10 @@ def test_selective_checkpoints_keep_the_recorded_graph(monkeypatch, op, penalty)
     e, w = estimate.requires_grad_(), torch.tensor(0.2, requires_grad=True)
     score = _penalty if penalty else lambda a, e: distance_batch(a, e).sum()
     region = lambda e, w: score(reference, e) + w.sin()
-    actual = torch.autograd.grad(_keep(region, e, w, saved=saved), (e, w))
+    with warnings.catch_warnings():
+        # PyTorch 2.14 and 2.15 warn about such a hook where 2.16 raises.
+        warnings.simplefilter("error")
+        actual = torch.autograd.grad(_keep(region, e, w, saved=saved), (e, w))
     assert not calls
     with monkeypatch.context() as patch:
         _recorded(patch)
@@ -492,6 +496,48 @@ def test_a_checkpoint_inside_a_selective_one_remembers_its_path(monkeypatch, rem
         assert (call() - w.detach().cos()).abs() > 1e-2
     except RuntimeError:
         pass  # PyTorch noticed that the two passes differ.
+
+
+def _redraws(change, reference=None):
+    """Gradients of a checkpoint that adds a different tensor in each pass."""
+    a, estimate = _random_pair((1, 1, 300))
+    e, noises = estimate.requires_grad_(), []
+
+    def region(e):
+        noises.append(change(len(noises)) * torch.ones_like(e) * 0.01)
+        if reference == "changes":
+            return distance_batch(a + noises[-1], e).sum()
+        return distance_batch(a, e * 0.5 + noises[-1]).sum()
+
+    out = checkpoint(region, e, use_reentrant=False)
+    actual = torch.autograd.grad(out, e)[0]
+    assert len(noises) == 2
+    noise = noises[1]
+    f = (lambda e: distance_batch(a + noise, e).sum()) if reference == "changes" else (
+        lambda e: distance_batch(a, e * 0.5 + noise).sum())
+    return actual, torch.autograd.grad(f(e), e)[0]
+
+
+def test_a_checkpoint_that_recomputes_another_estimate_raises(monkeypatch):
+    # The forward pass keeps the first estimate's filter inputs, and PyTorch
+    # recomputes the rest from the second, so the gradient would match neither.
+    if not RECOMPUTES_NESTED:
+        actual, expected = _redraws(float)
+        assert torch.equal(actual, expected)
+        return
+    with pytest.raises(RuntimeError, match="recomputed a different waveform"):
+        _redraws(float)
+    with monkeypatch.context() as patch:
+        patch.setattr(_api, "_match_recomputation", lambda *args: None)
+        actual, expected = _redraws(float)
+    assert (actual - expected).norm() > 0.1 * expected.norm()
+    # The same estimate and a small rounding difference are fine.
+    for change in (lambda i: 1.0, lambda i: 1.0 + i * 1e-6):
+        actual, expected = _redraws(change)
+        assert (actual - expected).norm() < 1e-2 * expected.norm() and expected.any()
+    # A reference needs no gradient. PyTorch then uses the second one throughout.
+    actual, expected = _redraws(float, reference="changes")
+    assert torch.equal(actual, expected)
 
 
 def _private_bytes(monkeypatch, samples):

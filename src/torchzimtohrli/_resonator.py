@@ -174,6 +174,46 @@ def _saved_tensors_hooks_active() -> bool:
         return True
 
 
+def _match_recomputation(drive: Tensor, tracked: slice) -> None:
+    """Refuse a checkpoint whose recomputation filters different waveforms.
+
+    The forward pass keeps its filter inputs, and the checkpoint recomputes the
+    rest. If a random draw or a parameter changed in between, the gradient would
+    mix both calls and match neither. We compare only lanes that need a gradient.
+    Nothing else holds the drive, so nothing can change it in place.
+    """
+    if not (_HIDES_SAVES and drive.device.type == "cpu" and _saved_tensors_hooks_active()):
+        return
+    if not _checkpoint_hides_saves():
+        return
+    pack = _top_pack()
+    frame, forward = _frame_of(pack)
+    with torch.no_grad():
+        while _is_functorch_wrapped(drive):
+            drive = torch._C._functorch.get_unwrapped(drive)
+        drive = torch.autograd.forward_ad.unpack_dual(drive).primal.detach()
+        if forward:
+            vars(frame).setdefault("_torchzimtohrli_drives", []).append((drive, tracked))
+            return
+        # Each recomputation has its own hook, and repeats the calls in order.
+        call = getattr(pack, "_torchzimtohrli_calls", 0)
+        pack._torchzimtohrli_calls = call + 1
+        drives = getattr(frame, "_torchzimtohrli_drives", ())
+        if call >= len(drives):
+            return
+        first, tracked = drives[call]
+        if first.shape != drive.shape:
+            return  # A transform mapped the waveforms in this pass only.
+        first = first[tracked]
+        # Upstream operations may round differently in the two passes.
+        if (drive[tracked] - first).norm() > 1e-4 * first.norm():
+            raise RuntimeError(
+                "a checkpoint recomputed a different waveform, so its gradient would mix "
+                "two calls; use preserve_rng_state=True, and change no input or parameter "
+                "before backward"
+            )
+
+
 @contextmanager
 def _private_saves(tensor: Tensor) -> Iterator[bool]:
     """Keep what a CPU recurrence saves away from an ordinary checkpoint.
@@ -183,8 +223,7 @@ def _private_saves(tensor: Tensor) -> Iterator[bool]:
     silently, even for work after the score. Inside this context it sees none of
     ours, so its positions cannot depend on the path that either pass takes.
 
-    We yield whether we hide anything. Code that yields values one at a time
-    must finish inside the context. CUDA tensors always use the recorded graph,
+    We yield whether we hide anything. CUDA tensors always use the recorded graph,
     so their saves stay visible and a checkpoint can still free them.
     """
     if (
@@ -306,10 +345,10 @@ class _Resonate(torch.autograd.Function):
 
 def _resonate(excitation: Tensor, x: Tensor, y: Tensor) -> Iterable[tuple[Tensor, Tensor]]:
     """Replay a supplied resonator FIR output, returning each post-update state."""
-    with _private_saves(excitation) as hooked:
+    with _private_saves(excitation):
         if not _plain_reverse(excitation, x, y):
-            replayed = _replay(excitation, x, y)
-            return list(replayed) if hooked else replayed
+            # This only multiplies by constants and adds, so it saves nothing.
+            return _replay(excitation, x, y)
         xs, ys = _Resonate.apply(excitation, x, y)
     return zip(xs.unbind(dim=1), ys.unbind(dim=1))
 
