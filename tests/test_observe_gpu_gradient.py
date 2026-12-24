@@ -1,6 +1,6 @@
 """Check on CPU that the GPU gradient observer counts only kernels that ran.
 
-Stand-in kernels replace the compiled ones, so no gradient value is checked here.
+Stand-in kernels replace the compiled ones. We check gradients only on the CPU front end.
 """
 
 from contextlib import nullcontext
@@ -12,7 +12,8 @@ import torch.cuda._utils as cuda_utils
 
 from tools.verification.gpu_loader import binary_format
 from tools.verification.observe_front_end_gradient import _nodes
-from tools.verification.observe_gpu_gradient import KERNELS, launches, watched
+from tools.verification import observe_front_end_gradient
+from tools.verification.observe_gpu_gradient import KERNELS, lane_gradients, launches, watched
 from torchzimtohrli import _cuda_fused, _filterbank, _resonator
 
 GRADIENT = ["resonate_adjoint", "bank_adjoint"]
@@ -79,3 +80,36 @@ def test_a_fallback_inside_the_hand_written_node_records_no_launch(monkeypatch):
     # so the node's name alone would report kernels that never ran.
     assert all("_FrontendBackward" in names for names in nodes)
     assert completed == [_none() | dict.fromkeys(GRADIENT, 1), _none()]
+
+
+def test_both_lanes_are_recorded_and_a_wrong_second_lane_shows(monkeypatch):
+    samples = 600
+    case = {
+        "waveform": [((7 * i) % 31 - 15) / 64 for i in range(samples)],
+        "drive": [((5 * i) % 13 - 6) / 1024 for i in range(samples)],
+        "energy": [[((frame + band) % 5 - 2) / 1024 for band in range(128)] for frame in range(2)],
+    }
+    backwards = {key: values[::-1] for key, values in case.items()}
+    (alone,), (reverse,) = (
+        lane_gradients(vars(observe_front_end_gradient), c, "cpu") for c in (case, backwards)
+    )
+    monkeypatch.setattr(observe_front_end_gradient, "_takes_pairs", lambda device: True)
+
+    def errors():
+        lanes = lane_gradients(vars(observe_front_end_gradient), case, "cpu")
+        for lane, expected in zip(lanes, (alone, reverse), strict=True):
+            for route in ("plain", "checkpointed"):
+                actual, want = (torch.tensor(x[route]["gradient"]) for x in (lane, expected))
+                yield float((actual - want).abs().max() / want.abs().max())
+
+    assert max(errors()) < 1e-6
+    front_end = observe_front_end_gradient._front_end
+
+    def wrong_second_lane(waveforms):
+        # Scores stay the same. The second lane's gradient is wrong by 1%.
+        scale = torch.tensor([[1.0], [1.01]])
+        return front_end(waveforms.detach() + (waveforms - waveforms.detach()) * scale)
+
+    monkeypatch.setattr(observe_front_end_gradient, "_front_end", wrong_second_lane)
+    first_plain, first_checkpointed, *second = errors()
+    assert max(first_plain, first_checkpointed) < 1e-6 and min(second) > 5e-3

@@ -1,7 +1,9 @@
 """Record which CUDA gradient kernels one installed wheel runs, and the gradients they return.
 
 We run observe_front_end_gradient.py's cases in a fresh process and count the kernels
-that finish in each case. The verifier supplies the cases and judges the record.
+that finish in each case. The CUDA front end takes lanes in pairs, so that observer sends
+each case with its reversal in time as the second lane. We return the gradients of both.
+The verifier supplies the cases and judges the record.
 """
 
 import collections
@@ -16,6 +18,7 @@ import sys
 from unittest.mock import patch
 
 import torch
+from torch.utils.checkpoint import checkpoint
 
 KERNELS = ("fir", "resonate", "bank", "resonate_adjoint", "bank_adjoint")
 
@@ -59,6 +62,24 @@ def launches(cases, run, synchronize, counts):
     return results, completed
 
 
+def lane_gradients(front_end, case, device):
+    """Run one case as observe_front_end_gradient.py does, and keep every lane."""
+    waveforms = front_end["_lanes"](case["waveform"], device)
+    cotangents = tuple(front_end["_lanes"](case[key], device) for key in ("drive", "energy"))
+    run = front_end["_front_end"]
+    lanes = [{} for _ in waveforms]
+    for name, route in (
+        ("plain", run), ("checkpointed", lambda x: checkpoint(run, x, use_reentrant=False)),
+    ):
+        leaf = waveforms.clone().requires_grad_()
+        outputs = route(leaf)
+        nodes = front_end["_nodes"](outputs)
+        (gradient,) = torch.autograd.grad(outputs, leaf, cotangents)
+        for lane, values in zip(lanes, gradient.tolist(), strict=True):
+            lane[name] = {"gradient": values, "nodes": nodes}
+    return lanes
+
+
 def observe(wheel, raw):
     from cuda.bindings import driver, nvrtc
 
@@ -74,10 +95,11 @@ def observe(wheel, raw):
     with watched(loader["binary_format"]) as (modules, counts):
         cases, completed = launches(
             json.loads(raw)["cases"],
-            lambda case: front_end["_case"](case, device),
+            lambda case: lane_gradients(front_end, case, device),
             lambda: torch.cuda.synchronize(device),
             counts,
         )
+    first, second = zip(*cases, strict=True)
     name = torch.cuda.get_device_name(device)
     return {
         "schema": "torchzimtohrli-gpu-gradient-v1",
@@ -94,8 +116,9 @@ def observe(wheel, raw):
         "modules": modules, "launches": completed,
         "report": {
             "input_sha256": sha256(raw).hexdigest(), "torch": torch.__version__,
-            "device": name, "cases": cases,
+            "device": name, "cases": first,
         },
+        "second_lane": second,
     }
 
 

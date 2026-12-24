@@ -136,7 +136,8 @@ python -I observe_gpu_gradient.py "$WHEEL" < recipe.json > gradient.json
 
 The recipe is the one above. We compare the installed modules with the wheel, record the
 bytes and format of each loaded binary, and count the kernels that finish in each case.
-A graph node's name is not enough: its backward pass can fall back to recorded
+We return the gradients of both lanes that the kernels receive: the case and its reversal
+in time. A graph node's name is not enough: its backward pass can fall back to recorded
 operations. The verifier judges the counts and the gradients.
 
 ## Observe the memory that the CUDA adjoint hands its kernels
