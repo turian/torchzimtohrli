@@ -61,6 +61,10 @@ We use `observe_metric_transforms.py` with `verify_wheel.py` to record whether
 `Zimtohrli` state written inside `torch.func.grad` or `jvp` still holds
 transform wrappers, and whether the metric can then be copied and pickled.
 
+We use `observe_jit_trace.py` with `verify_wheel.py` to record what eager calls
+and `torch.jit.trace` programs return for the valid and invalid estimates that
+the recipe describes, or what tracing itself raises.
+
 ## Replay controls from inputs alone
 
 We use `observe_controls.py` and `observe_resonator.py` with `verify_wheel.py`
@@ -103,11 +107,18 @@ score before clamping is below, inside or above [0, 1]. We load
 `../probe_gradients.py`, so the verifier must pin both files. We compute no
 slope, tolerance or verdict here. We measure CPU only.
 
+The recipe may also hold `batches`, each with `reference_bits` and `estimate_bits`
+as `[B][C][T]` words. We return one public batched call's scores, the gradient of
+each score over the whole batch, and each lane's score and gradient alone. These
+come from plain public calls, without decision evidence.
+
 ## Observe the front-end gradient
 
 We use `observe_front_end_gradient.py` with `verify_wheel.py` to record the waveform
 gradient of the filter drive and the frame energies. The JSON recipe on stdin holds
 `cases`, each with a `waveform` and one weight per drive sample and per frame and band.
+The CUDA front end takes lanes in pairs, so on CUDA we send each case beside its reversal
+in time and report the gradient of the case's lane.
 We differentiate the weighted sum once in ordinary reverse mode and once under a
 non-reentrant checkpoint, and list the graph nodes of each run. An optional argument
 such as `cuda:0` selects a GPU. The checkpoint stands alone, with no other hook around
@@ -179,3 +190,6 @@ the channel axis in the batch record. The loader counts refer to its own
 probe. They show which kernels ran on the loader's inputs, and do not show
 which kernels ran on the quiet inputs. We use [the independent reader](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md)
 for the waveform digest, device checks and comparison with Google.
+
+`observe_nsim_bad_lane.py` records the mapped first, second and third derivatives of the
+internal `nsim` on a batch with one bad lane, from supplied operands.

@@ -253,7 +253,7 @@ def check_installed_gradient(lines, manifest, required):
     expected = {
         "commit": manifest["commit"], "wheel_sha256": wheel["sha256"],
         "python": build["python"], "torch": build["packages"]["torch"],
-        "protocol": "directional-f32-v3", "case": "signs-96", "device": "cpu",
+        "protocol": "directional-f32-v4", "case": "signs-96", "device": "cpu",
         "direction_sha256": "af9e0bca34fb027d42931072f757d030c5adb4db8548e2c66cd2b946b95aa3ff",
         "verdict": "PASS", "directional_verdict": "AGREEMENT",
     }

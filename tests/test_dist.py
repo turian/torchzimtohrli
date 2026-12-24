@@ -384,7 +384,7 @@ class DistributionChecks(unittest.TestCase):
 
     def test_installed_direction_requires_both_verdicts_for_the_short_cpu_case(self):
         report = {
-            "protocol": "directional-f32-v3", "case": "signs-96", "device": "cpu",
+            "protocol": "directional-f32-v4", "case": "signs-96", "device": "cpu",
             "verdict": "PASS", "directional_verdict": "AGREEMENT",
             "python": "3.13.18", "torch": "2.14.1+cpu", "direction_sha256": "a" * 64,
             "steps": [{"h": 2**-11, "projection": 0.00386, "slope": 0.00390625, "budget": 0.00051}],

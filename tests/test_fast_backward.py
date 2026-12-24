@@ -294,7 +294,9 @@ def test_a_checkpoint_that_changes_path_gives_a_wrong_gradient(monkeypatch):
     # graph and the forward does not. This region then fails silently.
     monkeypatch.setattr(_resonator, "_saved_tensors_hooks_active", lambda: False)
     actual, expected = _region_gradients(monkeypatch, "scalar weight after", (1, 1, 300), _by_vmap)
-    assert (actual - expected).abs().amax() > 1
+    # The size of the error depends on which saved tensors the recomputation
+    # happens to pair up: about 0.4 here, against gradients of about 1 and 2.
+    assert (actual - expected).abs().amax() > 0.1
 
 
 @pytest.mark.parametrize("samples", [1, 2, 5, 17, 40])

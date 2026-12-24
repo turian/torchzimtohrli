@@ -151,6 +151,10 @@ points) checks `torch.cuda.is_current_stream_capturing()` on the input device
 and raises a `RuntimeError` instructing the caller to run eagerly outside
 graph capture.
 
+Scoring under `torch.jit.trace` raises a `RuntimeError`. A trace records tensor
+operations only, so the recorded program would skip the input range and
+finiteness checks.
+
 Every public scoring entry point (`zimtohrli`, `zimtohrli_details`,
 `Zimtohrli.forward`, and the internal update and compute
 helpers invoked through `Zimtohrli._wrap_update` and `Zimtohrli._wrap_compute`,
@@ -345,9 +349,9 @@ Each call to
 `metric.update(preds, target)`, `metric(preds, target)`,
 `metric.merge_state(...)` or `metric.reset()` is all-or-nothing. If it raises, including
 through a `KeyboardInterrupt`, it either takes full effect or restores the
-previous local sum, waveform count, successful update count, cached results
-and PyTorch grad mode (`torch.is_grad_enabled()`) in a single dictionary
-update before propagating the exception. An interrupt that arrives
+previous local sum, waveform count, successful update count and cached results
+in a single dictionary update, then restores PyTorch's grad mode
+(`torch.is_grad_enabled()`) before propagating the exception. An interrupt that arrives
 after the state is committed still raises, with the batch already counted.
 A caller inside `torch.inference_mode()` keeps that mode until its own block
 ends, and an interrupt does not leave the thread in it afterwards.
@@ -395,7 +399,8 @@ before the sync, end the sync when `compute()` returns, and accept an
 `update()` that is then lost.
 
 A new forward call returns its batch mean with its
-own gradient path attached and stores a detached copy in `_forward_cache`.
+own gradient path attached and stores a detached view of it in `_forward_cache`, which shares the returned
+tensor's storage.
 Dropping the returned tensor therefore releases the batch's autograd graph and
 saved tensors, and `copy.deepcopy(metric)` and `metric.clone()` succeed after a
 differentiable forward call. We never backpropagate through earlier batches,
@@ -429,7 +434,8 @@ and `forward()` return `torch.float32` means on the metric's device. Direct or p
 `.float()`, `.double()`, `.type(...)`, `.to(dtype=...)`, combined
 `.to(device=..., dtype=...)`, `set_dtype(...)`) and `load_state_dict(...)`
 preserve `float64` `sum_distance`, `int64` `total` and `float32` cached
-results while honoring device moves. This prevents `float16` overflow past 65,504, `float32`
+results while honoring device moves. `set_dtype(...)` therefore departs from
+TorchMetrics, where it changes the state dtype. This prevents `float16` overflow past 65,504, `float32`
 under-resolution of small updates on large sums and loss of exact integer counts
 past `2**24`. Waveform inputs still must be dense `torch.float32` tensors. Under
 `torch.amp.autocast`, we pass `.float()` predictions and targets, and the metric
@@ -523,6 +529,22 @@ This guard covers only counting a batch. `merge_state`, `reset` and
 recomputation, so we call them outside it. Reading a saved tensor outside
 backward, for example `loss.grad_fn._saved_self`, also recomputes the region.
 The check does not catch that case, and the metric counts the batch again.
+
+Do not apply `torch.func.jvp` or `torch.func.jacfwd` to the backward pass of a
+non-reentrant checkpoint. PyTorch can then return a wrong gradient without an
+error, with all checkpoint options at their defaults and whether or not the
+region calls our scores. Two known triggers are a checkpoint nested inside
+another, and a gradient penalty inside the region that differentiates at a
+detached point. Other regions may trigger it too. Upgrading does not avoid this:
+we reproduced wrong values from 2.5 to 2.16. Neither `determinism_check` nor
+`set_checkpoint_early_stop(False)` guards against every case. Plain backward gave
+the right gradient in every case we tried. So did
+`torch.autograd.forward_ad.dual_level` around the backward pass, with the
+gradient taken by `torch.autograd.grad`; do not use `.backward()` there. We add
+no error of our own, because a score cannot tell whether forward mode will
+follow, and an affected checkpoint need not call torchzimtohrli.
+[`tests/test_runtime_compat.py`](../tests/test_runtime_compat.py) pins one
+example of each trigger.
 
 Our [mixed-precision and distributed checks](../tests/test_metric_distributed.py)
 exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype
