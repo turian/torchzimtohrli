@@ -177,6 +177,20 @@ def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, T
     return paths, lengths, grid if audit else None
 
 
+def _local_cost(diff: Tensor) -> Tensor:
+    """Overwrite binary64 frame differences and return their powered norms."""
+    total = diff.square_().sum(dim=-1)
+    if total.is_cuda:
+        return total.pow_(_POWER)
+    # Torch uses a SIMD pow on contiguous CPU memory and std::pow for leftover
+    # elements. They can differ in the last bit, so equal costs would differ by
+    # position and break a path tie. On strided memory Torch uses std::pow
+    # throughout, like the pinned Google code.
+    spaced = total.new_empty((*total.shape, 2))
+    spaced[..., 0] = total
+    return spaced[..., 0].pow_(_POWER)
+
+
 def _reverse_start(n: int, k: int, lo: int) -> int:
     # The first row lo needs estimate k-lo in the reversed frames n-1..1.
     return n - 1 - k + lo
@@ -202,7 +216,7 @@ def _delta_pass(a: Tensor, b: Tensor, *, once: bool, grid: Tensor | None = None)
             start = _reverse_start(n, k, lo)
             other = reverse[:, start : start + hi - lo]
         diff = (a[:, lo:hi] - other).double()
-        local = diff.square_().sum(dim=-1).pow_(_POWER)
+        local = _local_cost(diff)
         del diff, other
         if grid is not None:
             r = torch.arange(lo, hi, device=a.device)
@@ -259,7 +273,7 @@ def _rolling(
         lo, hi = max(1, k - cols + 1), min(rows, k)
         b = estimate[:, k - hi + 1 : k - lo + 1].flip(1)
         diff = (reference[:, lo:hi] - b).double()
-        local = diff.square_().sum(dim=-1).pow_(_POWER)
+        local = _local_cost(diff)
         del diff, b
         sync = older[:, lo - 1 : hi - 1] + _DISCOUNT * local
         axial = torch.minimum(previous[:, lo - 1 : hi - 1], previous[:, lo:hi])

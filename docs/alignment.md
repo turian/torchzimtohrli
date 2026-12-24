@@ -22,6 +22,12 @@ cost. On ties we prefer advancing both indices, then the reference alone,
 then the estimate alone. We include the first point on the last row or
 column and stop there. A singleton dimension gives the origin alone.
 
+Equal frame costs must compare equal wherever they sit in a tensor. Torch’s
+contiguous CPU `pow` rounds some values differently in its SIMD loop and in
+the leftover elements. That broke ties between quiet repeated frames, so three
+copies of one pair in a batch could score 0.0326 and 0.0338. On CPU we evaluate
+the power on strided memory, where Torch calls `std::pow` for every element.
+
 For example, take one-bin frames $a=(0,0,8)$ and $b=(0,0,0)$, already
 scaled. From $(1,1)$ we choose $(1,2)$ at zero cost and stop. Tracing back
 from $(2,2)$ includes the unmatched 8. This [independent alignment
