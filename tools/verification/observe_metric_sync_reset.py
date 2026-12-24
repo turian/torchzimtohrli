@@ -49,9 +49,11 @@ def observe(recipe):
 
     metric = fresh(sync_on_compute=False)
     metric.sync(dist_sync_fn=gather)
-    synced_first = {"synced": metric.compute().item()}
-    if metric._is_synced:  # TorchMetrics unsyncs by itself when compute() returns.
+    synced_first = {"synced": [metric.compute().item(), metric.compute().item()], "unsync_error": None}
+    try:
         metric.unsync()
+    except Exception as exc:
+        synced_first["unsync_error"] = type(exc).__name__
     synced_first["local"] = metric.compute().item()
 
     metric = fresh()

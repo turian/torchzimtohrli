@@ -708,7 +708,7 @@ def _uneven_compute_cache_worker(
         torch.testing.assert_close(val_4, expected_3, rtol=1e-6, atol=1e-6)
 
         # A cached local mean must not answer for the synced totals, or the reverse.
-        # TorchMetrics unsyncs by itself when this compute() returns.
+        # Repeated calls keep the global mean until the caller unsyncs.
         manual = Zimtohrli(sync_on_compute=False).to(device)
         own = 2 * rank  # Pairs 0 and 2 have different distances.
         manual.update(preds[own:own + 1], targets[own:own + 1])
@@ -717,8 +717,13 @@ def _uneven_compute_cache_worker(
         for _ in range(2):
             torch.testing.assert_close(manual.compute(), ref_scores[own], rtol=1e-6, atol=1e-6)
             manual.sync()
-            torch.testing.assert_close(manual.compute(), both, rtol=1e-6, atol=1e-6)
+            for _ in range(2):
+                torch.testing.assert_close(manual.compute(), both, rtol=1e-6, atol=1e-6)
+            manual.unsync()
             assert manual.total.item() == 1
+            with manual.sync_context():
+                for _ in range(2):
+                    torch.testing.assert_close(manual.compute(), both, rtol=1e-6, atol=1e-6)
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -796,6 +801,27 @@ def test_update_while_synced_raises_instead_of_losing_the_batch(on_step):
     metric.unsync()
     metric.update(preds, target)
     assert (metric.total.item(), metric.update_count) == (6, 2)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_compute_leaves_a_manual_sync_in_place(cached):
+    preds, target = _mono_pairs()
+    metric = Zimtohrli(sync_on_compute=False)
+    metric.update(preds, target)
+    count = metric.total.item()
+    if cached:
+        metric.compute()
+    metric.sync(dist_sync_fn=lambda value, group=None: [value, value], distributed_available=lambda: True)
+    with pytest.raises(TypeError):
+        metric.compute("unexpected")  # A failure must not end the sync either.
+    for _ in range(2):
+        metric.compute()
+        assert metric.total.item() == 2 * count
+    with pytest.raises(TorchMetricsUserError, match="unsync"):
+        metric.update(preds, target)
+    metric.unsync()
+    assert metric.total.item() == count
+    assert metric._should_unsync
 
 
 def test_interrupted_reset_keeps_the_sum_and_count_together():

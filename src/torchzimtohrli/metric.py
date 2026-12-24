@@ -229,9 +229,8 @@ def _run_wrapped_compute(
     metric: "Zimtohrli", synced: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> Tensor:
     with metric._device_guard():
-        # After a manual sync() the totals are global, so the cached local mean is
-        # stale. TorchMetrics also unsyncs as compute() returns, so the global mean
-        # must not be cached for the local totals either.
+        # After a manual sync() the totals are global. The cached local mean must not
+        # answer for them, and the global mean must not be cached for the local totals.
         manual_sync = metric._is_synced
         dist_sync = manual_sync or _distributed_sync_active(metric)
         if not dist_sync and (metric._computed is not None or not metric._to_sync):
@@ -244,7 +243,15 @@ def _run_wrapped_compute(
         with metric._restore_on_error():
             if dist_sync:
                 metric._computed = None
-            result = synced(*args, **kwargs)
+            should_unsync = metric._should_unsync
+            try:
+                if manual_sync:
+                    # TorchMetrics would unsync as compute() returns, so a second
+                    # compute() would silently give the local mean.
+                    metric._should_unsync = False
+                result = synced(*args, **kwargs)
+            finally:
+                metric._should_unsync = should_unsync
             if manual_sync:
                 metric._computed = None
             return result

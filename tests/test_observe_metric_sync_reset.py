@@ -22,7 +22,7 @@ def test_observer_reports_each_sequence():
     assert observed == {
         "automatic": [30.0, 30.0],
         "local_first": {"local": 10.0, "synced": 30.0},
-        "synced_first": {"synced": 30.0, "local": 10.0},
+        "synced_first": {"synced": [30.0, 30.0], "unsync_error": None, "local": 10.0},
         "interrupted_reset": {"interrupted": True, "sum": 20.0, "total": 2},
         "update_while_synced": {"error": "TorchMetricsUserError", "sum": 20.0, "total": 2},
     }
