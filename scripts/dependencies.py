@@ -25,7 +25,9 @@ PACKAGE_COMMANDS = [
     'uv build --offline --no-build-isolation --python "$build_env/bin/python" --wheel dist/*.tar.gz --out-dir dist',
 ]
 _COMMENT_RE = re.compile(r"(?m)(?:^|(?<=\s))#.*$")
-_UV_BUILD_RE = re.compile(r"\buv(?:\s+-\S+)*\s+build\b")
+# A word can hold quoted spaces. A global option can take the next word as its value.
+_WORD = r"""(?:"[^"]*"|'[^']*'|[^\s"';&|])+"""
+_UV_BUILD_RE = re.compile(rf"\buv(?:\s+-{_WORD}(?:\s+(?!-){_WORD})?)*\s+build\b")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _MATRIX_EXPR_RE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}")
 _PINNED_SPEC_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9._+-]*)$")
@@ -417,6 +419,11 @@ def _commands(steps):
     return [" ".join(line.split()) for line in lines if line.strip()]
 
 
+def _cache_is_off(value):
+    # GitHub passes an unquoted false to an action as the string "false".
+    return str(value).lower() == "false"
+
+
 def check_package_build(workflow):
     """Require the exact hash-checked commands in steps that always run, and no other uv build."""
     jobs, job = workflow["jobs"], workflow["jobs"].get(PACKAGE_JOB, {})
@@ -427,6 +434,10 @@ def check_package_build(workflow):
     every = _commands([step for job in jobs.values() for step in job.get("steps", [])])
     require(sum(len(_UV_BUILD_RE.findall(line)) for line in every) == 2,
             f"Expected only the two hash-checked uv build commands in {PACKAGE_BUILD}")
+    # uv does not recheck a backend that is already unpacked in a restored cache.
+    setups = [step for step in job["steps"] if step.get("uses", "").lower().startswith("astral-sh/setup-uv@")]
+    require(setups and all(_cache_is_off((step.get("with") or {}).get("enable-cache")) for step in setups),
+            f"Expected enable-cache: false for setup-uv in the {PACKAGE_JOB} job of {PACKAGE_BUILD}")
 
 
 def inventory(root):
