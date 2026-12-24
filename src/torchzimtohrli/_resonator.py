@@ -74,12 +74,100 @@ def _dot32(windows: Tensor, taps: Tensor) -> Tensor:
     return lanes[..., 0] + lanes[..., 1]
 
 
-def _resonate(excitation: Tensor, x: Tensor, y: Tensor) -> Iterator[tuple[Tensor, Tensor]]:
-    """Replay a supplied resonator FIR output, returning each post-update state."""
+def _saved_tensors_hooks_active() -> bool:
+    """Whether a saved-tensor hook, such as a checkpoint's, is on PyTorch's stack.
+
+    PyTorch refuses to disable hooks while one is active, and restores the
+    caller's setting either way. Any other refusal also counts as active, which
+    selects the slower recorded graph.
+    """
+    try:
+        with torch.autograd.graph.disable_saved_tensors_hooks("checking for active hooks"):
+            return False
+    except RuntimeError:
+        return True
+
+
+def _plain_reverse(*tensors: Tensor) -> bool:
+    """Whether only CPU reverse mode can differentiate this call.
+
+    Forward-mode duals, torch.func transforms and saved-tensor hooks keep the
+    recorded operations. An active transform matters even when it wraps none
+    of these tensors.
+
+    A non-reentrant checkpoint matches saved tensors by position. Its forward
+    and its recomputation both run under hooks, so the hook test sends both to
+    the recorded graph. Without it they can differ, and the checkpoint can
+    return a wrong gradient silently.
+    """
+    return (
+        torch.is_grad_enabled()
+        and not _saved_tensors_hooks_active()
+        and not torch._C._are_functorch_transforms_active()
+        and any(t.requires_grad for t in tensors)
+        and all(
+            t.device.type == "cpu"
+            and not torch._C._functorch.is_functorch_wrapped_tensor(t)
+            and torch.autograd.forward_ad.unpack_dual(t).tangent is None
+            for t in tensors
+        )
+    )
+
+
+def _replay(excitation: Tensor, x: Tensor, y: Tensor) -> Iterator[tuple[Tensor, Tensor]]:
+    """Update both accumulators once per sample with ordinary PyTorch operations."""
     for u in excitation.unbind(dim=1):
         x = _MUL0 * x + _MUL1 * y + u
         y = y + x
         yield x, y
+
+
+def _replay_stacked(excitation: Tensor, x: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
+    xs, ys = zip(*_replay(excitation, x, y))
+    return torch.stack(xs, dim=1), torch.stack(ys, dim=1)
+
+
+class _Resonate(torch.autograd.Function):
+    """Run _replay as one graph node with a hand-derived adjoint.
+
+    The recurrence is linear, so its adjoint reads no intermediate state. We
+    save the inputs only to rebuild the graph for create_graph=True.
+    """
+
+    @staticmethod
+    def forward(ctx, excitation, x, y):
+        ctx.save_for_backward(excitation, x, y)
+        return _replay_stacked(excitation, x, y)
+
+    @staticmethod
+    def backward(ctx, grad_x, grad_y):
+        if torch.is_grad_enabled():
+            # create_graph=True: differentiate the recorded operations instead.
+            inputs = ctx.saved_tensors
+            wanted = [t for t, need in zip(inputs, ctx.needs_input_grad) if need]
+            grads = iter(torch.autograd.grad(
+                _replay_stacked(*inputs), wanted, (grad_x, grad_y), create_graph=True
+            ))
+            return tuple(next(grads) if need else None for need in ctx.needs_input_grad)
+        # Accumulate in autograd's order so that rounding agrees as well.
+        rows_x, rows_y = grad_x.unbind(dim=1), grad_y.unbind(dim=1)
+        carry_x = carry_y = torch.zeros_like(rows_x[0])
+        drives = []
+        for row_x, row_y in zip(reversed(rows_x), reversed(rows_y)):
+            adjoint_y = row_y + carry_y
+            adjoint_x = row_x + carry_x + adjoint_y
+            drives.append(adjoint_x)
+            carry_x = _MUL0 * adjoint_x
+            carry_y = adjoint_y + _MUL1 * adjoint_x
+        return torch.stack(drives[::-1], dim=1), carry_x, carry_y
+
+
+def _resonate(excitation: Tensor, x: Tensor, y: Tensor) -> Iterable[tuple[Tensor, Tensor]]:
+    """Replay a supplied resonator FIR output, returning each post-update state."""
+    if not _plain_reverse(excitation, x, y):
+        return _replay(excitation, x, y)
+    xs, ys = _Resonate.apply(excitation, x, y)
+    return zip(xs.unbind(dim=1), ys.unbind(dim=1))
 
 
 def _run(

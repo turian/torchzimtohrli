@@ -256,6 +256,12 @@ channel lanes are independent to the bit, we compute per-example gradients in
 one backward pass through `zimtohrli(preds, target).sum()` (or
 `zimtohrli(preds, target, channel_dim=-2).sum()`).
 
+Inside any saved-tensor hook, including non-reentrant
+`torch.utils.checkpoint.checkpoint` and `torch.autograd.graph.save_on_cpu`, we
+use the graph that PyTorch records. A checkpoint therefore takes the same path
+in its forward pass and its recomputation. These calls do not get the speed or
+memory savings of the [CPU adjoint](filterbank.md#cpu-backward).
+
 The `B*C*T <= 16,384` autograd cap bounds only **primal input elements** for a
 single first-order forward or reverse pass. Dense transforms (`jacrev`,
 `jacfwd`, `hessian`) can cost much more. For `N = B*C*T` primal variables,

@@ -457,6 +457,8 @@ def test_waveform_impulse_reaches_the_last_frame_through_the_chunk_carry(monkeyp
 
         with monkeypatch.context() as patch:
             patch.setattr(_filterbank, "_process", process)
+            # A detach is visible only to the recorded graph.
+            patch.setattr(_filterbank, "_plain_reverse", lambda *tensors: False)
             return readout()
 
     detached, lost = with_fault(reset=False)

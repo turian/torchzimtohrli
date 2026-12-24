@@ -210,6 +210,8 @@ def test_stereo_batch_gradient_crosses_frame_cut(replay_device, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(_filterbank, "_process", detach_last_overlap)
+        # A detach is visible only to the recorded graph.
+        patch.setattr(_filterbank, "_plain_reverse", lambda *tensors: False)
         broken = replay(564)
     restored = replay(564)
     torch.testing.assert_close(restored, unsplit)
