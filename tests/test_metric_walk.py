@@ -101,6 +101,8 @@ def _snapshot(metric: Zimtohrli) -> tuple:
 def _assert_unchanged(metric: Zimtohrli, before: tuple) -> None:
     after = _snapshot(metric)
     assert torch.equal(after[0], before[0]) and torch.equal(after[1], before[1])
+    # torch.equal ignores dtype.
+    assert after[0].dtype == before[0].dtype and after[1].dtype == before[1].dtype
     assert after[2] == before[2]
     # The cached compute and forward values are the same objects as before.
     assert after[3] is before[3] and after[4] is before[4] and after[5] is before[5]

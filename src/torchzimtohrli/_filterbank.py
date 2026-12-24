@@ -11,6 +11,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from ._nsim import _sqrt_f32
 from ._resonator import _plain_reverse
 
 _BLOCK = 564
@@ -46,12 +47,6 @@ class _Coefficients(NamedTuple):
     negative_sine: Tensor
     weight: Tensor
     complement: Tensor
-
-
-def _sqrt_f32(value: Tensor) -> Tensor:
-    # Some CPU vector kernels miss the SSE2 square root by one float32 step.
-    # Keep the input arithmetic in float32 and round back before the next op.
-    return value.double().sqrt().float()
 
 
 def _exp_f32(value: Tensor) -> Tensor:

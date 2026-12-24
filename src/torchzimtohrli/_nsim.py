@@ -20,8 +20,6 @@ def _window_sum(values: Tensor, width: int, dim: int, *, leading: bool) -> Tenso
     size = values.size(dim)
     if size == 0:
         return values.clone()
-    if width <= 0:
-        return values * 0
     window = min(width, size)
     if window == 1:
         return values.clone()

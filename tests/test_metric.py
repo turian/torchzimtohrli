@@ -804,7 +804,7 @@ def test_backward_hook_returns_score_without_accumulating_documented_tradeoff():
     assert metric.sum_distance.item() == 0.0
 
 
-def _issue_303_tone_pair() -> tuple[torch.Tensor, torch.Tensor]:
+def _quiet_tone_pair() -> tuple[torch.Tensor, torch.Tensor]:
     # Compact deterministic 440 Hz / 880 Hz pair (8 samples): positive distance in (0, 1),
     # which rounds to 0.0 when added to float16(2048.0) (ULP = 2.0) while keeping tests <50 ms.
     t = torch.arange(8, dtype=torch.float32) / 48000.0
@@ -813,15 +813,15 @@ def _issue_303_tone_pair() -> tuple[torch.Tensor, torch.Tensor]:
     return pred, ref
 
 
-_ISSUE_303_PAIR_DIST: float | None = None
+_QUIET_PAIR_DISTANCE: float | None = None
 
 
-def _issue_303_pair_and_dist() -> tuple[torch.Tensor, torch.Tensor, float]:
-    global _ISSUE_303_PAIR_DIST
-    pred, ref = _issue_303_tone_pair()
-    if _ISSUE_303_PAIR_DIST is None:
-        _ISSUE_303_PAIR_DIST = zimtohrli(pred, ref).double().item()
-    return pred, ref, _ISSUE_303_PAIR_DIST
+def _quiet_pair_and_distance() -> tuple[torch.Tensor, torch.Tensor, float]:
+    global _QUIET_PAIR_DISTANCE
+    pred, ref = _quiet_tone_pair()
+    if _QUIET_PAIR_DISTANCE is None:
+        _QUIET_PAIR_DISTANCE = zimtohrli(pred, ref).double().item()
+    return pred, ref, _QUIET_PAIR_DISTANCE
 
 
 class _UncheckedStateDictMetric(Zimtohrli):
@@ -838,7 +838,7 @@ class _UncheckedStateDictMetric(Zimtohrli):
 class TestMetricStateDictDtypeHardening:
     def test_load_state_dict_promotes_witnesses_and_merges(self):
         # Witness 1: float16(65500.0) / int32(655) across assign and parent-module wrapping.
-        pair_pred, pair_ref, pair_dist = _issue_303_pair_and_dist()
+        pair_pred, pair_ref, pair_dist = _quiet_pair_and_distance()
         assert 0.0 < pair_dist < 1.0
 
         for assign in (False, True):
@@ -935,7 +935,7 @@ class TestMetricStateDictDtypeHardening:
         assert broken_1.sum_distance.dtype == torch.float16
         assert broken_1.total.dtype == torch.int32
 
-        tone_pred, tone_ref = _issue_303_tone_pair()
+        tone_pred, tone_ref = _quiet_tone_pair()
         broken_2 = _UncheckedStateDictMetric()
         broken_2.persistent(True)
         broken_2.load_state_dict({
@@ -970,7 +970,7 @@ class TestMetricStateDictDtypeHardening:
         assert unguarded_receiver.total.item() == -1.5
 
     def test_lossless_promotion_strict_ad_inference_and_meta_device_handling(self):
-        pair_pred, pair_ref, pair_dist = _issue_303_pair_and_dist()
+        pair_pred, pair_ref, pair_dist = _quiet_pair_and_distance()
 
         int_dtypes = [torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64]
         for name in ("uint16", "uint32"):
@@ -1449,7 +1449,7 @@ class TestMetricStateContractHardening:
             assert torch.isinf(broken.compute()).item()
 
     def test_checked_int64_and_float64_overflow_rejected_atomically(self, monkeypatch):
-        pair_pred, pair_ref, _ = _issue_303_pair_and_dist()
+        pair_pred, pair_ref, _ = _quiet_pair_and_distance()
         int64_max = (1 << 63) - 1
 
         # 1. total == 2**63 - 1 rejects update(), forward(), and merge_state() atomically.
@@ -1754,3 +1754,60 @@ class TestMetricStateContractHardening:
         second_broken = broken.compute()
         assert stale_rounds == 1
         assert second_broken is first_broken
+
+
+def test_nested_state_is_named_in_the_error():
+    metric = Zimtohrli()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        nested = torch.nested.nested_tensor([torch.ones(2, dtype=torch.float64)])
+    state = {"sum_distance": nested, "total": torch.tensor(1)}
+    with pytest.raises(TypeError, match="got a nested tensor"):
+        metric.load_state_dict(state)
+    with pytest.raises(TypeError, match="got a nested tensor"):
+        metric.merge_state(state)
+
+
+def test_parent_load_is_atomic_per_metric_only():
+    holder = torch.nn.ModuleDict({"good": Zimtohrli(), "bad": Zimtohrli()})
+    state = {
+        "good.sum_distance": torch.tensor(1.0, dtype=torch.float64),
+        "good.total": torch.tensor(2),
+        "bad.sum_distance": torch.tensor(float("nan"), dtype=torch.float64),
+        "bad.total": torch.tensor(1),
+    }
+    with pytest.raises(ValueError, match="'sum_distance'"):
+        holder.load_state_dict(state)
+    assert holder["good"].total.item() == 2 and holder["good"].sum_distance.item() == 1.0
+    assert holder["bad"].total.item() == 0 and holder["bad"].sum_distance.item() == 0.0
+
+
+def test_two_receivers_and_inference_inputs_keep_independent_state():
+    preds, target = pairs()
+    with torch.inference_mode():
+        inside = preds[:2] * 1.0, target[:2] * 1.0
+    donor = Zimtohrli()
+    donor.persistent(True)
+    assert donor.sum_distance.dtype == torch.float64
+    donor.update(*inside)
+    first, second = Zimtohrli(), Zimtohrli()
+    state = donor.state_dict()
+    first.load_state_dict(state)
+    second.load_state_dict(state)
+    # The two update orders agree, and one receiver's update leaves the other alone.
+    first.update(preds[2:], target[2:])
+    assert second.total.item() == donor.total.item() == 2
+    reverse = Zimtohrli()
+    reverse.update(preds[2:], target[2:])
+    reverse.update(preds[:2], target[:2])
+    torch.testing.assert_close(first.compute(), reverse.compute())
+
+
+def test_forward_differentiates_the_target_alone():
+    preds, target = pairs()
+    reference = target[2:].clone().requires_grad_()
+    Zimtohrli()(preds[2:], reference).backward()
+    direct = target[2:].clone().requires_grad_()
+    zimtohrli(preds[2:], direct).mean().backward()
+    assert reference.grad.count_nonzero()
+    torch.testing.assert_close(reference.grad, direct.grad)
