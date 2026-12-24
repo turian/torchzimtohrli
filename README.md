@@ -409,7 +409,10 @@ timing inputs give us no listening evidence.
 At our 14-pair checkpoint, batched PyTorch CUDA scoring on the L4 took 1.156 s
 in one trial. Sequential batch-1 PyTorch CUDA calls on the same inputs took
 13.965 s. This compares PyTorch CUDA batching with itself and says nothing
-about Google’s CPU scorer. We exceeded our 2× batching target. We missed the
+about Google’s CPU scorer. One trial on generated inputs gives an observed
+speed ratio only. It does not show that we meet our 2× median target on real
+recordings, which we have not measured. The table above is a separate,
+three-batch average. We missed the
 separate target of beating four Google CPU workers at this width. We also
 report
 [an earlier run and the timing procedure](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#automatic-cuda-forward-scoring).
