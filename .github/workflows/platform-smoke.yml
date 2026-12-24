@@ -140,7 +140,7 @@ jobs:
             tests/test_wav.py \
             tests/test_resonator_backward.py \
             tests/test_missing_torch_helpers.py \
-            tests/test_fast_backward.py::test_checkpoints_use_the_adjoint_exactly_when_nesting_works \
+            tests/test_fast_backward.py::test_checkpoints_use_the_adjoint_exactly_with_the_nesting_fix \
             tests/test_fast_backward.py::test_only_versions_with_the_nesting_fix_hide_saves \
             tests/test_fast_backward.py::test_nested_checkpoints_under_jvp \
             tests/test_alignment.py::test_equal_costs_stay_equal_at_every_position \

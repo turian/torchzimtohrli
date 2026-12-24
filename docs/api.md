@@ -291,16 +291,12 @@ These calls use the slower recorded graph, and hooks see every saved tensor:
 - every CUDA checkpoint, which therefore does not use the faster
   [CUDA gradient kernels](filterbank.md#cuda-backward).
 
-This leaves two errors in PyTorch itself, which can give a wrong gradient without
-a warning when a checkpoint uses `determinism_check="none"`:
-
-- On every version we tested, from 2.5 to 2.16, avoid wrapping a non-reentrant
-  checkpoint in `save_on_cpu`, or in hooks whose unpack function returns a view,
-  and then applying `torch.func.jacfwd` or `torch.func.jvp` to its backward pass.
-- Before 2.12, avoid applying them to the backward pass of nested checkpoints.
-  Most such calls raise, but some return a wrong gradient.
-
-The default `determinism_check` reported an error in each such case we tried.
+One error in PyTorch itself remains here. On every version we tested, from 2.5 to
+2.16, a non-reentrant checkpoint with `determinism_check="none"` can give a wrong
+gradient without a warning if it is wrapped in `save_on_cpu`, or in hooks whose
+unpack function returns a view, and `torch.func.jacfwd` or `torch.func.jvp` is
+applied to its backward pass. The default `determinism_check` reported an error in
+each such case we tried.
 
 The `B*C*T <= 16,384` autograd cap bounds only **primal input elements** for a
 single first-order forward or reverse pass. Dense transforms (`jacrev`,

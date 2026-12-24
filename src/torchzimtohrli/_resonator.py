@@ -68,13 +68,15 @@ def _same(tensor: Tensor) -> Tensor:
     return tensor
 
 
-def _recomputes_nested(version: str) -> bool:
-    """Whether this PyTorch recomputes nested checkpoints correctly.
+def _has_nesting_fix(version: str) -> bool:
+    """Whether this PyTorch has 2.12's fix for nested checkpoints.
 
-    Before 2.12, forward mode recomputes them with the wrong saved tensors, in
-    PyTorch alone too. Most such calls raise by chance. Hiding our tensors turned
-    one of those errors into a wrong gradient. Early 2.12 pre-releases lack the
-    fix, so we accept only releases of 2.12, and reject versions we cannot read.
+    Before 2.12, forward mode recomputes some of them with the wrong saved
+    tensors, in PyTorch alone too. Most such calls raise by chance. Hiding our
+    tensors turned one of those errors into a wrong gradient. Later releases
+    still get other nested checkpoints wrong under forward mode. Early 2.12
+    pre-releases lack the fix, so we accept only releases of 2.12, and reject
+    versions we cannot read.
     """
     match = re.match(r"(\d+)\.(\d+)\.\d+(.*)", version, re.DOTALL)
     if match is None:
@@ -123,7 +125,7 @@ def _reads_frames() -> bool:
 
 # Otherwise calls under hooks keep the recorded graph and the hooks see it.
 _HIDES_SAVES = (
-    _recomputes_nested(torch.__version__)
+    _has_nesting_fix(torch.__version__)
     and hasattr(torch._C._functorch, "is_functorch_wrapped_tensor")
     and _unwrap is not None
 )

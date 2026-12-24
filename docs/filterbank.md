@@ -167,10 +167,18 @@ region too. We also raise if the recomputation could use the adjoint where the
 forward pass did not. We know of no call that does this.
 [Tests](../tests/test_fast_backward.py) exercise these rules.
 
-Before 2.12, forward mode recomputes nested checkpoints with the wrong saved
+Before 2.12, forward mode recomputes some nested checkpoints with the wrong saved
 tensors, in PyTorch alone too. Most of our calls there raise by chance, and hiding
 our tensors turned one of those errors into a wrong gradient. We therefore keep
 the recorded graph in every checkpoint on those versions.
+
+PyTorch 2.12 did not fix all such errors. With work in an outer checkpoint before
+an inner one, `jvp` over the backward pass still returns a wrong gradient on
+2.14.1, in PyTorch alone and with the default `determinism_check`. An outer
+checkpoint that stands alone and holds a score still hides our tensors. In the
+960 nested cases we compared on 2.14.1, it raised, answered correctly or answered
+wrongly exactly where the recorded graph did. All wrong answers there used
+`determinism_check="none"`. We have not shown this for every nesting.
 
 The recomputed waveform can differ from the first, through a rounding difference, a
 random draw or a changed parameter. The checkpoint recomputes the rest of the score

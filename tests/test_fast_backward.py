@@ -23,9 +23,10 @@ from torchzimtohrli import _filterbank, _perceptual, _resonator
 from torchzimtohrli._api import distance, distance_batch
 
 BLOCK = _filterbank._BLOCK
-# PyTorch 2.12 fixed nested checkpoints under forward mode. TorchVersion orders
-# pre-releases before the release. We do not read the package's own setting here.
-RECOMPUTES_NESTED = torch.__version__ >= "2.12"
+# PyTorch 2.12 fixed one error in nested checkpoints under forward mode, not all of
+# them. TorchVersion orders pre-releases before the release. We do not read the
+# package's own setting here.
+HAS_NESTING_FIX = torch.__version__ >= "2.12"
 
 
 def _recorded(patch):
@@ -221,7 +222,7 @@ def _offloaded(reference, estimate, v):
 @pytest.mark.parametrize("transform,adjoints", [
     (_forward_mode, 0), (_forward_over_reverse, 0), (_closed_over, 0),
     (_batched_rows, 1), (_dual_cotangent, 1), (_twice, 2),
-    (_recomputed, int(RECOMPUTES_NESTED)), (_offloaded, 0),
+    (_recomputed, int(HAS_NESTING_FIX)), (_offloaded, 0),
 ])
 def test_other_derivatives_match_and_use_the_expected_path(monkeypatch, transform, adjoints):
     a, x = waveform_pair(BLOCK + 40)
@@ -346,7 +347,7 @@ def test_gradient_penalty_in_a_checkpoint_needs_one_path(monkeypatch):
     assert (actual - expected).norm() > 1e-2 * expected.norm()
 
 
-@pytest.mark.skipif(not RECOMPUTES_NESTED, reason="PyTorch cannot recompute these")
+@pytest.mark.skipif(not HAS_NESTING_FIX, reason="PyTorch cannot recompute these")
 # PyTorch can return a wrong gradient for save_on_cpu and jacfwd together.
 @pytest.mark.parametrize("outer,pullback", [
     ("checkpoint", _by_vmap), ("checkpoint", _by_jacfwd), ("save_on_cpu", _by_vmap)])
@@ -381,7 +382,7 @@ def test_a_gradient_penalty_works_in_a_surrounded_checkpoint(monkeypatch, outer,
             call()
 
 
-@pytest.mark.skipif(not RECOMPUTES_NESTED, reason="these versions keep the recorded graph")
+@pytest.mark.skipif(not HAS_NESTING_FIX, reason="these versions keep the recorded graph")
 def test_a_recomputation_that_gains_the_adjoint_raises(monkeypatch):
     # We know of no such call, so we force the forward pass onto the other path.
     reference, estimate = _random_pair((1, 1, 64))
@@ -395,10 +396,10 @@ def test_a_recomputation_that_gains_the_adjoint_raises(monkeypatch):
 
 @pytest.mark.parametrize("operand", ["e", "w"])
 def test_nested_checkpoints_under_jvp(operand):
-    # Before 2.12, PyTorch recomputes these with the wrong saved tensors. For the
+    # Before 2.12, PyTorch recomputes this layout with the wrong saved tensors. For the
     # weight it returns a wrong gradient on its own. For the estimate it raises,
     # and hiding our tensors turned that error into a wrong gradient.
-    if operand == "w" and not RECOMPUTES_NESTED:
+    if operand == "w" and not HAS_NESTING_FIX:
         pytest.skip("this PyTorch returns a wrong gradient without our package too")
     reference, estimate = _random_pair((1, 1, 64))
     e, w = estimate.requires_grad_(), torch.tensor(0.2, requires_grad=True)
@@ -419,12 +420,57 @@ def test_nested_checkpoints_under_jvp(operand):
     first, one = lambda e, w: score(e) + w, torch.tensor(1.0)
     expected = row(pair(first, descent)(e, w))(one)
     out = keep(pair(keep(first), keep(descent)))(e, w)
-    if not RECOMPUTES_NESTED:
+    if not HAS_NESTING_FIX:
         with pytest.raises(RuntimeError):
             torch.func.jvp(row(out), (one,), (one,))
         return
     actual = torch.func.jvp(row(out), (one,), (one,))[1]
     assert expected.any() and torch.allclose(actual, expected, rtol=1e-4, atol=1e-6)
+
+
+# A score, further work and a nested checkpoint, all inside one outer checkpoint.
+AROUND = {
+    "score, then inner": lambda score, inner, e, w: score(e) * w.sin() + inner(e, w),
+    "score, work, inner": lambda score, inner, e, w: inner(e * score(e), w),
+    "work, inner, score": lambda score, inner, e, w: inner(e * w.sin(), w) + score(e),
+}
+
+
+@pytest.mark.parametrize("operand", ["e", "w"])
+@pytest.mark.parametrize("check", ["none", "default"])
+@pytest.mark.parametrize("layout", AROUND)
+def test_a_score_around_a_nested_checkpoint_keeps_the_recorded_outcome(
+    monkeypatch, layout, check, operand
+):
+    # The outer checkpoint stands alone, so we hide what its score saves although
+    # it holds another checkpoint. PyTorch gets some of these wrong under forward
+    # mode, on 2.14 too. We must raise, or give the same gradient, as it does with
+    # every tensor in view.
+    reference, estimate = _random_pair((1, 1, 64))
+    score = lambda e: distance_batch(reference, e).sum()
+
+    def keep(region):
+        return lambda *args: checkpoint(
+            region, *args, use_reentrant=False, determinism_check=check)
+
+    region = lambda e, w: AROUND[layout](score, keep(lambda v, w: v.square().sum() + w.sin()), e, w)
+
+    def outcome():
+        e, w = estimate.clone().requires_grad_(), torch.tensor(0.7, requires_grad=True)
+        try:
+            out = keep(region)(e, w)
+            return _by_jacfwd(out, {"e": e, "w": w}[operand], torch.tensor([1.0]))
+        except RuntimeError:
+            return None
+
+    calls = _count_adjoints(monkeypatch)
+    actual = outcome()
+    assert bool(calls) is HAS_NESTING_FIX
+    monkeypatch.setattr(_resonator, "_HIDES_SAVES", False)
+    expected = outcome()
+    assert (actual is None) == (expected is None)
+    if expected is not None:
+        assert torch.equal(actual, expected)
 
 
 def _count_adjoints(monkeypatch):
@@ -435,16 +481,16 @@ def _count_adjoints(monkeypatch):
     return calls
 
 
-def test_checkpoints_use_the_adjoint_exactly_when_nesting_works(monkeypatch):
+def test_checkpoints_use_the_adjoint_exactly_with_the_nesting_fix(monkeypatch):
     # We compare versions here without the package's own check.
-    assert _resonator._HIDES_SAVES is RECOMPUTES_NESTED
+    assert _resonator._HIDES_SAVES is HAS_NESTING_FIX
     calls = _count_adjoints(monkeypatch)
     reference, estimate = _random_pair((1, 1, 64))
     e = estimate.requires_grad_()
     out = checkpoint(distance_batch, reference, e, use_reentrant=False)
     forward = len(calls)
     out.sum().backward()
-    assert (forward > 0) == (len(calls) > forward) == RECOMPUTES_NESTED
+    assert (forward > 0) == (len(calls) > forward) == HAS_NESTING_FIX
 
 
 def test_importing_the_package_loads_no_slow_torch_module():
@@ -467,7 +513,7 @@ assert not slow & set(sys.modules), slow
     ("2.13.0a0+gitabc1234", True), ("2.16.0", True), ("3.0.0", True),
 ])
 def test_only_versions_with_the_nesting_fix_hide_saves(version, expected):
-    assert _resonator._recomputes_nested(version) is expected
+    assert _resonator._has_nesting_fix(version) is expected
 
 
 def _keep(region, *args, saved=None):
@@ -509,7 +555,7 @@ def test_selective_checkpoints_keep_the_recorded_graph(monkeypatch, op, penalty)
 @pytest.mark.parametrize("remembers", [True, False])
 def test_a_checkpoint_inside_a_selective_one_remembers_its_path(monkeypatch, remembers):
     if not remembers:
-        if not RECOMPUTES_NESTED:
+        if not HAS_NESTING_FIX:
             pytest.skip("this PyTorch always keeps the recorded graph")
         # Decide again in each pass. The inner recomputation no longer sees the
         # outer checkpoint's dispatch mode, so it takes the other path.
@@ -561,7 +607,7 @@ def _penalized(reference, estimate, change):
     return score + grad.square().sum()
 
 
-@pytest.mark.skipif(not RECOMPUTES_NESTED, reason="these versions keep the recorded graph")
+@pytest.mark.skipif(not HAS_NESTING_FIX, reason="these versions keep the recorded graph")
 @pytest.mark.parametrize("region", [_one_score, _two_scores, _penalized])
 @pytest.mark.parametrize("size", [2**-22, 1e-3, 1.0], ids=["rounding", "half precision", "redraw"])
 @pytest.mark.parametrize("pullback", ["reverse", "jacfwd"])
@@ -623,7 +669,7 @@ def _private_bytes(monkeypatch, samples):
     return sum(kept.values())
 
 
-@pytest.mark.skipif(not RECOMPUTES_NESTED, reason="this PyTorch keeps the recorded graph")
+@pytest.mark.skipif(not HAS_NESTING_FIX, reason="this PyTorch keeps the recorded graph")
 def test_checkpointed_forward_keeps_only_the_filter_inputs(monkeypatch):
     samples = 2 * BLOCK
     # Observed 32 bytes per sample: the drive, the excitation and both resonator
@@ -691,13 +737,13 @@ def test_forward_and_recomputation_take_the_same_path(monkeypatch, nesting, earl
             # the user's inner hooks kept its tensors from the checkpoint.
             assert (len(choices) > before) != (nesting == "user hooks inside a checkpoint")
         # Only a checkpoint that stands alone uses the adjoint.
-        hidden = RECOMPUTES_NESTED and nesting == "one checkpoint"
+        hidden = HAS_NESTING_FIX and nesting == "one checkpoint"
         assert seen and set(choices) == {hidden}
         # A recomputation inside vmap must choose it too.
         d = NESTINGS["one checkpoint"](lambda e: distance(a, e), e)
         before = len(choices)
         rows = _by_vmap(d, e, torch.tensor([1.0, -2.0]))
-        assert set(choices[before:]) == {RECOMPUTES_NESTED}
+        assert set(choices[before:]) == {HAS_NESTING_FIX}
         assert torch.equal(rows[0], expected)
 
 
