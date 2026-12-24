@@ -447,7 +447,7 @@ throughput `RTF = B × D / wall_s` and reported GPU memory, all `MEASURED` in
   `ODAQ-Collection`. Forward+backward autograd on L4 CUDA at the maximum allowed
   `B = 1, T = 16,384` (`0.341 s`) takes `12,560 ms` (`0.027x` RTF, `49.7 MiB`
   GPU memory) because autograd fell back to un-fused PyTorch in that run. With
-  the [gradient kernels](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md#cuda-backward)
+  the [gradient kernels](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md)
   the same shape now takes `46 ms` and `7 MiB`.
 
 ### What changes for training?
@@ -457,7 +457,7 @@ pairs. Within each channel we preserve sample order. The CUDA forward
 kernels keep only the running state. For ordinary CPU gradients we run a
 [hand-derived adjoint](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md)
 of both filters. On supported CUDA installations we run
-[the same adjoint in two compiled kernels](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md#cuda-backward)
+[the same adjoint in two compiled kernels](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md)
 from 256 samples. Other derivatives use the original differentiable
 operations so PyTorch can retain the required intermediates.
 
