@@ -701,6 +701,33 @@ def test_forward_and_recomputation_take_the_same_path(monkeypatch, nesting, earl
         assert torch.equal(rows[0], expected)
 
 
+@pytest.mark.parametrize("skipped", ["forward", "recomputation"])
+def test_scores_without_gradients_may_differ_between_the_passes(monkeypatch, skipped):
+    # Our metric makes such a call in its forward pass only. It saves nothing, so
+    # we must not count it when we match the other calls by order.
+    reference, estimate = _random_pair((1, 1, 300))
+    short_reference, short = _random_pair((1, 1, 64))
+    passes = []
+
+    def region(e):
+        passes.append(None)
+        if (len(passes) == 1) == (skipped == "recomputation"):
+            with torch.no_grad():
+                distance_batch(short_reference, short)
+        return distance_batch(reference, e).sum() + distance_batch(reference, e * 0.5).sum()
+
+    def gradient(score):
+        passes.clear()
+        e = estimate.clone().requires_grad_()
+        return torch.autograd.grad(score(e), e)[0]
+
+    with monkeypatch.context() as patch:
+        _recorded(patch)
+        expected = gradient(region)
+    actual = gradient(lambda e: _checkpoint(region, e))
+    assert len(passes) == 2 and expected.any() and torch.equal(actual, expected)
+
+
 def test_disabled_hooks_do_not_disable_the_adjoint(monkeypatch):
     a, x = waveform_pair(BLOCK + 40)
     with torch.autograd.graph.disable_saved_tensors_hooks("hooks are disabled"):

@@ -210,7 +210,8 @@ def _saved_tensors_hooks_active() -> bool:
 def _follow_checkpoint(plain: bool, tensor: Tensor) -> Callable[[Tensor], Tensor] | None:
     """Match a call in the recomputation with the same call in the forward pass.
 
-    We return the unpack hook for the tensor that our node saves, or None if the
+    We match by order among the calls made with gradients, the only calls that
+    save tensors. We return the unpack hook for the tensor that our node saves, or None if the
     forward pass did not use the adjoint. The checkpoint recomputes what follows
     the score, so our adjoint must read the recomputed tensor too. It can differ
     if a random draw, a parameter or an operation's rounding changed in between,
@@ -239,10 +240,11 @@ def _follow_checkpoint(plain: bool, tensor: Tensor) -> Callable[[Tensor], Tensor
                 tensor = _unwrap(tensor)
             tensor = torch.autograd.forward_ad.unpack_dual(tensor).primal.detach()
         if first is None or first.shape != tensor.shape:
-            # We know of no such call. The checkpoint might not notice it.
+            # For example, only the forward pass made an earlier score of
+            # another size. We do not rely on the checkpoint to notice.
             raise RuntimeError(
                 "a checkpoint recomputed a score in another way than its forward pass; "
-                "please report this to torchzimtohrli"
+                "make the same scores in the same order in both passes"
             )
         calls[index][0] = tensor
     return _same

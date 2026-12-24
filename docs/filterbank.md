@@ -155,10 +155,17 @@ different tensors when its recomputation runs inside `vmap`.
 waveform, which the adjoint cannot read. There the recomputation runs the original
 operations, hides what they save, and passes only the value of its drive to the
 adjoint. A gradient penalty inside the region cannot work this way, so it raises
-`RuntimeError`. The recorded graph raised there too in our tests. We also raise if
-the recomputation could use the adjoint where the forward pass did not. We know of
-no call that does this.
-[Tests](../tests/test_fast_backward.py) remove each rule and show the failure.
+`RuntimeError`. The recorded graph raised there too in our tests.
+
+The recomputation matches its score calls to the forward pass's calls by order,
+counting only calls made with gradients, which are the only ones that save
+tensors. A pass may therefore skip a call without gradients, as our metric does
+with its running totals. If a matched call has another size, we raise
+`RuntimeError`. This happens, for example, when only the forward pass makes an
+earlier score of another size with gradients; the recorded graph refuses that
+region too. We also raise if the recomputation could use the adjoint where the
+forward pass did not. We know of no call that does this.
+[Tests](../tests/test_fast_backward.py) exercise these rules.
 
 Before 2.12, forward mode recomputes nested checkpoints with the wrong saved
 tensors, in PyTorch alone too. Most of our calls there raise by chance, and hiding
