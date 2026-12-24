@@ -283,6 +283,16 @@ about $3.85\times10^{-8}$. As a planted mistake, we deliberately round the
 interior prefix costs to binary32 before walking. That restores the tie, and
 our transition check rejects the changed successor at $(1,1)$.
 
+We compare the walk kernel with eager Torch, and time both, on a staged CUDA
+worker from the checkout. `--batch` takes 16 or 32 stereo pairs.
+
+```sh
+uv run --locked --offline --no-sync python -m benchmarks.cuda_walk --batch 16
+```
+
+A missing device, or an environment that cannot compile the kernel, prints
+`BLOCKED` and exits 2.
+
 With `tests/test_cuda_walk.py` we compare every CUDA prefix on supplied
 costs, then check the path on supplied frames. We shift one reversal
 index to break an axial tie, check that the next coordinate changes in

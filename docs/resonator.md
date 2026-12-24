@@ -115,8 +115,10 @@ means the controls passed. Exit 1 identifies a non-tensor result,
 a shape or dtype mismatch, or the first changed schedule, case, sample and
 operand. We check each operand before combining tensors so that implicit
 promotion cannot hide a precision change.
-Exit 2 distinguishes invalid native operands, unavailable evidence or
-dependencies, and failure to publish a requested energy export.
+If the stage is valid but scoring it raises an exception, we print `FAIL` with
+the exception's type and exit 1. Exit 2 distinguishes invalid native operands,
+unavailable evidence or dependencies, and failure to publish a requested energy
+export. Sample coordinates in the native controls must be JSON integers.
 
 We can add `--difference FILE` to retain the compared shapes, types or
 binary32 words. We close a complete JSON record with mode `0600` before
@@ -152,7 +154,9 @@ layouts and inconsistent split or reset replays fail the controls.
 ### Private words for an independent recount
 
 We can export the exact Torch operands compared above to a new private
-file. We use a separate destination for `--difference`.
+file. We use a separate destination for `--difference`, and treat names that
+differ only in case as one. We check both destinations before scoring. A taken
+energy destination blocks the run. A taken difference destination is a warning.
 
 ```sh
 uv run --locked --offline --no-sync python -I tools/probe_resonator.py "$STAGE" \
