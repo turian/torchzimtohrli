@@ -209,12 +209,12 @@ def test_reset_followed_by_nonidentity_stereo_batch():
 @pytest.mark.parametrize(
     "cast",
     [
-        # TorchMetrics already ignores the next four on the metric itself. They
+        # TorchMetrics already ignores the next three on the metric itself. They
         # exercise our override only through a parent module.
         lambda m: m.half(),
-        lambda m: m.bfloat16(),
         lambda m: m.type(torch.float16),
         lambda m: m.type(torch.float32),
+        lambda m: m.bfloat16(),
         lambda m: m.to(dtype=torch.float16),
         lambda m: m.to(dtype=torch.bfloat16),
         lambda m: m.to(device="cpu", dtype=torch.float16),
@@ -222,9 +222,9 @@ def test_reset_followed_by_nonidentity_stereo_batch():
     ],
     ids=[
         "half",
-        "bfloat16",
         "type_f16",
         "type_f32",
+        "bfloat16",
         "to_f16",
         "to_bf16",
         "to_cpu_f16",
