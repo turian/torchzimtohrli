@@ -163,7 +163,8 @@ compiled user code that calls a scoring entry point raises
 `torch._dynamo.exc.Unsupported`, naming the disabled boundary. Compiling an
 entry point itself, as in `torch.compile(zimtohrli, fullgraph=True)`, leaves
 nothing to trace: PyTorch 2.13 and later raise `RuntimeError` ("found no
-compiled frames"), and earlier releases run it eagerly without an error.
+compiled frames"), 2.7 to 2.12 run it eagerly without an error, and releases
+before 2.7 raise `torch._dynamo.exc.Unsupported`.
 We never unroll recurrences or contract floating-point operations, and no
 global precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).

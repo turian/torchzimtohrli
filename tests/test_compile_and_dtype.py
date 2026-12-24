@@ -350,9 +350,12 @@ def backend(graph_module, example_inputs):
 
 # Passing an entry point itself to torch.compile must not trace its internals.
 # With dynamic=True the traced scorer also raised a RecursionError.
-# With fullgraph=True there is no frame to compile. PyTorch 2.13 refuses that;
-# earlier releases run the function eagerly.
-refuses = tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2]) >= (2, 13)
+# With fullgraph=True there is no frame to compile. PyTorch 2.13 refuses that,
+# and 2.7 to 2.12 run the function eagerly. Before 2.7, torch.compile cannot skip
+# our wrapper's frame, so it rejects the disabled function the wrapper calls.
+version = tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2])
+refuses = version >= (2, 13)
+rejects = version < (2, 7)
 
 for dynamic in (False, True):
     for name, fn, args, kwargs in [
@@ -374,9 +377,14 @@ for dynamic in (False, True):
         try:
             out = whole(*args, **kwargs)
         except RuntimeError as exc:
-            assert refuses and "found no compiled frames" in str(exc), f"{name}: {exc!r}"
+            if rejects:
+                assert isinstance(exc, torch._dynamo.exc.Unsupported), f"{name}: {exc!r}"
+                # distance and distance_batch are reported under their own names.
+                assert f"<function {name} at" in str(exc), f"{name}: {exc!r}"
+            else:
+                assert refuses and "found no compiled frames" in str(exc), f"{name}: {exc!r}"
         else:
-            assert not refuses, f"{name}: expected RuntimeError from fullgraph=True"
+            assert not (refuses or rejects), f"{name}: expected RuntimeError from fullgraph=True"
             if name == "zimtohrli_details":
                 out = out.distance
             assert torch.equal(out, want), name

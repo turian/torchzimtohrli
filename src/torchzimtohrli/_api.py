@@ -249,7 +249,8 @@ def distance(
     Under ``torch.compile``, scoring executes eagerly across a clean graph
     break. With ``fullgraph=True``, compiled code that calls this function
     raises ``torch._dynamo.exc.Unsupported``. Compiling this function itself
-    raises ``RuntimeError`` from PyTorch 2.13 and runs eagerly before it.
+    raises ``RuntimeError`` from PyTorch 2.13, runs eagerly from 2.7 to 2.12
+    and raises ``torch._dynamo.exc.Unsupported`` before 2.7.
     """
     return _distance(
         reference, estimate, sample_rate=sample_rate, reduction=reduction, batched=False
