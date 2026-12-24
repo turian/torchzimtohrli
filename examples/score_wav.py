@@ -133,6 +133,8 @@ def read_pcm16(path: Path | str) -> torch.Tensor:
                 struct.unpack_from("<HHIIHH", payload, 0)
             )
             if format_tag == _WAVE_FORMAT_EXTENSIBLE:
+                # The channel mask (bytes 20 to 24) only assigns speaker positions. It changes
+                # neither the samples nor their order, so any value is accepted.
                 if chunk_size != 40 or struct.unpack_from("<H", payload, 16)[0] != 22:
                     raise ValueError(f"{wav_path}: invalid extensible fmt chunk")
                 if payload[24:40] == _PCM_SUBFORMAT:
