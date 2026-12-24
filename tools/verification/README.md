@@ -214,3 +214,10 @@ for the waveform digest, device checks and comparison with Google.
 
 `observe_nsim_bad_lane.py` records the mapped first, second and third derivatives of the
 internal `nsim` on a batch with one bad lane, from supplied operands.
+
+We use `observe_lane_split.py` with `verify_wheel.py` to record, at each CPU
+thread count in the recipe, the NSIM intensity, structure and similarity of
+every supplied lane in one batch and alone, and the public scores of supplied
+waveforms in a batch and one pair at a time. We return digests of the exact
+bits. [The verifier](https://github.com/turian/verifyzimtohrli/issues/188)
+supplies the inputs and compares the digests.
