@@ -36,6 +36,20 @@ recipe. Each score matrix uses references as rows and predictions as columns.
 We also return one scalar call and a permuted batch for each matrix. We keep
 the witnesses, wheel edits and verdicts in [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/issues/399).
 
+## Replay controls from inputs alone
+
+We use `observe_controls.py` and `observe_resonator.py` with `verify_wheel.py`
+to replay the verifier's synthetic controls. The process receives only inputs.
+The verifier keeps the native answers, the comparison and the verdict outside it.
+
+For the public scores we supply a JSON recipe with `calls`, a list of pair names
+for each call, and `batched`, plus a directory with one waveform file per name.
+We return the shapes, the SHA-256 digest of every scored lane, the distances and
+the environment. For the resonator we supply `waveforms` and the split `widths`
+and return both FIRs, both states and the drive. In a separate run we supply
+`drives`, `widths` and alternate last samples as `tails`, and return the whole
+and split frame energies and the carry before the last sample.
+
 ## Observe a public gradient
 
 We use `observe_gradient.py` with `verify_wheel.py` to record what the installed
