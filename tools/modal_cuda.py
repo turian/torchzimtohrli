@@ -36,20 +36,23 @@ TESTS = ("tests/test_cuda_stress.py", "tests/test_cuda.py", "tests/test_cuda_ali
 # need two devices, and the execution contracts are selected after "--".
 NOT_DEFAULT = ("tests/test_cuda_audit_guards.py", "tests/test_cuda_exec_contracts.py",
                "tests/test_cuda_multigpu.py", "tests/test_cuda_multigpu_audit.py")
-# Requested Modal GPU: the compute capability and device names that satisfy it.
-# A listed substitute runs with a warning. This mirrors the verifier's matrix:
+# Requested Modal GPU: compute capability, device names, substitutes and the GiB
+# band of the named device. A listed substitute, always an 80 GiB card, runs with a
+# warning. The names mirror the verifier's matrix and the bands torch2fmodel's:
 # https://github.com/turian/verifyzimtohrli/blob/main/scripts/gpu-matrix.yaml
+# https://github.com/turian/torch2fmodel/blob/main/experiments/cuda/check_wheel.py
+SUBSTITUTE_GIB = (77, 81)
 GPUS = {
-    "T4": ((7, 5), ("Tesla T4", "NVIDIA T4"), ()),
-    "A10": ((8, 6), ("NVIDIA A10", "NVIDIA A10G"), ()),
+    "T4": ((7, 5), ("Tesla T4", "NVIDIA T4"), (), (14, 16)),
+    "A10": ((8, 6), ("NVIDIA A10", "NVIDIA A10G"), (), (21, 24)),
     "A100-40GB": ((8, 0), ("NVIDIA A100-SXM4-40GB", "NVIDIA A100-PCIE-40GB"),
-                  ("NVIDIA A100 80GB PCIe", "NVIDIA A100-SXM4-80GB")),
-    "L40S": ((8, 9), ("NVIDIA L40S",), ()),
-    "H100": ((9, 0), ("NVIDIA H100 80GB HBM3", "NVIDIA H100 PCIe"), ()),
-    "H200": ((9, 0), ("NVIDIA H200",), ("NVIDIA H100 80GB HBM3", "NVIDIA H100 PCIe")),
-    "B200": ((10, 0), ("NVIDIA B200",), ()),
-    "B300": ((10, 3), ("NVIDIA B300 SXM6 AC",), ()),
-    "RTX-PRO-6000": ((12, 0), ("NVIDIA RTX PRO 6000 Blackwell Server Edition",), ()),
+                  ("NVIDIA A100 80GB PCIe", "NVIDIA A100-SXM4-80GB"), (37, 41)),
+    "L40S": ((8, 9), ("NVIDIA L40S",), (), (43, 48)),
+    "H100": ((9, 0), ("NVIDIA H100 80GB HBM3", "NVIDIA H100 PCIe"), (), (77, 81)),
+    "H200": ((9, 0), ("NVIDIA H200",), ("NVIDIA H100 80GB HBM3", "NVIDIA H100 PCIe"), (137, 142)),
+    "B200": ((10, 0), ("NVIDIA B200",), (), (176, 192)),
+    "B300": ((10, 3), ("NVIDIA B300 SXM6 AC",), (), (264, 288)),
+    "RTX-PRO-6000": ((12, 0), ("NVIDIA RTX PRO 6000 Blackwell Server Edition",), (), (93, 96)),
 }
 # L40S:2 rents the pair that the multi-GPU tests need.
 CHOICES = (*GPUS, "L40S:2", "none")
@@ -94,6 +97,11 @@ if expected is not None:
             capability = list(torch.cuda.get_device_capability(index))
             if name not in expected["names"] + expected["substitutes"] or capability != expected["capability"]:
                 raise SystemExit(f"GPU_CHECK FAILED: device {index} is {name} {capability}")
+            low, high = expected["substitute_gib" if name in expected["substitutes"] else "gib"]
+            memory = torch.cuda.get_device_properties(index).total_memory
+            if not low * 2**30 <= memory <= high * 2**30:
+                raise SystemExit(f"GPU_CHECK FAILED: device {index} {name} has {memory} bytes, "
+                                 f"expected {low} to {high} GiB")
             if name in expected["substitutes"]:
                 print(f"GPU_CHECK WARN: {name} substitutes for the requested device", flush=True)
 """
@@ -108,9 +116,10 @@ def expectation(gpu):
     expected = {}
     if gpu is not None:
         name, _, count = gpu.partition(":")
-        capability, names, substitutes = GPUS[name]
+        capability, names, substitutes, gib = GPUS[name]
         expected = {"count": int(count or 1), "capability": capability,
-                    "names": names, "substitutes": substitutes}
+                    "names": names, "substitutes": substitutes,
+                    "gib": gib, "substitute_gib": SUBSTITUTE_GIB}
     return f"export EXPECTED_GPU={shlex.quote(json.dumps(expected))}; "
 
 

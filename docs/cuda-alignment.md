@@ -68,7 +68,7 @@ Arguments after `--` replace the default selection of CUDA test files. The
 default leaves out the CPU guards, the execution contracts and the two
 multi-GPU files. `--gpu` accepts the release matrix's devices, `L40S:2` or `none`. The worker
 stops before the tests unless CUDA, the fused kernels and the requested device
-name, compute capability and count are present. A Hugging Face job checks CUDA
+name, compute capability, memory size and count are present. A Hugging Face job checks CUDA
 and the fused kernels only. We have
 not timed the default selection since the stream, chunking and invariant files
 joined it, so it may not fit the 600-second sandbox.
