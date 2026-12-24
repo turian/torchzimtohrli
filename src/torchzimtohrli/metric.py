@@ -437,8 +437,10 @@ class Zimtohrli(Metric):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
-        # Older releases pickled no backend and kept the sum in float32.
-        self.__dict__.setdefault("backend", "auto")
+        # Releases through 0.9.3 pickled no channel settings, and 0.9.0 also no
+        # backend and a float32 sum.
+        for name, value in (("channel_dim", None), ("channel_reduction", "mean"), ("backend", "auto")):
+            self.__dict__.setdefault(name, value)
         if self.sum_distance.dtype != torch.float64:
             with self._device_guard(), _exit_inference():
                 self.sum_distance = self.sum_distance.double()
@@ -784,10 +786,13 @@ class Zimtohrli(Metric):
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
         """Merge incoming running totals onto this metric's device without mutating the source."""
         _refuse_while_synced(self, "merge_state")
-        if self.full_state_update is not False or self.dist_sync_on_step:
-            # TorchMetrics refuses these settings. We let it do so before we copy
-            # the incoming totals between devices or inspect them.
-            super().merge_state(incoming_state)
+        # TorchMetrics refuses these settings too. We refuse them before we copy
+        # the incoming totals between devices or inspect them.
+        if self.full_state_update or self.full_state_update is None or self.dist_sync_on_step:
+            raise RuntimeError(
+                "``merge_state`` is not supported for metrics with ``full_state_update=True`` or "
+                "``dist_sync_on_step=True``. Please overwrite the merge_state method in the metric class."
+            )
         # TorchMetrics adds one state at a time, and PyTorch promotes 0-D CPU + CUDA
         # sums onto CUDA. Validate and normalize incoming state tensors onto self's
         # device first, inside _restore_on_error so any invalid input, overflow,

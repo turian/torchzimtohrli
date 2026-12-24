@@ -984,6 +984,18 @@ def test_unmergeable_settings_are_refused_before_incoming_state_is_read(make):
         metric.merge_state(incoming)
 
 
+def test_merge_counts_once_when_full_state_update_is_merely_falsy():
+    class FalsyZimtohrli(Zimtohrli):
+        full_state_update = 0
+
+    preds, target = _mono_pairs()
+    source = Zimtohrli()
+    source.update(preds, target)
+    metric = FalsyZimtohrli()
+    metric.merge_state(source)
+    assert metric.total.item() == source.total.item()
+
+
 def test_default_float64_still_returns_float32():
     preds, target = _mono_pairs()
     previous = torch.get_default_dtype()
@@ -1012,18 +1024,27 @@ def test_compute_keeps_the_last_bits_of_a_sum_above_one(monkeypatch):
     assert not torch.equal(in_float32 / values.numel(), exact)
 
 
-def test_metric_pickled_before_backend_and_float64_state():
+@pytest.mark.parametrize(
+    ("missing", "narrow_sum"),
+    [(("channel_dim", "channel_reduction", "backend"), True), (("channel_dim", "channel_reduction"), False)],
+    ids=["0.9.0", "0.9.1-to-0.9.3"],
+)
+def test_metric_pickled_by_an_old_release(missing, narrow_sum):
     preds, target = _mono_pairs()
     old = Zimtohrli()
     old.update(preds, target)
     mean = old.compute()
-    del old.backend
-    old.sum_distance = old.sum_distance.float()
-    old._defaults["sum_distance"] = old._defaults["sum_distance"].float()
+    for name in missing:
+        delattr(old, name)
+    if narrow_sum:
+        old.sum_distance = old.sum_distance.float()
+        old._defaults["sum_distance"] = old._defaults["sum_distance"].float()
     loaded = pickle.loads(pickle.dumps(old))
-    assert loaded.backend == "auto"
+    assert loaded.channel_dim is None
+    assert (loaded.channel_reduction, loaded.backend) == ("mean", "auto")
     assert loaded.sum_distance.dtype == torch.float64
     loaded.update(preds, target)
+    loaded(preds, target)
     torch.testing.assert_close(loaded.compute(), mean)
     loaded.reset()
     assert loaded.sum_distance.dtype == torch.float64
