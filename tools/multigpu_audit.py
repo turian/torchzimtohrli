@@ -35,7 +35,7 @@ PACKAGES = (
     "packaging==26.4",
     "numpy==2.5.5",
     "scipy==1.18.1",
-    "uv-build==0.13.10",
+    "uv-build==0.13.13",
 )
 ALL_CELLS = ("p0_1", "p0_2", "p0_3", "p0_4", "p0_5", "p0_6")
 DEFAULT_SANDBOX_TIMEOUT = 480
@@ -636,12 +636,154 @@ def _subcell_p0_1() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _clone_tree_arg(x: Any) -> Any:
+# Views whose position arguments launch no kernel. The signature keeps only their sign, so
+# a loop over indices does not add one replay per index.
+_VIEW_POSITIONS = {"aten.select.int": (2,), "aten.slice.Tensor": (2, 3)}
+
+# Allocation, conversion and view helpers. One is accepted unrecorded, and a call to one,
+# even a recorded one, never shows that its caller only wraps other ops.
+_IDLE_PROFILER_OPS = frozenset(
+    {
+        "aten::as_strided",  # CUDA gather and scatter kernels call it
+        "aten::empty",
+        "aten::to",
+        "aten::detach_",
+        "aten::reshape",
+        "aten::_reshape_alias",
+    }
+)
+
+# Backward formulas write these in place. Under TorchDispatchMode autograd runs the
+# out-of-place twin, so the census records that and replays the in-place form on its operands.
+_BACKWARD_IN_PLACE = {
+    "aten.scatter.src": ("scatter_", "src"),
+    "aten.scatter_add.default": ("scatter_add_", "default"),
+}
+
+
+def _signature(op_name: str, args: Any, kwargs: Any) -> tuple[Any, ...]:
+    """Key one recorded call by everything that can change its CUDA path.
+
+    Tensors keep dtype, shape, strides, byte alignment of the storage offset and which
+    arguments share storage. Scalars keep their values.
+    """
     import torch
 
-    if isinstance(x, torch.Tensor):
-        return x.detach().clone()
-    return x
+    storages: dict[tuple[str, int], int] = {}
+
+    def item(x: Any) -> Any:
+        if isinstance(x, torch.Tensor):
+            storage = x.untyped_storage()
+            key = (str(x.device), storage.data_ptr() if storage.nbytes() else -id(x))
+            return (
+                "T",
+                str(x.dtype),
+                x.device.type,
+                tuple(x.shape),
+                x.stride(),
+                (x.storage_offset() * x.element_size()) % 64,
+                storages.setdefault(key, len(storages)),
+            )
+        if isinstance(x, (list, tuple)):
+            return (type(x).__name__, tuple(item(i) for i in x))
+        if isinstance(x, torch.device):
+            return ("D", x.type)
+        if isinstance(
+            x, (bool, int, float, str, type(None), torch.dtype, torch.layout, torch.memory_format)
+        ):
+            return (type(x).__name__, repr(x))
+        return (type(x).__name__,)
+
+    positions = _VIEW_POSITIONS.get(op_name, ())
+    return (
+        op_name,
+        tuple(
+            ("position", (a > 0) - (a < 0)) if i in positions and isinstance(a, int) else item(a)
+            for i, a in enumerate(args)
+        ),
+        tuple((k, item(v)) for k, v in sorted(kwargs.items())),
+    )
+
+
+def _clone_call(args: Any, kwargs: Any) -> tuple[Any, Any]:
+    """Copy a call's tensors, keeping strides, storage offsets and shared storage."""
+    import torch
+    from torch.utils._pytree import tree_map
+
+    copies: dict[tuple[str, int], Any] = {}
+
+    def clone(x: Any) -> Any:
+        if not isinstance(x, torch.Tensor):
+            return x
+        if x.layout != torch.strided or not x.untyped_storage().nbytes():
+            return x.detach().clone()
+        storage = x.untyped_storage()
+        key = (str(x.device), storage.data_ptr())
+        if key not in copies:
+            copies[key] = storage.clone()
+        empty = torch.empty(0, dtype=x.dtype, device=x.device)
+        return empty.set_(copies[key], x.storage_offset(), x.shape, x.stride())
+
+    return tree_map(clone, args), tree_map(clone, kwargs)
+
+
+def _unrecorded_profiler_ops(events: Any, recorded: set[str]) -> list[str]:
+    """Return the profiler's ATen ops that the dispatch census did not record.
+
+    A profiler event is covered when it, or an ATen call around it, was recorded, or when
+    it calls ops outside ``_IDLE_PROFILER_OPS`` and all of those are covered. An inner
+    helper such as ``aten::to`` says nothing about the work of the op around it, and an
+    op that calls ``aten::as_strided`` directly is not a mere wrapper: ``unfold_backward``
+    runs its own kernel on that view. The rest must be in ``_IDLE_PROFILER_OPS``, or be a
+    write that autograd does in place and the census replays separately: the engine's
+    gradient accumulation (``aten::add_``) and, inside a backward node, the in-place form
+    of a recorded ``_BACKWARD_IN_PLACE`` op.
+    """
+    seen = {"aten::" + op.split(".")[1] for op in recorded if op.startswith("aten.")}
+    in_place = {
+        "aten::" + name for twin, (name, _) in _BACKWARD_IN_PLACE.items() if twin in recorded
+    }
+    events = list(events)
+    children: dict[int, list[Any]] = {}
+    for event in events:
+        if event.cpu_parent is not None and event.name.startswith("aten::"):
+            children.setdefault(id(event.cpu_parent), []).append(event)
+
+    def ancestors(event: Any) -> Any:
+        while event.cpu_parent is not None:
+            event = event.cpu_parent
+            yield event
+
+    def accepted(event: Any) -> bool:
+        if event.name == "aten::add_":
+            parent = next(ancestors(event), None)
+            return parent is not None and parent.name.startswith("autograd::engine::")
+        return event.name in in_place and any(
+            e.name.startswith("autograd::engine::") for e in ancestors(event)
+        )
+
+    def covered(event: Any) -> bool:
+        # An accepted write covers what its kernel calls, such as CUDA scatter's as_strided.
+        if any(e.name in seen or accepted(e) for e in (event, *ancestors(event))):
+            return True
+        calls = children.get(id(event), [])
+        inner = [c for c in calls if c.name not in _IDLE_PROFILER_OPS]
+        if inner and not any(c.name == "aten::as_strided" for c in calls):
+            return all(map(covered, inner))
+        return event.name in _IDLE_PROFILER_OPS
+
+    return sorted({e.name for e in events if e.name.startswith("aten::") and not covered(e)})
+
+
+def _backward_in_place_replays(aten_samples: dict[tuple[Any, ...], tuple[Any, Any, Any]]) -> Any:
+    """Yield the in-place form of every recorded ``_BACKWARD_IN_PLACE`` call."""
+    import torch
+
+    for sig, (_, args, kwargs) in aten_samples.items():
+        if sig[0] in _BACKWARD_IN_PLACE:
+            name, overload = _BACKWARD_IN_PLACE[sig[0]]
+            func = getattr(getattr(torch.ops.aten, name), overload)
+            yield f"aten.{name}.{overload}", func, args, kwargs
 
 
 def _replay_aten_signature(
@@ -659,12 +801,10 @@ def _replay_aten_signature(
     or a structured failure dict naming the failing stage.
     """
     import torch
-    from torch.utils._pytree import tree_flatten, tree_map
+    from torch.utils._pytree import tree_flatten
 
-    args_aligned = tree_map(_clone_tree_arg, c_args)
-    kwargs_aligned = tree_map(_clone_tree_arg, c_kwargs)
-    args_shifted = tree_map(_clone_tree_arg, c_args)
-    kwargs_shifted = tree_map(_clone_tree_arg, c_kwargs)
+    args_aligned, kwargs_aligned = _clone_call(c_args, c_kwargs)
+    args_shifted, kwargs_shifted = _clone_call(c_args, c_kwargs)
 
     try:
         with torch.cuda.device(dev1):
@@ -735,7 +875,7 @@ def _subcell_p0_2_census_and_replay() -> dict[str, Any]:
     import torch
     from torch.profiler import ProfilerActivity, profile
     from torch.utils._python_dispatch import TorchDispatchMode
-    from torch.utils._pytree import tree_flatten, tree_map
+    from torch.utils._pytree import tree_flatten
     from torch.overrides import TorchFunctionMode
     from torchzimtohrli import Zimtohrli, zimtohrli
     from torchzimtohrli._api import distance, distance_batch
@@ -751,22 +891,6 @@ def _subcell_p0_2_census_and_replay() -> dict[str, Any]:
         _ = zimtohrli(p_long_cpu.to(dev1), t_long_cpu.to(dev1), backend="cuda_fused")
         _ = zimtohrli(p_short_cpu.to(dev1), t_short_cpu.to(dev1), backend="torch")
         torch.cuda.synchronize(dev1)
-
-    def _sig_item(x: Any) -> Any:
-        if isinstance(x, torch.Tensor):
-            return ("T", str(x.dtype), x.ndim, x.device.type)
-        if isinstance(x, torch.device):
-            return ("D", x.type)
-        if isinstance(x, (int, float, bool, str, type(None), torch.dtype)):
-            return (type(x).__name__,)
-        if isinstance(x, (list, tuple)):
-            return (type(x).__name__, len(x), tuple(_sig_item(i) for i in x[:4]))
-        return (type(x).__name__,)
-
-    def _clone_arg(x: Any) -> Any:
-        if isinstance(x, torch.Tensor):
-            return x.detach().clone()
-        return x
 
     torch_fn_ops: set[str] = set()
     aten_samples: dict[tuple[Any, ...], tuple[Any, Any, Any]] = {}
@@ -791,15 +915,10 @@ def _subcell_p0_2_census_and_replay() -> dict[str, Any]:
                 dev_kw = kwargs.get("device")
                 if isinstance(dev_kw, torch.device) and dev_kw.type == "cuda":
                     has_cuda = True
-            sig = (
-                op_name,
-                tuple(_sig_item(a) for a in args),
-                tuple(sorted((k, _sig_item(v)) for k, v in kwargs.items())),
-            )
+            sig = _signature(op_name, args, kwargs)
             if has_cuda and sig not in aten_samples:
                 # Capture a detached clone of inputs BEFORE executing (handles in-place ops!)
-                captured_args = tree_map(_clone_arg, args)
-                captured_kwargs = tree_map(_clone_arg, kwargs)
+                captured_args, captured_kwargs = _clone_call(args, kwargs)
                 aten_samples[sig] = (func, captured_args, captured_kwargs)
             return func(*args, **kwargs)
 
@@ -862,7 +981,11 @@ def _subcell_p0_2_census_and_replay() -> dict[str, Any]:
             zout = zimtohrli(p_prof, t_short, backend="torch")
             zout.sum().backward()
             torch.cuda.synchronize(dev1)
-        zprof_aten = {ev.key for ev in zprof.key_averages() if ev.key.startswith("aten::")}
+        zprof_events = list(zprof.events())
+        zprof_aten = {e.name for e in zprof_events if e.name.startswith("aten::")}
+
+    assert zprof_aten, "torch.profiler recorded no ATen op for the zimtohrli VJP"
+    unrecorded = _unrecorded_profiler_ops(zprof_events, aten_op_names)
 
     # Check if any recorded op is torch.ldexp (should be 0 in torchzimtohrli)
     has_ldexp = any("ldexp" in op for op in aten_op_names) or any("ldexp" in fn for fn in torch_fn_ops)
@@ -870,6 +993,8 @@ def _subcell_p0_2_census_and_replay() -> dict[str, Any]:
     # Device-Shift Replay Oracle under CUDA_LAUNCH_BLOCKING=1
     # Replay EVERY unique recorded CUDA ATen signature on cuda:1 with current_device == 0!
     failures: list[dict[str, Any]] = []
+    if unrecorded:
+        failures.append({"stage": "unrecorded_profiler_ops", "ops": unrecorded})
     replayed = 0
     for sig, (func, c_args, c_kwargs) in sorted(aten_samples.items(), key=lambda kv: str(kv[0])):
         op_name = sig[0]
@@ -880,6 +1005,13 @@ def _subcell_p0_2_census_and_replay() -> dict[str, Any]:
             failures.append(failure)
         else:
             replayed += 1
+
+    for op_name, func, c_args, c_kwargs in _backward_in_place_replays(aten_samples):
+        failure = _replay_aten_signature(
+            func, c_args, c_kwargs, op_name=op_name, dev0=dev0, dev1=dev1
+        )
+        if failure is not None:
+            failures.append(failure)
 
     # Clean control: aten.add.Tensor replayed through the exact same oracle helper
     a1 = torch.linspace(0.1, 1.0, 64, device=dev1)
@@ -894,7 +1026,18 @@ def _subcell_p0_2_census_and_replay() -> dict[str, Any]:
     )
     clean_control_ok = clean_failure is None
     assert clean_control_ok, f"aten.add.Tensor clean control failed: {clean_failure}"
-    assert clean_control_ok, "aten.add.Tensor clean control failed!"
+
+    # The autograd engine accumulates gradients in place, which the census mode never sees.
+    accumulate_failure = _replay_aten_signature(
+        torch.ops.aten.add_.Tensor,
+        (a1, b1),
+        {},
+        op_name="aten.add_.Tensor",
+        dev0=dev0,
+        dev1=dev1,
+    )
+    if accumulate_failure is not None:
+        failures.append(accumulate_failure)
 
     if failures:
         return {
@@ -928,11 +1071,12 @@ def _subcell_p0_2_ldexp_control() -> dict[str, Any]:
     """Isolated IMA-capable subprocess: record aten.ldexp and replay through _replay_aten_signature."""
     import torch
     from torch.utils._python_dispatch import TorchDispatchMode
-    from torch.utils._pytree import tree_map
 
     _verify_two_distinct_gpus()
     dev0, dev1 = torch.device("cuda", 0), torch.device("cuda", 1)
 
+    # This control depends on a live PyTorch defect. Once torch.ldexp honours its input
+    # device, it reports UNEXPECTED_MATCH and fails, and another live control must replace it.
     recorded: list[tuple[Any, Any, Any, str]] = []
 
     class _RecordLdexp(TorchDispatchMode):
@@ -940,12 +1084,7 @@ def _subcell_p0_2_ldexp_control() -> dict[str, Any]:
             kwargs = kwargs or {}
             op_name = str(func)
             if "ldexp" in op_name and not recorded:
-                recorded.append((
-                    func,
-                    tree_map(_clone_tree_arg, args),
-                    tree_map(_clone_tree_arg, kwargs),
-                    op_name,
-                ))
+                recorded.append((func, *_clone_call(args, kwargs), op_name))
             return func(*args, **kwargs)
 
     with torch.cuda.device(dev1):
@@ -1888,6 +2027,8 @@ def main() -> int:
     unknown = [c for c in cells if c not in ALL_CELLS]
     if unknown:
         parser.error(f"Unknown cell(s): {unknown}; expected subset of {ALL_CELLS}")
+    if not (cells or args.run_pytest or args.check_dist):
+        parser.error("--cells names no cell, so the audit would check nothing")
 
     if args.worker:
         return run_worker(cells, run_pytest=args.run_pytest, check_dist=args.check_dist)

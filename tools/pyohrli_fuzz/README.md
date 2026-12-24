@@ -18,7 +18,7 @@ Because this harness drives Google's C++ code with adversarial inputs, any refer
 
 ## Pinned reference and guardrails
 
-- **Compiler and flags:** GCC 14.2.0 (`gcc:14.2.0-bookworm`) with `-std=c++17 -O3 -march=x86-64 -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC`.
+- **Compiler and flags:** GCC 14.2.0 (`gcc:14.2.0-bookworm`) with `-std=c++17 -O3 -march=x86-64 -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC`. The Modal run uses this image. The weekly workflow uses the hosted runner's own `g++`.
 - **SHA-256 verified inputs:** `google/zimtohrli@bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94`, `google/highway@7fff3c667fb62475cdfb2b6c441452c8223c1a67`, and `cpython-3.13.9+20251014` standalone runtime matching [`verifyzimtohrli/adapters/reference/pins.json`](https://github.com/turian/verifyzimtohrli/blob/main/adapters/reference/pins.json).
 - **Startup SSE2 verification:** [`worker.cc`](worker.cc) enforces `static_assert(HWY_TARGETS == HWY_SSE2)` and `static_assert(HWY_STATIC_TARGET == HWY_SSE2)` at compile time and emits the active target and mask (`0x4000`) in its `READY` handshake. [`protocol.py`](protocol.py) fails closed on any non-`SSE2` target, unexpected mask, or commit mismatch.
 - **Resource and IPC isolation:** [`worker.cc`](worker.cc) and [`protocol.py`](protocol.py) enforce `RLIMIT_AS` (4 GiB default), monitor stderr size limits during execution, bound stdout line length, reject truncated EOF lines without a trailing newline, verify exact echoed request IDs, clean up child processes and temporary files on `BaseException`, and cleanly reap and restart terminated workers while recording unexpected restarts.
@@ -29,7 +29,10 @@ Because this harness drives Google's C++ code with adversarial inputs, any refer
 - [`worker.cc`](worker.cc): Persistent C++ reference worker calling the pinned Google C++ library as Pyohrli does. It replicates `Zimtohrli::Distance`'s `RescaleToMatchEnergy + DTW + 1 - NSIM` sequence so it can emit big-endian IEEE-754 binary32 and binary64 hex distances alongside DTW alignment path length and packed `<2I` SHA-256 path digest, guarded by a `VERIFY_DISTANCE` mode checking bit-exact equality against `Zimtohrli::Distance`.
 - [`protocol.py`](protocol.py): Pure-stdlib IPC client, strict IEEE-754 hex codec, ULP distance and non-bit-exact witness helpers, order-permutation state-leakage gate, and `±1 ULP` DTW tie-flip classifier.
 - [`fuzz_driver.py`](fuzz_driver.py): Runs startup/state-leakage/816,001-rejection gates, two differential planted controls against Google C++ (`+1e-4` distance bias and off-by-one sample shift), a separate candidate-vs-unmodified-candidate CUDA `--fmad=true` contraction check (on GPU), deterministic boundary/DTW-plateau/stereo checks (`1..816,000` samples), and `Hypothesis` short (`0.01 s–1 s` plus `1..4,097` and `564 ± 1` boundaries) and long (`1 s–17 s`, up to `815,999` and `816,000` samples) discovery campaigns.
-- [`modal_fuzz.py`](modal_fuzz.py): Modal launcher (`uv run --script tools/pyohrli_fuzz/modal_fuzz.py`). Dry-runs staging unless `--run` is passed.
+- [`branches.py`](../weekly/branches.py): Steers short inputs toward exact alignment ties, silence, onsets at frame edges, gains down to the smallest subnormal and single frames. We fail if a named branch is never reached, a path differs or a score differs by more than the triage threshold. We otherwise shorten the worst case and save it. We run it in the [weekly workflow](../../.github/workflows/weekly.yml), where GitHub's runner supplies the compiler and Google's source.
+- [`saved_cases.py`](saved_cases.py): Saves comparisons as recipes that rebuild their inputs, and counts the comparisons that ran.
+- [`replay.py`](../weekly/replay.py): Rebuilds saved comparisons and scores them again. The weekly job also uses it to plant a wrong tie-break, find it, replay it in a new process and confirm that the real scorer passes.
+- [`modal_fuzz.py`](modal_fuzz.py): Modal launcher (`uv run --script tools/pyohrli_fuzz/modal_fuzz.py`). Dry-runs staging unless `--run` is passed. Modal uploads what a file link points to, so we exit with code 2 on a staged link that points outside the hashed files of its tree. A sandbox's private witness report is discarded when the sandbox is terminated, so we reproduce a failing case outside it to keep its witness.
 
 ## Tie-flip classification
 
@@ -37,9 +40,35 @@ Whenever `|torch - cpp|` exceeds the triage threshold (`--abs-tol`), we compare 
 
 - If any `±1 ULP` probe reaches an agreeing DTW path yet still exceeds the triage threshold or produces a non-finite distance, we classify the case as `same_path_divergence`.
 - If any `±1 ULP` probe produces a non-finite distance on disagreeing paths, we reject it unconditionally as `path_divergence`.
-- Otherwise, if at least one `±1 ULP` probe reaches positive same-path agreement within the triage threshold and either side's perturbed path matches the other's baseline path, we classify the case as a discrete `dtw_tie_flip`.
-- Otherwise, if either side's path flips under `±1 ULP` without reaching positive same-path agreement onto the other side's baseline path, we classify the case as `unresolved_path_sensitive` (never excused as a tie flip).
+- Otherwise, if at least one `±1 ULP` probe reaches same-path agreement within the triage threshold and that same probe's path is one of the two baseline paths, we classify the case as a discrete `dtw_tie_flip`.
+- Otherwise, if either side's path flips under `±1 ULP`, or the sides agree only on a third path, we classify the case as `unresolved_path_sensitive` (never excused as a tie flip).
 - Otherwise, both paths are locally stable under `±1 ULP` perturbation and we classify the case as a `path_divergence`.
+
+## Saved comparisons
+
+The weekly log keeps the first five failing inputs of each stage and the largest difference of every stage, including stages that pass. Each `Saved comparison` line holds the recipe with the input's own seed, a hash of the generator's source, SHA-256 hashes of the samples, both scores and paths, and the versions used. We save no samples and no campaign seed. We withhold an input if any of its scores is nonfinite or its comparison did not end normally, because it may be security-relevant. We only count it, as `withheld`, and the run then fails. If the run is stopped, for example by its time limit, we count the input in progress as `interrupted` instead.
+
+To score the saved inputs again with the scorer in this checkout, save the job log to a file and run:
+
+```sh
+make google-replay CASE=weekly.log
+```
+
+We print one line per record: `PASS`, `FAIL` or `NOT MEASURED`. An input passes only if it follows Google's path and its score is within the triage threshold, so a replay never excuses a tie flip. `replay.py` exits 0 if all pass, 1 if one fails and 2 if one could not be measured. `make` turns 1 into 2, so read the printed lines. We first rebuild the samples and skip the record if any hash differs, it cannot be read or it asks for more samples than the scorer accepts. We compare with the saved Google scores, so the replay needs no C++ compiler. To run Google's program again too, build the worker and pass `--worker` to `replay.py`.
+
+Each stage also prints a `Comparisons` line with the number of scores compared, distinct inputs, exactly tied inputs and excused tie flips, also when the stage fails or the run is asked to terminate. The weekly job fails unless all nine stages compared something and withheld nothing.
+
+When [`reference.py`](../weekly/reference.py) fails, it names the failure and the stage in one line. `FAIL numerical difference` (exit 1) means the engines disagreed, and names the first stage that did. `NOT MEASURED` (exit 2) names a setup failure, timeout, worker error, failed control, withheld input or incomplete coverage. A setup failure includes a worker that never started. A worker error means that the reference program crashed, broke its protocol or rejected an input. `run stopped` means that the whole run was stopped, usually by its 43-minute limit. We announce the first difference of a subprocess campaign at once, unless we withhold its input, so a later time limit cannot hide it. The two branch campaigns run in our own process and report their differences when they end. The line never repeats an error message, because one could describe a private input.
+
+## Exactly tied alignment costs
+
+When two alignment steps cost exactly the same, one rounding difference can choose another path and change the score. In 800 inputs from the branch campaign, 157 had an exact tie on the path and 88 of those had sound in both clips. That campaign still missed the position bug of published `0.9.0` to `0.9.5` when we planted it, so ties alone do not expose such a bug.
+
+We therefore added `tied_clicks`: quiet clicks on frame boundaries, which tie about half the time, followed by loud clicks that turn a wrong path into a wrong score. Six of its first 20,000 seeds expose the position bug. The weekly job compares those six with Google and never excuses them as tie flips. The weekly job also plants a wrong tie-break in a copy of the scorer, checks that they find it, replays the saved inputs in a new process and checks that they pass on the real scorer.
+
+Google's own result on a tied input depends on how its program is built, because the C library sets the last bits of `cosf`, `sinf`, `logf` and `expf`. Zig links its own copies of these functions. A Clang build through Zig took another path than glibc on six tied inputs we checked, and changed four of the scores by up to `0.0011`. With glibc, Google matched our scores and paths on all six. Each saved comparison therefore names the compiler, the C library and a hash of these four functions' results. Compare those before treating a difference as a scorer bug.
+
+The weekly job compares only the six known inputs. To search fresh ones, run `fuzz_driver.py --worker-bin BIN --mode tied --tied-examples 300 --seed 77`. With glibc 2.41, those 300 followed Google's path and differed by at most `6e-8`. Fresh tied inputs may still fail about once in 4,000, depending on how Google's program was built. On [4,096 others](https://github.com/turian/torchzimtohrli/issues/421), our scorer and Google's own AVX2 build both left the path of Google's SSE2 build on the same one.
 
 ## Usage
 

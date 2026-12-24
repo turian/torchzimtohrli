@@ -1,18 +1,23 @@
-"""Pin saved-for-backward storage per channel-second in CPU CI with a negative control.
+"""Pin saved-for-backward storage per channel-second in CPU CI with negative controls.
+
+Saved-tensor hooks measure the recorded graph. We measure the adjoint, which
+ordinary CPU gradients use, by reading its graph.
 
 Tracks https://github.com/turian/torchzimtohrli/issues/251: neither CPU CI nor the
 CUDA stress suite previously guarded training-time saved-for-backward storage in
 torchzimtohrli.
 """
 
+import inspect
 import json
 import math
 import weakref
 from unittest.mock import patch
 
+import pytest
 import torch
 
-from torchzimtohrli import _filterbank
+from torchzimtohrli import _filterbank, _resonator
 from torchzimtohrli._api import distance_batch
 from torchzimtohrli._inputs import _MAX_GRAD_LANE_SAMPLES
 from torchzimtohrli._perceptual import spectrogram_steps
@@ -43,13 +48,14 @@ MIB = float(2**20)
 # Note: _score currently concatenates reference and estimate before drive and
 # frame_energy, so a future split that evaluates reference under torch.no_grad()
 # will lower live storage well below this ceiling while the negative control
-# still exceeds 125.0 MiB/ch-s.
+# still exceeds 125.0 MiB/ch-s. Derive the ceiling again if that happens: the
+# live count would roughly halve and leave the ceiling about twice the measured value.
 MAX_SAVED_MIB_PER_CHANNEL_SECOND = 125.0
 
 
 def _stereo_batch_fixture() -> tuple[torch.Tensor, torch.Tensor]:
     """Build a deterministic [2, 2, 4_096] stereo pair with interior distances."""
-    assert BATCH_SIZE * CHANNELS * SAMPLES == _MAX_GRAD_LANE_SAMPLES
+    assert BATCH_SIZE * CHANNELS * SAMPLES <= _MAX_GRAD_LANE_SAMPLES
     g = torch.Generator().manual_seed(251)
     t = torch.arange(SAMPLES, dtype=torch.float32) / RATE
     freqs = torch.tensor(
@@ -216,6 +222,83 @@ def test_saved_backward_storage_within_budget_and_negative_control():
         f"Expected negative control ({control_mib_per_ch_s:.2f} MiB/ch-s) to "
         f"exceed 2x live storage ({live_mib_per_ch_s:.2f} MiB/ch-s)"
     )
+
+
+def _graph_storage(output: torch.Tensor, exclude: tuple[torch.Tensor, ...]) -> int:
+    """Bytes of distinct storage that the graph behind output holds.
+
+    Saved-tensor hooks select the recorded graph, so they cannot measure the
+    adjoint. We read what each node holds instead.
+    """
+    skipped = {t.untyped_storage().data_ptr() for t in exclude}
+    stores: dict[int, int] = {}
+    nodes, seen = [output.grad_fn], set()
+    while nodes:
+        node = nodes.pop()
+        if node is None or node in seen:
+            continue
+        seen.add(node)
+        nodes.extend(parent for parent, _ in node.next_functions)
+        held = list(getattr(node, "saved_tensors", ()))
+        for name in dir(node):
+            if name.startswith("_saved_"):
+                value = getattr(node, name)
+                held.extend(value if isinstance(value, (list, tuple)) else [value])
+        for tensor in held:
+            if isinstance(tensor, torch.Tensor):
+                storage = tensor.untyped_storage()
+                if storage.data_ptr() not in skipped:
+                    stores[storage.data_ptr()] = storage.nbytes()
+    return sum(stores.values())
+
+
+def test_graph_storage_agrees_with_hooks_on_the_recorded_graph():
+    reference, estimate = (x[:1, :1, :600] for x in _stereo_batch_fixture())
+    x = estimate.clone().requires_grad_(True)
+    by_hooks, scores, _ = _measure_saved_storage(
+        lambda: distance_batch(reference, x, reduction="none"), exclude_tensors=(reference, x)
+    )
+    assert by_hooks > 600 * 1024
+    # Observed 0.5% above the hooks on Linux x86-64.
+    assert _graph_storage(scores, (reference, x)) == pytest.approx(by_hooks, rel=0.01)
+
+
+def test_adjoint_storage_stays_within_the_budget(monkeypatch):
+    # The adjoint saves the third accumulator and the shared phase, the same
+    # words the recorded graph needs, so the same ceiling applies.
+    reference, estimate = _stereo_batch_fixture()
+
+    def measure():
+        x = estimate.clone().requires_grad_(True)
+        scores = distance_batch(reference, x, reduction="none")
+        held = _graph_storage(scores, (reference, x))
+        return scores.detach(), held / MIB / CHANNEL_SECONDS
+
+    with monkeypatch.context() as patch:
+        # Fail if this call falls back to the recorded graph.
+        patch.setattr(_resonator, "_replay_stacked", _counted(_resonator._replay_stacked, calls := []))
+        scores, live = measure()
+    assert calls
+    # Negative control: also save the first and second accumulators.
+    source = inspect.getsource(_filterbank._process)
+    correct, mistake = "tape.append((phase, third))", "tape.extend(((phase, third), (first, second)))"
+    assert source.count(correct) == 1
+    scope = dict(vars(_filterbank))
+    exec(source.replace(correct, mistake), scope)
+    monkeypatch.setattr(_filterbank, "_process", scope["_process"])
+    same, control = measure()
+    print("ADJOINT_BUDGET " + json.dumps({"live_mib_per_ch_s": live, "control_mib_per_ch_s": control}))
+    assert torch.equal(scores, same)
+    assert 0 < live <= MAX_SAVED_MIB_PER_CHANNEL_SECOND < control
+    assert control > 2 * live
+
+
+def _counted(function, calls):
+    def wrapper(*args):
+        calls.append(1)
+        return function(*args)
+
+    return wrapper
 
 
 def test_no_grad_and_detached_inputs_save_zero_bytes():

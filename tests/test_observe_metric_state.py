@@ -146,3 +146,22 @@ def test_observer_cli_emits_schema_and_respects_optional_torchmetrics(tmp_path, 
         "delta_total",
     }
     assert cases[2]["update"] is None
+
+
+@pytest.mark.parametrize("raw,match", [
+    (b'{"schema": "metric-state-recipe-v1", "cases": [], "x": NaN}', "bare NaN"),
+    (b'{"schema": "metric-state-recipe-v1", "cases": [{"name": "a", "asign": true}]}', "unknown case keys"),
+])
+def test_observer_rejects_loose_recipes(raw, match):
+    if "unknown" in match:
+        pytest.importorskip("torchmetrics")
+    with pytest.raises(ValueError, match=match):
+        _load_observer().observe_recipe_bytes(raw)
+
+
+def test_observer_names_itself():
+    pytest.importorskip("torchmetrics")
+    recipe = json.dumps(_sample_recipe()).encode("utf-8")
+    observed = _load_observer().observe_recipe_bytes(recipe)
+    assert observed["observer_sha256"] == hashlib.sha256(OBSERVER_PATH.read_bytes()).hexdigest()
+

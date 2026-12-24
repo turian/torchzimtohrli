@@ -4,7 +4,9 @@
 # ///
 """Compact Modal L4 CUDA qualification: sanitizer controls, sanitizer passes, and differential parity.
 
-Runs outside the installed torchzimtohrli package. Without ``--run``, host mode
+This is self-qualification, not an independent observer: the script holds its own
+tolerances and verdicts inside this repository. Paired verification lives in
+verifyzimtohrli. It runs outside the installed torchzimtohrli package. Without ``--run``, host mode
 only stages the requested commit archive and prints the plan without allocating
 a GPU. Inside a CUDA environment, ``--worker`` executes the full qualification
 suite directly.
@@ -36,7 +38,7 @@ PACKAGES = (
     "packaging==26.4",
     "numpy==2.5.5",
     "scipy==1.18.1",
-    "uv-build==0.13.10",
+    "uv-build==0.13.13",
     "setuptools==84.2.1",
 )
 GOOGLE_ZIMTOHRLI_COMMIT = "bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94"
@@ -49,6 +51,9 @@ HIGHWAY_URL = f"https://codeload.github.com/google/highway/tar.gz/{HIGHWAY_COMMI
 HIGHWAY_SHA256 = "609c611e6445bb7bf80a6c426a771ecb34b91fbc9cc207b21f81df31af93cc56"
 PYOHRLI_CXXFLAGS = "-O3 -march=x86-64 -ffp-contract=off -DHWY_COMPILE_ONLY_STATIC"
 PYOHRLI_DIR = "/opt/pyohrli"
+# Spend bounds for one Modal allocation.
+GPUS = ("L4",)
+MAX_TIMEOUT = 900
 
 _BUILD_PYOHRLI_CMD = (
     "set -eu; "
@@ -1525,8 +1530,8 @@ def _worker_run(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--commit", help="Full 40-character commit SHA (host Modal launcher mode)")
-    parser.add_argument("--gpu", default="L4", help="Modal GPU SKU (default: L4)")
-    parser.add_argument("--timeout", type=int, default=900, help="Modal sandbox timeout seconds")
+    parser.add_argument("--gpu", choices=GPUS, default="L4", help="Modal GPU SKU (default: L4)")
+    parser.add_argument("--timeout", type=int, default=900, help=f"Modal sandbox timeout seconds, at most {MAX_TIMEOUT}")
     parser.add_argument("--run", action="store_true", help="Allocate Modal GPU and run the suite")
     parser.add_argument("--skip-cpp", action="store_true", help="Skip pinned Google C++ Pyohrli check")
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
@@ -1567,6 +1572,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.commit or not re.fullmatch("[0-9a-f]{40}", args.commit):
         parser.error("--commit must be a full 40-character lowercase commit SHA")
+    if not 0 < args.timeout <= MAX_TIMEOUT:
+        parser.error(f"--timeout must be between 1 and {MAX_TIMEOUT} seconds")
+    if args.run:
+        sys.path.append(str(Path(__file__).resolve().parent))
+        from modal_cuda import require_public_commit
+
+        require_public_commit(args.commit)
 
     with tempfile.TemporaryDirectory() as tmp:
         archive = stage(args.commit, Path(tmp))

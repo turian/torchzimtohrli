@@ -16,6 +16,18 @@ import tomllib
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
+PACKAGE_BUILD = ".github/workflows/ci.yml"
+PACKAGE_JOB = "cpu"
+# CI builds with the backend that uv sync installs from uv.lock, which checks its hash.
+PACKAGE_COMMANDS = [
+    'UV_PROJECT_ENVIRONMENT="$build_env" uv sync --locked --offline --only-group build',
+    'uv build --offline --no-build-isolation --python "$build_env/bin/python" --sdist',
+    'uv build --offline --no-build-isolation --python "$build_env/bin/python" --wheel dist/*.tar.gz --out-dir dist',
+]
+_COMMENT_RE = re.compile(r"(?m)(?:^|(?<=\s))#.*$")
+# A word can hold quoted spaces. A global option can take the next word as its value.
+_WORD = r"""(?:"[^"]*"|'[^']*'|[^\s"';&|])+"""
+_UV_BUILD_RE = re.compile(rf"\buv(?:\s+-{_WORD}(?:\s+(?!-){_WORD})?)*\s+build\b")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _MATRIX_EXPR_RE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}")
 _PINNED_SPEC_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9._+-]*)$")
@@ -23,7 +35,9 @@ _PEP723_START_RE = re.compile(r"(?m)^" + r"# /// script$")
 _PEP723_BLOCK_RE = re.compile(r"(?ms)^" + r"# /// script\n(.*?)^# ///$")
 _LAUNCHER_PACKAGE_NAMES = frozenset({"PACKAGES", "PIP_PACKAGES"})
 _PACKAGE_VAR_RE = re.compile(r"^[A-Z0-9_]*PACKAGES$")
-_INLINE_PIP_INSTALL_RE = re.compile(r"\bpip(?:3)?\s+install\b")
+# Installers also ship as pip3, pip3.12 and pip-3.12.
+_PIP = r"pip(?:-?\d+(?:\.\d+)*)?"
+_INLINE_PIP_INSTALL_RE = re.compile(rf"\b{_PIP}\s+install\b")
 _INLINE_PIP_STOP_RE = re.compile(r"(?:&&|\|\||[;\n])")
 _PIP_VALUE_FLAGS = frozenset({
     "-i", "--index-url", "--extra-index-url", "--python",
@@ -223,32 +237,57 @@ def _package_join(node, declared):
             or (isinstance(receiver, ast.Name) and receiver.id == "shlex"))
 
 
+def _added_terms(node):
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return [*_added_terms(node.left), *_added_terms(node.right)]
+    return [node]
+
+
+def _command_text(parts, declared):
+    """Spell a shell command with a placeholder for every part we cannot read."""
+    text = []
+    for part in parts:
+        formatted = isinstance(part, ast.FormattedValue)
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            text.append(part.value)
+        elif ((not formatted or (part.conversion == -1 and part.format_spec is None))
+              and _package_join(part.value if formatted else part, declared)):
+            text.append("{declared}")
+        else:
+            text.append("{dynamic}")
+    return "".join(text)
+
+
+def _check_pip_argv(items, filename):
+    words = [item.value if isinstance(item, ast.Constant) and isinstance(item.value, str)
+             else None for item in items]
+    for i, word in enumerate(words):
+        if word and re.fullmatch(_PIP, word.rsplit("/", 1)[-1]):
+            require("install" not in words[i+1:], f"Un-audited pip-install argv in {filename}")
+
+
 def _check_launcher_command(node, filename, declared):
     # Keep interpolations in position. Looking at the literal fragments alone
     # would see an empty install in f"pip install {package}".
     if isinstance(node, ast.JoinedStr):
-        command = []
-        for part in node.values:
-            if isinstance(part, ast.Constant):
-                command.append(part.value)
-            elif (part.conversion == -1 and part.format_spec is None
-                  and _package_join(part.value, declared)):
-                command.append("{declared}")
-            else:
-                command.append("{dynamic}")
-        _check_inline_pip_string("".join(command), filename, joined=True)
+        _check_inline_pip_string(_command_text(node.values, declared), filename, joined=True)
     elif isinstance(node, (ast.List, ast.Tuple)):
         # Direct argv installs bypass checks on complete shell strings. Use
         # an audited pip_install(*PACKAGES) call or static shell form instead.
-        words = [item.value if isinstance(item, ast.Constant) and isinstance(item.value, str)
-                 else None for item in node.elts]
-        for i, word in enumerate(words):
-            if word and word.rsplit("/", 1)[-1] in {"pip", "pip3"}:
-                require("install" not in words[i+1:], f"Un-audited pip-install argv in {filename}")
+        _check_pip_argv(node.elts, filename)
     elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         if (isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)
                 and _INLINE_PIP_INSTALL_RE.search(node.left.value)):
             require(_package_join(node.right, declared), f"Un-audited pip-install expression in {filename}")
+        # A command or argv can also be assembled from several added pieces.
+        terms = _added_terms(node)
+        if any(isinstance(term, (ast.List, ast.Tuple)) for term in terms):
+            _check_pip_argv([item for term in terms for item in
+                             (term.elts if isinstance(term, (ast.List, ast.Tuple)) else [term])], filename)
+        else:
+            parts = [part for term in terms for part in
+                     (term.values if isinstance(term, ast.JoinedStr) else [term])]
+            _check_inline_pip_string(_command_text(parts, declared), filename, joined=True)
 
 
 def extract_script_packages(text, filename, *, check_inline_pip=False):
@@ -361,6 +400,73 @@ def extract_script_packages(text, filename, *, check_inline_pip=False):
     return packages
 
 
+def check_build_backend(root, files):
+    """Require one exact uv-build pin and its hashes wherever we install the backend."""
+    project = tomllib.loads((root / "pyproject.toml").read_text())
+    system = project.get("build-system", {})
+    # Another key, backend-path, could replace the hashed backend with a module from this repository.
+    require(set(system) == {"requires", "build-backend"},
+            "Expected only requires and build-backend in build-system")
+    pins = [parse_pinned_spec(spec, "pyproject.toml") for spec in system["requires"]]
+    require(len(pins) == 1 and pins[0][1] == "uv-build" and system["build-backend"] == "uv_build",
+            "Expected exactly one uv_build pin in build-system.requires")
+    pin = pins[0]
+    group = project.get("dependency-groups", {}).get("build", [])
+    require([parse_pinned_spec(spec, "pyproject.toml") for spec in group] == [pin],
+            "Expected the build group to repeat the uv_build pin from build-system.requires")
+    rows = [item for item in tomllib.loads((root / "uv.lock").read_text())["package"] if item["name"] == "uv-build"]
+    require(len(rows) == 1 and rows[0]["version"] == pin[2]
+            and rows[0].get("source") == {"registry": "https://pypi.org/simple"},
+            "Expected exactly one uv-build version from PyPI matching pyproject.toml in uv.lock")
+    archives = [*rows[0].get("wheels", []), *([rows[0]["sdist"]] if "sdist" in rows[0] else [])]
+    require(archives and all(re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("hash", "")) for item in archives),
+            "Expected SHA-256 hashes for uv-build in uv.lock")
+    for filename in files:
+        if filename.startswith((".github/workflows/", ".github/actions/")):
+            text = _COMMENT_RE.sub("", (root / filename).read_text())
+            for spec in re.findall(r"(?i)\buv[-_.]build\b[^\s'\"]*", text):
+                require(parse_pinned_spec(spec, filename) == pin, f"Align uv-build in {filename}")
+        elif filename.endswith(".py") and not filename.startswith(("tests/", "scripts/")):
+            text = (root / filename).read_text(encoding="utf-8")
+            # The remote launchers install this project without build isolation, so they need the backend.
+            specs = [item.value for stmt in ast.parse(text, filename=filename).body
+                     if isinstance(stmt, (ast.Assign, ast.AnnAssign))
+                     for target in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target])
+                     if isinstance(target, ast.Name) and target.id in _LAUNCHER_PACKAGE_NAMES
+                     for item in stmt.value.elts]
+            if specs and "--no-build-isolation" in text:
+                found = [spec for spec in (parse_pinned_spec(item, filename) for item in specs) if spec[1] == "uv-build"]
+                require(found == [pin], f"Expected exactly one uv-build pin matching pyproject.toml in {filename}")
+
+
+def _commands(steps):
+    """List the shell commands in these steps, without comments and with continued lines joined."""
+    text = "\n".join(step.get("run") or "" for step in steps)
+    lines = _COMMENT_RE.sub("", text).replace("\\\n", " ").splitlines()
+    return [" ".join(line.split()) for line in lines if line.strip()]
+
+
+def _cache_is_off(value):
+    # GitHub passes an unquoted false to an action as the string "false".
+    return str(value).lower() == "false"
+
+
+def check_package_build(workflow):
+    """Require the exact hash-checked commands in steps that always run, and no other uv build."""
+    jobs, job = workflow["jobs"], workflow["jobs"].get(PACKAGE_JOB, {})
+    steps = [step for step in job.get("steps", []) if "if" not in step and "if" not in job]
+    commands, size = _commands(steps), len(PACKAGE_COMMANDS)
+    require(PACKAGE_COMMANDS in [commands[i:i + size] for i in range(len(commands))],
+            f"Expected a hash-checked build backend in the {PACKAGE_JOB} job of {PACKAGE_BUILD}")
+    every = _commands([step for job in jobs.values() for step in job.get("steps", [])])
+    require(sum(len(_UV_BUILD_RE.findall(line)) for line in every) == 2,
+            f"Expected only the two hash-checked uv build commands in {PACKAGE_BUILD}")
+    # uv does not recheck a backend that is already unpacked in a restored cache.
+    setups = [step for step in job["steps"] if step.get("uses", "").lower().startswith("astral-sh/setup-uv@")]
+    require(setups and all(_cache_is_off((step.get("with") or {}).get("enable-cache")) for step in setups),
+            f"Expected enable-cache: false for setup-uv in the {PACKAGE_JOB} job of {PACKAGE_BUILD}")
+
+
 def inventory(root):
     import yaml
 
@@ -374,11 +480,12 @@ def inventory(root):
         project = tomllib.loads((root / "pyproject.toml").read_text())
         require(project["tool"]["uv"]["exclude-newer"] == "14 days", "Check the uv cutoff")
         require((root / "uv.lock").is_file(), "Missing uv.lock")
-        for tool in project["build-system"]["requires"]:
+        for tool in project.get("build-system", {}).get("requires", []):
             packages.add(parse_pinned_spec(tool, "pyproject.toml"))
 
     files = subprocess.check_output(["git", "ls-files", "-z"], cwd=root).decode().split("\0")
-    for filename in filter(None, files):
+    files = [name for name in files if name]
+    for filename in files:
         path = root / filename
         if path.name == "Cargo.toml":
             manifest = tomllib.loads(path.read_text())
@@ -417,6 +524,12 @@ def inventory(root):
     current = subprocess.check_output(["uv", "--version"], text=True).split()[1]
     require({v for e, n, v in packages if (e, n) == ("PyPI", "uv")} == {current},
             "Align the installed uv and setup-uv versions")
+    # Dependabot updates pyproject.toml and uv.lock but not the GPU launchers.
+    require(len({v for e, n, v in packages if (e, n) == ("PyPI", "uv-build")}) <= 1,
+            "Align uv-build across pyproject.toml, uv.lock and the launchers")
+    if (root / "pyproject.toml").exists():
+        check_build_backend(root, files)
+        check_package_build(yaml.safe_load((root / PACKAGE_BUILD).read_text()))
     updates = config["updates"]
     actual = {(entry["package-ecosystem"], entry["directory"]) for entry in updates}
     require(actual == expected and len(actual) == len(updates), f"Expected update coverage {sorted(expected)}")
@@ -445,8 +558,6 @@ def _github_tags(name):
         "User-Agent": "torchzimtohrli-dependencies-audit",
     }
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     url = f"https://api.github.com/repos/{name}/tags?per_page=100"
     tags = []
     seen = set()
@@ -455,6 +566,9 @@ def _github_tags(name):
         require(url not in seen, f"Repeated GitHub pagination URL: {url}")
         seen.add(url)
         req = Request(url, headers=headers)
+        if token:
+            # urllib copies ordinary headers to wherever a redirect points.
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
         with urlopen(req, timeout=30) as response:
             page = json.load(response)
             require(isinstance(page, list), f"Unexpected GitHub tags response for {name}")

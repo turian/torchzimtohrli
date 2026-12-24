@@ -1,8 +1,9 @@
 """Stateful mean over independently scored waveforms."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, KeysView, Mapping
 from contextlib import AbstractContextManager, nullcontext
-from functools import wraps
+import copy
+from functools import partial, wraps
 import math
 from typing import Any
 
@@ -12,6 +13,7 @@ from torch import Tensor
 try:
     from torchmetrics import Metric
     from torchmetrics.utilities.distributed import gather_all_tensors
+    from torchmetrics.utilities.exceptions import TorchMetricsUserError
 except ModuleNotFoundError as exc:
     if exc.name == "torchmetrics" or (exc.name is not None and exc.name.startswith("torchmetrics.")):
         raise ModuleNotFoundError(
@@ -21,7 +23,12 @@ except ModuleNotFoundError as exc:
     raise
 
 from ._api import _compiler_disable
-from ._inputs import _autocast_disabled, _cuda_device_guard
+from ._inputs import (
+    _autocast_disabled,
+    _cuda_device_guard,
+    _get_unwrapped,
+    _is_functorch_wrapped,
+)
 from .functional import (
     _check_backend,
     _check_channel_dim_arg,
@@ -32,9 +39,75 @@ from .functional import (
 )
 
 
-def _exit_inference() -> AbstractContextManager[None]:
-    """Leave inference mode only when active so non-inference calls avoid the C++ guard."""
-    return torch.inference_mode(False) if torch.is_inference_mode_enabled() else nullcontext()
+# Leaves inference mode for the duration of a ``with`` block. This is the C++ guard,
+# built by a C callable so no Python frame ever holds it: releasing it restores the
+# caller's modes, and an interrupt releases it as it unwinds. An interrupt inside a
+# Python wrapper such as torch.inference_mode leaves the guard referenced by the
+# traceback, which would switch the thread back into inference mode after the
+# caller's own block had ended. Outside inference mode it only puts back the grad
+# mode it found.
+_exit_inference = partial(torch._C._InferenceMode, False)
+
+
+def _unwrapped(value: Any) -> Any:
+    while isinstance(value, Tensor) and _is_functorch_wrapped(value):
+        inner = _get_unwrapped(value)
+        if inner is None:  # A release without the unwrapper keeps the tensor.
+            break
+        value = inner
+    return value
+
+
+def _strip_transform_wrappers(metric: "Zimtohrli") -> None:
+    """Replace torch.func wrappers in persistent state with the tensors they hold.
+
+    ``torch.func.grad`` and ``jvp`` wrap every tensor created inside them, even
+    from unrelated inputs. A wrapper stored on the metric outlives the transform
+    and breaks ``deepcopy``, pickling and ``.numpy()``. We strip only after the
+    outermost call returns: TorchMetrics ``forward`` sets ``_enable_grad`` while
+    the states still carry the batch derivative.
+    """
+    attributes = metric.__dict__
+    # Construction can fail before TorchMetrics creates its state.
+    if attributes.get("_enable_grad", True):
+        return
+    defaults = attributes.get("_defaults", {})
+    for key, value in defaults.items():
+        defaults[key] = _unwrapped(value)
+    for key in (*defaults, "_computed", "_forward_cache"):
+        value = attributes.get(key)
+        if isinstance(value, Tensor) and _is_functorch_wrapped(value):
+            attributes[key] = _unwrapped(value)
+    cache = attributes.get("_cache")
+    if isinstance(cache, dict):
+        for key, value in cache.items():
+            cache[key] = _unwrapped(value)
+
+
+def _keeps_state_unwrapped(method: Callable) -> Callable:
+    """Strip transform wrappers from the metric's state when ``method`` exits."""
+
+    @wraps(method)
+    def stripped(metric: "Zimtohrli", *args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(metric, *args, **kwargs)
+        finally:
+            _strip_transform_wrappers(metric)
+
+    return stripped
+
+
+def _outside_func_transforms() -> AbstractContextManager[Any]:
+    """Suspend ``torch.func`` transforms while creating tensors from no inputs.
+
+    TorchMetrics' ``add_state`` copies each default, which a wrapper refuses.
+    """
+    peek = getattr(torch._C._functorch, "peek_interpreter_stack", None)
+    if peek is None or peek() is None:
+        return nullcontext()
+    from torch._functorch.pyfunctorch import temporarily_clear_interpreter_stack
+
+    return temporarily_clear_interpreter_stack()
 
 
 def _in_autograd_backward() -> bool:
@@ -48,13 +121,6 @@ def _in_autograd_backward() -> bool:
     skips persistent state accumulation while still returning the batch mean.
     """
     return torch._C._current_graph_task_id() != -1
-
-
-def _is_functorch_wrapped(value: Any) -> bool:
-    if not isinstance(value, Tensor):
-        return False
-    check = getattr(torch._C._functorch, "is_functorch_wrapped_tensor", None)
-    return bool(check(value)) if check is not None else False
 
 
 _INTEGER_STATE_DTYPES = (
@@ -150,6 +216,49 @@ def _check_state_addition(
         )
 
 
+class _ScopedKeysView(KeysView[str]):
+    """KeysView that matches another KeysView only when metric semantics match."""
+
+    __slots__ = ("_scope",)
+
+    def __init__(self, mapping: "_ScopedDefaults", scope: tuple[Any, ...]) -> None:
+        super().__init__(mapping)
+        self._scope = scope
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _ScopedKeysView):
+            return self._scope == other._scope and super().__eq__(other)
+        if isinstance(other, KeysView):
+            return False
+        return super().__eq__(other)
+
+
+class _ScopedDefaults(dict[str, Any]):
+    """State-default dict that prevents MetricCollection from grouping mismatched semantics."""
+
+    __slots__ = ("_scope",)
+
+    def __init__(self, scope: tuple[Any, ...], *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._scope = scope
+
+    def keys(self) -> _ScopedKeysView:  # type: ignore[override]
+        return _ScopedKeysView(self, self._scope)
+
+    def copy(self) -> "_ScopedDefaults":
+        return _ScopedDefaults(self._scope, self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_ScopedDefaults":
+        copied = _ScopedDefaults(self._scope)
+        memo[id(self)] = copied
+        for key, value in self.items():
+            copied[copy.deepcopy(key, memo)] = copy.deepcopy(value, memo)
+        return copied
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_ScopedDefaults, (self._scope, dict(self)))
+
+
 class _RestoreOnError:
     """Restore local metric state and grad mode on exception or requested rollback."""
 
@@ -174,7 +283,7 @@ class _RestoreOnError:
             "_dtype", "_device",
         ):
             previous[name] = getattr(metric, name)
-        previous["_defaults"] = dict(metric._defaults)
+        previous["_defaults"] = metric._defaults.copy()
         self._previous = previous
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
@@ -187,11 +296,15 @@ class _RestoreOnError:
 
 
 @_compiler_disable
+@_keeps_state_unwrapped
 def _run_wrapped_compute(
     metric: "Zimtohrli", synced: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> Tensor:
     with metric._device_guard():
-        dist_sync = _distributed_sync_active(metric)
+        # After a manual sync() the totals are global. The cached local mean must not
+        # answer for them, and the global mean must not be cached for the local totals.
+        manual_sync = metric._is_synced
+        dist_sync = manual_sync or _distributed_sync_active(metric)
         if not dist_sync and (metric._computed is not None or not metric._to_sync):
             return synced(*args, **kwargs)
         # A failed gather can leave a partial sync cache even when
@@ -202,15 +315,37 @@ def _run_wrapped_compute(
         with metric._restore_on_error():
             if dist_sync:
                 metric._computed = None
-            return synced(*args, **kwargs)
+            should_unsync = metric._should_unsync
+            try:
+                if manual_sync:
+                    # TorchMetrics would unsync as compute() returns, so a second
+                    # compute() would silently give the local mean.
+                    metric._should_unsync = False
+                result = synced(*args, **kwargs)
+            finally:
+                metric._should_unsync = should_unsync
+            if manual_sync:
+                metric._computed = None
+            return result
+
+
+def _refuse_while_synced(metric: "Zimtohrli", call: str) -> None:
+    # unsync() restores the earlier local totals, so it would silently drop this change.
+    if metric._is_synced:
+        raise TorchMetricsUserError(
+            f"The Metric shouldn't be synced when performing ``{call}``. "
+            "HINT: Did you forget to call ``unsync``?"
+        )
 
 
 @_compiler_disable
+@_keeps_state_unwrapped
 def _run_wrapped_update(
     metric: "Zimtohrli", counted: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> None:
     if not metric._enable_grad and _in_autograd_backward():
         return
+    _refuse_while_synced(metric, "update")
     # An interrupt can arrive after update has replaced the totals,
     # so we restore the totals together with the count and cache.
     with metric._device_guard(), metric._restore_on_error():
@@ -253,7 +388,8 @@ class Zimtohrli(Metric):
         backend: str = "auto",
         **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)
+        with _outside_func_transforms():
+            super().__init__(**kwargs)
         _check_fs(fs)
         _check_channel_dim_arg(channel_dim)
         _check_channel_reduction(channel_reduction)
@@ -264,13 +400,15 @@ class Zimtohrli(Metric):
         self.backend = backend
         # Keep full-precision accumulation even under reduced default or model dtypes,
         # and keep state tensors outside inference mode even if constructed inside it.
-        with _exit_inference():
+        with _exit_inference(), _outside_func_transforms():
             self.add_state(
                 "sum_distance", default=torch.tensor(0.0, dtype=torch.float64), dist_reduce_fx="sum"
             )
             self.add_state("total", default=torch.tensor(0, dtype=torch.int64), dist_reduce_fx="sum")
+        self._scope_defaults()
         self._dtype = torch.float64
 
+    @_keeps_state_unwrapped
     def _apply(self, fn: Callable, *args: Any, **kwargs: Any) -> Any:
         # Preserve float64 sum_distance, int64 total, and float32 cached outputs
         # across direct, parent, .half(), .bfloat16(), .float(), .to(dtype=...),
@@ -291,6 +429,17 @@ class Zimtohrli(Metric):
             return _cuda_device_guard(state.device)
         return nullcontext()
 
+    def _scope_defaults(self) -> None:
+        # Metrics pickled by old releases can lack some of these settings.
+        settings = ("fs", "channel_dim", "channel_reduction", "backend", "sync_on_compute", "dist_sync_on_step")
+        scope = (type(self), *(getattr(self, name, None) for name in settings))
+        self._defaults = _ScopedDefaults(scope, self._defaults)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        # Metrics pickled by 0.9.5 or earlier have plain defaults.
+        self._scope_defaults()
+
     def _copy_state_dict(self) -> dict[str, Any]:
         with self._device_guard(), _exit_inference():
             return super()._copy_state_dict()
@@ -301,8 +450,10 @@ class Zimtohrli(Metric):
             self.sum_distance = primal_sum.detach().clone()
             self.total = self.total.detach().clone()
 
+    @_keeps_state_unwrapped
     def reset(self) -> None:
-        with self._device_guard(), _exit_inference():
+        # An interrupted reset must not leave a zero sum beside the old count.
+        with self._device_guard(), _exit_inference(), self._restore_on_error():
             super().reset()
 
     def _check_metric_device(self, preds: Tensor, target: Tensor) -> None:
@@ -320,6 +471,7 @@ class Zimtohrli(Metric):
             )
 
     @_compiler_disable
+    @_keeps_state_unwrapped
     def forward(self, preds: Tensor, target: Tensor) -> Tensor:
         """Reject invalid inputs before TorchMetrics resets the running totals."""
         self._check_metric_device(preds, target)
@@ -343,6 +495,7 @@ class Zimtohrli(Metric):
                 self._detach_state()
             return value
 
+    @_keeps_state_unwrapped
     def sync(
         self,
         dist_sync_fn: Callable | None = None,
@@ -375,6 +528,12 @@ class Zimtohrli(Metric):
             if not math.isfinite(_scalar_float(self.sum_distance)):
                 raise OverflowError("Accumulated 'sum_distance' overflows float64 during sync")
 
+    @_keeps_state_unwrapped
+    def unsync(self, should_unsync: bool = True) -> None:
+        """Return to the local totals, or stay synced if interrupted."""
+        with self._device_guard(), self._restore_on_error():
+            super().unsync(should_unsync)
+
     def _restore_on_error(self) -> _RestoreOnError:
         return _RestoreOnError(self)
 
@@ -396,8 +555,10 @@ class Zimtohrli(Metric):
         if _is_functorch_wrapped(value):
             raise RuntimeError(f"Cannot {verb} functorch-wrapped tensor into {key!r} state")
         if value.is_nested or value.layout != torch.strided:
+            # A nested tensor can report the strided layout, so we name it.
+            kind = "a nested tensor" if value.is_nested else value.layout
             raise TypeError(
-                f"Expected {noun} {key!r} state to be a dense torch.strided tensor, got {value.layout}"
+                f"Expected {noun} {key!r} state to be a dense torch.strided tensor, got {kind}"
             )
         if not allow_autograd:
             if torch.autograd.forward_ad.unpack_dual(value).tangent is not None:
@@ -481,6 +642,7 @@ class Zimtohrli(Metric):
             assign=assign,
         )
 
+    @_keeps_state_unwrapped
     def load_state_dict(
         self,
         state_dict: Mapping[str, Any],
@@ -494,6 +656,7 @@ class Zimtohrli(Metric):
     # TorchMetrics 1.9 replaces state attributes directly with checkpoint tensors
     # without preserving float64/int64 dtypes, device placement, or invalidating
     # compute(). Nested modules also load through this hook.
+    @_keeps_state_unwrapped
     def _load_from_state_dict(
         self,
         state_dict: dict[str, Any],
@@ -515,6 +678,8 @@ class Zimtohrli(Metric):
                     key, state_dict[name], assign=assign
                 )
 
+        if canonical:
+            _refuse_while_synced(self, "load_state_dict")
         next_sum = canonical.get(prefix + "sum_distance", self.sum_distance)
         next_total = canonical.get(prefix + "total", self.total)
         _validate_state_pair(next_sum, next_total, context="loaded")
@@ -570,7 +735,8 @@ class Zimtohrli(Metric):
             )
 
         normalized: dict[str, Any] = dict(raw_state)
-        for key in self._defaults:
+        # A subclass's own states keep their dtypes for TorchMetrics to reduce.
+        for key in ("sum_distance", "total"):
             normalized[key] = self._canonicalize_state_tensor(
                 key,
                 raw_state[key],
@@ -610,8 +776,10 @@ class Zimtohrli(Metric):
         )
         super()._reduce_states(incoming_state)
 
+    @_keeps_state_unwrapped
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
         """Merge incoming running totals onto this metric's device without mutating the source."""
+        _refuse_while_synced(self, "merge_state")
         # TorchMetrics adds one state at a time, and PyTorch promotes 0-D CPU + CUDA
         # sums onto CUDA. Validate and normalize incoming state tensors onto self's
         # device first, inside _restore_on_error so any invalid input, overflow,
@@ -670,10 +838,6 @@ class Zimtohrli(Metric):
             else:
                 # Strip reverse/forward AD and inference mode from persistent state.
                 # Compute both replacements before changing either running total.
-                # Enter inference_mode(False) only when inference mode is active:
-                # inside TorchMetrics' set_grad_enabled(False) wrapper, an orphaned
-                # _InferenceMode guard's destructor would otherwise restore grad=False
-                # after _RestoreOnError restores the caller's grad=True.
                 with _exit_inference():
                     primal_batch = torch.autograd.forward_ad.unpack_dual(batch_sum).primal.detach()
                     new_sum = (self.sum_distance.detach() + primal_batch).to(self.sum_distance).clone()

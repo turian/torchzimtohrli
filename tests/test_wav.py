@@ -2,14 +2,16 @@
 
 import errno
 import io
+import os
 import runpy
+import stat
 import struct
 import sys
 import wave
 from array import array
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -156,6 +158,46 @@ def test_clean_mono_stereo_ancillary_chunks_and_fact_round_trip(tmp_path):
     assert "Channel mean" in stdout.getvalue()
 
 
+def _extensible(*, size=22, valid_bits=16, mask=3, subformat=1) -> bytes:
+    guid = struct.pack("<I", subformat) + bytes.fromhex("00001000800000aa00389b71")
+    return struct.pack("<HHI", size, valid_bits, mask) + guid
+
+
+def test_extensible_pcm16_matches_plain_pcm16_and_other_variants_are_rejected(tmp_path):
+    data = _pcm16_bytes([-32768, 32767, 1000, -1000])
+    path = tmp_path / "input.wav"
+    for channels, mask in ((1, 4), (1, 0), (2, 3), (2, 0), (2, 0x3F), (2, 4)):
+        path.write_bytes(_build_wav(data, channels=channels))
+        plain = read_pcm16(path)
+        path.write_bytes(
+            _build_wav(data, channels=channels, format_tag=0xFFFE, fmt_extra=_extensible(mask=mask))
+        )
+        assert torch.equal(read_pcm16(path), plain)
+    for extra, message in (
+        (_extensible(subformat=3), "expected uncompressed mono or stereo PCM16"),
+        (_extensible()[:-1] + b"\x00", "expected uncompressed mono or stereo PCM16"),
+        (_extensible(valid_bits=12), "valid bits differ"),
+        (_extensible(valid_bits=24), "valid bits differ"),
+        (_extensible(size=0), "invalid extensible fmt chunk"),
+        (_extensible(size=24), "invalid extensible fmt chunk"),
+        (b"", "invalid extensible fmt chunk"),
+        (_extensible() + b"\x00\x00", "invalid extensible fmt chunk"),
+    ):
+        path.write_bytes(_build_wav(data, format_tag=0xFFFE, fmt_extra=extra))
+        with pytest.raises(ValueError, match=message):
+            read_pcm16(path)
+    # An extensible header must pass the same checks as a plain one.
+    for fields, message in (
+        ({"sample_rate": 44_100}, "expected 48000 Hz"),
+        ({"channels": 4}, "expected uncompressed mono or stereo PCM16"),
+        ({"block_align": 2, "byte_rate": 192_000}, "inconsistent fmt block_align"),
+        ({"byte_rate": 12_345}, "inconsistent fmt byte_rate"),
+    ):
+        path.write_bytes(_build_wav(data, format_tag=0xFFFE, fmt_extra=_extensible(), **fields))
+        with pytest.raises(ValueError, match=message):
+            read_pcm16(path)
+
+
 def test_zero_frame_wav_is_rejected_but_one_silent_frame_scores(tmp_path):
     empty, silent = tmp_path / "empty.wav", tmp_path / "silent.wav"
     for path, frames in ((empty, 0), (silent, 1)):
@@ -199,6 +241,10 @@ def test_malformed_and_unsupported_riff_containers_fail_closed(tmp_path):
     truncated_chunk_header = (
         b"RIFF" + struct.pack("<I", 4 + len(truncated_chunk_body)) + b"WAVE" + truncated_chunk_body
     )
+
+    # A chunk header is eight bytes long.
+    seven_bytes_left = valid + b"JUNK" + bytes(3)
+    seven_bytes_left = seven_bytes_left[:4] + struct.pack("<I", len(seven_bytes_left) - 8) + seven_bytes_left[8:]
 
     nonzero_pad = bytearray(
         _build_wav(_pcm16_bytes([1, 2]), channels=1, extra_before=((b"JUNK", b"odd"),))
@@ -245,6 +291,12 @@ def test_malformed_and_unsupported_riff_containers_fail_closed(tmp_path):
         extra_after=((b"fmt ", struct.pack("<HHIIHH", 1, 1, 48_000, 96_000, 2, 16)),),
     )
 
+    conflicting_fmt_after_data = _build_wav(
+        _pcm16_bytes([1, 2]),
+        channels=1,
+        extra_after=((b"fmt ", struct.pack("<HHIIHH", 1, 2, 48_000, 192_000, 4, 16)),),
+    )
+
     duplicate_data = _build_wav(
         _pcm16_bytes([1, 2]),
         channels=1,
@@ -268,13 +320,16 @@ def test_malformed_and_unsupported_riff_containers_fail_closed(tmp_path):
         ("riff_sentinel_u32max", bytes(riff_sentinel), r"0xFFFFFFFF sentinel"),
         ("data_sentinel_u32max", bytes(data_sentinel), r"0xFFFFFFFF sentinel"),
         ("trailing_garbage", valid + b"TRAILING", r"RIFF size mismatch"),
+        ("empty_chunk_after_riff_size", valid + _chunk(b"JUNK", b""), r"RIFF size mismatch"),
         ("truncated_file_outer", valid[:-2], r"RIFF size mismatch"),
         ("truncated_chunk_header", truncated_chunk_header, r"truncated chunk header"),
+        ("seven_bytes_left", seven_bytes_left, r"truncated chunk header"),
         ("truncated_data", bytes(truncated_data), r"truncated data chunk"),
         ("missing_fmt", missing_fmt, r"missing fmt chunk"),
         ("missing_data", missing_data, r"missing data chunk"),
         ("data_before_fmt", data_before_fmt, r"data chunk appeared before fmt"),
         ("duplicate_fmt", duplicate_fmt, r"duplicate fmt chunk"),
+        ("conflicting_fmt_after_data", conflicting_fmt_after_data, r"duplicate fmt chunk"),
         ("duplicate_data", duplicate_data, r"duplicate data chunk"),
         ("duplicate_fact", duplicate_fact, r"duplicate fact chunk"),
         ("truncated_fact", truncated_fact, r"truncated fact chunk"),
@@ -282,8 +337,10 @@ def test_malformed_and_unsupported_riff_containers_fail_closed(tmp_path):
         ("missing_pad_byte", missing_pad, r"missing RIFF pad byte"),
         ("short_fmt", short_fmt, r"invalid fmt chunk size 14"),
         ("long_fmt_20", _build_wav(_pcm16_bytes([0, 0]), channels=1, fmt_extra=b"\x00" * 4), r"invalid fmt chunk size 20"),
+        ("plain_fmt_40", _build_wav(_pcm16_bytes([0, 0]), channels=1, fmt_extra=_extensible()), r"invalid fmt chunk size 40"),
         ("nonzero_cbsize", _build_wav(_pcm16_bytes([0, 0]), channels=1, fmt_extra=b"\x02\x00"), r"non-zero cbSize"),
         ("unsupported_float32", _build_wav(b"\x00" * 8, channels=1, format_tag=3, bits_per_sample=32), r"expected uncompressed mono or stereo PCM16"),
+        ("format_tag_3_with_16_bits", _build_wav(_pcm16_bytes([0, 0]), channels=1, format_tag=3), r"expected uncompressed mono or stereo PCM16"),
         ("unsupported_sr_44100", _build_wav(_pcm16_bytes([0, 0]), channels=1, sample_rate=44_100), r"expected 48000 Hz"),
         ("unsupported_ch_3", _build_wav(_pcm16_bytes([0, 0, 0]), channels=3), r"expected uncompressed mono or stereo PCM16"),
         ("unsupported_pcm24", _build_wav(b"\x00" * 6, channels=1, bits_per_sample=24), r"expected uncompressed mono or stereo PCM16"),
@@ -294,6 +351,7 @@ def test_malformed_and_unsupported_riff_containers_fail_closed(tmp_path):
         ("header_only_0samples", _build_wav(b"", channels=2), r"expected 1 to 816000 frames"),
         ("over_max_frames", over_max_frames, r"expected 1 to 816000 frames"),
         ("fact_mismatch", _build_wav(_pcm16_bytes([0, 0]), channels=1, fact_samples=99), r"fact chunk declares 99 frames"),
+        ("fact_too_low", _build_wav(_pcm16_bytes([0, 0]), channels=1, fact_samples=1), r"fact chunk declares 1 frames"),
     ]
 
     valid_path = tmp_path / "valid.wav"
@@ -323,14 +381,19 @@ def test_non_regular_and_symlinked_wav_inputs_fail_closed(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="regular WAV file"):
         read_pcm16(tmp_path)
 
-    # Simulate an O_NOFOLLOW ELOOP race between lstat and open.
-    def _raise_eloop(_path, _flags):
-        raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+    # The path can change between lstat and open. O_NOFOLLOW then raises ELOOP for a symlink.
+    for code, error, message in (
+        (errno.ELOOP, ValueError, "symlinked WAV input"),
+        (errno.EISDIR, ValueError, "expected a regular WAV file"),
+        (errno.EACCES, PermissionError, "refused by the test"),
+    ):
+        def refuse(_path, _flags, code=code):
+            raise OSError(code, "refused by the test")
 
-    with monkeypatch.context() as mp:
-        mp.setattr(score_wav_module.os, "open", _raise_eloop)
-        with pytest.raises(ValueError, match="symlinked WAV input"):
-            read_pcm16(valid_path)
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "open", refuse)
+            with pytest.raises(error, match=message):
+                read_pcm16(valid_path)
 
     # Real symlinked file and dangling symlink must fail closed.
     link_path = tmp_path / "link.wav"
@@ -346,6 +409,69 @@ def test_non_regular_and_symlinked_wav_inputs_fail_closed(tmp_path, monkeypatch)
     for path in (link_path, dangling_path):
         with pytest.raises(ValueError, match="symlinked WAV input"):
             read_pcm16(path)
+
+
+def _fake_stat(mode, size):
+    return os.stat_result((mode, 0, 0, 1, 0, 0, size, 0, 0, 0))
+
+
+def test_file_type_and_size_are_checked_before_and_after_opening(tmp_path, monkeypatch):
+    path = tmp_path / "valid.wav"
+    path.write_bytes(_build_wav(_pcm16_bytes([1000, -1000] * 4)))
+    limit = score_wav_module._MAX_FILE_BYTES
+    assert limit == 512 * 1024 * 1024
+    fifo = _fake_stat(stat.S_IFIFO | 0o600, path.stat().st_size)
+    large = _fake_stat(stat.S_IFREG | 0o600, limit + 1)
+    too_large = f"WAV file size {limit + 1} exceeds maximum {limit}"
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("the reader went on after a failed check")
+
+    for check, result, next_call, message in (
+        ("lstat", fifo, "open", "expected a regular WAV file"),
+        ("lstat", large, "open", too_large),
+        ("fstat", fifo, "fdopen", "expected a regular WAV file"),
+        ("fstat", large, "fdopen", too_large),
+    ):
+        close = MagicMock(wraps=os.close)
+        with monkeypatch.context() as mp:
+            mp.setattr(os, check, lambda _, result=result: result)
+            mp.setattr(os, next_call, unexpected)
+            mp.setattr(os, "close", close)
+            with pytest.raises(ValueError, match=message):
+                read_pcm16(path)
+        assert close.call_count == (check == "fstat")
+
+
+def test_read_stops_one_byte_past_the_limit_and_closes_the_file(tmp_path, monkeypatch):
+    path = tmp_path / "input.wav"
+    data = _build_wav(_pcm16_bytes([1000, -1000] * 4))
+    size_check = _fake_stat(stat.S_IFREG | 0o600, len(data))
+    fdopen = os.fdopen
+    # The second file grew after both size checks.
+    for content in (data, data + b"xyz"):
+        path.write_bytes(content)
+        streams, close = [], MagicMock(wraps=os.close)
+
+        def observe(*args, **kwargs):
+            streams.append(MagicMock(wraps=fdopen(*args, **kwargs)))
+            streams[-1].__enter__.return_value = streams[-1]
+            return streams[-1]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(score_wav_module, "_MAX_FILE_BYTES", len(data))
+            mp.setattr(os, "lstat", lambda _: size_check)
+            mp.setattr(os, "fstat", lambda _: size_check)
+            mp.setattr(os, "fdopen", observe)
+            mp.setattr(os, "close", close)
+            if content == data:
+                assert score_wav_module._read_regular_bytes(path) == data
+            else:
+                with pytest.raises(ValueError, match=f"exceeds maximum {len(data)}"):
+                    score_wav_module._read_regular_bytes(path)
+        (stream,) = streams
+        stream.read.assert_called_once_with(len(data) + 1)
+        close.assert_called_once()
 
 
 def test_planted_mistake_stdlib_wave_open_accepts_corrupt_containers(tmp_path):
@@ -401,10 +527,15 @@ def test_planted_mistake_stdlib_wave_open_accepts_corrupt_containers(tmp_path):
         ),
     )
 
+    valid_path = tmp_path / "valid.wav"
+    valid_path.write_bytes(valid)
+    expected = read_pcm16(valid_path)
     for name, payload, pattern in silently_accepted_by_wave:
         bad_path = tmp_path / f"{name}.wav"
         bad_path.write_bytes(payload)
         pcm = _unprotected_wave_read_pcm16(bad_path)
+        # It reads each file as if it were valid. A second data chunk is lost without an error.
+        assert torch.equal(pcm, expected), name
         assert zimtohrli(pcm, pcm).max().item() <= 1e-6
         with pytest.raises(ValueError, match=pattern):
             read_pcm16(bad_path)

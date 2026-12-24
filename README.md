@@ -3,13 +3,13 @@
 **torchzimtohrli implements the Zimtohrli full-reference psychoacoustic dissimilarity score in native PyTorch.**
 For inputs shaped `[..., time]`, `zimtohrli(preds, target)` returns one lower-is-closer `float32` score per waveform pair, shaped `[...]` on the input device.
 It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training).
-See the [0.9.4 hardware and dependency matrix](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md)
+See the [0.9.5 hardware and dependency matrix](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md)
 for the tested CPU, CUDA and multi-GPU configurations.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
 ## Upgrading from 0.9.4
 
-[0.9.5](https://github.com/turian/torchzimtohrli/issues/402) keeps
+[0.9.5](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5) keeps
 the same public names, argument order and defaults as
 [0.9.4](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.4).
 We keep `zimtohrli(preds, target)` and `Zimtohrli()(preds, target)`
@@ -66,7 +66,7 @@ maps the 0.9.3 call forms to their 0.9.4 replacements.
 
 ## What we plan to keep stable in 1.x
 
-We propose to keep the [published 0.9.4 API](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.4)
+We propose to keep the [published 0.9.5 API](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5)
 for scoring. The [compatibility policy](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md)
 starts at 1.0.0. It covers documented top-level calls and result fields.
 Internal modules can change in any release.
@@ -82,6 +82,14 @@ Internal modules can change in any release.
   use `float32` on the input device. `sample_rate` is the integer 48,000.
   `zimtohrli_to_mos` maps scores to an approximate scale. We measure no
   listener ratings with this conversion.
+
+**During inference, a valid score can leave the end of a recording unvisited.**
+Even equal-length inputs can have [empty time windows](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md#does-every-time-window-have-an-aligned-step).
+Releases after 0.9.5 accept `return_alignment=True` in
+`zimtohrli_details` and return `(details, alignment)` in one call.
+This option is not yet part of the interface we plan to keep stable in 1.x.
+We use `alignment.windows(16, clock="reference")` for reference-time
+questions. We report `step_counts` and treat empty windows as missing.
 
 > [!CAUTION]
 > **[Training remains experimental](#what-changes-for-training).** Alignment
@@ -159,12 +167,12 @@ and executable tests to find discrepancies between the paper,
 Google’s reference code, and downstream practitioner assumptions (such as
 whether the dissimilarity score satisfies mathematical metric axioms).
 
-For [the published 0.9.4 files](https://pypi.org/project/torchzimtohrli/0.9.4/#files),
-we compared [210 ODAQ trials against Google’s reference](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-7878203306).
+For [the published 0.9.5 files](https://pypi.org/project/torchzimtohrli/0.9.5/#files),
+we compared [210 ODAQ trials against Google’s reference](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-7903882779).
 The largest absolute differences on CPU and CUDA were 2⁻²⁴ per channel and
-3.09 × 10⁻⁸ for stereo RMS. We [reinstalled the PyPI wheel](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-7879848849)
+3.09 × 10⁻⁸ for stereo RMS. We [reinstalled the PyPI wheel](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-7904095780)
 and checked tensors, stereo WAV input and the optional metric. We report
-[the paired verification results](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.4)
+[the paired verification results](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.5)
 separately from the training limits below.
 
 ### Known limitations of torchzimtohrli
@@ -172,6 +180,7 @@ separately from the training limits below.
 - **Rounding can change the alignment.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
   an earlier CPU build returned 0.00958 where Google returned 0.01363.
   Our regression checks Google’s scores and paths in both argument orders.
+  See [how often rounding could change a path and how far the score moves](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md).
 - **Backpropagation is experimental, short-window, and can produce misleading gradients.**
   With gradients enabled, we accept
   [at most 16,384 primal samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits),
@@ -201,7 +210,10 @@ The stateful `Zimtohrli` class also needs TorchMetrics, which has been the
 optional `metrics` extra since `0.9.1`. Install it with
 `pip install "torchzimtohrli[metrics]"`. We import `Zimtohrli` lazily, so
 accessing it without the extra raises `ModuleNotFoundError` naming
-`torchzimtohrli[metrics]`. See
+`torchzimtohrli[metrics]`. Without the extra,
+`from torchzimtohrli import *`, `hasattr(torchzimtohrli, "Zimtohrli")` and
+`inspect.getmembers(torchzimtohrli)` raise the same error, so we import the
+functions by name. See
 [the `0.9.3 → 0.9.4` migration guide](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md#upgrading-from-093-to-094).
 
 We tested this locked CPU example with uv 0.13.10 on Linux x86-64 (Python
@@ -258,7 +270,7 @@ metric.reset()
 | Call | What we get |
 | --- | --- |
 | `zimtohrli(preds, target)` | A tensor shaped `[...]` for inputs shaped `[..., time]`. One waveform returns a scalar. Pass `channel_dim=-2` for `[B, 2, T]` stereo batches to return `[B]` (using `channel_reduction="mean"` or `"rms"`). |
-| `zimtohrli_details(reference=..., degraded=...)` | Keyword-only helper returning `ZimtohrliDetails(distance, mos, channel_distances, sample_rate)`. Rejects positional arguments with `TypeError`. |
+| `zimtohrli_details(reference=..., degraded=...)` | Keyword-only helper returning `ZimtohrliDetails(distance, mos, channel_distances, sample_rate)`. Rejects positional arguments with `TypeError`. With `return_alignment=True` we also get the [per-channel alignment](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md). |
 | `zimtohrli_to_mos(distance)` | Maps non-negative dissimilarity to Google's approximate 1–5 MOS scale (`cpp/zimt/mos.h`, pinned `bca3c9cd`). |
 | `metric(preds, target)` | The current batch mean (`Zimtohrli` optional extra). The call also updates the running sum and count. |
 | `metric.compute()` | The mean over all examples since reset, weighted by example count. With no observations it returns NaN. |
@@ -324,6 +336,17 @@ after pair energy rescaling. We avoid trailing zero-padding to match batch
 lengths because it can change frame energies and alignment, and long shared
 silent tails can dilute dissimilarity.
 
+For 44.1 kHz audio we resample before scoring. `resample.py` in
+[our examples](https://github.com/turian/torchzimtohrli/tree/main/examples)
+stacks the aligned prediction and target, applies one filter with one time
+origin, keeps the leading axes and passes 48 kHz tensors through untouched.
+It raises if filter overshoot leaves [−1, 1], and we decide on any clipping or
+channel mixing ourselves. `fs` describes the samples we pass. Writing
+`fs=48_000` over 44.1 kHz samples changes their time scale, and the scorer
+cannot detect it from the tensor. A tiny nonzero distance says the pair
+differs within the model. An exact zero does not show that the waveforms are
+equal, as the next section explains.
+
 ### Quiet references and high frequencies
 
 For full-rate subbands we keep the original 48 kHz clock and gain on both
@@ -386,15 +409,18 @@ timing inputs give us no listening evidence.
 At our 14-pair checkpoint, batched PyTorch CUDA scoring on the L4 took 1.156 s
 in one trial. Sequential batch-1 PyTorch CUDA calls on the same inputs took
 13.965 s. This compares PyTorch CUDA batching with itself and says nothing
-about Google’s CPU scorer. We exceeded our 2× batching target. We missed the
+about Google’s CPU scorer. One trial on generated inputs gives an observed
+speed ratio only. It does not show that we meet our 2× median target on real
+recordings, which we have not measured. The table above is a separate,
+three-batch average. We missed the
 separate target of beating four Google CPU workers at this width. We also
 report
 [an earlier run and the timing procedure](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#automatic-cuda-forward-scoring).
 
 We use the same call on CPU and CUDA. On supported CUDA installations
 we compile the forward CUDA kernels on first use for at least 4,096 samples.
-We keep the PyTorch operations for smaller inputs and when tracking
-gradients. See [backend selection](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#automatic-execution).
+For ordinary gradients we use them from 256 samples. We keep the PyTorch
+operations for smaller inputs and other derivatives. See [backend selection](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#automatic-execution).
 
 We keep [earlier eager timings](https://github.com/turian/torchzimtohrli/blob/main/docs/benchmark.md#measured-forward-times)
 separate from the fused CUDA runs above.
@@ -437,14 +463,20 @@ throughput `RTF = B × D / wall_s` and reported GPU memory, all `MEASURED` in
   rejects `24` real stereo clips exceeding `17.0 s` (`816,000` samples/ch) in
   `ODAQ-Collection`. Forward+backward autograd on L4 CUDA at the maximum allowed
   `B = 1, T = 16,384` (`0.341 s`) takes `12,560 ms` (`0.027x` RTF, `49.7 MiB`
-  GPU memory) because autograd falls back to un-fused PyTorch.
+  GPU memory) because autograd fell back to un-fused PyTorch in that run. With
+  the [gradient kernels](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md)
+  the same shape now takes `46 ms` and `7 MiB`.
 
 ### What changes for training?
 
 We parallelize the [filter states](https://github.com/turian/torchzimtohrli/blob/main/docs/recurrence.md) across channels and
 pairs. Within each channel we preserve sample order. The CUDA forward
-kernels keep only the running state. For derivatives we use the original
-differentiable operations so PyTorch can retain the required intermediates.
+kernels keep only the running state. For ordinary CPU gradients we run a
+[hand-derived adjoint](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md)
+of both filters. On supported CUDA installations we run
+[the same adjoint in two compiled kernels](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md)
+from 256 samples. Other derivatives use the original differentiable
+operations so PyTorch can retain the required intermediates.
 
 For training we can [backpropagate through short windows](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows).
 We cannot yet differentiate one eight-second stereo pair. Under the
@@ -458,7 +490,11 @@ and the [higher-order transform memory caveat](https://github.com/turian/torchzi
 
 > **Warning:** Differentiable `torchzimtohrli` is experimental. Pair it with
 > complementary smooth losses, such as waveform L1/L2, multi-resolution STFT,
-> and phase/spatial losses, and do not optimize it standalone. We have not
+> and phase/spatial losses, and do not optimize it standalone. Pairing may not
+> help: when we [optimized real recordings directly](https://github.com/turian/torchzimtohrli/issues/426),
+> adding it to an STFT loss gave worse SNR and band error than the STFT loss alone, on
+> average over mostly synthetic damage. The effect was inconclusive on ODAQ's own
+> processing. We have not
 > measured training benefit or conducted listener studies on models trained
 > with torchzimtohrli.
 

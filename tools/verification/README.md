@@ -1,5 +1,9 @@
 # Installed-wheel observations
 
+A few observers live one level up in `tools/`, among them
+[the metric state observer](../observe_metric_state.py), so a verifier that uses one
+pins that file too.
+
 These scripts record what an installed wheel actually did during a
 verification run. We keep them outside the wheel and source distribution.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) pins this directory
@@ -36,6 +40,36 @@ recipe. Each score matrix uses references as rows and predictions as columns.
 We also return one scalar call and a permuted batch for each matrix. We keep
 the witnesses, wheel edits and verdicts in [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/issues/399).
 
+We use `observe_walk_paths.py` with `verify_wheel.py` to record the ordered
+CPU paths for supplied matrices of frames and bands, which may have different
+lengths. For supplied waveforms we call the public scorer and record the scaled
+features that it passes to alignment and the path that it gets back. We also
+return the alignment costs of repeated frames, which should all be equal.
+The verifier computes the expected paths itself.
+
+We use `observe_metric_sync_reset.py` with `verify_wheel.py` to record the means
+that `Zimtohrli` returns around a manual `sync()`, its totals after an
+interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
+`load_state_dict()` do while the metric is synced.
+
+We use `observe_metric_transforms.py` with `verify_wheel.py` to record whether
+`Zimtohrli` state written inside `torch.func.grad` or `jvp` still holds
+transform wrappers, and whether the metric can then be copied and pickled.
+
+## Replay controls from inputs alone
+
+We use `observe_controls.py` and `observe_resonator.py` with `verify_wheel.py`
+to replay the verifier's synthetic controls. The process receives only inputs.
+The verifier keeps the native answers, the comparison and the verdict outside it.
+
+For the public scores we supply a JSON recipe with `calls`, a list of pair names
+for each call, and `batched`, plus a directory with one waveform file per name.
+We return the shapes, the SHA-256 digest of every scored lane, the distances and
+the environment. For the resonator we supply `waveforms` and the split `widths`
+and return both FIRs, both states and the drive. In a separate run we supply
+`drives`, `widths` and alternate last samples as `tails`, and return the whole
+and split frame energies and the carry before the last sample.
+
 ## Observe a public gradient
 
 We use `observe_gradient.py` with `verify_wheel.py` to record what the installed
@@ -54,6 +88,27 @@ the floor, each by aligned step and band. The last byte is 0, 1 or 2 when the
 score before clamping is below, inside or above [0, 1]. We load
 `../probe_gradients.py`, so the verifier must pin both files. We compute no
 slope, tolerance or verdict here. We measure CPU only.
+
+## Observe the front-end gradient
+
+We use `observe_front_end_gradient.py` with `verify_wheel.py` to record the waveform
+gradient of the filter drive and the frame energies. The JSON recipe on stdin holds
+`cases`, each with a `waveform` and one weight per drive sample and per frame and band.
+We differentiate the weighted sum once in ordinary reverse mode and once under a
+non-reentrant checkpoint, and list the graph nodes of each run. An optional argument
+such as `cuda:0` selects a GPU. The checkpoint stands alone, with no other hook around
+it. The node names show whether it used the recorded graph, as on `main`, or the
+hand-written pass from the `checkpoint-adjoint` branch, which is not on `main` yet. The verifier derives the expected gradient itself.
+
+## Observe the memory that the CUDA adjoint hands its kernels
+
+We use `observe_negated_cotangent.py` with `verify_wheel.py` to check
+[negated cotangents](https://github.com/turian/torchzimtohrli/issues/459). PyTorch can
+mark a tensor as negated without changing its memory, and a kernel reads the memory.
+The JSON recipe on stdin holds `cases`, each with `lanes`, `samples`, `negated` and
+the `drive` and `energy` cotangents. We replace the compiled kernels with stand-ins
+on CPU and return the memory that each cotangent's kernel would read. No kernel
+arithmetic runs, so this says nothing about the gradient that a GPU computes.
 
 ## Observe the CUDA loader
 
@@ -99,9 +154,14 @@ vectors of 48,000 samples.
 python -I tools/verification/observe_gpu_sweep.py "$WHEEL" < quiet.f32 > "$SKU.json"
 ```
 
+To run it outside a checkout, we copy `gpu_loader.py` into the same directory
+as `observe_gpu_sweep.py`, which finds it there. The environment also needs
+NumPy and the CUDA bindings.
+
 We run the [loader probe](gpu_loader.py) first. In the same process we
 record the public distances for each pair alone and in reversed batch
 order on CPU, eager CUDA, automatic CUDA and explicit fused CUDA. We keep
 the channel axis in the batch record. The loader counts refer to its own
-probe. We use [the independent reader](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md)
+probe. They show which kernels ran on the loader's inputs, and do not show
+which kernels ran on the quiet inputs. We use [the independent reader](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md)
 for the waveform digest, device checks and comparison with Google.

@@ -45,6 +45,7 @@ else:
 
 _BLOCKED_SUBPROCESS = r"""
 import importlib
+import inspect
 import sys
 
 
@@ -93,6 +94,9 @@ def _check_missing(action):
 
 _check_missing(lambda: getattr(torchzimtohrli, "Zimtohrli"))
 _check_missing(lambda: exec("from torchzimtohrli import Zimtohrli", {}))
+_check_missing(lambda: exec("from torchzimtohrli import *", {}))
+_check_missing(lambda: hasattr(torchzimtohrli, "Zimtohrli"))
+_check_missing(lambda: inspect.getmembers(torchzimtohrli))
 _check_missing(lambda: importlib.import_module("torchzimtohrli.metric"))
 assert "torchzimtohrli.metric" not in sys.modules
 """

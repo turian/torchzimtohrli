@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -42,11 +43,30 @@ def _dotted_name(node: ast.AST) -> str | None:
     return None
 
 
-def _is_cuda_device_context(item: ast.withitem) -> bool:
+def _import_aliases(tree: ast.AST) -> dict[str, str]:
+    """Map each absolutely imported local name to the name it was imported as."""
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases.update({a.asname: a.name for a in node.names if a.asname})
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            aliases.update({a.asname or a.name: f"{node.module}.{a.name}" for a in node.names})
+    return aliases
+
+
+def _resolved_name(node: ast.AST, aliases: dict[str, str]) -> str | None:
+    name = _dotted_name(node)
+    if name is None:
+        return None
+    head, dot, rest = name.partition(".")
+    return aliases.get(head, head) + dot + rest
+
+
+def _is_cuda_device_context(item: ast.withitem, aliases: dict[str, str]) -> bool:
     ctx = item.context_expr
     if not isinstance(ctx, ast.Call):
         return False
-    name = _dotted_name(ctx.func)
+    name = _resolved_name(ctx.func, aliases)
     return name in ("torch.cuda.device", "cuda.device", "_cuda_device_guard") or (
         name is not None and name.endswith("._device_guard")
     )
@@ -56,105 +76,151 @@ def _is_cuda_literal(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and node.value == "cuda"
 
 
-def _has_device_param(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    all_args = [
-        *fn.args.posonlyargs,
-        *fn.args.args,
-        *fn.args.kwonlyargs,
-    ]
-    for arg in all_args:
-        if arg.arg == "device" or "device" in arg.arg:
-            return True
-        if arg.annotation is not None:
-            ann_name = _dotted_name(arg.annotation)
-            if ann_name is not None and "device" in ann_name.lower():
-                return True
-    return False
+def _device_params(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    found: set[str] = set()
+    for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs):
+        # Unparsed, so that unions, Optional[...] and string annotations count too.
+        annotation = ast.unparse(arg.annotation) if arg.annotation is not None else ""
+        if "device" in arg.arg or "device" in annotation.lower():
+            found.add(arg.arg)
+    return found
 
 
-def _is_cache_decorator(node: ast.AST) -> bool:
+_CACHE_NAMES = ("lru_cache", "functools.lru_cache", "cache", "functools.cache")
+
+
+def _is_cache_decorator(node: ast.AST, aliases: dict[str, str]) -> bool:
     target = node.func if isinstance(node, ast.Call) else node
-    name = _dotted_name(target)
-    return name in ("lru_cache", "functools.lru_cache", "cache", "functools.cache")
+    return _resolved_name(target, aliases) in _CACHE_NAMES
 
 
-def _unwrap_cache_call(node: ast.AST) -> str | None:
+def _unwrap_cache_call(node: ast.AST, aliases: dict[str, str]) -> str | None:
     """Return target function name if node is cache(fn) or lru_cache(...)(fn)."""
-    if not isinstance(node, ast.Call):
+    if not isinstance(node, ast.Call) or len(node.args) != 1:
         return None
-    fn_name = _dotted_name(node.func)
-    if fn_name in ("cache", "functools.cache", "lru_cache", "functools.lru_cache"):
-        if len(node.args) == 1 and isinstance(node.args[0], ast.Name):
-            return node.args[0].id
-    if isinstance(node.func, ast.Call):
-        inner = _dotted_name(node.func.func)
-        if inner in ("lru_cache", "functools.lru_cache") and len(node.args) == 1:
-            if isinstance(node.args[0], ast.Name):
-                return node.args[0].id
-    return None
+    if not _is_cache_decorator(node.func, aliases):
+        return None
+    target = _dotted_name(node.args[0])
+    return None if target is None else target.rsplit(".", 1)[-1]
+
+
+def _normalizes_before(fn: ast.AST | None, lineno: int) -> bool:
+    return fn is not None and any(
+        isinstance(sub, ast.Call)
+        and (_dotted_name(sub.func) or "").rsplit(".", 1)[-1] == "_normalize_device"
+        and sub.lineno <= lineno
+        for sub in ast.walk(fn)
+    )
+
+
+def _raw_device_key_line(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int | None:
+    """Return the first line where a dict cache is keyed by an un-normalized device parameter."""
+    raw = _device_params(fn)
+
+    def is_raw(node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in raw
+        return isinstance(node, ast.Tuple) and any(is_raw(e) for e in node.elts)
+
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign) and is_raw(node.value):
+            raw |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+
+    lines = []
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Subscript):
+            table, key = node.value, node.slice
+        elif (
+            isinstance(node, ast.Call)
+            and node.args
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("get", "setdefault", "pop")
+        ):
+            table, key = node.func.value, node.args[0]
+        else:
+            continue
+        name = (_dotted_name(table) or "").lower()
+        if ("cache" in name or "locks" in name) and is_raw(key):
+            if not _normalizes_before(fn, node.lineno):
+                lines.append(node.lineno)
+    return min(lines, default=None)
 
 
 def scan_source_for_multigpu_hazards(source: str, filename: str = "<string>") -> list[tuple[str, int, str]]:
     """Return (rule_id, lineno, message) violations for multi-GPU AST tripwires."""
     tree = ast.parse(source, filename=filename)
+    aliases = _import_aliases(tree)
     violations: list[tuple[str, int, str]] = []
 
-    fn_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            fn_defs[node.name] = node
+    def report(rule: str, lineno: int, message: str) -> None:
+        violations.append((rule, lineno, f"{filename}:{lineno}: {message}"))
 
-    # Track private wrapper caches `name = cache(fn)` where fn takes a device param.
-    private_device_caches: dict[str, int] = {}
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            target_name = node.targets[0].id
-            wrapped = _unwrap_cache_call(node.value)
-            if wrapped is not None and wrapped in fn_defs and _has_device_param(fn_defs[wrapped]):
-                if not target_name.startswith("_"):
-                    violations.append((
-                        "unnormalized-device-cache",
-                        node.lineno,
-                        f"{filename}:{node.lineno}: public cached wrapper {target_name!r} wraps "
-                        f"device-taking {wrapped!r} without normalizing torch.device",
-                    ))
-                else:
-                    private_device_caches[target_name] = node.lineno
+    # Every definition, since methods and functions often share a name.
+    fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+
+    # Private caches keyed by a raw device: callers must normalize the device first.
+    private_device_caches: set[str] = set()
+
+    # Dict caches keyed by a device parameter.
+    for fn in fns:
+        name = fn.name
+        lineno = _raw_device_key_line(fn)
+        if lineno is None:
+            continue
+        if name.startswith("_"):
+            private_device_caches.add(name)
+        else:
+            report("unnormalized-device-cache", lineno,
+                   f"{name!r} keys a dict cache by an un-normalized torch.device")
+
+    # Wrapper caches `name = cache(fn)` where fn takes a device, at any depth.
+    stored: dict[ast.AST, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if len(targets) == 1 and (target := _dotted_name(targets[0])) is not None:
+                stored[node.value] = target.rsplit(".", 1)[-1]
+    for node in ast.walk(tree):
+        wrapped = _unwrap_cache_call(node, aliases)
+        if not any(f.name == wrapped and _device_params(f) for f in fns):
+            continue
+        if stored.get(node, "").startswith("_"):
+            private_device_caches.add(stored[node])
+        else:
+            report("unnormalized-device-cache", node.lineno,
+                   f"public or unnamed cache wraps device-taking {wrapped!r} "
+                   "without normalizing torch.device")
 
     class _Visitor(ast.NodeVisitor):
         def __init__(self) -> None:
             self._cuda_device_depth = 0
             self._fn_stack: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
 
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-            self._check_fn_decorators(node)
+        def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            if _device_params(node) and any(
+                _is_cache_decorator(dec, aliases) for dec in node.decorator_list
+            ):
+                report("unnormalized-device-cache", node.lineno,
+                       f"@cache/@lru_cache directly decorates device-taking function "
+                       f"{node.name!r}; normalize torch.device before caching")
+            # A nested function can run after the enclosing device guard has exited.
+            depth, self._cuda_device_depth = self._cuda_device_depth, 0
             self._fn_stack.append(node)
             self.generic_visit(node)
             self._fn_stack.pop()
+            self._cuda_device_depth = depth
 
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self._check_fn_decorators(node)
-            self._fn_stack.append(node)
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:
+            depth, self._cuda_device_depth = self._cuda_device_depth, 0
             self.generic_visit(node)
-            self._fn_stack.pop()
-
-        def _check_fn_decorators(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-            if _has_device_param(node):
-                for dec in node.decorator_list:
-                    if _is_cache_decorator(dec):
-                        violations.append((
-                            "unnormalized-device-cache",
-                            node.lineno,
-                            f"{filename}:{node.lineno}: @cache/@lru_cache directly decorates "
-                            f"device-taking function {node.name!r}; normalize torch.device before caching",
-                        ))
+            self._cuda_device_depth = depth
 
         def visit_With(self, node: ast.With) -> None:
-            entering = any(_is_cuda_device_context(item) for item in node.items)
+            entering = any(_is_cuda_device_context(item, aliases) for item in node.items)
             for item in node.items:
-                self.visit(item.context_expr)
-                if item.optional_vars is not None:
-                    self.visit(item.optional_vars)
+                self.visit(item)
             if entering:
                 self._cuda_device_depth += 1
             try:
@@ -165,74 +231,63 @@ def scan_source_for_multigpu_hazards(source: str, filename: str = "<string>") ->
                     self._cuda_device_depth -= 1
 
         def visit_Call(self, node: ast.Call) -> None:
-            name = _dotted_name(node.func)
+            name = _resolved_name(node.func, aliases)
+            last = name.rsplit(".", 1)[-1] if name is not None else None
+            keywords = {kw.arg: kw.value for kw in node.keywords}
+            enclosing = self._fn_stack[-1] if self._fn_stack else None
+            unguarded = self._cuda_device_depth == 0
 
             # Rule 1: Ban bare is_current_stream_capturing() outside with torch.cuda.device(...).
-            if name == "is_current_stream_capturing" or (
-                name is not None and name.endswith(".is_current_stream_capturing")
-            ):
-                if self._cuda_device_depth == 0:
-                    violations.append((
-                        "bare-capture-query",
-                        node.lineno,
-                        f"{filename}:{node.lineno}: {name}() called outside with torch.cuda.device(...)",
-                    ))
+            if last == "is_current_stream_capturing" and unguarded:
+                report("bare-capture-query", node.lineno,
+                       f"{name}() called outside with torch.cuda.device(...)")
 
-            # Rule 2: Ban unindexed "cuda" literals in device construction / allocation / .to().
+            # Rule 2: Ban unindexed "cuda" in device construction, allocation, .to() and .cuda().
             if name in ("torch.device", "device"):
-                if len(node.args) == 1 and not node.keywords and _is_cuda_literal(node.args[0]):
-                    violations.append((
-                        "unindexed-cuda-literal",
-                        node.lineno,
-                        f"{filename}:{node.lineno}: unindexed torch.device('cuda') literal",
-                    ))
+                kind = node.args[0] if node.args else keywords.get("type")
+                if kind is not None and _is_cuda_literal(kind):
+                    if len(node.args) < 2 and "index" not in keywords:
+                        report("unindexed-cuda-literal", node.lineno,
+                               "unindexed torch.device('cuda') literal")
             if isinstance(node.func, ast.Attribute) and node.func.attr == "to":
                 if node.args and _is_cuda_literal(node.args[0]):
-                    violations.append((
-                        "unindexed-cuda-literal",
-                        node.lineno,
-                        f"{filename}:{node.lineno}: unindexed .to('cuda') literal",
-                    ))
-            for kw in node.keywords:
-                if kw.arg == "device" and _is_cuda_literal(kw.value):
-                    violations.append((
-                        "unindexed-cuda-literal",
-                        node.lineno,
-                        f"{filename}:{node.lineno}: unindexed device='cuda' keyword literal",
-                    ))
+                    report("unindexed-cuda-literal", node.lineno, "unindexed .to('cuda') literal")
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "cuda":
+                if not node.args and "device" not in keywords:
+                    report("unindexed-cuda-literal", node.lineno,
+                           ".cuda() without an explicit device")
+            if "device" in keywords and _is_cuda_literal(keywords["device"]):
+                report("unindexed-cuda-literal", node.lineno,
+                       "unindexed device='cuda' keyword literal")
 
             # Rule 3: Ban raw set_device / set_stream calls (must use context managers).
-            if name is not None and (
-                name in ("set_device", "set_stream")
-                or name.endswith(".set_device")
-                or name.endswith(".set_stream")
-            ):
-                violations.append((
-                    "raw-device-or-stream-setter",
-                    node.lineno,
-                    f"{filename}:{node.lineno}: raw {name}() call banned; use context manager",
-                ))
+            if last in ("set_device", "set_stream"):
+                report("raw-device-or-stream-setter", node.lineno,
+                       f"raw {name}() call banned; use context manager")
 
-            # Rule 4b: Calls to private cache(fn) wrapping a device-taking function must normalize first.
-            if isinstance(node.func, ast.Name) and node.func.id in private_device_caches:
-                enclosing = self._fn_stack[-1] if self._fn_stack else None
-                has_norm = False
-                if enclosing is not None:
-                    for sub in ast.walk(enclosing):
-                        if (
-                            isinstance(sub, ast.Call)
-                            and _dotted_name(sub.func) == "_normalize_device"
-                            and getattr(sub, "lineno", 10**9) < node.lineno
-                        ):
-                            has_norm = True
-                            break
-                if not has_norm:
-                    violations.append((
-                        "unnormalized-device-cache",
-                        node.lineno,
-                        f"{filename}:{node.lineno}: call to device cache {node.func.id!r} "
-                        f"without prior _normalize_device()",
-                    ))
+            # Rule 4: Ban reliance on the current device or a literal device index.
+            no_device = not node.args and "device" not in keywords
+            if name == "torch.cuda.current_device":
+                if enclosing is None or enclosing.name != "_normalize_device":
+                    report("implicit-current-device", node.lineno,
+                           "current_device() outside _normalize_device()")
+            if name in ("torch.cuda.current_stream", "torch.cuda.Stream") and no_device and unguarded:
+                report("implicit-current-device", node.lineno,
+                       f"{name}() without a device outside with torch.cuda.device(...)")
+            if name == "torch.cuda.device":
+                index = node.args[0] if node.args else keywords.get("device")
+                if isinstance(index, ast.Constant) and isinstance(index.value, int):
+                    report("hard-coded-device", node.lineno,
+                           f"torch.cuda.device({index.value}) pins one GPU")
+
+            # Rule 5: Calls to a private device cache must normalize first, or pass the
+            # obligation on to their own callers by being such a cache themselves.
+            if last in private_device_caches and not (
+                enclosing is not None and enclosing.name in private_device_caches
+            ):
+                if not _normalizes_before(enclosing, node.lineno):
+                    report("unnormalized-device-cache", node.lineno,
+                           f"call to device cache {last!r} without prior _normalize_device()")
 
             self.generic_visit(node)
 
@@ -304,6 +359,203 @@ def test_src_ast_multigpu_lint_planted_negative_controls():
         "planted_unnormalized_private_cache.py",
     )
     assert [r for r, _, _ in v4b] == ["unnormalized-device-cache"]
+
+
+_BARE = "bare-capture-query"
+_CUDA = "unindexed-cuda-literal"
+_SETTER = "raw-device-or-stream-setter"
+_CURRENT = "implicit-current-device"
+_CACHE = "unnormalized-device-cache"
+
+
+@pytest.mark.parametrize(
+    "rules, source",
+    [
+        ([_CUDA] * 2, "def f(x):\n    return x.cuda(), x.cuda(non_blocking=True)\n"),
+        ([], "def f(x, d):\n    return x.cuda(d), x.cuda(device=d)\n"),
+        ([_CUDA], "import torch\nd = torch.device(type='cuda')\n"),
+        ([], "import torch\nd = torch.device(type='cuda', index=1)\n"),
+        ([_SETTER], "from torch.cuda import set_device as pick\npick(1)\n"),
+        ([_SETTER], "from torch.cuda import set_stream as use\ndef f(s):\n    use(s)\n"),
+        ([_BARE], "from torch.cuda import is_current_stream_capturing as busy\nbusy()\n"),
+        ([_CURRENT] * 3, "import torch as t\nt.cuda.current_device()\n"
+                         "t.cuda.current_stream()\nt.cuda.Stream()\n"),
+        ([], "import torch\ndef _normalize_device(d):\n    return torch.cuda.current_device()\n"),
+        ([], "import torch\ndef f(d):\n    torch.cuda.current_stream(d)\n"
+             "    torch.cuda.Stream(device=d)\n"
+             "    with torch.cuda.device(d):\n        torch.cuda.Stream()\n"),
+        (["hard-coded-device"], "from torch import cuda as c\nwith c.device(0):\n    pass\n"),
+        ([_BARE] * 2, "import torch\ndef f(d):\n    with torch.cuda.device(d):\n"
+                      "        def later():\n"
+                      "            return torch.cuda.is_current_stream_capturing()\n"
+                      "        return later, lambda: torch.cuda.is_current_stream_capturing()\n"),
+        ([_CACHE], "from functools import lru_cache as memo\n@memo(maxsize=2)\n"
+                   "def f(device):\n    return device\n"),
+        ([_CACHE] * 3, "import functools\ndef _probe(device):\n    return device\n"
+                       "class A:\n    public = functools.cache(_probe)\n"
+                       "def f():\n    return functools.lru_cache(maxsize=1)(_probe)\n"
+                       "if True:\n    exported = functools.cache(_probe)\n"),
+        ([_CACHE], "import functools\ndef _probe(device):\n    return device\n"
+                   "class A:\n    def __init__(self):\n"
+                   "        self._cached = functools.cache(_probe)\n"
+                   "    def f(self, device):\n        return self._cached(device)\n"),
+        # Annotations that are not a plain dotted name.
+        *(
+            ([_CACHE], "from functools import lru_cache\n@lru_cache\n"
+                       f"def table(target: {annotation}):\n    return target\n")
+            for annotation in ("torch.device | None", "Optional[torch.device]", "'torch.device'")
+        ),
+        # A later definition of the same name must not hide an earlier one.
+        ([_CACHE], "_cache = {}\ndef probe(device):\n    _cache[device] = 1\n"
+                   "class A:\n    def probe(self):\n        return 1\n"),
+        ([_CACHE], "import functools\ndef _probe(device):\n    return device\n"
+                   "public = functools.cache(_probe)\n"
+                   "class A:\n    def _probe(self):\n        return 1\n"),
+        ([_CACHE], "_cache = {}\ndef probe(device):\n    _cache[device] = 1\n"),
+        ([_CACHE], "_cache = {}\ndef probe(device, walk):\n    key = (device, walk)\n"
+                   "    return _cache.get(key)\n"),
+        ([_CACHE], "_cache = {}\ndef _probe(device):\n    return _cache.get(device)\n"
+                   "def f(device):\n    return _probe(device)\n"),
+        ([], "_cache = {}\ndef _probe(device):\n    return _cache.get(device)\n"
+             "def f(device):\n    device = _normalize_device(device)\n    return _probe(device)\n"),
+    ],
+)
+def test_src_ast_multigpu_lint_widened_controls(rules, source):
+    found = scan_source_for_multigpu_hazards(source, "planted.py")
+    assert [r for r, _, _ in found] == rules, found
+
+
+# ---------------------------------------------------------------------------
+# CPU checks of the operator census and replay keys (the replay itself needs two GPUs)
+# ---------------------------------------------------------------------------
+
+
+def _load_audit():
+    spec = importlib.util.spec_from_file_location("multigpu_audit_under_test", AUDIT_SCRIPT)
+    audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit)
+    return audit
+
+
+def test_replay_signature_separates_layouts_aliases_and_scalars():
+    audit = _load_audit()
+
+    def key(*args, op="aten.add.Tensor"):
+        return audit._signature(op, args, {})
+
+    base = torch.arange(64, dtype=torch.float32)
+    grid = base.reshape(8, 8)
+    calls = [
+        key(grid, grid.clone()),
+        key(grid, grid),  # shared storage
+        key(grid.t(), grid.clone()),  # strides
+        key(base[:4], base[:4].clone()),  # shape
+        key(base[1:5], base[:4].clone()),  # storage offset alignment
+        key(grid, 1.0),
+        key(grid, 2.0),  # scalar value
+        key(grid, [1, 2, 3, 4, 5]),
+        key(grid, [1, 2, 3, 4, 6]),  # beyond the first four list entries
+    ]
+    assert len(set(calls)) == len(calls)
+
+    select = "aten.select.int"
+    assert key(grid, 0, 3, op=select) == key(grid, 0, 5, op=select)  # one path per view
+    assert key(grid, 0, 3, op=select) != key(grid, 1, 3, op=select)
+
+
+def test_replay_clone_keeps_layout_and_shared_storage():
+    audit = _load_audit()
+    base = torch.arange(32, dtype=torch.float32)
+    view = base[3:19].reshape(4, 4).t()
+    (a, b), kwargs = audit._clone_call((view, base), {"out": base[1:3]})
+    assert torch.equal(a, view) and torch.equal(b, base) and torch.equal(kwargs["out"], base[1:3])
+    assert a.stride() == view.stride() and a.storage_offset() == view.storage_offset()
+    shared = {t.untyped_storage().data_ptr() for t in (a, b, kwargs["out"])}
+    assert len(shared) == 1 and base.untyped_storage().data_ptr() not in shared
+    a.zero_()
+    assert b[3].item() == 0 and base[3].item() == 3
+
+
+def test_profiler_ops_are_all_recorded_by_the_dispatch_census():
+    """Calibrate the census diff on the eager CPU VJP, then plant unrecorded ops."""
+    from torch.profiler import ProfilerActivity, profile
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    audit = _load_audit()
+    samples: dict = {}
+    recorded: set[str] = set()
+
+    class _Census(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            recorded.add(str(func))
+            if str(func) in audit._BACKWARD_IN_PLACE:
+                signature = audit._signature(str(func), args, kwargs)
+                samples[signature] = (func, *audit._clone_call(args, kwargs))
+            return func(*args, **kwargs)
+
+    generator = torch.Generator().manual_seed(7)
+    estimate, target = torch.rand(2, 2, 512, generator=generator) - 0.5
+
+    def vjp():
+        leaf = estimate.clone().requires_grad_(True)
+        zimtohrli(leaf, target, backend="torch").sum().backward()
+
+    with _Census():
+        vjp()
+    with profile(activities=[ProfilerActivity.CPU]) as prof:
+        vjp()
+    events = prof.events()
+    assert audit._unrecorded_profiler_ops(events, recorded) == []
+
+    # A CUDA kernel can call ops inside an in-place write that the CPU profile lacks.
+    writes = {f"aten::{name}" for name, _ in audit._BACKWARD_IN_PLACE.values()} | {"aten::add_"}
+    inside = [
+        SimpleNamespace(name="aten::kernel_inner", cpu_parent=e) for e in events if e.name in writes
+    ]
+    assert {e.cpu_parent.name for e in inside} == writes
+    assert audit._unrecorded_profiler_ops([*events, *inside], recorded) == []
+
+    # gather, clamp, le and where each call an idle op such as aten::to inside.
+    # unfold_backward calls as_strided directly and then runs its own kernel.
+    dropped = ["addcmul.default", "gather.default", "clamp.default", "le.Scalar", "where.self"]
+    for op in [*dropped, "unfold_backward.default"]:
+        name = op.split(".")[0]
+        kept = {r for r in recorded if not r.startswith(f"aten.{name}.")}
+        assert kept != recorded, op
+        missed = audit._unrecorded_profiler_ops(events, kept)
+        assert f"aten::{name}" in missed, (op, missed)
+
+    # CUDA gather and scatter kernels call as_strided; recording it must not cover them.
+    for name in ("gather", "scatter_add"):
+        names = {f"aten::{name}", f"aten::{name}_"}
+        viewed = [
+            SimpleNamespace(name="aten::as_strided", cpu_parent=e)
+            for e in events
+            if e.name in names
+        ]
+        assert viewed, name
+        kept = {r for r in recorded if r.split(".")[1] not in (name, f"{name}_")}
+        kept.add("aten.as_strided.default")
+        missed = audit._unrecorded_profiler_ops([*events, *viewed], kept)
+        assert {e.cpu_parent.name for e in viewed} <= set(missed), (name, missed)
+
+    # Without its recorded twin, an in-place backward write is reported too.
+    for twin, (name, _) in audit._BACKWARD_IN_PLACE.items():
+        missed = audit._unrecorded_profiler_ops(events, recorded - {twin})
+        assert f"aten::{name}" in missed, (twin, missed)
+
+    # The census replays those in-place forms on the operands of the twins.
+    replayed = set()
+    for op_name, func, args, kwargs in audit._backward_in_place_replays(samples):
+        twin = next(t for t, (n, _) in audit._BACKWARD_IN_PLACE.items() if f".{n}." in op_name)
+        out_args, out_kwargs = audit._clone_call(args, kwargs)
+        out = getattr(getattr(torch.ops.aten, twin.split(".")[1]), twin.split(".")[2])(
+            *out_args, **out_kwargs
+        )
+        assert torch.equal(func(*audit._clone_call(args, kwargs)[0], **kwargs), out), op_name
+        replayed.add(op_name)
+    assert replayed == {"aten.scatter_.src", "aten.scatter_add_.default"}
 
 
 # ---------------------------------------------------------------------------
@@ -423,6 +675,25 @@ def test_multigpu_required_env_hard_fails_when_under_2_gpus(monkeypatch):
     monkeypatch.setenv("TORCHZIMTOHRLI_MULTIGPU_REQUIRED", "1")
     with pytest.raises(pytest.fail.Exception, match="TORCHZIMTOHRLI_MULTIGPU_REQUIRED=1"):
         _require_two_distinct_gpus()
+
+
+@pytest.mark.parametrize("cells", ["", " , "])
+def test_audit_refuses_an_empty_cell_list(monkeypatch, capsys, cells):
+    spec = importlib.util.spec_from_file_location("multigpu_audit_cli", AUDIT_SCRIPT)
+    audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit)
+    ran = []
+    monkeypatch.setattr(audit, "run_worker", lambda selected, **options: ran.append(selected) or 0)
+    monkeypatch.setattr(sys, "argv", ["multigpu_audit.py", "--worker", "--cells", cells])
+    with pytest.raises(SystemExit) as stopped:
+        audit.main()
+    assert stopped.value.code == 2 and ran == []
+    assert "check nothing" in capsys.readouterr().err
+    # A named cell, or the packaging check on its own, still reaches the worker.
+    for arguments, selected in ((["--cells", "p0_3"], ["p0_3"]), (["--cells", cells, "--check-dist"], [])):
+        monkeypatch.setattr(sys, "argv", ["multigpu_audit.py", "--worker", *arguments])
+        assert audit.main() == 0
+        assert ran.pop() == selected
 
 
 def test_p0_1_device_context_differential_sweep_and_vjp():

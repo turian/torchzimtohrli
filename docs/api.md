@@ -7,13 +7,14 @@ the input device, where lower means perceptually closer. It and
 and the clean reference second (`higher_is_better=False`). For DSP workflows
 that prefer explicit reference and degraded roles, we expose the strictly
 keyword-only diagnostic helper
-`zimtohrli_details(*, reference, degraded, fs=48_000, channel_dim=None, channel_reduction="mean", backend="auto")`.
-It rejects positional arguments with `TypeError` and returns a typed
+`zimtohrli_details(*, reference, degraded, fs=48_000, channel_dim=None, channel_reduction="mean", backend="auto", return_alignment=False)`.
+It rejects positional arguments with `TypeError` and by default returns a typed
 `ZimtohrliDetails(distance, mos, channel_distances, sample_rate)` named tuple.
 These scores summarize whole pairs. Even with equal input lengths, alignment
 can stop before one side reaches its last frame. We [check time-window
 support](alignment.md#does-every-time-window-have-an-aligned-step) separately
-and mark a window with no aligned steps as missing.
+and mark a window with no aligned steps as missing. We request the
+[alignment](#inspecting-the-alignment) in the same scoring pass.
 We also expose `zimtohrli_to_mos(distance)` for Google's approximate 1–5 MOS
 curve from pinned `cpp/zimt/mos.h` (`bca3c9cd`).
 
@@ -48,14 +49,58 @@ pooled = zimtohrli(pairs_deg, pairs_ref, fs=48_000, channel_dim=-2, channel_redu
 assert channels.shape == (2, 1) and pooled.shape == (2,)
 ```
 
+## Inspecting the alignment
+
+Releases after 0.9.5 accept `return_alignment=True` and return
+`(details, alignment)`. Release 0.9.5 raises `TypeError` for this option.
+We have not yet included the option or its result types in the interface we
+plan to keep stable in 1.x. The ordinary scores use the same alignment and reduction. The extra tensors
+are detached and stay on the input device. For a channel score shape of
+`[..., C]` we keep `C=1` even for mono. The padded path capacity `P` can
+vary with input length. `valid_steps` and `last_frames` are properties, so
+they do not appear when we unpack the tuple.
+
+| Field | Shape | Meaning |
+| --- | --- | --- |
+| `lengths` | `[..., C]` | Number of valid steps including repeats |
+| `paths` | `[..., C, P, 2]` | Ordered zero-based (reference, degraded) frame indices, padded with `(-1, -1)` |
+| `valid_steps` | `[..., C, P]` | True only for the first `lengths` steps |
+| `last_frames` | `[..., C, 2]` | Last valid pair of indices |
+| `step_similarity` | `[..., C, P]` | Unclamped float64 mean of the 128 NSIM products per step, padded with NaN |
+| `sample_count`, `hop_samples` | integers | Input samples per channel and the 564-sample spacing between frame labels |
+
+We choose an explicit clock in `alignment.windows(count, clock=...)`.
+We use `"reference"` or `"degraded"` for a given signal and `"later"` only
+for joint progress, which assigns each step to the larger index.
+We split the full duration into `count` equal half-open intervals, with
+one to `sample_count` windows. Frame `i` belongs to interval
+`(i * hop_samples * count) // sample_count`.
+
+All window fields have shape `[..., C, count]`. We count repeated
+assignments in `step_counts` and distinct frame labels in `visited_frames`.
+We compare the latter with `total_frames` for partial coverage.
+`has_steps` means at least one step contributed. A window can have
+no frame label at all when we choose very fine intervals.
+
+`mean_similarity` averages the step similarities in each window. Empty
+windows have NaN. To reproduce the per-channel reduction, weight nonempty
+windows by step count, narrow the mean to float32, clamp it to [0, 1]
+and subtract it from one. Regrouping additions can change rounding.
+Use `details` for the original score and for channel pooling. A window
+summary retains context from elsewhere in the clip. We have no calibration
+for local perceptual quality.
+
 ## Automatic execution
 
 We call `zimtohrli(preds, target)` on either device. The keyword-only
 `backend="auto"` selects the forward CUDA kernels for complete waveforms
 of at least 4,096 samples when the device, NVRTC bindings and PyTorch
 loader support them. The stateful metric and reference-first helpers
-share this selection. We use ordinary PyTorch on CPU, for smaller clips,
-for explicit chunking and while tracking reverse or forward derivatives.
+share this selection. For ordinary reverse mode we select the forward
+kernels and [two gradient kernels](filterbank.md#cuda-backward) from 256
+samples. We use ordinary PyTorch on CPU, for smaller clips, for explicit
+chunking, inside saved-tensor hooks and transforms, and for forward-mode
+derivatives.
 We never move a waveform to the CPU to select an implementation.
 
 For a controlled comparison, `zimtohrli`, `zimtohrli_details`, and `Zimtohrli` accept
@@ -65,28 +110,35 @@ requires CUDA and rejects active gradient tracking. We use the CUDA bindings shi
 Linux `x86_64` PyTorch 2.14.1+cu130 environment and its private module loader.
 We compile the three front-end kernels together and the
 [alignment walk](alignment.md) separately, each on first use per device.
-Both target device SASS (CUBIN, `--gpu-architecture=sm_XY` via `nvrtcGetCUBIN`),
+The first gradient call also compiles the two gradient kernels.
+With a default install on Linux x86-64, the kernels need PyTorch 2.10.0 or later and Python below 3.15. Otherwise scores and gradients use the slower PyTorch operations without a warning.
+All three modules target device SASS (CUBIN, `--gpu-architecture=sm_XY` via `nvrtcGetCUBIN`),
 so a host driver older than the bundled NVRTC within the same CUDA major
 release needs no PTX JIT step.
 
 Before any module load, we compare `cuDriverGetVersion` against
 `nvrtcVersion` and inspect `nvrtcGetSupportedArchs`. `backend="auto"` falls
-back in three cases.
+back with a warning in four cases.
 
 - The host driver is incompatible. This covers an older CUDA major release for
   SASS/CUBIN, an older major.minor release on PTX fallback, or an unreadable
   driver version.
 - NVRTC does not support the GPU architecture (`sm_XY`).
 - A non-OOM NVRTC compilation or module load failure occurs, for either the
-  front-end kernels or the separate alignment walk kernel.
+  front-end, gradient or alignment walk kernels.
+- The device, driver or NVRTC query itself fails, or NVRTC returns a malformed
+  version.
 
-In each case `backend="auto"` caches the failure per normalized device, emits a single
-`UserWarning` naming the driver version, NVRTC version and architecture, and
-falls back cleanly to the eager `"torch"` CUDA path. Explicit
+In each case `backend="auto"` caches the first failure per normalized device, emits a
+single `UserWarning` with the reason, and falls back cleanly to the eager
+`"torch"` CUDA path. The warning names the driver version, NVRTC version and
+architecture where we could read them. After a query failure it gives the
+query's error instead. A failure that occurs once also stays cached until the
+process restarts. Explicit
 `backend="cuda_fused"` and direct private calls always raise a `RuntimeError`.
 Set `TORCHZIMTOHRLI_STRICT_CUDA_FUSED=1` to make `backend="auto"` fail closed
 with a `RuntimeError` instead of falling back, for example in CI or
-verification. Transient NVRTC/CUDA out-of-memory errors and runtime execution
+verification. This covers gradients that would use the kernels as well as scores. Transient NVRTC/CUDA out-of-memory errors and runtime execution
 errors always propagate without warning or cache poisoning.
 
 We launch on the current stream. CUDA
@@ -106,12 +158,24 @@ as well as internal `_api.distance` and `_api.distance_batch`)
 is also decorated with `@torch.compiler.disable`. Under
 `torch.compile(..., fullgraph=False)` (the default), outer model and loss
 operations compile around a clean graph break while torchzimtohrli executes
-eagerly with bitwise forward and backward parity. Under
-`torch.compile(..., fullgraph=True)`, TorchDynamo raises
-`torch._dynamo.exc.Unsupported` naming the disabled boundary instead of
-unrolling recurrences or contracting floating-point operations. No global
-precision or determinism setting changes. See the
+eagerly with bitwise forward and backward parity. With `fullgraph=True`,
+compiled user code that calls a scoring entry point raises
+`torch._dynamo.exc.Unsupported`, naming the disabled boundary. Compiling an
+entry point itself, as in `torch.compile(zimtohrli, fullgraph=True)`, leaves
+nothing to trace: PyTorch 2.13 and later raise `RuntimeError` ("found no
+compiled frames"), 2.7 to 2.12 run it eagerly without an error, and releases
+before 2.7 raise `torch._dynamo.exc.Unsupported`.
+We never unroll recurrences or contract floating-point operations, and no
+global precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
+
+On PyTorch 2.8 to 2.11, do not compile a `torch.func.jacrev` call whose function
+has a graph break followed by more arithmetic, as with our score inside a larger
+loss. It can return an all-zero Jacobian without an error, and later compiled
+`jacrev` calls in the same process then return zero too. The error is in PyTorch
+and also appears without our package. We measured it on CPU with
+`backend="aot_eager"` on 2.8.0, 2.9.1, 2.10.0 and 2.11.0. Versions 2.12.1 to
+2.16.0 were right, and we did not measure versions before 2.8.0.
 
 ## Shapes and units
 
@@ -209,6 +273,13 @@ channel lanes are independent to the bit, we compute per-example gradients in
 one backward pass through `zimtohrli(preds, target).sum()` (or
 `zimtohrli(preds, target, channel_dim=-2).sum()`).
 
+Inside any saved-tensor hook, including non-reentrant
+`torch.utils.checkpoint.checkpoint` and `torch.autograd.graph.save_on_cpu`, we
+use the graph that PyTorch records. A checkpoint therefore takes the same path
+in its forward pass and its recomputation. These calls do not get the speed or
+memory savings of the [CPU adjoint](filterbank.md#cpu-backward) or the speed of
+the [CUDA gradient kernels](filterbank.md#cuda-backward).
+
 The `B*C*T <= 16,384` autograd cap bounds only **primal input elements** for a
 single first-order forward or reverse pass. Dense transforms (`jacrev`,
 `jacfwd`, `hessian`) can cost much more. For `N = B*C*T` primal variables,
@@ -233,8 +304,9 @@ and use `F` allocated frames per waveform.
   per launch up to 226.45 MiB. For up to 28 lanes above this cap, we
   split the lanes into bounded balanced chunks of `L_c` lanes and release
   each grid before the next chunk. We keep the rolling PyTorch walk for
-  inputs above 28 lanes beyond 681 frames, for gradient tracking and for
-  other layouts. A padded path can reserve `2*F-1`
+  inputs above 28 lanes beyond 681 frames, for gradients that do not use
+  the [CUDA gradient kernels](filterbank.md#cuda-backward) and for other
+  layouts. A padded path can reserve `2*F-1`
   positions per lane. Each float32 [NSIM](nsim.md) field at this capacity
   occupies about 42.5 MiB at the forward limits.
 - Reverse mode can save operands for every sample even with chunked
@@ -248,19 +320,19 @@ remain [unmeasured for the release](https://github.com/turian/torchzimtohrli/iss
 
 ## Recovering the running mean
 
-With `Zimtohrli` we accumulate `sum_distance` in `torch.float64` regardless of
-the global default dtype, so large totals do not round away small scores.
-`compute()` and `forward()` return `torch.float32` means. We count a batch only
+`compute()` returns the running mean of `Zimtohrli`. We count a batch only
 after scoring succeeds.
 
 Each call to
-`metric.update(preds, target)`, `metric(preds, target)` or
-`metric.merge_state(...)` is all-or-nothing. If it raises, including
+`metric.update(preds, target)`, `metric(preds, target)`,
+`metric.merge_state(...)` or `metric.reset()` is all-or-nothing. If it raises, including
 through a `KeyboardInterrupt`, it either takes full effect or restores the
 previous local sum, waveform count, successful update count, cached results
 and PyTorch grad mode (`torch.is_grad_enabled()`) in a single dictionary
 update before propagating the exception. An interrupt that arrives
 after the state is committed still raises, with the batch already counted.
+A caller inside `torch.inference_mode()` keeps that mode until its own block
+ends, and an interrupt does not leave the thread in it afterwards.
 A second interrupt that arrives on entry to the restoration handler before
 that assignment runs can skip restoration altogether. In the worst case,
 during `forward`, this leaves the metric in TorchMetrics' temporary empty
@@ -275,7 +347,9 @@ atomically, leaving prior state and `_computed` untouched. Direct
 `metric.load_state_dict(..., strict=True)` calls also roll back atomically on
 unexpected or missing keys, preserving prior totals and cached results. When
 `Zimtohrli` is loaded as a submodule through an outer `nn.Module.load_state_dict(..., strict=True)`,
-invalid `Zimtohrli` entries still fail atomically before mutating the metric,
+invalid `Zimtohrli` entries still fail atomically before mutating the metric.
+Atomicity holds per metric, not per `load_state_dict` call: another metric under
+the same parent can load while this one is rejected. Also,
 but PyTorch provides no cross-submodule rollback if `Zimtohrli`'s own entries
 are valid and the parent call later raises `RuntimeError` for a parent or
 sibling unexpected/missing key. Persistent metrics report absent state keys
@@ -292,6 +366,15 @@ addition and `float64` sum finiteness before committing and raises
 batch sum (including `NaN`) with `ValueError`. Cross-rank reductions in `sync()`
 and synchronized `compute()` also raise `OverflowError` on count or sum overflow
 and restore the local state.
+
+While a metric is synced, `update()`, `forward()`, `merge_state()` and
+`load_state_dict()` raise an error, because `unsync()` restores the earlier
+local totals and would drop the change. With `sync_on_compute=False`,
+`compute()` returns the global mean for as long as the metric is synced, and
+the local mean again after `unsync()` or `sync_context()`. This differs from
+TorchMetrics' own metrics such as `MeanMetric`. They can return a mean cached
+before the sync, end the sync when `compute()` returns, and accept an
+`update()` that is then lost.
 
 A new forward call returns its batch mean with its
 own gradient path attached and stores a detached copy in `_forward_cache`.
@@ -323,8 +406,8 @@ checkpoint across ranks before resuming.
 ## Mixed precision, collections and distributed training
 
 `Zimtohrli` accumulates `sum_distance` in `torch.float64` and counts waveforms
-in `torch.int64` `total`, while `compute()` returns a `torch.float32` scalar on
-the metric's device. Direct or parent module casts (`.half()`, `.bfloat16()`,
+in `torch.int64` `total`, whatever the global default dtype, while `compute()`
+and `forward()` return `torch.float32` means on the metric's device. Direct or parent module casts (`.half()`, `.bfloat16()`,
 `.float()`, `.double()`, `.type(...)`, `.to(dtype=...)`, combined
 `.to(device=..., dtype=...)`, `set_dtype(...)`) and `load_state_dict(...)`
 preserve `float64` `sum_distance`, `int64` `total` and `float32` cached
@@ -337,12 +420,16 @@ retains `float64` accumulation, `float32` results and finite gradients.
 We can group `Zimtohrli` inside `torchmetrics.MetricCollection` (for example
 `MetricCollection({"zimtohrli": Zimtohrli()})`) for `forward`, `update`,
 `compute`, `reset` and `clone`. Casts applied to the collection preserve the
-same `float64` and `int64` state dtypes. When placing multiple `Zimtohrli`
-instances with different `channel_dim`, `channel_reduction`, or `backend`
-options in one `MetricCollection`, pass `compute_groups=False`. TorchMetrics'
-default `compute_groups=True` merges metrics whose states match on the first
-batch (for example, mono `[B, 1, T]` audio) and then skips updating grouped
-peers on subsequent stereo `[B, 2, T]` batches.
+same `float64` and `int64` state dtypes. `Zimtohrli` instances with different
+settings, such as `channel_dim` or `channel_reduction`, keep separate totals
+in one collection. Only instances with the same settings share updates under
+TorchMetrics' default `compute_groups=True`. Instances that differ only in
+`compute_with_cache` or `dist_sync_fn` still share updates, and each returns the
+right result. Through 0.9.5, metrics whose states
+matched on the first batch (for example, mono `[B, 1, T]` audio) were merged
+whatever their settings, so those versions need `compute_groups=False`. A
+collection that one of them pickled after its first batch stays merged after
+loading, so we build a new collection instead.
 
 In distributed training we keep `Zimtohrli` outside
 `torch.nn.parallel.DistributedDataParallel` (DDP) as a separate per-rank metric
@@ -365,6 +452,32 @@ every rank enters the collective even when only a subset of ranks called
 `update()` since the previous `compute()` without `reset()`. Single-process
 `compute()` caching remains intact.
 
+With `dist_sync_on_step=True`, every `forward()` call synchronizes too, so every
+rank must make the same `forward()` and `compute()` calls in the same order. If one
+rank rejects a batch, catches the error and carries on, its next synchronization
+pairs with a different step on the other ranks. Later step means, and even
+`compute()`, can then be wrong without an error, or a rank can wait for the others
+until the process group times out. We therefore check inputs before
+`forward()` and agree across ranks to skip a step, or let the error stop the whole
+run. During evaluation with the default `dist_sync_on_step=False`, a rank may skip
+a batch: only `compute()` synchronizes, and it averages the waveforms that were
+accumulated.
+
+In DDP training outside `join()`, every rank must run backward at every step in
+either mode. If one rank skips a step, DDP combines gradients from different steps,
+and no error appears until a rank runs out of matching steps. A rank without clips
+can run backward on `model(x[:0]).sum()` when the model accepts an empty batch. That
+adds zero to the average.
+
+The value that `forward()` returns with `dist_sync_on_step=True` is the mean over
+all ranks, but its gradient covers only this rank's waveforms. DDP then averages
+those gradients, so using the value as the loss gives `1 / world_size` of the
+full-batch gradient. Multiplying it by `world_size` restores the full-batch
+gradient, for equal and unequal shards alike. This differs from the weight for a
+local batch mean, `world_size * local_count / global_count`. Every rank needs at
+least one clip for the step-synchronized loss, because `zimtohrli()` rejects an empty
+batch.
+
 When training with a local batch mean and DDP's default gradient averaging,
 we multiply the loss by `world_size * local_count / global_count` before
 backward so each waveform carries equal weight even on unequal shards.
@@ -386,6 +499,12 @@ affects calls made from backward hooks. Any
 `torch.autograd.Function.backward` also sees an active graph task and skips
 persistent state updates (`forward` still returns the batch mean, while
 `update` is a no-op).
+
+This guard covers only counting a batch. `merge_state`, `reset` and
+`load_state_dict` calls inside a checkpointed function run again during
+recomputation, so we call them outside it. Reading a saved tensor outside
+backward, for example `loss.grad_fn._saved_self`, also recomputes the region.
+The check does not catch that case, and the metric counts the batch again.
 
 Our [mixed-precision and distributed checks](../tests/test_metric_distributed.py)
 exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype

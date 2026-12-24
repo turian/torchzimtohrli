@@ -324,14 +324,77 @@ def test_public_entries_carry_compiler_disable_marker():
         assert getattr(fn, "_torchdynamo_disable", False) is True, f"{fn!r} missing compiler.disable"
         assert getattr(fn, "_torchdynamo_disable_msg", None) == _COMPILE_DISABLE_REASON
         assert getattr(fn, "_torchdynamo_disable_recursive", False) is True
-        orig = getattr(fn, "_torchdynamo_orig_callable", None)
-        assert callable(orig) and orig is not fn
+        # torch.compile(fn) would follow this attribute and trace the scorer.
+        assert not hasattr(fn, "_torchdynamo_orig_callable")
 
 
 @_REQUIRES_COMPILE
 def test_torch_compile_aot_eager_and_fullgraph_functional_with_planted_control():
     """Outer compiled ops around zimtohrli/distance/distance_batch match eager bitwise and reject fullgraph."""
     _run_compile_subprocess(_FUNCTIONAL_COMPILE_SCRIPT)
+
+
+_DIRECT_COMPILE_SCRIPT = r"""
+import torch
+from torchzimtohrli import zimtohrli, zimtohrli_details
+from torchzimtohrli._api import distance, distance_batch
+
+ref = torch.linspace(-0.75, 0.75, 16, dtype=torch.float32)
+est = (ref.roll(5) * 0.65).contiguous()
+
+graphs = []
+
+def backend(graph_module, example_inputs):
+    graphs.append(graph_module)
+    return graph_module.forward
+
+# Passing an entry point itself to torch.compile must not trace its internals.
+# With dynamic=True the traced scorer also raised a RecursionError.
+# With fullgraph=True there is no frame to compile. PyTorch 2.13 refuses that,
+# and 2.7 to 2.12 run the function eagerly. Before 2.7, torch.compile cannot skip
+# our wrapper's frame, so it rejects the disabled function the wrapper calls.
+version = tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2])
+refuses = version >= (2, 13)
+rejects = version < (2, 7)
+
+for dynamic in (False, True):
+    for name, fn, args, kwargs in [
+        ("zimtohrli", zimtohrli, (est, ref), {}),
+        ("zimtohrli_details", zimtohrli_details, (), {"reference": ref, "degraded": est}),
+        ("distance", distance, (ref, est), {}),
+        ("distance_batch", distance_batch, (ref[None, None], est[None, None]), {}),
+    ]:
+        torch._dynamo.reset()
+        out = torch.compile(fn, backend=backend, dynamic=dynamic)(*args, **kwargs)
+        want = fn(*args, **kwargs)
+        if name == "zimtohrli_details":
+            out, want = out.distance, want.distance
+        assert torch.equal(out, want), name
+        assert not graphs, f"{name}: torch.compile traced {len(graphs)} graphs inside the scorer"
+
+        torch._dynamo.reset()
+        whole = torch.compile(fn, backend=backend, dynamic=dynamic, fullgraph=True)
+        try:
+            out = whole(*args, **kwargs)
+        except RuntimeError as exc:
+            if rejects:
+                assert isinstance(exc, torch._dynamo.exc.Unsupported), f"{name}: {exc!r}"
+                # distance and distance_batch are reported under their own names.
+                assert f"<function {name} at" in str(exc), f"{name}: {exc!r}"
+            else:
+                assert refuses and "found no compiled frames" in str(exc), f"{name}: {exc!r}"
+        else:
+            assert not (refuses or rejects), f"{name}: expected RuntimeError from fullgraph=True"
+            if name == "zimtohrli_details":
+                out = out.distance
+            assert torch.equal(out, want), name
+        assert not graphs, f"{name}: fullgraph=True traced {len(graphs)} graphs inside the scorer"
+"""
+
+
+@_REQUIRES_COMPILE
+def test_compiling_an_entry_point_itself_traces_nothing():
+    _run_compile_subprocess(_DIRECT_COMPILE_SCRIPT)
 
 
 def test_compiler_disable_preserves_torch_func_and_forward_ad():

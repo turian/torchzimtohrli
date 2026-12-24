@@ -2,8 +2,8 @@
 
 ## Scope
 
-We [rehearse 0.9.5](https://github.com/turian/torchzimtohrli/issues/402)
-with the [paired verifier](https://github.com/turian/verifyzimtohrli/issues/481).
+[0.9.5](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5) is published, along with its
+[paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.5). We follow this guide for the next release.
 CI discards its archives. Public release needs a retained wheel and sdist, independent [artifact qualification](https://github.com/turian/verifyzimtohrli/issues/9) and owner approval on [the release tracking issue](https://github.com/turian/torchzimtohrli/issues/12).
 
 ## Which CUDA kernels do we ship?
@@ -19,10 +19,37 @@ Only runtime observations establish which code actually ran.
 
 We follow the [shared release procedure](https://github.com/turian/verifyzimtohrli/blob/main/docs/release.md#coordinate-the-pair)
 for matching version tags, worker timing, evidence and approvals.
-When bumping versions across the pair, we land verifyzimtohrli’s new version
-support in `src/bin/tie.rs` first, then pin that verifyzimtohrli commit SHA in
-[the CI workflow](../.github/workflows/ci.yml) alongside torchzimtohrli’s
-version bump so the installed-tie cross-check stays green.
+We bump the version in three steps so the installed-tie cross-check stays green.
+
+1. **verifyzimtohrli first.** We bump `Cargo.toml`, `Cargo.lock`,
+   `lakefile.toml` and `CITATION.cff`. `src/bin/tie.rs`, `src/bin/candidate.rs`
+   and `scripts/check_permissions.rs` accept the crate version on their own.
+   In each we add the outgoing version as a literal, because the bump
+   otherwise drops support for it. We update the version cases in
+   `tests/tie.rs`, `tests/candidate.rs` and `tests/permissions.rs`.
+2. **torchzimtohrli second.** We pin the merged verifyzimtohrli commit in
+   [the CI workflow](../.github/workflows/ci.yml) and bump these places in the
+   same change.
+   - `pyproject.toml`, then `uv.lock` with `make lock`.
+   - `version` in `CITATION.cff`, then the README citation with
+     `make update-citation`.
+   - `VERSION` in `tools/check_dist.py`.
+   - Every version in [the publisher](../.github/workflows/publish.yml),
+     [the staging workflow](../.github/workflows/stage.yml) and the
+     [publishing section](#publish-and-verify) below.
+   - The expected and rejected versions in `tests/test_dist.py`,
+     `tests/test_installed_tie.py`, `tests/test_publish.py` and
+     `tests/test_release.py`.
+3. **After publication.** The [installed-gradient check](https://github.com/turian/verifyzimtohrli/blob/main/src/bin/installed-gradient.rs)
+   names one published wheel by version and SHA-256, and its
+   [workflow](https://github.com/turian/verifyzimtohrli/blob/main/.github/workflows/pinned-claims.yml)
+   downloads that wheel from PyPI. We move both to the new wheel. We then
+   update the [support matrix](support-matrix.md), README, `docs/omnibus.md`
+   and `docs/packaging.md` with the published links and results.
+
+Before each step we search both repositories for the outgoing version with
+`git grep -nF "$OLD_VERSION"` to catch any place this list misses.
+
 The [publisher](../.github/workflows/publish.yml) requires the staged commit,
 the product tag and Torch main to agree. We land all changes before freezing
 the archives and keep main at that revision through the download check.
@@ -125,7 +152,8 @@ environments alongside the qualification receipts:
    fail-closed out-of-bounds negative control.
 4. **Multi-GPU device and stream isolation.** We run `tests/test_cuda_multigpu.py`
    on a multi-GPU host (`2×L40S` via `--gpu L40S:2`) with CUPTI device and
-   stream-ID assertions.
+   stream-ID assertions. Our recorded pairs (L4 and L40S) have no NVLink, so NVLink
+   pairs with peer access enabled are untested.
 
 We keep restricted inputs, predictions and private worker details out of public artifacts.
 

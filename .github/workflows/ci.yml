@@ -22,7 +22,8 @@ jobs:
   cpu:
     name: ${{ startsWith(matrix.python, '3.13.') && 'CPU compatibility' || format('CPU on Python {0}', matrix.python) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # The suite runs twice and hosted runner speed varies; a 3.15.2 job reached 20 minutes.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -39,12 +40,12 @@ jobs:
       - name: Check all tracked Markdown links
         if: startsWith(matrix.python, '3.13.')
         uses: turian/verify2fmodel@fa10cd74436b361daef9d100a83e40ad3b33539b
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.10"
           checksum: bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          # This job builds the package, and uv does not recheck a backend unpacked in a restored cache.
+          enable-cache: false
       - name: Stage pinned Python and dependencies
         run: |
           uv python install "$UV_PYTHON"
@@ -112,9 +113,9 @@ jobs:
           else:
               raise SystemExit("expected ModuleNotFoundError for torchzimtohrli.Zimtohrli")
           PYTHON
-          "$torch_only/bin/python" -m pytest -q
+          "$torch_only/bin/python" -m pytest -q --durations=15
       - name: Test the source tree
-        run: uv run --locked --offline --no-sync python -m pytest -q
+        run: uv run --locked --offline --no-sync python -m pytest -q --durations=15
       - name: Record CPU recurrence drift on the pinned diagnostic inputs
         if: matrix.python == '3.13.18'
         env:

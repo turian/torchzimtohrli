@@ -10,7 +10,9 @@ and the [offline command](benchmark.md#replay-googles-odaq-listening-test-pairs)
 We supply the frozen manifest SHA-256 independently. We keep recordings,
 ratings and per-pair results outside the checkout and public logs. We
 run the study only with explicit authorization for a use permitted by
-all source terms, including the noncommercial restrictions.
+all source terms, including the noncommercial restrictions. The terms are
+stated on the [ODAQ release](https://zenodo.org/records/10405774) and the
+[additional ratings release](https://zenodo.org/records/13377284).
 
 Before the first forward call, we check the entire study.
 
@@ -71,6 +73,10 @@ With redirected standard error we stay silent on success unless we add
 `--progress` to log updates such as `ODAQ 105/210 [elapsed 08:32, ETA 08:48]`.
 We update after each batch and estimate the time left from waveform
 samples scored per second. Until the first batch finishes we show `--:--`.
+Alignment cost grows quadratically with clip length, so the estimate can be
+low when the remaining clips are longer. We have not measured how far. After a
+failed progress write we discard further standard error output, continue
+scoring and keep the exit status of the run.
 
 Both measurement modes suppress progress, even with `--progress`.
 To inspect elapsed time, we can add `--timings` to the same private replay.
@@ -81,11 +87,12 @@ uv run --locked --offline --no-sync python -I benchmarks/odaq.py \
 ```
 
 After the result file is complete, we write one JSON object to standard
-error. All three durations are wall-clock nanoseconds.
+error. All four durations are wall-clock nanoseconds.
 
 | Field | Work measured |
 | --- | --- |
 | `preflight_ns` | Manifest checks, scorer import, device and batch checks, input reads, hashes and sample validation |
+| `import_ns` | The part of preflight spent importing PyTorch and the scorer, near zero when already imported |
 | `range_scan_ns` | The part of preflight spent checking finite samples and range, once per distinct payload |
 | `forward_ns` | The sum of calls to the functional API including input validation, synchronized on CUDA |
 

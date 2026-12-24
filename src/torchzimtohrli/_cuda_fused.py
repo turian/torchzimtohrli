@@ -3,7 +3,7 @@
 # Adapted from google/zimtohrli bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94,
 # cpp/zimt/zimtohrli.{h,cc}. We fuse the forward recurrences within each
 # independent lane and reuse the PyTorch parameter tables.
-"""CUDA forward scoring kernels and per-device NVRTC loader."""
+"""CUDA scoring and gradient kernels and per-device NVRTC loader."""
 
 import ctypes
 from functools import wraps
@@ -116,6 +116,102 @@ extern "C" __global__ void bank(
 }
 """
 
+# The transpose of resonate, one thread per waveform, backward in time. The
+# second accumulator feeds only the recurrence, so its own cotangent is zero.
+_RESONATE_ADJOINT = r"""
+extern "C" __global__ void resonate_adjoint(
+    const float* grad, float* excitation, const float* feedback, int samples, int lanes
+) {
+    int lane = blockIdx.x * blockDim.x + threadIdx.x;
+    if (lane >= lanes) return;
+    float m0 = feedback[0], m1 = feedback[1];
+    float x = 0, y = 0;
+    for (int t = samples - 1; t >= 0; --t) {
+        int index = t * lanes + lane;
+        float adjoint = grad[index] + x + y;
+        excitation[index] = adjoint;
+        x = m0 * adjoint;
+        y += m1 * adjoint;
+    }
+}
+"""
+
+# The transpose of bank, laid out like bank. It needs the injecting phase and
+# the third stage at every sample. We keep the state at each frame start, then
+# take the frames in reverse and replay each one into a single-frame tape.
+# The backward half repeats the operations of _filterbank._adjoint in order.
+_BANK_ADJOINT = r"""
+struct State { float re, im, r1, i1, r2, i2, r3, i3; };
+
+__device__ __forceinline__ void advance(State& s, float sample, float a, float co, float ns) {
+    // Keep these operations identical to bank.
+    float dr = s.r1 * a, di = s.i1 * a;
+    s.r2 = __fmaf_rn(s.r2, a, dr);
+    s.i2 = __fmaf_rn(s.i2, a, di);
+    s.r3 = __fmaf_rn(s.r3, a, s.r2);
+    s.i3 = __fmaf_rn(s.i3, a, s.i2);
+    s.r1 = __fmaf_rn(s.re, sample, dr);
+    s.i1 = __fmaf_rn(s.im, sample, di);
+    float next_re = co * s.re - ns * s.im;
+    s.im = co * s.im + ns * s.re;
+    s.re = next_re;
+}
+
+extern "C" __global__ void bank_adjoint(
+    const float* drive, const float* grad, float* output, State* starts, float4* tape,
+    const float* decay, const float* gain, const float* cosine, const float* negative_sine,
+    const float* weight, const float* complement, int samples, int lanes
+) {
+    __shared__ float terms[128];
+    int lane = blockIdx.x, k = threadIdx.x;
+    float a = decay[k], co = cosine[k], ns = negative_sine[k];
+    int frames = (samples + 563) / 564;
+    State s = {gain[k], 0, 0, 0, 0, 0, 0, 0};
+    for (int f = 0; f < frames; ++f) {
+        starts[(lane * frames + f) * 128 + k] = s;
+        if (f == frames - 1) break;
+        for (int t = 0; t < 564; ++t)
+            advance(s, drive[(f * 564 + t) * lanes + lane], a, co, ns);
+        float scale = gain[k] / sqrtf(s.re * s.re + s.im * s.im);
+        s.re *= scale;
+        s.im *= scale;
+    }
+    float r1 = 0, i1 = 0, r2 = 0, i2 = 0, r3 = 0, i3 = 0;
+    for (int f = frames - 1; f >= 0; --f) {
+        int count = min(564, samples - f * 564);
+        s = starts[(lane * frames + f) * 128 + k];
+        for (int t = 0; t < count; ++t) {
+            float re = s.re, im = s.im;
+            advance(s, drive[(f * 564 + t) * lanes + lane], a, co, ns);
+            tape[(lane * 564 + t) * 128 + k] = make_float4(re, im, s.r3, s.i3);
+        }
+        const float* own = grad + (lane * frames + f) * 128 + k;
+        // A final partial frame absorbs its own complement. A full one drops it.
+        float current = own[0], next = f + 1 < frames ? own[128] : count < 564 ? current : 0.0f;
+        for (int t = count - 1; t >= 0; --t) {
+            float4 v = tape[(lane * 564 + t) * 128 + k];
+            float energy = weight[t] * current + complement[t] * next;
+            r3 = 2 * v.z * energy + r3;
+            i3 = 2 * v.w * energy + i3;
+            r2 = r3 + r2;
+            i2 = i3 + i2;
+            terms[k] = r1 * v.x + i1 * v.y;
+            r1 = (r2 + r1) * a;
+            i1 = (i2 + i1) * a;
+            r2 *= a; i2 *= a; r3 *= a; i3 *= a;
+            // Sum the bands pairwise in shared memory.
+            __syncthreads();
+            for (int half = 64; half; half /= 2) {
+                if (k < half) terms[k] += terms[k + half];
+                __syncthreads();
+            }
+            if (k == 0) output[(f * 564 + t) * lanes + lane] = terms[0];
+            __syncthreads();
+        }
+    }
+}
+"""
+
 
 _UNAVAILABLE = "cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch"
 _STRICT_ENV = "TORCHZIMTOHRLI_STRICT_CUDA_FUSED"
@@ -183,19 +279,23 @@ def _normalize_device(device: torch.device) -> torch.device:
 
 
 def _decode_cuda_version(version: int) -> tuple[int, int] | None:
-    if version <= 0:
+    # A value outside CUDA's 1000 * major + 10 * minor encoding is unreadable.
+    if not 0 < version < 100_000:
         return None
     return version // 1000, (version % 1000) // 10
 
 
 def _nvrtc_version(nvrtc) -> tuple[int, int]:
-    major, minor = _checked(nvrtc.nvrtcVersion())
-    return int(major), int(minor)
+    try:
+        major, minor = _checked(nvrtc.nvrtcVersion())
+        return int(major), int(minor)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"cuda_fused could not read the NVRTC version: {exc}") from exc
 
 
 def _driver_cuda_version() -> tuple[int, int] | None:
     """Return the host CUDA driver version as (major, minor), or None if unavailable."""
-    missing: tuple[type[BaseException], ...] = (ImportError, OSError)
+    missing: tuple[type[BaseException], ...] = (ImportError, OSError, RuntimeError)
     try:
         from cuda.pathfinder import DynamicLibNotFoundError
     except (ImportError, OSError):
@@ -207,18 +307,20 @@ def _driver_cuda_version() -> tuple[int, int] | None:
             missing = (*missing, DynamicLibNotFoundError)
     try:
         from cuda.bindings import driver
-    except missing:
+    except missing as exc:
+        if _is_oom_error(exc):
+            raise
         driver = None
     if driver is not None:
         query = getattr(driver, "cuDriverGetVersion", None)
         if callable(query):
             try:
                 status, version = query()
-            except missing:
-                pass
-            else:
                 if status == 0:
                     return _decode_cuda_version(int(version))
+            except (*missing, TypeError, ValueError) as exc:
+                if _is_oom_error(exc):
+                    raise
     try:
         lib = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
         raw = ctypes.c_int()
@@ -339,12 +441,24 @@ def _unavailable_reason(device: torch.device) -> str | None:
         return str(exc)
     except (ImportError, OSError, DynamicLibNotFoundError):
         return _UNAVAILABLE
+    except RuntimeError as exc:
+        if _is_oom_error(exc):
+            raise
+        # Automatic dispatch warns and falls back. An explicit request raises this reason.
+        return f"cuda_fused could not check the CUDA device, driver and NVRTC ({exc})"
     return None
+
+
+# Hand the reason from a probe to the cache on the same thread. A second query
+# might succeed and lose it. The uncached probe leaves every cache unchanged.
+_probe_result = threading.local()
 
 
 def _probe_available(device: torch.device) -> bool:
     """Check compiler and launcher availability without compiling a kernel."""
-    return _unavailable_reason(device) is None
+    reason = _unavailable_reason(device)
+    _probe_result.reason = reason
+    return reason is None
 
 
 class _CacheInfo(NamedTuple):
@@ -420,8 +534,12 @@ def _available_cached(device: torch.device) -> bool:
             with _available_locks_guard:
                 _available_hits += 1
             return cached
+        _probe_result.reason = None
         result = _probe_available(device)
+        reason = _probe_result.reason
         with _available_locks_guard:
+            if not result and reason is not None and reason != _UNAVAILABLE:
+                _load_failure_cache[device] = reason
             _available_cache[device] = result
             _available_misses += 1
         return result
@@ -472,7 +590,20 @@ def needs_grad(pcm: Tensor) -> bool:
     return _needs_grad(pcm)
 
 
-def _compile_kernels(device: torch.device, *, walk: bool = False):
+def _bind_context(device: torch.device) -> None:
+    """Bind the device's primary CUDA context to the calling thread.
+
+    cuModuleLoadData needs it on a fresh OS thread.
+    """
+    if (
+        torch.cuda.is_available()
+        and device.index is not None
+        and 0 <= device.index < torch.cuda.device_count()
+    ):
+        torch.cuda.Event().record(torch.cuda.current_stream(device))
+
+
+def _compile_kernels(device: torch.device, *, walk: bool = False, gradient: bool = False):
     # The CUDA wheel supplies NVRTC. These kernels need no CUDA toolkit
     # headers, filesystem lookup, external compiler or build directory.
     from cuda.bindings import nvrtc
@@ -495,6 +626,9 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
             from ._alignment import _WALK_SOURCE
 
             source, filename, names = _WALK_SOURCE, b"walk.cu", ["walk"]
+        elif gradient:
+            source, filename = _RESONATE_ADJOINT + _BANK_ADJOINT, b"gradient.cu"
+            names = ["resonate_adjoint", "bank_adjoint"]
         else:
             source, filename = _FIR + _RESONATE + _BANK, b"frontend.cu"
             names = ["fir", "resonate", "bank"]
@@ -530,16 +664,7 @@ def _compile_kernels(device: torch.device, *, walk: bool = False):
                 f"NVRTC {_format_version(nvrtc_ver)}): {exc}"
             ) from exc
 
-        if (
-            isinstance(torch.cuda.device, type)
-            and torch.cuda.is_available()
-            and device.index is not None
-            and 0 <= device.index < torch.cuda.device_count()
-        ):
-            # Ensure the target device's primary CUDA context is bound to the
-            # calling thread before cuModuleLoadData runs on a fresh OS thread.
-            torch.cuda.Event().record(torch.cuda.current_stream(device))
-
+        _bind_context(device)
         try:
             module = _cuda_load_module(bytes(binary), names)
             return tuple(module[name] for name in names)
@@ -560,14 +685,22 @@ def _check_not_capturing(device: torch.device) -> None:
                 raise RuntimeError(_GRAPH_CAPTURE_UNSUPPORTED)
 
 
-_kernel_cache: dict[tuple[torch.device, bool], tuple] = {}
+# Lock invariants for the kernel cache:
+# - A key is (device, walk flag or "gradient"). Its lock is not reentrant and is
+#   held across _compile_kernels, so nothing under it may call _kernels for the
+#   same key.
+# - _kernel_hits and _kernel_misses change only under _kernel_locks_guard, so
+#   no update is lost on free-threaded Python.
+# - A key lock may be held while taking a guard. No code takes a key lock while
+#   holding a guard, or holds both guards at once.
+_kernel_cache: dict[tuple[torch.device, bool | str], tuple] = {}
 _kernel_locks_guard = threading.Lock()
-_kernel_locks: dict[tuple[torch.device, bool], threading.Lock] = {}
+_kernel_locks: dict[tuple[torch.device, bool | str], threading.Lock] = {}
 _kernel_hits = 0
 _kernel_misses = 0
 
 
-def _key_lock(key: tuple[torch.device, bool]) -> threading.Lock:
+def _key_lock(key: tuple[torch.device, bool | str]) -> threading.Lock:
     lock = _kernel_locks.get(key)
     if lock is not None:
         return lock
@@ -594,10 +727,10 @@ def _kernels_cache_info() -> _CacheInfo:
 
 
 @wraps(_compile_kernels)
-def _kernels(device: torch.device, *, walk: bool = False):
+def _kernels(device: torch.device, *, walk: bool = False, gradient: bool = False):
     global _kernel_hits, _kernel_misses
     normalized = _normalize_device(device)
-    key = (normalized, bool(walk))
+    key = (normalized, "gradient" if gradient else bool(walk))
     cached = _kernel_cache.get(key)
     if cached is not None:
         with _kernel_locks_guard:
@@ -616,7 +749,9 @@ def _kernels(device: torch.device, *, walk: bool = False):
         if failed is not None:
             raise _KernelLoadError(failed)
         try:
-            compiled = _compile_kernels(normalized, walk=bool(walk))
+            # Tests replace the compiler with stubs that take only walk.
+            options = {"gradient": True} if gradient else {"walk": bool(walk)}
+            compiled = _compile_kernels(normalized, **options)
         except _KernelLoadError as exc:
             # Publish the failure before releasing the per-key lock so waiting
             # threads reuse the cached failure instead of repeating compilation.
@@ -687,3 +822,103 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
             args=[drive, energy, *coeff, samples, lanes],
         )
         return drive.T, energy
+
+
+# is_grads_batched=True uses PyTorch's older vmap, which no transform check sees.
+# Without this private helper every backward pass uses the recorded operations.
+_is_legacy_batched = getattr(torch._C._functorch, "is_legacy_batchedtensor", lambda _: True)
+
+
+def _plain_cotangent(grad: Tensor) -> bool:
+    """Whether a kernel can read this cotangent and needs to track nothing."""
+    return (
+        not _is_legacy_batched(grad)
+        and torch.autograd.forward_ad.unpack_dual(grad).tangent is None
+    )
+
+
+def reverse_only(pcm: Tensor) -> bool:
+    """Whether first-order reverse mode is the only derivative of this call.
+
+    Forward-mode duals, torch.func transforms and saved-tensor hooks, such as a
+    checkpoint's, keep the recorded operations. See _resonator._plain_reverse.
+    """
+    return (
+        torch.is_grad_enabled()
+        and pcm.requires_grad
+        and not _resonator._saved_tensors_hooks_active()
+        and not _resonator._transforms_active()
+        and torch.autograd.forward_ad.unpack_dual(pcm).tangent is None
+    )
+
+
+@torch.no_grad()
+def _frontend_adjoint(drive: Tensor, grad_drive: Tensor, grad_energy: Tensor) -> Tensor:
+    """Map cotangents of frontend's two outputs to its [lanes, samples] waveforms."""
+    lanes, samples = drive.shape
+    frames = grad_energy.shape[1]
+    with torch.cuda.device(drive.device):
+        resonate_adjoint, bank_adjoint = _kernels(drive.device, gradient=True)
+        feedback = drive.new_tensor((_resonator._MUL0, _resonator._MUL1))
+        coeff = _filterbank._coefficients(drive.device)
+        total = drive.new_empty(samples, lanes)
+        bank_adjoint(
+            grid=(lanes, 1, 1), block=(128, 1, 1),
+            args=[
+                # A kernel reads memory and misses a lazy negation mark.
+                drive.T.contiguous(), grad_energy.resolve_neg().contiguous(), total,
+                drive.new_empty(lanes, frames, 128, 8), drive.new_empty(lanes, _filterbank._BLOCK, 128, 4),
+                *coeff, samples, lanes,
+            ],
+        )
+        total += grad_drive.T
+        excitation = torch.empty_like(total)
+        resonate_adjoint(
+            grid=((lanes + 31) // 32, 1, 1), block=(32, 1, 1),
+            args=[total, excitation, feedback, samples, lanes],
+        )
+        # Each FIR looks ahead, so its transpose looks back with reversed taps.
+        pcm = torch.zeros_like(drive)
+        for grad, taps in ((excitation, _resonator._RESONATOR), (total, _resonator._LINEAR)):
+            past = torch.nn.functional.pad(grad.T, (_resonator._LOOKAHEAD, 0))
+            windows = past.unfold(1, _resonator._LOOKAHEAD + 1, 1)
+            pcm += _resonator._dot32(windows, drive.new_tensor(taps[::-1]))
+        return pcm
+
+
+class _Frontend(torch.autograd.Function):
+    """Run frontend as one graph node with a hand-derived adjoint."""
+
+    @staticmethod
+    def forward(ctx, pcm):
+        signal, energy = frontend(pcm)
+        ctx.save_for_backward(pcm, signal)
+        return signal, energy
+
+    @staticmethod
+    def backward(ctx, grad_signal, grad_energy):
+        pcm, signal = ctx.saved_tensors
+        create_graph = torch.is_grad_enabled()
+        if (
+            not create_graph
+            and not _resonator._transforms_active()
+            and _plain_cotangent(grad_signal)
+            and _plain_cotangent(grad_energy)
+        ):
+            return _frontend_adjoint(signal, grad_signal, grad_energy)
+        # create_graph=True, a batched cotangent or a tangent: a kernel cannot
+        # follow these, so differentiate the recorded operations instead.
+        with torch.enable_grad():
+            drive = _resonator.drive(pcm)
+            (result,) = torch.autograd.grad(
+                (drive, _filterbank.frame_energy(drive)), pcm, (grad_signal, grad_energy),
+                create_graph=create_graph,
+            )
+        return result
+
+
+def differentiable_frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
+    """Return frontend's two outputs, connected to first-order reverse mode."""
+    # Load the gradient kernels now, while the caller can still fall back.
+    _kernels(pcm.device, gradient=True)
+    return _Frontend.apply(pcm)

@@ -33,11 +33,17 @@ class _Diagnostics:
     lengths: Tensor
     similarity: Tensor
     distances: Tensor
+    step_similarity: Tensor
+
+
+# Training repeats one shape many times, and the recorded graph costs about
+# 0.8 ms per sample at any batch size, so the kernels soon repay their compilation.
+_MIN_GRADIENT_SAMPLES = 256
 
 
 def _forward_backend(pcm: Tensor, chunk_size: int | None) -> str:
-    """Avoid compilation for small calls and preserve both modes of autograd."""
-    if not pcm.is_cuda or pcm.shape[-1] < 4096 or chunk_size is not None:
+    """Avoid compilation for small calls and for derivatives the kernels cannot track."""
+    if not pcm.is_cuda or chunk_size is not None:
         return "torch"
     from ._cuda_fused import (
         _UNAVAILABLE,
@@ -46,9 +52,13 @@ def _forward_backend(pcm: Tensor, chunk_size: int | None) -> str:
         _warn_fallback_once,
         available,
         needs_grad,
+        reverse_only,
     )
 
-    if needs_grad(pcm):
+    tracked = needs_grad(pcm)
+    if pcm.shape[-1] < (_MIN_GRADIENT_SAMPLES if tracked else 4096):
+        return "torch"
+    if tracked and not reverse_only(pcm):
         return "torch"
     if not available(pcm.device):
         reason = _unavailable_reason(pcm.device)
@@ -84,13 +94,17 @@ def _score(
                 _record_load_failure,
                 _strict_cuda_fused,
                 _warn_fallback_once,
+                differentiable_frontend,
                 frontend,
+                needs_grad,
             )
 
             if chunk_size is not None:
                 raise ValueError("cuda_fused requires complete waveforms")
             try:
-                signal, energy = frontend(combined)
+                # An explicit request still refuses gradients, inside frontend.
+                launch = differentiable_frontend if auto and needs_grad(combined) else frontend
+                signal, energy = launch(combined)
             except _KernelLoadError as exc:
                 if not auto or _strict_cuda_fused():
                     raise
@@ -128,7 +142,13 @@ def _score(
                     paths, lengths = align(scaled_a, scaled_b)
             else:
                 paths, lengths = align(scaled_a, scaled_b)
-        similarity = nsim(scaled_a, scaled_b, paths, lengths)
+        if diagnostics:
+            step_similarity = paths.new_full(paths.shape[:-1], float("nan"), dtype=torch.float64)
+            similarity = nsim(
+                scaled_a, scaled_b, paths, lengths, step_similarity_out=step_similarity
+            )
+        else:
+            similarity = nsim(scaled_a, scaled_b, paths, lengths)
         distances = (1 - similarity).reshape(batch, channels)
         if not torch.isfinite(distances).all():
             raise FloatingPointError("nonfinite channel distance")
@@ -136,7 +156,8 @@ def _score(
     if not diagnostics:
         return distances, None
     return distances, _Diagnostics(
-        signal, energy, a, b, scaled_a, scaled_b, paths, lengths, similarity, distances
+        signal, energy, a, b, scaled_a, scaled_b, paths, lengths, similarity, distances,
+        step_similarity,
     )
 
 
@@ -205,10 +226,10 @@ def _compiler_disable(fn):
         return fn(*args, **kwargs)
 
     _skip_code_recursively(wrapper.__code__)
+    # Do not set _torchdynamo_orig_callable. torch.compile(entry_point) follows it
+    # past this wrapper and traces the scorer that the wrapper keeps eager.
     wrapper._torchdynamo_disable = True  # type: ignore[attr-defined]
     wrapper._torchdynamo_disable_msg = _COMPILE_DISABLE_REASON  # type: ignore[attr-defined]
-    wrapper._torchdynamo_orig_callable = fn  # type: ignore[attr-defined]
-    wrapper._torchdynamo_wrapper_id = id(wrapper)  # type: ignore[attr-defined]
     wrapper._torchdynamo_disable_recursive = True  # type: ignore[attr-defined]
     return wrapper
 
@@ -226,7 +247,10 @@ def distance(
     Return a scalar channel mean or RMS, or a [C] tensor for reduction="none".
     Lower raw distance indicates greater similarity according to the metric.
     Under ``torch.compile``, scoring executes eagerly across a clean graph
-    break (``fullgraph=True`` raises an unsupported graph-break error).
+    break. With ``fullgraph=True``, compiled code that calls this function
+    raises ``torch._dynamo.exc.Unsupported``. Compiling this function itself
+    raises ``RuntimeError`` from PyTorch 2.13, runs eagerly from 2.7 to 2.12
+    and raises ``torch._dynamo.exc.Unsupported`` before 2.7.
     """
     return _distance(
         reference, estimate, sample_rate=sample_rate, reduction=reduction, batched=False
@@ -244,9 +268,8 @@ def distance_batch(
     """Score matched [B,C,T] float32 waveforms at 48 kHz in [-1,1].
 
     Return [B] channel means or RMS values, or [B,C] for reduction="none".
-    We score each mono or stereo example independently. Under ``torch.compile``,
-    scoring executes eagerly across a clean graph break (``fullgraph=True``
-    raises an unsupported graph-break error).
+    We score each mono or stereo example independently. ``torch.compile``
+    behaves as for :func:`distance`.
     """
     return _distance(
         reference, estimate, sample_rate=sample_rate, reduction=reduction, batched=True

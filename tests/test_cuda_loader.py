@@ -115,11 +115,16 @@ def test_optional_compiler_probe_distinguishes_missing_libraries_from_errors(mon
         for error in (OSError("libnvrtc.so"), MissingLibrary("nvrtc")):
             patch.setattr(nvrtc, "nvrtcGetSupportedArchs", _raising(error))
             assert not probe(device)
+            assert fused._unavailable_reason(device) == fused._UNAVAILABLE
         patch.setattr(nvrtc, "nvrtcGetSupportedArchs", lambda: (6, []))
-        with pytest.raises(RuntimeError, match="NVRTC returned 6"):
-            probe(device)
+        assert not probe(device)
+        assert "NVRTC returned 6" in fused._unavailable_reason(device)
         patch.setattr(nvrtc, "nvrtcGetSupportedArchs", _raising(RuntimeError("driver fault")))
-        with pytest.raises(RuntimeError, match="driver fault"):
+        assert not probe(device)
+        assert "driver fault" in fused._unavailable_reason(device)
+        # Exhausted memory is transient, so we never cache it as a missing compiler.
+        patch.setattr(nvrtc, "nvrtcGetSupportedArchs", lambda: (1, []))
+        with pytest.raises(RuntimeError, match="out of memory"):
             probe(device)
     assert probe(device)
 
@@ -143,6 +148,18 @@ def test_driver_cuda_version_prefers_bindings_and_falls_back_to_ctypes(monkeypat
     monkeypatch.setattr(ctypes, "CDLL", lambda name: FakeLib())
     assert fused._driver_cuda_version() == (12, 8)
 
+    # A failing or malformed bindings query also falls back to libcuda.
+    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(driver=driver))
+    for query in (
+        _raising(RuntimeError("driver fault")), lambda: (0, "unknown"), lambda: (0, None), lambda: 0,
+    ):
+        driver.cuDriverGetVersion = query
+        assert fused._driver_cuda_version() == (12, 8)
+    driver.cuDriverGetVersion = _raising(RuntimeError("CUDA out of memory"))
+    with pytest.raises(RuntimeError, match="out of memory"):
+        fused._driver_cuda_version()
+
+    driver.cuDriverGetVersion = _raising(RuntimeError("driver fault"))
     monkeypatch.setattr(ctypes, "CDLL", _raising(OSError("missing libcuda")))
     assert fused._driver_cuda_version() is None
 
@@ -154,6 +171,9 @@ def test_driver_cuda_version_prefers_bindings_and_falls_back_to_ctypes(monkeypat
     (14000, (14, 0)),
     (0, None),
     (-1, None),
+    (99_990, (99, 99)),
+    (100_000, None),
+    (2**31 - 1, None),
 ])
 def test_decode_cuda_version(raw, expected):
     assert fused._decode_cuda_version(raw) == expected
@@ -613,6 +633,36 @@ def test_sass_cubin_refuses_older_major_driver_before_module_load(monkeypatch, w
     # Same-major driver 13.0 is allowed on the SASS/CUBIN path.
     driver.cuDriverGetVersion = lambda: (0, 13000)
     assert fused.available.__wrapped__(device)
+
+
+@pytest.mark.parametrize("walk", [False, True])
+def test_context_is_bound_before_module_load(monkeypatch, walk):
+    # torch.cuda.device is a function here, not the class. Product code must not care.
+    nvrtc, _ = _fake_nvrtc(version=(13, 2), archs=(90,), with_cubin=True)
+    driver = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13020))
+    events = []
+
+    def load_module(binary, names):
+        events.append("load")
+        return {name: object() for name in names}
+
+    class Event:
+        def record(self, stream):
+            events.append(stream)
+
+    monkeypatch.setattr(torch.version, "cuda", "13.2")
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: f"stream of {dev}")
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
+    monkeypatch.setitem(sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError))
+    monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc, driver=driver))
+    monkeypatch.setitem(sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=load_module))
+
+    fused._compile_kernels(torch.device("cuda", 0), walk=walk)
+    assert events == ["stream of cuda:0", "load"]
 
 
 def test_compile_error_bounds_log_and_preserves_original_status():
@@ -1136,6 +1186,103 @@ def test_mocked_older_driver_ptx_and_unsupported_arch_fallback_warning_and_stric
             assert _api._forward_backend(pcm, None) == "torch"
         assert len(missing) == 1
         assert calls == []
+    finally:
+        fused._available_cache_clear()
+        fused._kernels_cache_clear()
+
+
+@pytest.mark.parametrize("once", [False, True], ids=["persistent", "once"])
+@pytest.mark.parametrize("fault", [
+    "compiler raises", "compiler status", "compiler malformed", "device raises",
+    "driver raises", "driver malformed",
+])
+def test_binding_error_while_probing_falls_back_in_auto_and_raises_when_explicit(monkeypatch, fault, once):
+    from torchzimtohrli import _api
+
+    target = torch.device("cuda", 0)
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+        @property
+        def device(self) -> torch.device:
+            return target
+
+    pcm = torch.zeros((2, 4096), dtype=torch.float32).as_subclass(_FakeCudaTensor)
+    nvrtc, calls = _fake_nvrtc()
+    driver = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13020))
+    monkeypatch.delenv(fused._STRICT_ENV, raising=False)
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
+    monkeypatch.setattr(ctypes, "CDLL", _raising(OSError("missing libcuda")))
+    monkeypatch.setitem(
+        sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError)
+    )
+    monkeypatch.setitem(
+        sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=pytest.fail)
+    )
+    monkeypatch.setitem(
+        sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc, driver=driver)
+    )
+    try:
+        fused.available.cache_clear()
+        assert _api._forward_backend(pcm, None) == "cuda_fused"
+
+        broken = _raising(RuntimeError("binding fault"))
+        owner, name, bad, reason = {
+            "compiler raises": (nvrtc, "nvrtcVersion", broken, "binding fault"),
+            "compiler status": (nvrtc, "nvrtcVersion", lambda: (6, 0, 0), "NVRTC returned 6"),
+            "compiler malformed": (
+                nvrtc, "nvrtcVersion", lambda: (0, "unknown", 0), "could not read the NVRTC version",
+            ),
+            "device raises": (torch.cuda, "get_device_capability", broken, "binding fault"),
+            "driver raises": (
+                driver, "cuDriverGetVersion", broken, "could not determine the host CUDA driver version",
+            ),
+            "driver malformed": (
+                driver, "cuDriverGetVersion", lambda: (0, "unknown"),
+                "could not determine the host CUDA driver version",
+            ),
+        }[fault]
+        good = getattr(owner, name)
+        attempts = 0
+
+        def faulty(*args):
+            nonlocal attempts
+            attempts += 1
+            return good(*args) if once and attempts > 1 else bad(*args)
+
+        monkeypatch.setattr(owner, name, faulty)
+        fused.available.cache_clear()
+        with pytest.warns(UserWarning, match=reason) as caught:
+            assert _api._forward_backend(pcm, None) == "torch"
+            assert _api._forward_backend(pcm, None) == "torch"
+        assert len(caught) == 1
+
+        # An explicit request and strict automatic mode must both report the fault,
+        # even if the bindings have recovered since we cached it.
+        with pytest.raises(RuntimeError, match=reason):
+            fused.frontend(pcm)
+        with pytest.raises(RuntimeError, match=reason):
+            _api._score(pcm[:1, None], pcm[1:, None], backend="cuda_fused")
+        monkeypatch.setenv(fused._STRICT_ENV, "1")
+        with pytest.raises(RuntimeError, match=reason):
+            _api._forward_backend(pcm, None)
+        assert attempts == 1 and calls == []
+
+        # The same holds when an explicit or strict request is the first to see the fault.
+        for request in (lambda: fused.frontend(pcm), lambda: _api._forward_backend(pcm, None)):
+            fused.available.cache_clear()
+            attempts = 0
+            with pytest.raises(RuntimeError, match=reason):
+                request()
+        if once:
+            fused.available.cache_clear()
+            assert _api._forward_backend(pcm, None) == "cuda_fused"
     finally:
         fused._available_cache_clear()
         fused._kernels_cache_clear()

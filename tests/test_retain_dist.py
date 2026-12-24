@@ -48,8 +48,10 @@ def test_detached_copy_and_restore(pair, tmp_path):
             cwd=tmp_path, env=os.environ | {"PATH": ""}, capture_output=True, text=True, timeout=10,
         )
 
-    for args in ([], ["--expected-sha256", "0" * 64]):
-        assert run(source, saved, *args).returncode == 2
+    # A wrong pin is a failed check (1). A missing argument or file is blocked (2).
+    for start, args, code in ((source, [], 2), (source, ["--expected-sha256", "0" * 64], 1),
+                              (source.parent / "absent", ["--expected-sha256", pin], 2)):
+        assert run(start, saved, *args).returncode == code
         assert not saved.exists()
     for start, end in ((source, saved), (saved, restored)):
         result = run(start, end, "--expected-sha256", pin)
@@ -127,3 +129,32 @@ def test_recheck_copied_bytes_and_remove_partial_copy(pair, monkeypatch, name):
     check_dist.copy_pair(source, target, pin)
     for member in FILES:
         assert (target / member).read_bytes() == (source / member).read_bytes()
+
+
+def test_sync_every_copy_and_both_directories_or_leave_nothing(pair, monkeypatch):
+    source, pin = pair
+    target = source.parent / "saved"
+    fsync = os.fsync
+    synced = []
+
+    def record(fd):
+        info = os.fstat(fd)
+        synced.append((info.st_dev, info.st_ino))
+        fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(check_dist.os, "fsync", record)
+        check_dist.copy_pair(source, target, pin)
+    paths = [*(target / name for name in FILES), target, target.parent]
+    assert sorted(synced) == sorted((p.stat().st_dev, p.stat().st_ino) for p in paths)
+
+    def fail_on_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("cannot sync")
+
+    other = source.parent / "other"
+    with monkeypatch.context() as patch:
+        patch.setattr(check_dist.os, "fsync", fail_on_directory)
+        with pytest.raises(OSError, match="cannot sync"):
+            check_dist.copy_pair(source, other, pin)
+    assert not other.exists()

@@ -34,6 +34,22 @@ def test_gate_rejects_changed_successor_with_equal_lengths_and_endpoints():
         cuda_walk(torch.zeros(1, 1448, 2, dtype=torch.float64))
 
 
+def test_gate_gives_no_successor_hint_in_path_padding():
+    trace = _ties()
+    expected = trace.paths, trace.lengths, trace.costs
+    lane = trace.lengths.argmin().item()
+    length = trace.lengths[lane].item()
+    assert length + 1 < trace.paths.size(1)
+    # The first padding cell follows the last corner, which has no successors anyway.
+    # Later padding cells follow a zero cell, so they would invite a misleading hint.
+    for step in range(length, trace.paths.size(1)):
+        wrong = trace.paths.clone()
+        wrong[lane, step] = 1
+        with pytest.raises(RuntimeError, match=rf"path mismatch at \({lane}, {step}, 0\)") as error:
+            _check(expected, (wrong, trace.lengths, trace.costs))
+        assert "successors" not in str(error.value)
+
+
 def test_walk_caps_grid_before_materializing_any_broadcast_view():
     assert _alignment._fits_walk(64, 681, 681)
     assert _alignment._fits_walk(14, 1447, 1447)

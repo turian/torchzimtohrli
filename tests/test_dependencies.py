@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from email.message import Message
 import importlib.util
+import io
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
 import types
+from urllib.request import HTTPSHandler, build_opener
+from urllib.response import addinfourl
 
 import pytest
 
@@ -697,7 +701,7 @@ def test_extract_script_packages_audits_all_repo_remote_launchers():
         ("PyPI", "packaging", "26.4"),
         ("PyPI", "numpy", "2.5.5"),
         ("PyPI", "scipy", "1.18.1"),
-        ("PyPI", "uv-build", "0.13.10"),
+        ("PyPI", "uv-build", "0.13.13"),
         ("PyPI", "pyyaml", "6.0.4"),
         ("PyPI", "uv", "0.13.10"),
     }
@@ -934,3 +938,185 @@ def test_inventory_audits_remote_launcher_packages_and_rejects_unaudited_or_drif
     drifted_uv_launcher = good_launcher.replace('"uv==0.13.10"', '"uv==0.13.9"')
     with pytest.raises(SystemExit, match="Align the installed uv and setup-uv versions"):
         dependencies.inventory(make_repo(drifted_uv_launcher))
+
+
+def test_missing_loose_or_duplicated_build_backend_pin_fails(tmp_path):
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=REPO_ROOT).decode().split("\0")
+    files = [name for name in tracked
+             if name.startswith((".github/", "tools/")) or name in ("pyproject.toml", "uv.lock")]
+    for name in files:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes((REPO_ROOT / name).read_bytes())
+    pin, project, lock = '"uv-build==0.13.13"', "pyproject.toml", "uv.lock"
+    package, launcher = dependencies.PACKAGE_BUILD, "tools/cuda_audit.py"
+    locked = 'name = "uv-build"\nversion = "0.13.13"'
+    cases = [
+        (project, '"uv_build==0.13.13"', "", "exactly one uv_build pin"),
+        (project, '"uv_build==0.13.13"', '"uv_build"', "exact pinned package"),
+        (project, '"uv_build==0.13.13"', '"uv_build == 0.13.13"', "exact pinned package"),
+        (project, '"uv_build==0.13.13"', '"uv_build>=0.13.13"', "exact pinned package"),
+        (project, '"uv_build==0.13.13"', f'"uv_build==0.13.13", {pin}', "exactly one uv_build pin"),
+        (project, '"uv_build==0.13.13"', '"uv_build==0.13.12"', "build group"),
+        (project, 'build-backend = "uv_build"', 'build-backend = "uv_build"\nbackend-path = ["."]', "build-system"),
+        (project, 'requires = ["uv_build==0.13.13"]\n', "", "build-system"),
+        (project, f"build = [{pin}]", "build = []", "build group"),
+        (project, f"build = [{pin}]", f"build = [{pin}, {pin}]", "build group"),
+        (lock, locked, locked.replace("0.13.13", "0.13.12"), "in uv.lock"),
+        (lock, locked, locked.replace("uv-build", "other"), "in uv.lock"),
+        (lock, locked, f"{locked}\n\n[[package]]\n{locked}", "in uv.lock"),
+        (lock, f'{locked}\nsource = {{ registry = "https://pypi.org/simple" }}',
+         f'{locked}\nsource = {{ registry = "https://example.invalid/simple" }}', "from PyPI"),
+        (lock, 'hash = "sha256:215416892214', 'hash = "md5:215416892214', "Expected SHA-256 hashes"),
+        *((name, pin, new, message)
+          for name in (launcher, "tools/modal_cuda.py", "tools/multigpu_audit.py", "tools/pyohrli_fuzz/modal_fuzz.py")
+          for new, message in (('"uv-build"', "exact pinned package"),
+                               ('"uv-build==0.13.12"', f"in {name}"), (f"{pin}, {pin}", f"in {name}"))),
+        *((name, pin + end, new, f"in {name}")
+          for name, end in ((launcher, ","), ("tools/modal_cuda.py", ")"), ("tools/multigpu_audit.py", ","),
+                            ("tools/pyohrli_fuzz/modal_fuzz.py", ","))
+          for new in (end.strip(","), f"# {pin}\n{end.strip(',')}")),
+        (package, "test -z", "uv run --with uv_build==0.13.12 test -z", "Align uv-build"),
+        (package, "test -z", "uv run --with uv-build test -z", "exact pinned package"),
+    ]
+    dependencies.check_build_backend(tmp_path, files)
+    for name, old, new, message in cases:
+        original = (tmp_path / name).read_text()
+        assert old in original, (name, old)
+        (tmp_path / name).write_text(original.replace(old, new))
+        with pytest.raises(SystemExit, match=message):
+            dependencies.check_build_backend(tmp_path, files)
+        (tmp_path / name).write_text(original)
+    dependencies.check_build_backend(tmp_path, files)
+
+
+def test_package_build_without_the_locked_backend_fails():
+    setup = "astral-sh/setup-uv@" + "a" * 40
+    off = {"uses": setup, "with": {"enable-cache": False}}
+
+    def workflow(run, extra=None, before=(off,), **conditions):
+        jobs = {dependencies.PACKAGE_JOB: {**conditions, "steps": [*before, {"run": run}]}}
+        return {"jobs": jobs | (extra or {})}
+
+    sync, sdist, wheel = dependencies.PACKAGE_COMMANDS
+    good = f"test -z ''  # comment\n{sync}\n{sdist}\n{wheel}"
+    install = 'uv pip install --python "$build_env/bin/python" uv-build==0.13.13'
+    plain = good.replace(" --no-build-isolation", "")
+    dependencies.check_package_build(workflow(good))
+    dependencies.check_package_build(workflow(good.replace(" --wheel", " \\\n  --wheel")))
+    dependencies.check_package_build(workflow(good, before=[{"uses": setup, "with": {"enable-cache": "false"}}]))
+    for case, bad in {
+        "option removed": workflow(plain),
+        "option in a comment": workflow(plain.replace(" --sdist", " --sdist  # --no-build-isolation")),
+        "sync only in a comment": workflow(good.replace(sync, f"# {sync}\n{install}")),
+        "backend replaced after the sync": workflow(good.replace(sync, f"{sync}\n{install}")),
+        "sync without the lock": workflow(good.replace(" --locked", "")),
+        "another build with a global option": workflow(good + "\nuv --no-config build"),
+        "build with a separate option value": workflow(good + "\nuv --directory . build"),
+        "build with a quoted option value": workflow(good + '\nuv --quiet --project "$PWD/a b" build'),
+        "right commands only in an unused job": workflow(
+            "python -m build", {"unused": {"if": False, "steps": [{"run": good}]}}),
+        "skipped job": workflow(good, **{"if": False}),
+        "skipped step": {"jobs": {dependencies.PACKAGE_JOB: {"steps": [{"if": False, "run": good}]}}},
+        "unhashed build in another job": workflow(good, {"other": {"steps": [{"run": plain}]}}),
+    }.items():
+        with pytest.raises(SystemExit, match="hash-checked"):
+            dependencies.check_package_build(bad)
+            pytest.fail(case)
+    for case, before in {
+        "cache on": [{"uses": setup, "with": {"enable-cache": True}}],
+        "setting removed": [{"uses": setup, "with": {"version": "0.13.10"}}],
+        "no inputs": [{"uses": setup}],
+        "no setup step": [],
+        "second setup with its default cache": [off, {"uses": setup}],
+    }.items():
+        with pytest.raises(SystemExit, match="enable-cache: false"):
+            dependencies.check_package_build(workflow(good, before=before))
+            pytest.fail(case)
+
+
+def _fake_github(monkeypatch, pages):
+    """Serve canned responses through urllib's real opener and record the headers sent to each URL."""
+    sent = []
+
+    class Canned(HTTPSHandler):
+        def https_open(self, request):
+            status, headers, body = pages[request.full_url]
+            sent.append((request.full_url, dict(request.header_items())))
+            message = Message()
+            for name, value in headers:
+                message[name] = value
+            response = addinfourl(io.BytesIO(body), message, request.full_url, status)
+            response.msg = "canned"
+            return response
+
+    monkeypatch.setattr(dependencies, "urlopen", build_opener(Canned).open)
+    return sent
+
+
+FIRST_TAGS = "https://api.github.com/repos/org/action/tags?per_page=100"
+
+
+@pytest.mark.parametrize("target", ["https://api.github.com/repositories/1/tags", "https://elsewhere.invalid/tags"])
+def test_redirected_requests_do_not_carry_the_token(monkeypatch, target):
+    monkeypatch.setenv("GH_TOKEN", "placeholder")
+    sent = _fake_github(monkeypatch, {
+        FIRST_TAGS: (302, [("Location", target)], b""),
+        target: (200, [], b"[]"),
+    })
+    assert dependencies._github_tags("org/action") == []
+    assert [url for url, _ in sent] == [FIRST_TAGS, target]
+    assert sent[0][1]["Authorization"] == "Bearer placeholder"
+    assert "Authorization" not in sent[1][1]
+
+
+def _tags_page(name, link=None):
+    links = [("Link", f'<{link}>; rel="next"')] if link else []
+    return 200, links, json.dumps([{"name": name}]).encode()
+
+
+def test_tag_pages_are_followed_with_the_token(monkeypatch):
+    second = "https://api.github.com/repositories/1/tags?per_page=100&page=2"
+    monkeypatch.setenv("GH_TOKEN", "placeholder")
+    sent = _fake_github(monkeypatch, {FIRST_TAGS: _tags_page("v2", second), second: _tags_page("v1")})
+    assert dependencies._github_tags("org/action") == [{"name": "v2"}, {"name": "v1"}]
+    assert [(url, headers["Authorization"]) for url, headers in sent] == [
+        (FIRST_TAGS, "Bearer placeholder"), (second, "Bearer placeholder")]
+
+
+@pytest.mark.parametrize("link,message", [
+    ("https://elsewhere.invalid/tags", "Unexpected GitHub pagination URL"),
+    (FIRST_TAGS, "Repeated GitHub pagination URL"),
+])
+def test_tag_pagination_rejects_other_hosts_and_loops(monkeypatch, link, message):
+    sent = _fake_github(monkeypatch, {FIRST_TAGS: _tags_page("v2", link)})
+    with pytest.raises(SystemExit, match=message):
+        dependencies._github_tags("org/action")
+    assert [url for url, _ in sent] == [FIRST_TAGS]
+
+
+_LAUNCHER = '# /// script\n# dependencies = ["modal==1.7.0"]\n# ///\nimport modal\nPACKAGES = ("tool==1",)\n'
+
+
+@pytest.mark.parametrize("command", [
+    """cmd = "pip3.12 --version; " + "pip-3.12 install " + " ".join(PACKAGES) + "; echo " + state""",
+    """cmd = ["/usr/bin/pip3.12"] + ["--version"]""",
+])
+def test_declared_versioned_and_concatenated_pip_commands_pass(command):
+    dependencies.extract_script_packages(_LAUNCHER + command, "launcher.py")
+
+
+@pytest.mark.parametrize("command,message", [
+    ('cmd = "pip3.12 install extra==2"', "inline pip-install package"),
+    ('cmd = "/usr/bin/pip-3.12 install extra==2"', "inline pip-install package"),
+    ('cmd = ["/usr/bin/pip3.12", "install", extra]', "pip-install argv"),
+    ('cmd = ["python", "-m", "pip"] + ["install", extra]', "pip-install argv"),
+    ('cmd = [sys.executable, "-m", "pip"] + verb + ["install", extra]', "pip-install argv"),
+    ('cmd = "pip " + "install extra==2"', "inline pip-install package"),
+    ('cmd = "set -e; " + "pip install " + extra', "inline pip-install package"),
+    ('cmd = f"pip install " + extra', "inline pip-install package"),
+    ('cmd = "pip install " + " ".join(PACKAGES) + " extra"', "inline pip-install package"),
+    ('cmd = "pip install " + " ".join(PACKAGES) + extra', "inline pip-install package"),
+])
+def test_versioned_and_concatenated_pip_commands_fail(command, message):
+    with pytest.raises(SystemExit, match=message):
+        dependencies.extract_script_packages(_LAUNCHER + command, "launcher.py")

@@ -8,6 +8,7 @@ from ctypes import c_float
 import pytest
 import torch
 
+from torchzimtohrli import _alignment, zimtohrli
 from torchzimtohrli._api import distance
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._alignment import align, alignment_trace
@@ -222,6 +223,136 @@ def test_rounding_prefix_costs_invents_an_axial_tie():
     with pytest.raises(AssertionError, match="wrong successor at lane 1, step 1"):
         _check_transitions(trace._replace(paths=mutant), 1)
     _check_transitions(trace, 1)
+
+
+def _contiguous_cost(diff):
+    return diff.square_().sum(dim=-1).pow_(_alignment._POWER)
+
+
+def _left_to_right(squares):
+    total = 0.0
+    for square in squares:
+        total += square
+    return total
+
+
+def _google_order(squares):
+    # Google's SSE2 build adds every fourth square, then lanes 0+2 and 1+3.
+    lanes = [_left_to_right(squares[lane::4]) for lane in range(4)]
+    return (lanes[0] + lanes[2]) + (lanes[1] + lanes[3])
+
+
+@pytest.mark.parametrize("bins", [1, 6, 8, 128])
+def test_costs_add_squares_in_googles_order(bins):
+    gen = torch.Generator().manual_seed(421)
+    a, b = 6 + 40 * torch.rand(2, 3, 9, bins, generator=gen)
+    deltas = alignment_trace(a, b).deltas[:, 1:, 1:]
+    squares = (a[:, 1:, None] - b[:, None, 1:]).double().square().tolist()
+
+    def costs(add):
+        power = _alignment._POWER
+        return [[[add(cell) ** power for cell in row] for row in lane] for lane in squares]
+
+    assert deltas.tolist() == costs(_google_order)
+    if bins == 128:
+        assert deltas.tolist() != costs(_left_to_right)
+
+
+def test_equal_costs_stay_equal_at_every_position():
+    # Row lengths leave a remainder after both four-wide and eight-wide SIMD loops.
+    values = [1 + k / 997 for k in range(400)]
+    frames = torch.tensor(values, dtype=torch.float64)[:, None, None, None]
+    expected = [math.pow(value * value, _alignment._POWER) for value in values]
+
+    def mismatches(cost, cells):
+        rows = [cost(frame.expand(1, cells, 1).clone()).flatten().tolist() for frame in frames]
+        return sum(set(row) != {value} for row, value in zip(rows, expected, strict=True))
+
+    # A one-cell tensor counts as contiguous whatever its stride, and the first
+    # and last diagonals of a single pair have one cell.
+    assert mismatches(_alignment._local_cost, 1) == 0
+    assert mismatches(_alignment._local_cost, 21) == 0
+    if torch.backends.cpu.get_cpu_capability() in ("AVX2", "AVX512"):
+        assert mismatches(_contiguous_cost, 21) > 0
+
+
+def test_copies_in_a_batch_follow_the_same_tied_path(monkeypatch):
+    # Quiet clicks one block apart tie both axial moves. Later loud clicks turn
+    # a different choice into a score change of about 0.0012.
+    quiet = float.fromhex("0x1.3e154cp-19")
+    reference, estimate = torch.zeros(2, 16 * 564)
+    reference[[4 * 564, 5 * 564]] = quiet
+    estimate[3 * 564] = 2 * quiet
+    reference[7 * 564 + 31] = estimate[7 * 564 + 31] = 1
+    reference[8 * 564 + 31 :: 564] = 0.25
+    trace = _diagnose(reference[None, None], estimate[None, None])
+    a, b = trace.scaled_reference, trace.scaled_estimate
+    _, _, expected = _scalar(a[0].tolist(), b[0].tolist())
+    steps = {(1, 1): "D", (1, 0): "A", (0, 1): "B"}
+    assert "".join(
+        steps[i - p, j - q] for (p, q), (i, j) in itertools.pairwise(expected)
+    ) == "DDAABDDBDABABABABABABABA"
+
+    def wrong_batches():
+        wrong = []
+        for size in range(1, 17):
+            paths, lengths = align(a.expand(size, -1, -1), b.expand(size, -1, -1))
+            if any(
+                path[:length].tolist() != expected
+                for path, length in zip(paths, lengths.tolist(), strict=True)
+            ):
+                wrong.append(size)
+        return wrong
+
+    def scores(size):
+        return zimtohrli(estimate.expand(size, -1), reference.expand(size, -1)).tolist()
+
+    assert wrong_batches() == []
+    assert scores(3) == pytest.approx([0.03376489877700806] * 3, abs=1e-6)
+
+    # Plant a pow that depends on position, like Torch's SIMD pow through 2.15.
+    # Whole groups of eight round up by one bit and leftover elements do not.
+    # Computing it here keeps the control working on every Torch version and CPU.
+    cost = _alignment._cpu_cost
+
+    def by_position(square, totals):
+        costs = cost(square, totals).contiguous()
+        head = costs.flatten()[: costs.numel() // 8 * 8]
+        head.copy_(torch.nextafter(head, head.new_tensor(math.inf)))
+        return costs
+
+    monkeypatch.setattr(_alignment, "_cpu_cost", by_position)
+    wrong = wrong_batches()
+    assert wrong
+    assert max(scores(wrong[0])) - min(scores(wrong[0])) > 1e-3
+
+
+def test_order_of_additions_selects_googles_path(monkeypatch):
+    # Repeated frames tie two routes. Adding the same squares left to right
+    # changes the last bit of a cost and the tie breaks the other way.
+    words = """
+        3f28a547 3ec5a511 415ac7f9 4156927d 419e917f 4052d0bd 3ff7f212 40949ae5
+        3faf69c5 3fe43997 41759af1 412a2b9b 3f576be2 4182b317 41934cce 40c5cd8d
+        418c0ece 416c39f0 410c2c0a 413fe5d6 40a91c69 40913d4c 404800da 40611538
+    """.split()
+    palette = torch.tensor([int(word, 16) for word in words]).int().view(torch.float32).view(3, 8)
+    a, b = palette[[1, 0, 1, 0, 1]][None], palette[[1, 1, 2, 2, 1]][None]
+
+    def path():
+        paths, lengths = align(a, b)
+        return paths[0, : lengths[0]].tolist()
+
+    assert path() == [[0, 0], [1, 1], [2, 1], [3, 2], [4, 3]]
+
+    def left_to_right(square, _):
+        costs = [
+            [_left_to_right(cell) ** _alignment._POWER for cell in lane]
+            for lane in square.permute(1, 2, 0).tolist()
+        ]
+        return torch.tensor(costs, dtype=torch.float64)
+
+    monkeypatch.setattr(_alignment, "_cpu_cost", left_to_right)
+    assert path() == [[0, 0], [1, 1], [2, 1], [3, 2], [3, 3], [4, 4]]
 
 
 def test_empty_and_mismatched_grids():

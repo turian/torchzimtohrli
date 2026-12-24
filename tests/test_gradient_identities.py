@@ -9,6 +9,9 @@ themselves, and an error shared with the product would pass. Each bound lies
 between the observed error and the error of its fault case; none is derived.
 """
 
+from contextlib import nullcontext
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -129,6 +132,63 @@ def test_hessian_is_symmetric_and_forward_over_reverse_agrees(monkeypatch, case)
     assert ((reverse - mixed).abs().amax() <= 1e-4 * scale) != (case == "fault")
     # The off-diagonal coupling is large enough for the symmetry check to bind.
     assert (reverse - reverse.tril()).abs().amax() > 1e-2 * scale
+
+
+def _push(f, v):
+    return lambda x: torch.func.jvp(f, (x,), (v,))[1]
+
+
+def _relative_error(got, want):
+    return float((got - want).norm() / want.norm())
+
+
+def _leave_forward_mode_off(monkeypatch):
+    # PyTorch turns forward mode off inside a jvp. If a case with this fault fails, it no longer does,
+    # and _TrailingSum.jvp no longer needs to turn it on.
+    off = SimpleNamespace(_set_fwd_grad_enabled=lambda _: nullcontext())
+    monkeypatch.setattr(_nsim, "forward_ad", off)
+
+
+@pytest.mark.parametrize("fault", [False, True])
+@pytest.mark.parametrize("case", ["trailing-sum", "score", "rms-score"])
+def test_nested_forward_mode_agrees_with_reverse_mode(monkeypatch, case, fault):
+    # torch.func.jvp of jvp, and so jacfwd of jacfwd. On similar inputs we observed errors of at most
+    # 1e-6 for the float32 scores, against 0.2 to 1.4 with the fault.
+    if fault:
+        _leave_forward_mode_off(monkeypatch)
+    a, x = waveform_pair(32)
+    if case == "trailing-sum":
+        x = x[:8].double() + 1
+        f = lambda e: _nsim._trailing_sum((e * e)[None], 3, 1).pow(3).sum()  # noqa: E731
+    elif case == "score":
+        f = lambda e: distance(a, e)  # noqa: E731
+    else:
+        stereo = torch.stack([a, a.flip(0)])
+        f = lambda e: distance(stereo, torch.stack([e, e.flip(0) / 2]), reduction="rms")  # noqa: E731
+    reverse = torch.func.jacrev(torch.func.jacrev(f))(x)
+    nested = torch.func.jacfwd(torch.func.jacfwd(f))(x)
+    assert reverse.norm() > 0
+    assert (_relative_error(nested, reverse) < 1e-4) != fault
+    if case == "trailing-sum" and not fault:
+        # Each order agrees with a centered difference of the one before it.
+        v, h = _signs(8, 1).double(), 1e-5
+        for _ in range(3):
+            derivative = _push(f, v)
+            difference = (f(x + h * v) - f(x - h * v)) / (2 * h)
+            assert _relative_error(derivative(x), difference) < 1e-6
+            f = derivative
+
+
+@pytest.mark.parametrize("fault", [False, True])
+def test_nested_forward_mode_matches_a_difference_of_gradients(monkeypatch, fault):
+    # Float32 differences resolve the score's second derivative to about 0.003.
+    if fault:
+        _leave_forward_mode_off(monkeypatch)
+    a, x = waveform_pair(96)
+    v, h = _signs(96, 1), 2**-10
+    difference = (_reverse(a, x + h * v)[1] - _reverse(a, x - h * v)[1]) / (2 * h)
+    nested = torch.func.jacfwd(_push(lambda e: distance(a, e), v))(x)
+    assert (_relative_error(nested, difference) < 0.02) != fault
 
 
 # Float64 shadow replay in the product's update order, with its coefficients.

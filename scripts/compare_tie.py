@@ -1,4 +1,4 @@
-"""Replay the Python 3.13 job's installed wheel observations with VerifyZimtohrli."""
+"""Replay the Python 3.13 job's installed wheel observations with verifyzimtohrli."""
 
 import hashlib
 import json

@@ -7,9 +7,9 @@ tracks scope and dependencies. Each linked work item holds its acceptance
 criteria and current results.
 
 We [migrate reference-first calls](../COMPATIBILITY.md#upgrading-from-093-to-094)
-before upgrading to [the published 0.9.4 files](https://pypi.org/project/torchzimtohrli/0.9.4/#files).
-The [release notes](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.4)
-identify the archives and the [paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.4).
+before upgrading to [the published 0.9.5 files](https://pypi.org/project/torchzimtohrli/0.9.5/#files).
+The [release notes](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5)
+identify the archives and the [paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.5).
 We propose to keep the [public scoring API](../README.md#what-we-plan-to-keep-stable-in-1x)
 in 1.x. [Training](../README.md#what-changes-for-training) remains experimental.
 Alignment can leave part of the prediction unexamined, and clipping can
@@ -19,7 +19,7 @@ suppress gradients.
 
 | Question | Work items |
 | --- | --- |
-| Which Python, Torch, CPU and GPU configurations did we test? | [0.9.4 support matrix and 1.0 checks](support-matrix.md) |
+| Which Python, Torch, CPU and GPU configurations did we test? | [0.9.5 support matrix and 1.0 checks](support-matrix.md) |
 | What do the caller and the reference agree on? | [Tensor contract](https://github.com/turian/torchzimtohrli/issues/2) and [Profile comparison](https://github.com/turian/verifyzimtohrli/issues/15) |
 | Where does the baseline spend its time? | [Native baselines](https://github.com/turian/torchzimtohrli/issues/15), [Filterbank prototype](https://github.com/turian/torchzimtohrli/issues/16) and [Alignment prototype](https://github.com/turian/torchzimtohrli/issues/17) |
 | How do samples become perceptual frames? | [Input validation](https://github.com/turian/torchzimtohrli/issues/18), [Rotators](https://github.com/turian/torchzimtohrli/issues/3), [Resonator](https://github.com/turian/torchzimtohrli/issues/19) and [Perceptual mapping](https://github.com/turian/torchzimtohrli/issues/4) |
@@ -84,6 +84,12 @@ The bot's delay excludes security proposals. Our [uv cutoff](../pyproject.toml)
 also covers transitive packages and **does apply to security fixes**. A recent
 fix may need a manual PR before the bot can resolve it.
 
+We keep Torch out of `constraint-dependencies`, because an exact pin there makes
+every Torch proposal fail without opening a PR. `uv.lock` holds the tested
+versions, and `uv lock` keeps them until someone asks for an upgrade. The bot
+moves only the lock. Our tests name the versions they expect, so its PR fails
+until we review the new release and update them.
+
 For an urgent fix we record the advisory, exact package and version, reason and
 expiry in the PR. In `[tool.uv]` we constrain that package to the reviewed
 `name==version` in `constraint-dependencies` and set
@@ -98,13 +104,18 @@ Use `make lock` to resolve with uv 0.13.10. We pin the installer in CI and
 check its version before running the maintenance commands. Dependabot uses
 its own uv to propose changes. A direct `uv lock` skips the Makefile version
 check. We check the resulting lock with the pinned installer in CI.
-We use `uv_build` 0.13.10 to build the package in CI and on GPU workers.
+We use `uv_build` 0.13.13 to build the package in CI and on GPU workers.
+CI's package build installs the backend from `uv.lock`, which checks its SHA-256
+hash. Update the lock, the build group and the GPU launchers with the pin in
+`pyproject.toml`, or `make check-deps` fails.
 
 We run `make check-deps` in CI to check weekly Dependabot coverage, the
 14-day cooldown for routine proposals and consistent GitHub Action pins.
 We also check the uv cutoff.
 
-Run `make audit` in a trusted checkout with uv and the GitHub CLI. We look
+Run `make audit` in a trusted checkout with uv. We send `GH_TOKEN` or
+`GITHUB_TOKEN` to GitHub when either is set and otherwise query without
+authentication. We withhold the token from redirected requests. We look
 up release tags for action commits and send package names, ecosystems and
 versions to [OSV](https://osv.dev/). The [audit script](../scripts/dependencies.py)
 checks registry entries in uv and Cargo locks, pinned experiment requirements,

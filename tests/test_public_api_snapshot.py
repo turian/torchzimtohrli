@@ -96,6 +96,7 @@ class PublicApiSnapshot(unittest.TestCase):
                 ("channel_dim", kw_only, None),
                 ("channel_reduction", kw_only, "mean"),
                 ("backend", kw_only, "auto"),
+                ("return_alignment", kw_only, False),
             ],
         )
         self.assertEqual(
@@ -378,8 +379,10 @@ print(f"{elapsed_ms:.6f}")
         )
 
 
-def _python_examples(name):
+def _python_examples(name, *, heading=None):
     markdown = (REPO_ROOT / name).read_text(encoding="utf-8")
+    if heading is not None:
+        markdown = markdown.split(f"## {heading}\n", 1)[1].split("\n## ", 1)[0]
     blocks = re.findall(r"^```python\n(.*?)\n```$", markdown, re.MULTILINE | re.DOTALL)
     return [compile(block, name, "exec") for block in blocks]
 
@@ -388,25 +391,91 @@ class RunnableExamplesSmoke(unittest.TestCase):
     @torch.no_grad()
     def test_window_support_example(self):
         # Pinned Google bca3c9cd on the same float32 chirp and its reversal.
-        example, = _python_examples("docs/alignment.md")
+        example, = _python_examples(
+            "docs/alignment.md", heading="Does every time window have an aligned step?"
+        )
         ns = {}
         with redirect_stdout(StringIO()):
             exec(example, ns)
-        self.assertEqual(ns["missing"].nonzero().tolist(), [[1, 15]])
+        self.assertEqual(ns["missing"].nonzero().tolist(), [[1, 0, 15]])
+        self.assertEqual(ns["later"].step_counts[:, 0, -1].tolist(), [6, 7, 7])
         for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
             with self.subTest(device=device):
                 order = [2, 0, 1]
                 ref, deg = (ns[k][order].to(device) for k in ("ref", "deg"))
-                lengths, last, a, b = ns["support"](ref, deg)
-                self.assertEqual(lengths.tolist(), [92, 86, 92])
-                self.assertEqual(last.tolist(), [[85, 78], [85, 85], [78, 85]])
-                self.assertEqual(a[:, -1].tolist(), [7, 6, 0])
-                self.assertEqual(b[:, -1].tolist(), [0, 6, 7])
-                for counts in (a, b):
-                    self.assertTrue(torch.equal(counts.sum(1), lengths))
-                details = tz.zimtohrli_details(reference=ref, degraded=deg)
+                details, trace = tz.zimtohrli_details(
+                    reference=ref, degraded=deg, return_alignment=True
+                )
+                self.assertEqual(trace.lengths[:, 0].tolist(), [92, 86, 92])
+                self.assertEqual(trace.last_frames[:, 0].tolist(), [[85, 78], [85, 85], [78, 85]])
+                self.assertEqual((trace.sample_count, trace.hop_samples), (48000, 564))
+                self.assertTrue((trace.paths[~trace.valid_steps] == -1).all())
+                self.assertTrue(torch.equal(trace.step_similarity.isnan(), ~trace.valid_steps))
+                tail = [[73, 80], [74, 81], [75, 82], [76, 83], [77, 84], [78, 84], [78, 85]]
+                self.assertEqual(trace.paths[2, 0, 85:92].tolist(), tail)
+                self.assertEqual(trace.paths[0, 0, 85:92].flip(-1).tolist(), tail)
+                for axis, expected_counts in (
+                    ("reference", [7, 6, 0]), ("degraded", [0, 6, 7]), ("later", [7, 6, 7])
+                ):
+                    w = trace.windows(16, clock=axis)
+                    self.assertEqual(w.step_counts[:, 0, -1].tolist(), expected_counts)
+                    self.assertTrue(torch.equal(w.step_counts.sum(-1), trace.lengths))
+                    self.assertTrue(torch.equal(w.mean_similarity.isnan(), ~w.has_steps))
+                    self.assertTrue((w.total_frames.sum(-1) == 86).all())
+                    self.assertTrue((w.visited_frames <= w.total_frames).all())
+                    means = (w.mean_similarity.nan_to_num() * w.step_counts).sum(-1) / trace.lengths
+                    reconstructed = 1 - means.float().clamp(0, 1)
+                    torch.testing.assert_close(reconstructed, details.channel_distances, rtol=0, atol=2**-24)
+                a = trace.windows(16, clock="reference")
+                self.assertEqual(a.visited_frames[:, 0, -1].tolist(), [6, 6, 0])
+                self.assertEqual(a.visited_frames[2, 0, -2].item(), a.total_frames[2, 0, -2].item() - 1)
+                for i in range(3):
+                    single, path = tz.zimtohrli_details(
+                        reference=ref[i], degraded=deg[i], return_alignment=True
+                    )
+                    self.assertTrue(torch.equal(path.paths, trace.paths[i]))
+                    self.assertTrue(torch.equal(path.lengths, trace.lengths[i]))
+                    self.assertTrue(torch.equal(single.distance, details.distance[i]))
+                    torch.testing.assert_close(path.step_similarity, trace.step_similarity[i],
+                                               equal_nan=True, atol=1e-6, rtol=0)
                 expected = ref.new_tensor([0.018233954906463623, 0., 0.018233954906463623])
                 torch.testing.assert_close(details.distance, expected, rtol=0, atol=2**-24)
+                self.assertTrue(torch.equal(details.distance, tz.zimtohrli(deg, ref)))
+
+    def test_alignment_window_boundaries_and_channels(self):
+        # Uneven intervals, a partial final frame and more windows than frames.
+        ref = torch.zeros(2, 1, 2, 1129)
+        deg = ref.clone().requires_grad_()
+        details, trace = tz.zimtohrli_details(
+            reference=ref, degraded=deg, channel_dim=0, channel_reduction="rms", return_alignment=True
+        )
+        self.assertEqual(details.distance.shape, (1, 2))
+        self.assertEqual(trace.lengths.shape, (1, 2, 2))
+        self.assertTrue(details.distance.requires_grad)
+        self.assertFalse(trace.step_similarity.requires_grad)
+        w = trace.windows(5, clock="reference")
+        self.assertEqual(w.step_counts.shape, (1, 2, 2, 5))
+        self.assertEqual(w.step_counts[0, 0, 0].tolist(), [1, 0, 1, 0, 1])
+        self.assertTrue(torch.equal(w.step_counts, w.total_frames))
+        self.assertTrue(torch.equal(w.step_counts, w.visited_frames))
+        # The unclamped binary64 means need not be exactly one on identity.
+        # Each occupied bin here contains exactly its corresponding step.
+        torch.testing.assert_close(
+            w.mean_similarity[..., ::2], trace.step_similarity[..., :3], rtol=0, atol=1e-15
+        )
+        self.assertTrue((details.distance == 0).all())
+        self.assertTrue(w.mean_similarity[..., 1::2].isnan().all())
+        with self.assertRaises(TypeError):
+            trace.windows(2)
+        with self.assertRaises(ValueError):
+            trace.windows(2, clock="auto")
+        for count in (0, 1130):
+            with self.assertRaises(ValueError):
+                trace.windows(count, clock="reference")
+        with self.assertRaises(TypeError):
+            trace.windows(True, clock="degraded")
+        with self.assertRaises(TypeError):
+            tz.zimtohrli_details(reference=ref, degraded=deg, return_alignment=1)
 
     def test_migration_examples(self):
         # Platform smoke installs a wheel. Refuse to test a checkout shadowing it.

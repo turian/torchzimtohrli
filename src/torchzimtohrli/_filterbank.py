@@ -11,7 +11,13 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from ._nsim import _sqrt_f32
+from ._resonator import _plain_reverse
+
 _BLOCK = 564
+# Samples per group in the adjoint. Whole frames made temporaries large enough
+# to slow wide batches below the recorded graph.
+_ADJOINT_STEP = 16
 # Freq(i) uses entry i+1. The outside entries define the two edge bandwidths.
 FREQUENCIES_HZ = (
     17.858,  24.349,  33.199,  42.359,  51.839,  61.651,  71.805,  82.315,
@@ -41,12 +47,6 @@ class _Coefficients(NamedTuple):
     negative_sine: Tensor
     weight: Tensor
     complement: Tensor
-
-
-def _sqrt_f32(value: Tensor) -> Tensor:
-    # Some CPU vector kernels miss the SSE2 square root by one float32 step.
-    # Keep the input arithmetic in float32 and round back before the next op.
-    return value.double().sqrt().float()
 
 
 def _exp_f32(value: Tensor) -> Tensor:
@@ -98,14 +98,23 @@ def _initial_state(drive: Tensor, coeff: _Coefficients) -> _State:
 
 
 def _process(
-    chunk: Tensor, state: _State, coeff: _Coefficients
+    chunk: Tensor,
+    state: _State,
+    coeff: _Coefficients,
+    tape: list[tuple[Tensor, Tensor]] | None = None,
 ) -> tuple[list[Tensor], _State]:
-    """Consume [lane, sample] drive values without flushing a partial frame."""
+    """Consume [lane, sample] drive values without flushing a partial frame.
+
+    A tape receives the phase that injects each sample and the updated third
+    accumulator, the only per-sample values that the adjoint reads.
+    """
     phase, first, second, third, current, pending, offset = state
     decay, gain, cosine, negative_sine, weight, complement = coeff
-    # Both signs are fixed for this chunk. Insert the broadcast dimension
-    # once so unbinding yields the same [lane, 1] view at every step.
-    sine = -negative_sine
+    # The phase rotates once per sample. Swapping its two rows gives both
+    # cross terms in one product: [sine * imag, negative_sine * real]. The
+    # signs and window weights are fixed, so prepare them once per chunk.
+    cross = torch.stack((-negative_sine, negative_sine)).unsqueeze(1)
+    weights, complements = weight.unbind(), complement.unbind()
     frames = []
     for sample in chunk.unsqueeze(-1).unbind(dim=1):
         # Only the *decayed* old first accumulator feeds the second. Inject
@@ -114,24 +123,24 @@ def _process(
         second = torch.addcmul(decayed, second, decay)
         third = torch.addcmul(second, third, decay)
         first = torch.addcmul(decayed, phase, sample)
+        if tape is not None:
+            tape.append((phase, third))
 
-        real, imag = phase.unbind()
         # Match SSE2 rounding throughout the shared phase recurrence, including
         # its norm. Contracting a product with the add can break a peak tie.
-        new_real = cosine * real + sine * imag
-        new_imag = cosine * imag + negative_sine * real
-        phase = torch.stack((new_real, new_imag))
+        phase = cosine * phase + cross * phase.flip(0)
 
         x, y = third.unbind()
         energy = torch.addcmul(y * y, x, x)
-        current = torch.addcmul(current, weight[offset], energy)
-        pending = torch.addcmul(pending, complement[offset], energy)
+        current = torch.addcmul(current, weights[offset], energy)
+        pending = torch.addcmul(pending, complements[offset], energy)
         offset += 1
         if offset == _BLOCK:
             frames.append(current)
             current, pending = pending, torch.zeros_like(pending)
             offset = 0
-            norm = _sqrt_f32(new_real.square() + new_imag.square())
+            real, imag = phase.unbind()
+            norm = _sqrt_f32(real.square() + imag.square())
             phase = phase * (gain / norm)
 
     return frames, _State(phase, first, second, third, current, pending, offset)
@@ -140,6 +149,91 @@ def _process(
 def _flush(state: _State) -> list[Tensor]:
     """Fold the pending overlap into a partial frame only."""
     return [state.current + state.pending] if state.offset else []
+
+
+def _run(
+    drive: Tensor,
+    coeff: _Coefficients,
+    chunk_size: int,
+    tape: list[tuple[Tensor, Tensor]] | None = None,
+) -> Tensor:
+    state = _initial_state(drive, coeff)
+    frames = []
+    for chunk in drive.split(chunk_size, dim=1):
+        if tape is None:
+            completed, state = _process(chunk, state, coeff)
+        else:
+            completed, state = _process(chunk, state, coeff, tape)
+        frames.extend(completed)
+    frames.extend(_flush(state))
+    return torch.stack(frames, dim=1)
+
+
+def _adjoint(
+    grad: Tensor, phases: tuple[Tensor, ...], thirds: tuple[Tensor, ...], coeff: _Coefficients
+) -> Tensor:
+    """Map [lane, frame, band] energy cotangents to [lane, sample] drive cotangents.
+
+    We run the transposed recurrence backward in time, in autograd's order of
+    operations, so that rounding agrees with the recorded graph as well.
+    """
+    samples = len(thirds)
+    decay = coeff.decay
+    # Each sample's complement goes to the next frame. A final partial frame
+    # absorbs its own, and a final complete frame drops it.
+    last = grad[:, -1:] if samples % _BLOCK else torch.zeros_like(grad[:, -1:])
+    following = torch.cat((grad[:, 1:], last), dim=1)
+    # Cotangents of the decayed first and second accumulators and of the third,
+    # each already multiplied by the decay that carries it one sample back.
+    first = second = third = torch.zeros_like(grad[:, 0]).expand(2, -1, -1)
+    blocks = []
+    for base in reversed(range(0, samples, _BLOCK)):
+        end, frame = min(base + _BLOCK, samples), base // _BLOCK
+        for start in reversed(range(base, end, _ADJOINT_STEP)):
+            stop = min(start + _ADJOINT_STEP, end)
+            offsets = slice(start - base, stop - base)
+            weight, complement = (w[offsets, None, None] for w in (coeff.weight, coeff.complement))
+            energy = weight * grad[:, frame] + complement * following[:, frame]
+            # Energy is the squared magnitude of the third accumulator.
+            injected = 2 * torch.stack(thirds[start:stop]) * energy[:, None]
+            firsts = []
+            for row in reversed(injected.unbind()):
+                third = row + third
+                second = third + second
+                firsts.append(first)
+                first = (second + first) * decay
+                second = second * decay
+                third = third * decay
+            # Both stacks are [sample, real/imaginary, lane or 1, band].
+            products = torch.stack(firsts[::-1]) * torch.stack(phases[start:stop])
+            blocks.append(products.sum(dim=(1, 3)).T)
+    return torch.cat(blocks[::-1], dim=1)
+
+
+class _FrameEnergy(torch.autograd.Function):
+    """Run the recurrence as one graph node with a hand-derived adjoint."""
+
+    @staticmethod
+    def forward(ctx, drive, coeff, chunk_size):
+        tape: list[tuple[Tensor, Tensor]] = []
+        energy = _run(drive, coeff, chunk_size, tape)
+        phases, thirds = zip(*tape)
+        ctx.coeff, ctx.chunk_size = coeff, chunk_size
+        ctx.save_for_backward(drive, *phases, *thirds)
+        return energy
+
+    @staticmethod
+    def backward(ctx, grad):
+        drive, *tape = ctx.saved_tensors
+        if torch.is_grad_enabled():
+            # create_graph=True: differentiate the recorded operations instead.
+            (result,) = torch.autograd.grad(
+                _run(drive, ctx.coeff, ctx.chunk_size), drive, grad, create_graph=True
+            )
+        else:
+            samples = drive.shape[1]
+            result = _adjoint(grad, tape[:samples], tape[samples:], ctx.coeff)
+        return result, None, None
 
 
 def frame_energy(drive: Tensor, *, chunk_size: int | None = None) -> Tensor:
@@ -151,10 +245,7 @@ def frame_energy(drive: Tensor, *, chunk_size: int | None = None) -> Tensor:
     if type(chunk_size) is not int or chunk_size < 1:
         raise ValueError("chunk_size must be a positive integer")
     coeff = _coefficients(drive.device)
-    state = _initial_state(drive, coeff)
-    frames = []
-    for chunk in drive.split(chunk_size, dim=1):
-        completed, state = _process(chunk, state, coeff)
-        frames.extend(completed)
-    frames.extend(_flush(state))
-    return torch.stack(frames, dim=1)
+    # The adjoint holds the coefficients constant.
+    if _plain_reverse(drive) and not any(c.requires_grad for c in coeff):
+        return _FrameEnergy.apply(drive, coeff, chunk_size)
+    return _run(drive, coeff, chunk_size)

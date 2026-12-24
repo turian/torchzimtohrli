@@ -1,7 +1,7 @@
 """Prediction-first functional scoring, keyword-only diagnostics, and MOS mapping."""
 
 import math
-from typing import NamedTuple, overload
+from typing import Literal, NamedTuple, overload
 
 import torch
 from torch import Tensor
@@ -9,6 +9,7 @@ from torch import Tensor
 from ._api import _compiler_disable, _score
 from ._inputs import _autocast_disabled, _check_pair, _cuda_device_guard, _is_vmap_tensor
 from ._nsim import reduce_channels
+from ._perceptual import _BLOCK
 
 # Google Zimtohrli approximate MOS mapping from pinned cpp/zimt/mos.h
 # (google/zimtohrli bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94, Apache-2.0):
@@ -39,6 +40,87 @@ class ZimtohrliDetails(NamedTuple):
     mos: Tensor
     channel_distances: Tensor
     sample_rate: int
+
+
+class AlignmentWindows(NamedTuple):
+    """Step-weighted diagnostics on one clock, indexed by example, channel and window."""
+
+    step_counts: Tensor
+    visited_frames: Tensor
+    total_frames: Tensor
+    mean_similarity: Tensor
+
+    @property
+    def has_steps(self) -> Tensor:
+        """A nonempty window can still have unvisited frame labels."""
+        return self.step_counts > 0
+
+
+class ZimtohrliAlignment(NamedTuple):
+    """The ordered frame pairs and detached similarities from a single scoring pass.
+
+    The first ``lengths`` entries per channel are valid. The last axis of
+    ``paths`` holds (reference, degraded) indices. Padding has indices -1
+    and NaN similarity. Frame i has sample label i * hop_samples.
+    """
+
+    paths: Tensor
+    lengths: Tensor
+    step_similarity: Tensor
+    sample_count: int
+    hop_samples: int
+
+    @property
+    def valid_steps(self) -> Tensor:
+        return torch.arange(self.paths.size(-2), device=self.paths.device) < self.lengths[..., None]
+
+    @property
+    def last_frames(self) -> Tensor:
+        """Last visited (reference, degraded) pair per example and channel."""
+        index = (self.lengths - 1)[..., None, None].expand(*self.lengths.shape, 1, 2)
+        return self.paths.gather(-2, index).squeeze(-2)
+
+    def windows(
+        self, count: int, *, clock: Literal["reference", "degraded", "later"]
+    ) -> AlignmentWindows:
+        """Group steps in equal half-open intervals on an explicit sample clock.
+
+        Each step has equal weight, including repeats. The later clock groups
+        by the larger index and measures progress on the joint path. The
+        mean is the unclamped similarity over steps and bands, with NaN
+        for empty cells. It retains global scaling and trailing context.
+        """
+        if type(count) is not int:
+            raise TypeError("count must be an integer")
+        if not 1 <= count <= self.sample_count:
+            raise ValueError("count must be between one and the number of samples")
+        if clock == "reference":
+            frames = self.paths[..., 0]
+        elif clock == "degraded":
+            frames = self.paths[..., 1]
+        elif clock == "later":
+            frames = self.paths.amax(-1)
+        else:
+            raise ValueError("clock must be 'reference', 'degraded' or 'later'")
+
+        # First frame label at or beyond each boundary, using integer sample
+        # arithmetic even when the sample count is not divisible by count.
+        edges = torch.arange(count + 1, device=frames.device) * self.sample_count
+        stride = count * self.hop_samples
+        starts = (edges + stride - 1) // stride
+        valid = self.valid_steps
+        ordered = frames.masked_fill(~valid, self.sample_count)
+        boundaries = starts.expand(*self.lengths.shape, count + 1).contiguous()
+        offsets = torch.searchsorted(ordered, boundaries)
+        counts = offsets.diff(dim=-1)
+        # Each axis starts at zero and advances by zero or one per step.
+        end = frames.gather(-1, (self.lengths - 1).unsqueeze(-1)) + 1
+        visited = torch.minimum(starts, end).diff(dim=-1)
+        sums = self.step_similarity.masked_fill(~valid, 0).cumsum(-1)
+        prefix = torch.nn.functional.pad(sums, (1, 0))
+        totals = prefix.gather(-1, offsets).diff(dim=-1)
+        means = (totals / counts.clamp_min(1)).masked_fill(counts == 0, float("nan"))
+        return AlignmentWindows(counts, visited, starts.diff().expand_as(counts), means)
 
 
 def _check_fs(fs: int) -> None:
@@ -212,12 +294,16 @@ def zimtohrli(
     channel is scored independently and pooled per example with
     ``channel_reduction`` (``"mean"`` or ``"rms"``), removing the channel axis.
 
-    The default ``backend="auto"`` uses fused CUDA kernels for compatible
-    forward calls with at least 4,096 samples. CPU, shorter clips, and gradient
-    tracking use ``"torch"``. Explicit ``"cuda_fused"`` requires CUDA and
-    rejects gradient tracking. Under ``torch.compile``, scoring executes
-    eagerly across a clean graph break (``fullgraph=True`` raises an
-    unsupported graph-break error).
+    The default ``backend="auto"`` uses fused CUDA kernels for compatible calls
+    with at least 4,096 samples, or at least 256 when tracking gradients in
+    ordinary reverse mode. CPU, shorter clips, and other derivatives use
+    ``"torch"``. Explicit ``"cuda_fused"`` requires CUDA and rejects gradient
+    tracking. Under ``torch.compile``, scoring executes
+    eagerly across a clean graph break. With ``fullgraph=True``, compiled
+    code that calls this function raises ``torch._dynamo.exc.Unsupported``.
+    Compiling this function itself raises ``RuntimeError`` from PyTorch 2.13,
+    runs eagerly from 2.7 to 2.12 and raises ``torch._dynamo.exc.Unsupported``
+    before 2.7.
     """
     _check_channel_reduction(channel_reduction)
     _check_backend(backend)
@@ -235,6 +321,27 @@ def zimtohrli(
         return values.reshape(example_shape)
 
 
+@overload
+def zimtohrli_details(
+    *, reference: Tensor, degraded: Tensor, fs: int = 48_000, channel_dim: int | None = None,
+    channel_reduction: str = "mean", backend: str = "auto", return_alignment: Literal[False] = False,
+) -> ZimtohrliDetails: ...
+
+
+@overload
+def zimtohrli_details(
+    *, reference: Tensor, degraded: Tensor, fs: int = 48_000, channel_dim: int | None = None,
+    channel_reduction: str = "mean", backend: str = "auto", return_alignment: Literal[True],
+) -> tuple[ZimtohrliDetails, ZimtohrliAlignment]: ...
+
+
+@overload
+def zimtohrli_details(
+    *, reference: Tensor, degraded: Tensor, fs: int = 48_000, channel_dim: int | None = None,
+    channel_reduction: str = "mean", backend: str = "auto", return_alignment: bool,
+) -> ZimtohrliDetails | tuple[ZimtohrliDetails, ZimtohrliAlignment]: ...
+
+
 @_compiler_disable
 def zimtohrli_details(
     *,
@@ -244,7 +351,8 @@ def zimtohrli_details(
     channel_dim: int | None = None,
     channel_reduction: str = "mean",
     backend: str = "auto",
-) -> ZimtohrliDetails:
+    return_alignment: bool = False,
+) -> ZimtohrliDetails | tuple[ZimtohrliDetails, ZimtohrliAlignment]:
     """Return detailed Zimtohrli dissimilarity, approximate MOS, and per-channel scores.
 
     All arguments are strictly keyword-only (``reference=...``,
@@ -258,7 +366,14 @@ def zimtohrli_details(
     ``(B, 2, T)``), ``distance`` and ``mos`` have shape ``(B,)`` pooled with
     ``channel_reduction`` (``"mean"`` or ``"rms"``), while ``channel_distances``
     retains the unreduced ``(B, 2)`` per-channel dissimilarities.
+
+    With ``return_alignment=True``, return ``(details, alignment)`` from
+    the same pass. The detached alignment keeps the channel axis even for
+    mono. Use ``alignment.windows(16, clock="reference")`` to count steps
+    assigned to each sixteenth. An empty window has no similarity estimate.
     """
+    if type(return_alignment) is not bool:
+        raise TypeError("return_alignment must be a bool")
     _check_channel_reduction(channel_reduction)
     _check_backend(backend)
     ref_lanes, est_lanes, example_shape, channels = _prepare_lanes(
@@ -271,7 +386,7 @@ def zimtohrli_details(
         roles="reference = reference, degraded = estimate",
     )
     with _cuda_device_guard(ref_lanes.device), _autocast_disabled(ref_lanes.device):
-        values, _ = _score(ref_lanes, est_lanes, backend=backend)
+        values, trace = _score(ref_lanes, est_lanes, backend=backend, diagnostics=return_alignment)
         channel_distances = values.reshape((*example_shape, channels))
         pooled = (
             reduce_channels(values, channel_reduction).reshape(example_shape)
@@ -279,9 +394,22 @@ def zimtohrli_details(
             else values.reshape(example_shape)
         )
         mos = zimtohrli_to_mos(pooled)
-        return ZimtohrliDetails(
+        details = ZimtohrliDetails(
             distance=pooled,
             mos=mos,
             channel_distances=channel_distances,
             sample_rate=fs,
+        )
+        if not return_alignment:
+            return details
+        assert trace is not None
+        lengths = trace.lengths.reshape(channel_distances.shape)
+        paths = trace.paths.reshape(*lengths.shape, -1, 2)
+        valid = torch.arange(paths.size(-2), device=paths.device) < lengths[..., None]
+        return details, ZimtohrliAlignment(
+            paths.masked_fill(~valid[..., None], -1),
+            lengths,
+            trace.step_similarity.reshape(*lengths.shape, -1),
+            ref_lanes.size(-1),
+            _BLOCK,
         )

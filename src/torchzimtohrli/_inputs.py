@@ -9,6 +9,12 @@ from torch import Tensor
 _MAX_LANES = 64
 _MAX_GRAD_LANE_SAMPLES = 16_384
 
+# Private PyTorch helpers. If a release drops one, ordinary scoring must still run.
+# The data-dependent checks on every input then make PyTorch itself refuse vmap.
+_is_functorch_wrapped = getattr(torch._C._functorch, "is_functorch_wrapped_tensor", lambda _: False)
+_is_batched = getattr(torch._C._functorch, "is_batchedtensor", lambda _: False)
+_get_unwrapped = getattr(torch._C._functorch, "get_unwrapped", lambda _: None)
+
 
 def _cuda_device_guard(device: torch.device) -> AbstractContextManager[None]:
     """Activate CUDA device context when targeting CUDA and CUDA is available."""
@@ -64,10 +70,10 @@ def _check_samples(name: str, signal: Tensor) -> None:
 
 def _is_vmap_tensor(signal: Tensor) -> bool:
     cur = signal
-    while torch._C._functorch.is_functorch_wrapped_tensor(cur):
-        if torch._C._functorch.is_batchedtensor(cur):
+    while cur is not None and _is_functorch_wrapped(cur):
+        if _is_batched(cur):
             return True
-        cur = torch._C._functorch.get_unwrapped(cur)
+        cur = _get_unwrapped(cur)
     return False
 
 

@@ -78,7 +78,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.10"
           checksum: bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
@@ -104,7 +104,7 @@ jobs:
       id-token: write
     steps:
       # No checkout, build, install or execution of candidate code in this job.
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.10"
           checksum: bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
@@ -151,11 +151,12 @@ jobs:
           # Allow Fastly negative-cache 404s from the pre-upload probe to expire (>180s window).
           delays=(5 5 5 5 10 10 10 15 15 15 15 15 15 15 15 15 15 0)
           for delay in "${delays[@]}"; do
-            code=$(curl -sS -o index.json -w '%{http_code}' https://pypi.org/pypi/torchzimtohrli/0.9.5/json)
+            # A timeout or refused connection leaves 000. Retry it like a server error.
+            code=$(curl -sS --max-time 30 -o index.json -w '%{http_code}' https://pypi.org/pypi/torchzimtohrli/0.9.5/json) || code=000
             if [[ "$code" == 200 ]]; then
               jq -r '.urls[].filename' index.json
               if jq -e '.urls | length >= 2' index.json; then break; fi
-            elif [[ "$code" != 404 ]]; then exit 1; fi
+            elif [[ "$code" != 404 && "$code" != 000 && "$code" != 5?? ]]; then exit 1; fi
             if (( delay > 0 )); then sleep "$delay"; fi
           done
           test "$code" = 200
@@ -165,7 +166,7 @@ jobs:
             url=$(jq -er --arg name "$1" --arg hash "$2" '.urls[] |
               select(.filename == $name and .digests.sha256 == $hash and .yanked == false) |
               .url | select(startswith("https://files.pythonhosted.org/"))' index.json)
-            curl -fsS "$url" -o "$1"
+            curl -fsS --max-time 30 --retry 2 "$url" -o "$1"
             printf '%s  %s\n' "$2" "$1" | sha256sum --check --strict
           }
           download torchzimtohrli-0.9.5.tar.gz "$SDIST"
