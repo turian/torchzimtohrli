@@ -515,7 +515,7 @@ def _redraws(change, region, nested=False):
     e, seen = estimate.requires_grad_(), []
 
     def run(e):
-        seen.append(change(len(seen)))
+        seen.append(torch.tensor(change(len(seen))))
         return region(reference, e * 0.5, seen[-1])
 
     if nested:
@@ -527,7 +527,7 @@ def _redraws(change, region, nested=False):
 
 
 def _one_score(reference, estimate, change):
-    return distance_batch(reference, estimate * (1 + change) + change * 0.01).sum()
+    return distance_batch(reference, estimate * (1 - change / 2) + change * 0.01).sum()
 
 
 def _two_scores(reference, estimate, change):
@@ -547,7 +547,7 @@ def _penalized(reference, estimate, change):
 def test_a_changed_estimate_gives_the_recomputed_gradient(monkeypatch, region, nested, size):
     # The recorded graph gives the gradient of the last pass. Match it, whether
     # an upstream operation rounded differently or drew another random number.
-    change = lambda i: size * i
+    change = lambda i: float(size * i)
     actual, passes = _redraws(change, region, nested)
     assert len(passes) > 1 and passes[-1].any()
     assert _error(actual, passes[-1]) < 1e-5
@@ -567,9 +567,9 @@ def test_a_changed_estimate_under_forward_mode_raises():
     e, seen = estimate.requires_grad_(), []
 
     def region(e, size):
-        seen.append(size * len(seen))
+        seen.append(torch.tensor(size * len(seen)))
         with torch.autograd.forward_ad.dual_level():
-            dual = torch.autograd.forward_ad.make_dual(e * (1 + seen[-1]), torch.ones_like(e))
+            dual = torch.autograd.forward_ad.make_dual(e * (1 - seen[-1] / 2), torch.ones_like(e))
             return torch.autograd.forward_ad.unpack_dual(distance_batch(reference, dual)).primal.sum()
 
     torch.autograd.grad(checkpoint(region, e, 1e-3, use_reentrant=False), e)

@@ -12,12 +12,12 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from . import _resonator
 from ._resonator import (
     _follow_recomputation,
     _plain_reverse,
     _private_saves,
     _refuse_inner_graph,
-    _same,
 )
 
 _BLOCK = 564
@@ -291,7 +291,7 @@ def frame_energy(drive: Tensor, *, chunk_size: int | None = None) -> Tensor:
         if _plain_reverse(drive) and not any(c.requires_grad for c in coeff):
             if not hooked:
                 return _FrameEnergy.apply(drive, coeff, chunk_size)
-            with torch.autograd.graph.saved_tensors_hooks(_same, latest):
+            with torch.autograd.graph.saved_tensors_hooks(_resonator._same, latest):
                 return _UntapedFrameEnergy.apply(drive, coeff, chunk_size)
         energy = _run(drive, coeff, chunk_size)
         if hooked:
