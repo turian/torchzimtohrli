@@ -185,6 +185,9 @@ jobs:
               --verify-manifest "$GITHUB_WORKSPACE/dist/manifest.json" \
               --expected-sha256 "$MANIFEST" --check-installed-wheel
           "$py" -m pytest -q "$GITHUB_WORKSPACE/tests/test_observe_edges.py" -k final_clamp
+          # vmap detection uses private functorch helpers, so a new PyTorch can drop it.
+          PYTHONPATH="$GITHUB_WORKSPACE" \
+            "$py" -m pytest -q "$GITHUB_WORKSPACE/tests/test_gradient_paths.py" -k vmap_is_rejected
       - name: Exercise the inclusive clamp boundary on Torch 2.13 CPU
         if: matrix.python == '3.13.18'
         env:

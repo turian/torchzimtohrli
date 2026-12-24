@@ -315,9 +315,9 @@ Each call to
 `metric.update(preds, target)`, `metric(preds, target)`,
 `metric.merge_state(...)` or `metric.reset()` is all-or-nothing. If it raises, including
 through a `KeyboardInterrupt`, it either takes full effect or restores the
-previous local sum, waveform count, successful update count, cached results
-and PyTorch grad mode (`torch.is_grad_enabled()`) in a single dictionary
-update before propagating the exception. An interrupt that arrives
+previous local sum, waveform count, successful update count and cached results
+in a single dictionary update, then restores PyTorch's grad mode
+(`torch.is_grad_enabled()`) before propagating the exception. An interrupt that arrives
 after the state is committed still raises, with the batch already counted.
 A caller inside `torch.inference_mode()` keeps that mode until its own block
 ends, and an interrupt does not leave the thread in it afterwards.
@@ -363,7 +363,8 @@ before the sync, end the sync when `compute()` returns, and accept an
 `update()` that is then lost.
 
 A new forward call returns its batch mean with its
-own gradient path attached and stores a detached copy in `_forward_cache`.
+own gradient path attached and stores a detached view of it in `_forward_cache`, which shares the returned
+tensor's storage.
 Dropping the returned tensor therefore releases the batch's autograd graph and
 saved tensors, and `copy.deepcopy(metric)` and `metric.clone()` succeed after a
 differentiable forward call. We never backpropagate through earlier batches,
@@ -397,7 +398,8 @@ and `forward()` return `torch.float32` means on the metric's device. Direct or p
 `.float()`, `.double()`, `.type(...)`, `.to(dtype=...)`, combined
 `.to(device=..., dtype=...)`, `set_dtype(...)`) and `load_state_dict(...)`
 preserve `float64` `sum_distance`, `int64` `total` and `float32` cached
-results while honoring device moves. This prevents `float16` overflow past 65,504, `float32`
+results while honoring device moves. `set_dtype(...)` therefore departs from
+TorchMetrics, where it changes the state dtype. This prevents `float16` overflow past 65,504, `float32`
 under-resolution of small updates on large sums and loss of exact integer counts
 past `2**24`. Waveform inputs still must be dense `torch.float32` tensors. Under
 `torch.amp.autocast`, we pass `.float()` predictions and targets, and the metric
