@@ -8,6 +8,7 @@ import ast
 import hashlib
 import importlib.util
 import math
+import re
 from pathlib import Path
 import struct
 import sys
@@ -34,7 +35,6 @@ modal_fuzz = _load("pyohrli_fuzz_modal_under_test", HARNESS / "modal_fuzz.py")
 
 
 MOCK_WORKER_CODE = textwrap.dedent(r"""
-import ast
 import hashlib, os, struct, sys, time
 
 mode = sys.argv[1]
@@ -394,11 +394,43 @@ class TieFlipClassifierTests(unittest.TestCase):
             protocol.EvalSnapshot(0.31, 11, p_b),
             probes_tie,
             abs_tol=1e-6,
+            max_tie_flip_abs_diff=0.1,
         )
         self.assertEqual(c.classification, "dtw_tie_flip")
         self.assertTrue(c.cpp_path_flipped_on_1ulp)
         self.assertTrue(c.cpp_1ulp_matched_torch_path)
         self.assertTrue(c.torch_1ulp_matched_cpp_path)
+
+        # 4b. The same flip with a difference above the bound is not excused.
+        c = protocol.classify_divergence(
+            protocol.EvalSnapshot(0.25, 10, p_a),
+            protocol.EvalSnapshot(0.31, 11, p_b),
+            probes_tie,
+            abs_tol=1e-6,
+            max_tie_flip_abs_diff=0.01,
+        )
+        self.assertEqual(c.classification, "unresolved_path_sensitive")
+        c = protocol.classify_divergence(
+            protocol.EvalSnapshot(0.25, 10, p_a),
+            protocol.EvalSnapshot(0.251, 11, p_b),
+            probes_tie,
+        )
+        self.assertEqual(c.classification, "dtw_tie_flip")
+
+        # 4c. Only the C++ path flips, to a third path: not a tie flip.
+        c = protocol.classify_divergence(
+            protocol.EvalSnapshot(0.25, 10, p_a),
+            protocol.EvalSnapshot(0.251, 11, p_b),
+            [
+                protocol.UlpProbeOutcome(
+                    "ref+1ulp",
+                    protocol.EvalSnapshot(0.27, 12, p_c),
+                    protocol.EvalSnapshot(0.251, 11, p_b),
+                ),
+            ],
+        )
+        self.assertEqual(c.classification, "unresolved_path_sensitive")
+        self.assertFalse(c.torch_path_flipped_on_1ulp)
 
         # 5. Bias hiding on a tie: paths agree on +1 ULP probe, yet distance still differs by 1e-4.
         probes_biased_tie = [
@@ -482,6 +514,13 @@ class PinsAndGuardrailsTests(unittest.TestCase):
         self.assertEqual(args.long_examples, 100)
         for pkg in ("torch==2.14.1+cu130", "hypothesis==6.170.27", "numpy==2.5.5"):
             self.assertIn(pkg, modal_fuzz.PIP_PACKAGES)
+        lock = (HARNESS / "requirements.lock").read_text(encoding="utf-8")
+        entries = re.findall(r"(?m)^(\S+==\S+) \\\n((?:    --hash=sha256:[0-9a-f]{64}.*\n)+)", lock)
+        locked = {spec.lower() for spec, _ in entries}
+        self.assertEqual(len(entries), len(re.findall(r"(?m)^[^#\s]", lock)))  # Every entry has a hash.
+        self.assertLessEqual({spec.lower() for spec in modal_fuzz.PIP_PACKAGES}, locked)
+        self.assertIn("--require-hashes", modal_fuzz.build_pip_install_command())
+        self.assertNotIn("-e .", modal_fuzz.build_wheel_install_command())
         cmd = protocol.build_worker_command(Path("/opt/pyohrli_fuzz/pyohrli_worker"))
         self.assertEqual(cmd, ["/opt/pyohrli_fuzz/pyohrli_worker", "--rlimit-as-mb", "4096"])
 

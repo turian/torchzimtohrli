@@ -45,6 +45,12 @@ _PIP_VALUE_FLAGS = frozenset({
 })
 
 
+# The only files a launcher may hand to pip: a lock that inventory() audits by its
+# name, and the scorer's wheel that the launcher builds from the checkout.
+_AUDITED_PIP_REQUIREMENTS = "/tmp/pyohrli/requirements.lock"
+_BUILT_WHEEL = "/tmp/wheel/torchzimtohrli-*.whl"
+
+
 def require(ok, message):
     if not ok:
         raise SystemExit(message)
@@ -216,7 +222,14 @@ def _check_inline_pip_string(value, filename, *, joined=False):
                 )
             elif token in _PIP_VALUE_FLAGS:
                 idx += 1
-            elif token.startswith("-") or token == "." or (joined and token == "{declared}"):
+            elif token in ("-r", "--requirement"):
+                idx += 1
+                require(
+                    idx < len(tokens) and tokens[idx] == _AUDITED_PIP_REQUIREMENTS,
+                    f"Un-audited requirements file in {filename}: {segment!r}",
+                )
+            elif (token.startswith("-") or token in (".", _BUILT_WHEEL)
+                  or (joined and token == "{declared}")):
                 pass
             else:
                 require(

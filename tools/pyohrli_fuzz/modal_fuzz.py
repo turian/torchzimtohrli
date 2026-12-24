@@ -133,10 +133,23 @@ def build_python_install_command() -> str:
 
 
 def build_pip_install_command() -> str:
+    """Install only the wheels whose hashes requirements.lock names."""
     return (
         "set -eu; "
         "/opt/python/bin/python3.13 -m pip install --no-cache-dir "
-        f"--extra-index-url {shlex.quote(PIP_INDEX_URL)} {shlex.join(PIP_PACKAGES)}"
+        "--require-hashes --no-deps --only-binary=:all: "
+        f"--extra-index-url {shlex.quote(PIP_INDEX_URL)} "
+        "-r /tmp/pyohrli/requirements.lock"
+    )
+
+
+def build_wheel_install_command() -> str:
+    """Build the scorer's wheel and install it, so that we observe an installed wheel."""
+    return (
+        "uv build -q --offline --no-build-isolation --python /opt/python/bin/python3.13 "
+        "--wheel --out-dir /tmp/wheel; "
+        "/opt/python/bin/python3.13 -m pip install -q --no-deps --no-index "
+        "/tmp/wheel/torchzimtohrli-*.whl"
     )
 
 
@@ -552,6 +565,11 @@ def run_modal(
             }
         )
         .run_commands(build_python_install_command())
+        .add_local_file(
+            directory / "harness" / HARNESS_DIR / "requirements.lock",
+            "/tmp/pyohrli/requirements.lock",
+            copy=True,
+        )
         .run_commands(build_pip_install_command())
         .run_commands(build_cpp_stage_command())
         .add_local_dir(directory, remote_path="/inputs")
@@ -616,7 +634,7 @@ def run_modal(
                 script = (
                     "set -eu; exec 2>&1; "
                     "cp -a /inputs/repo /tmp/repo; cd /tmp/repo; "
-                    "/opt/python/bin/python3.13 -m pip install -q --no-deps --no-build-isolation --no-index -e .; "
+                    f"{build_wheel_install_command()}; "
                     f"{link_cmd}; "
                     f"env OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "
                     f"/opt/python/bin/python3.13 -u /inputs/harness/{HARNESS_DIR}/fuzz_driver.py {driver_args}"

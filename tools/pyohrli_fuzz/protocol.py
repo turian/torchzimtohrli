@@ -52,6 +52,9 @@ FRAME_HOP = 564
 MAX_PUBLIC_SAMPLES = 816_000
 # Discovery-only triage threshold (NOT an approved release tolerance or verification verdict).
 DEFAULT_ABS_TOL = 1e-6
+# Also a triage threshold. A larger difference is never excused as a tie flip. The
+# largest we have seen from another path is 1.1e-3.
+DEFAULT_MAX_TIE_FLIP_ABS_DIFF = 5e-3
 DEFAULT_MAX_NON_BIT_EXACT_WITNESSES = 10
 
 DEFAULT_STARTUP_TIMEOUT_S = 15.0
@@ -214,7 +217,11 @@ def float32_ulp_distance(hex_a: str, hex_b: str) -> int | None:
 
 
 def nsim_ulp_distance(dist_hex_a: str, dist_hex_b: str) -> int | None:
-    """Return unsigned IEEE-754 binary32 ULP distance on NSIM = float32(1.0 - d), or None."""
+    """Return unsigned IEEE-754 binary32 ULP distance on NSIM = float32(1.0 - d), or None.
+
+    The value is exact only when NSIM is at least 0.5. Below that, binary32 is finer
+    than the step of d, so the recovered NSIM is not the scorer's own.
+    """
     val_a = hex_to_float32(dist_hex_a)
     val_b = hex_to_float32(dist_hex_b)
     if not (math.isfinite(val_a) and math.isfinite(val_b)):
@@ -320,6 +327,7 @@ def classify_divergence(
     probes: Sequence[UlpProbeOutcome],
     *,
     abs_tol: float = DEFAULT_ABS_TOL,
+    max_tie_flip_abs_diff: float = DEFAULT_MAX_TIE_FLIP_ABS_DIFF,
 ) -> DivergenceClassification:
     """Classify a candidate-vs-C++ discrepancy using DTW path hashes and ±1 ULP probes.
 
@@ -328,12 +336,14 @@ def classify_divergence(
       - "same_path_divergence": distances disagree on an identical DTW path (or on an
         agreeing path reached after ±1 ULP perturbation), or non-finite on same path.
       - "dtw_tie_flip": DTW paths differ, all baseline and probe distances are finite,
+        the baseline |torch - cpp| <= max_tie_flip_abs_diff,
         at least one ±1 ULP probe achieves same-path agreement with
         |torch - cpp| <= abs_tol on one side's baseline path, and no agreeing
         probe exceeds abs_tol.
       - "unresolved_path_sensitive": DTW paths differ, all probe distances are finite,
         and a path flips under ±1 ULP, or the sides agree, without any one probe
-        agreeing on either baseline path (never excused as a tie flip).
+        agreeing on either baseline path, or with a baseline difference above
+        max_tie_flip_abs_diff (never excused as a tie flip).
       - "path_divergence": DTW paths differ and remain locally stable under ±1 ULP
         perturbations, or any baseline or ±1 ULP probe distance is non-finite on
         disagreeing paths.
@@ -444,7 +454,7 @@ def classify_divergence(
         verdict = "same_path_divergence"
     elif any_nonfinite_probe:
         verdict = "path_divergence"
-    elif agreed_on_baseline_path:
+    elif agreed_on_baseline_path and abs_diff <= max_tie_flip_abs_diff:
         verdict = "dtw_tie_flip"
     elif cpp_flipped or torch_flipped or agreeing_max is not None:
         verdict = "unresolved_path_sensitive"
