@@ -32,7 +32,7 @@ Because this harness drives Google's C++ code with adversarial inputs, any refer
 - [`branches.py`](../weekly/branches.py): Steers short inputs toward exact alignment ties, silence, onsets at frame edges, gains down to the smallest subnormal and single frames. We fail if a named branch is never reached, a path differs or a score differs by more than the triage threshold. We otherwise shorten the worst case and save it. We run it in the [weekly workflow](../../.github/workflows/weekly.yml), where GitHub's runner supplies the compiler and Google's source.
 - [`saved_cases.py`](saved_cases.py): Saves comparisons as recipes that rebuild their inputs, and counts the comparisons that ran.
 - [`replay.py`](../weekly/replay.py): Rebuilds saved comparisons and scores them again. The weekly job also uses it to plant a wrong tie-break, find it, replay it in a new process and confirm that the real scorer passes.
-- [`modal_fuzz.py`](modal_fuzz.py): Modal launcher (`uv run --script tools/pyohrli_fuzz/modal_fuzz.py`). Dry-runs staging unless `--run` is passed. A sandbox's private witness report is discarded when the sandbox is terminated, so we reproduce a failing case outside it to keep its witness.
+- [`modal_fuzz.py`](modal_fuzz.py): Modal launcher (`uv run --script tools/pyohrli_fuzz/modal_fuzz.py`). Dry-runs staging unless `--run` is passed. Modal uploads what a file link points to, so we exit with code 2 on a staged link that points outside the hashed files of its tree. A sandbox's private witness report is discarded when the sandbox is terminated, so we reproduce a failing case outside it to keep its witness.
 
 ## Tie-flip classification
 

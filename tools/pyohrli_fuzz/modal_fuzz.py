@@ -234,19 +234,36 @@ def _is_allowed_local_overlay(rel_path: str) -> bool:
     return False
 
 
-def compute_tree_sha256(
-    root: Path,
-    *,
-    exclude_names: tuple[str, ...] = (".git", "__pycache__"),
-) -> str:
+def _is_hashed(parts: tuple[str, ...]) -> bool:
+    return not {".git", "__pycache__"} & set(parts) and not (parts and parts[-1].endswith(".pyc"))
+
+
+def check_staged_links(tree: Path) -> None:
+    """Refuse a link whose target the tree digest does not cover.
+
+    Modal uploads the contents of whatever a file link resolves to, while the digest
+    records only the link's target path.
+    """
+    root = Path(os.path.realpath(tree))
+    for path in sorted(tree.rglob("*")):
+        if not path.is_symlink():
+            continue
+        target = Path(os.path.realpath(path))
+        if not target.is_relative_to(root) or not _is_hashed(target.relative_to(root).parts):
+            raise ValueError(
+                f"Cannot stage link {path.relative_to(tree).as_posix()!r}: it points outside "
+                "the hashed files of its staged tree"
+            )
+
+
+def compute_tree_sha256(root: Path) -> str:
     """Hash sorted relative paths, contents, executable bits and symlink targets."""
     hasher = hashlib.sha256()
     files: list[tuple[str, Path]] = []
     for path in root.rglob("*"):
-        rel_parts = path.relative_to(root).parts
-        if any(part in exclude_names for part in rel_parts):
+        if not _is_hashed(path.relative_to(root).parts):
             continue
-        if (path.is_symlink() or path.is_file()) and not path.name.endswith(".pyc"):
+        if path.is_symlink() or path.is_file():
             files.append((path.relative_to(root).as_posix(), path))
     files.sort(key=lambda item: item[0])
     for rel, path in files:
@@ -451,6 +468,8 @@ def stage_inputs(
         ).stdout
         subprocess.run(["tar", "xf", "-", "-C", str(harness_dir)], input=harness_archive, check=True)
 
+    check_staged_links(repo_dir)
+    check_staged_links(harness_dir)
     repo_sha256 = compute_tree_sha256(repo_dir)
     harness_sha256 = compute_tree_sha256(harness_dir)
     staged_source_sha256 = hashlib.sha256(
@@ -657,20 +676,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    try:
-        scorer_commit = validate_cli_args(args)
-    except ValueError as exc:
-        print(f"Invalid modal_fuzz.py configuration: {exc}", file=sys.stderr, flush=True)
-        return 2
     with tempfile.TemporaryDirectory(prefix="pyohrli-fuzz-stage-") as tmp:
         stage_dir = Path(tmp)
-        provenance = stage_inputs(
-            stage_dir,
-            scorer_commit=scorer_commit,
-            local_harness=args.local_harness,
-            local_repo=args.local_repo,
-            verify_repo=args.verify_repo,
-        )
+        try:
+            scorer_commit = validate_cli_args(args)
+            provenance = stage_inputs(
+                stage_dir,
+                scorer_commit=scorer_commit,
+                local_harness=args.local_harness,
+                local_repo=args.local_repo,
+                verify_repo=args.verify_repo,
+            )
+        except ValueError as exc:
+            print(f"Invalid modal_fuzz.py configuration: {exc}", file=sys.stderr, flush=True)
+            return 2
         print(
             f"Staged torchzimtohrli@{scorer_commit} "
             f"(staged_source_sha256={provenance.staged_source_sha256}, "

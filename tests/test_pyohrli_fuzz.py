@@ -9,6 +9,7 @@ modal_fuzz.py staging provenance and CLI validation.
 from __future__ import annotations
 
 import ast
+import functools
 import hashlib
 import importlib.util
 import io
@@ -1041,6 +1042,45 @@ class ModalStagingProvenanceAndCliValidationTests(unittest.TestCase):
             (tree / "link").unlink()
             (tree / "link").write_text("one\n", encoding="utf-8")
             self.assertNotEqual(modal_fuzz.compute_tree_sha256(tree), digest)
+
+    def test_staging_refuses_links_to_files_the_digest_does_not_cover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            self._init_temp_git_repo(repo)
+            outside = base / "outside"
+            outside.write_text("private\n", encoding="utf-8")
+            link = repo / "tools" / "pyohrli_fuzz" / "link"
+            cached = link.parent / "__pycache__" / "cached"
+            cached.parent.mkdir()
+            cached.write_text("unhashed\n", encoding="utf-8")
+
+            validate = functools.partial(modal_fuzz.validate_cli_args, repo_root=repo)
+            stage = functools.partial(modal_fuzz.stage_inputs, repo_root=repo)
+            with (
+                mock.patch.object(modal_fuzz, "validate_cli_args", validate),
+                mock.patch.object(modal_fuzz, "stage_inputs", stage),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+                mock.patch("sys.stderr", new_callable=io.StringIO),
+            ):
+                for target, code in (
+                    ("worker.cc", 0),
+                    (outside, 2),
+                    ("../../../outside", 2),
+                    ("__pycache__/cached", 2),
+                ):
+                    with self.subTest(target=str(target)):
+                        link.unlink(missing_ok=True)
+                        link.symlink_to(target)
+                        self.assertEqual(modal_fuzz.main(["--local-harness"]), code)
+
+                # A committed link reaches the stage through git archive.
+                link.unlink()
+                (repo / "src" / "link").symlink_to(outside)
+                subprocess.run(["git", "add", "src/link"], cwd=repo, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "link"], cwd=repo, check=True)
+                self.assertEqual(modal_fuzz.main([]), 2)
 
     def test_stage_inputs_binds_to_scorer_commit_and_records_deterministic_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
