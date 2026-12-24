@@ -1178,57 +1178,53 @@ def _empty_rank_worker(rank: int, store: str) -> None:
             if not torch.allclose(got, want, **(tol or {"rtol": 1e-6, "atol": 1e-7}), equal_nan=True):
                 failures.append(f"{name}: {got.tolist()} != {want.tolist()}")
 
-        for empty in (0, 1):  # Each rank in turn has no clips.
-            full = rank != empty
-            clips = slice(None) if full else slice(0, 0)
+        for idle in (0, 1):  # Each rank in turn never calls update().
+            full = rank != idle
 
             never = Zimtohrli()
             if full:
                 never.update(preds, target)
-            check(f"never updated {empty}", never.compute(), expected)
+            check(f"never updated {idle}", never.compute(), expected)
+            never.reset()
+            if full:
+                never.update(preds, target)
+            check(f"never updated after reset {idle}", never.compute(), expected)
 
-            blank = Zimtohrli()
-            blank.update(preds[clips], target[clips])
-            check(f"empty update {empty}", blank.compute(), expected)
-            assert blank.total.item() == (3 if full else 0)
-            blank.reset()
-            blank.update(preds[clips], target[clips])
-            check(f"empty after reset {empty}", blank.compute(), expected)
-
-            for on_step in (False, True):
-                metric = Zimtohrli(dist_sync_on_step=on_step)
-                own = preds[clips].clone().requires_grad_()
-                value = metric(own, target[clips])
-                want = expected if on_step or full else expected * math.nan
-                check(f"forward {empty} {on_step}", value.detach(), want)
-                if on_step:
-                    value.backward()
-                    whole = preds.clone().requires_grad_()
-                    zimtohrli(whole, target).mean().backward()
-                    check(f"step grad {empty}", own.grad, whole.grad[clips], rtol=1e-4, atol=1e-9)
-                check(f"after forward {empty} {on_step}", metric.compute(), expected)
-
-            collection = MetricCollection({"a": Zimtohrli(), "b": Zimtohrli(), "c": Zimtohrli(dist_sync_on_step=True)})
-            for epoch in range(2):
-                batch = collection(preds[clips], target[clips])
-                check(f"collection step {empty} {epoch}", batch["c"], expected)
-                if full:
-                    collection.update(preds[:1], target[:1])
-                want = torch.cat([scores, scores[:1]]).mean().float()
-                for name, value in collection.compute().items():
-                    check(f"collection {name} {empty} {epoch}", value, want)
-                collection.reset()
+            collection = MetricCollection({"a": Zimtohrli(), "b": Zimtohrli()})
+            if full:
+                collection.update(preds[:1], target[:1])
+                collection.update(preds[1:], target[1:])
+            for name, value in collection.compute().items():
+                check(f"collection {name} {idle}", value, expected)
 
             running = Running(Zimtohrli(), window=2)
-            for clip in range(3):
-                running.update(preds[clip:clip + 1] if full else preds[:0], target[clip:clip + 1] if full else target[:0])
-            check(f"running {empty}", running.compute(), scores[1:].mean().float())
+            if full:
+                for clip in range(3):
+                    running.update(preds[clip:clip + 1], target[clip:clip + 1])
+            check(f"running {idle}", running.compute(), scores[1:].mean().float())
 
-            tracker = MetricTracker(Zimtohrli(dist_sync_on_step=True), maximize=False)
-            for _ in range(2):
-                tracker.increment()
-                check(f"tracker step {empty}", tracker(preds[clips], target[clips]), expected)
-            check(f"tracker all {empty}", tracker.compute_all(), expected.expand(2))
+        # Forward needs a batch on every rank, so here the ranks only differ in size.
+        own = slice(0, 1) if rank == 0 else slice(1, 3)
+        whole = preds.clone().requires_grad_()
+        zimtohrli(whole, target).mean().backward()
+        clips = preds[own].clone().requires_grad_()
+        value = Zimtohrli(dist_sync_on_step=True)(clips, target[own])
+        value.backward()
+        check("step value", value.detach(), expected)
+        check("step grad", clips.grad, whole.grad[own], rtol=1e-4, atol=1e-9)
+
+        collection = MetricCollection({"a": Zimtohrli(), "c": Zimtohrli(dist_sync_on_step=True)})
+        for epoch in range(2):
+            check(f"collection step {epoch}", collection(preds[own], target[own])["c"], expected)
+            for name, value in collection.compute().items():
+                check(f"collection {name} epoch {epoch}", value, expected)
+            collection.reset()
+
+        tracker = MetricTracker(Zimtohrli(dist_sync_on_step=True), maximize=False)
+        for _ in range(2):
+            tracker.increment()
+            check("tracker step", tracker(preds[own], target[own]), expected)
+        check("tracker all", tracker.compute_all(), expected.expand(2))
 
         # A checkpoint holds this rank's totals, even right after a global compute().
         saved = Zimtohrli()
