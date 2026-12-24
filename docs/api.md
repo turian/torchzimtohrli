@@ -70,7 +70,7 @@ they do not appear when we unpack the tuple.
 | `sample_count`, `hop_samples` | integers | Input samples per channel and the 564-sample spacing between frame labels |
 
 We choose an explicit clock in `alignment.windows(count, clock=...)`.
-Use `"reference"` or `"degraded"` for a given signal. Use `"later"` only
+We use `"reference"` or `"degraded"` for a given signal and `"later"` only
 for joint progress, which assigns each step to the larger index.
 We split the full duration into `count` equal half-open intervals, with
 one to `sample_count` windows. Frame `i` belongs to interval
@@ -78,7 +78,7 @@ one to `sample_count` windows. Frame `i` belongs to interval
 
 All window fields have shape `[..., C, count]`. We count repeated
 assignments in `step_counts` and distinct frame labels in `visited_frames`.
-Compare the latter with `total_frames` for partial coverage.
+We compare the latter with `total_frames` for partial coverage.
 `has_steps` means at least one step contributed. A window can have
 no frame label at all when we choose very fine intervals.
 

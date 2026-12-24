@@ -115,6 +115,11 @@ uv build --offline --no-build-isolation --python "$build_env/bin/python" \
 uv run --locked --offline --no-sync python -I tools/check_dist.py
 ```
 
+A later `uv sync --locked` without `--extra metrics` removes TorchMetrics, as
+does `uv run --locked --exact`. The metric test modules then skip. A plain
+`uv run --locked` keeps an installed extra (we checked uv 0.13.10), and
+`--no-sync` leaves the environment exactly as we synced it.
+
 We use a separate environment containing only the locked build backend.
 Installing it directly from the lock lets us build offline without a cached
 package index. We compare the original project file and the backend’s

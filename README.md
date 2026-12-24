@@ -210,7 +210,10 @@ The stateful `Zimtohrli` class also needs TorchMetrics, which has been the
 optional `metrics` extra since `0.9.1`. Install it with
 `pip install "torchzimtohrli[metrics]"`. We import `Zimtohrli` lazily, so
 accessing it without the extra raises `ModuleNotFoundError` naming
-`torchzimtohrli[metrics]`. See
+`torchzimtohrli[metrics]`. Without the extra,
+`from torchzimtohrli import *`, `hasattr(torchzimtohrli, "Zimtohrli")` and
+`inspect.getmembers(torchzimtohrli)` raise the same error, so we import the
+functions by name. See
 [the `0.9.3 → 0.9.4` migration guide](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md#upgrading-from-093-to-094).
 
 We tested this locked CPU example with uv 0.13.10 on Linux x86-64 (Python
@@ -267,7 +270,7 @@ metric.reset()
 | Call | What we get |
 | --- | --- |
 | `zimtohrli(preds, target)` | A tensor shaped `[...]` for inputs shaped `[..., time]`. One waveform returns a scalar. Pass `channel_dim=-2` for `[B, 2, T]` stereo batches to return `[B]` (using `channel_reduction="mean"` or `"rms"`). |
-| `zimtohrli_details(reference=..., degraded=...)` | Keyword-only helper returning `ZimtohrliDetails(distance, mos, channel_distances, sample_rate)`. With `return_alignment=True` we also get the [per-channel alignment](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md). |
+| `zimtohrli_details(reference=..., degraded=...)` | Keyword-only helper returning `ZimtohrliDetails(distance, mos, channel_distances, sample_rate)`. Rejects positional arguments with `TypeError`. With `return_alignment=True` we also get the [per-channel alignment](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md). |
 | `zimtohrli_to_mos(distance)` | Maps non-negative dissimilarity to Google's approximate 1–5 MOS scale (`cpp/zimt/mos.h`, pinned `bca3c9cd`). |
 | `metric(preds, target)` | The current batch mean (`Zimtohrli` optional extra). The call also updates the running sum and count. |
 | `metric.compute()` | The mean over all examples since reset, weighted by example count. With no observations it returns NaN. |
@@ -332,6 +335,17 @@ taking the logarithm, so scores remain sensitive to overall input level even
 after pair energy rescaling. We avoid trailing zero-padding to match batch
 lengths because it can change frame energies and alignment, and long shared
 silent tails can dilute dissimilarity.
+
+For 44.1 kHz audio we resample before scoring.
+[examples/resample.py](https://github.com/turian/torchzimtohrli/blob/main/examples/resample.py)
+stacks the aligned prediction and target, applies one filter with one time
+origin, keeps the leading axes and passes 48 kHz tensors through untouched.
+It raises if filter overshoot leaves [−1, 1], and we decide on any clipping or
+channel mixing ourselves. `fs` describes the samples we pass. Writing
+`fs=48_000` over 44.1 kHz samples changes their time scale, and the scorer
+cannot detect it from the tensor. A tiny nonzero distance says the pair
+differs within the model. An exact zero does not show that the waveforms are
+equal, as the next section explains.
 
 ### Quiet references and high frequencies
 

@@ -86,6 +86,12 @@ timestamps puts seven steps in the last window, all paired with reference
 frames 73–78. That convention describes progress along the joint path.
 It cannot establish reference coverage. We keep the whole-clip distance.
 
+Scoring a pair alone or in a batch gives the same path, lengths and distance
+bit for bit on the witness above, and we check them for exact equality. We
+compare `step_similarity` with an absolute tolerance of 10⁻⁶ and do not
+promise identical bits for it. On CPU with Torch 2.14.1 we did get identical
+bits on 60 generated lanes. We did not run that comparison on CUDA.
+
 These labels only locate aligned contributions. Filters overlap, peaks
 depend on the whole clip and [NSIM](nsim.md) uses trailing context. For
 physical changes in a specific interval we can also measure the mean
