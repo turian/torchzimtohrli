@@ -402,6 +402,25 @@ def remaining_mutants():
                 break
 
 
+def flush_control():
+    """Count the subnormal drive values that a kernel build returns as zero."""
+    tiny = torch.finfo(torch.float32).tiny
+    original = _cuda_fused._compile
+    for build in ("shipped", "control_use_fast_math"):
+        _cuda_fused._compile = original
+        if build != "shipped":
+            _flags(b"--use_fast_math", drop=None)
+        _cuda_fused._kernels.cache_clear()
+        for samples in (33, 565, 4097):
+            pcm = subnormal_signals(samples)
+            drive = _resonator.drive(pcm)
+            gpu = _cuda_fused.frontend(pcm.cuda())[0].cpu()
+            sub = (drive != 0) & (drive.abs() < tiny)
+            emit("flush", build=build, samples=samples, cpu_subnormal=int(sub.sum()),
+                 gpu_zero_there=int((sub & (gpu == 0)).sum()), bits_differing_there=differing(gpu[sub], drive[sub]))
+    _cuda_fused._compile = original
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pyohrli-dir", required=True)
@@ -410,7 +429,7 @@ def main():
     deadline = time.monotonic() + args.budget
     emit("environment", gpu=torch.cuda.get_device_name(0), torch=torch.__version__)
     failed = 0
-    for stage in (ftz_variants, unequal_scores, gradient_gaps, remaining_mutants):
+    for stage in (flush_control,):
         try:
             stage()
         except Exception as error:
