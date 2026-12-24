@@ -343,7 +343,9 @@ atomically, leaving prior state and `_computed` untouched. Direct
 `metric.load_state_dict(..., strict=True)` calls also roll back atomically on
 unexpected or missing keys, preserving prior totals and cached results. When
 `Zimtohrli` is loaded as a submodule through an outer `nn.Module.load_state_dict(..., strict=True)`,
-invalid `Zimtohrli` entries still fail atomically before mutating the metric,
+invalid `Zimtohrli` entries still fail atomically before mutating the metric.
+Atomicity holds per metric, not per `load_state_dict` call: another metric under
+the same parent can load while this one is rejected. Also,
 but PyTorch provides no cross-submodule rollback if `Zimtohrli`'s own entries
 are valid and the parent call later raises `RuntimeError` for a parent or
 sibling unexpected/missing key. Persistent metrics report absent state keys

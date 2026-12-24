@@ -92,6 +92,10 @@ both words and the absolute error in order. A null `channel_differences`
 means we lacked native rows. An empty list means every word agreed.
 We print only counts, the candidate score digest and the comparison status.
 
+Termination that skips Python cleanup, such as a crash, can leave a partial pair
+of report and `.batch-order.json` file. We use a result only when the command
+exited successfully and, for a batched comparison, both files exist.
+
 A successful exit means we completed the diagnostic. We report a score
 difference without assigning a tolerance. Invalid evidence or a failed
 public call stops the run. We have no frame, path, intermediate, historical

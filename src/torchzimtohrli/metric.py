@@ -481,8 +481,10 @@ class Zimtohrli(Metric):
         if _is_functorch_wrapped(value):
             raise RuntimeError(f"Cannot {verb} functorch-wrapped tensor into {key!r} state")
         if value.is_nested or value.layout != torch.strided:
+            # A nested tensor can report the strided layout, so we name it.
+            kind = "a nested tensor" if value.is_nested else value.layout
             raise TypeError(
-                f"Expected {noun} {key!r} state to be a dense torch.strided tensor, got {value.layout}"
+                f"Expected {noun} {key!r} state to be a dense torch.strided tensor, got {kind}"
             )
         if not allow_autograd:
             if torch.autograd.forward_ad.unpack_dual(value).tangent is not None:
