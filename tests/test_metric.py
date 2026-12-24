@@ -5,8 +5,12 @@ import shutil
 import sys
 import warnings
 
+from functools import partial
+
 import pytest
 import torch
+from torch.utils.checkpoint import (CheckpointPolicy, checkpoint,
+                                    create_selective_checkpoint_contexts)
 import torch.utils.checkpoint
 
 pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
@@ -1836,3 +1840,46 @@ def test_forward_differentiates_the_target_alone():
     zimtohrli(preds[2:], direct).mean().backward()
     assert reference.grad.count_nonzero()
     torch.testing.assert_close(reference.grad, direct.grad)
+
+
+@pytest.mark.parametrize("region", ["update", "forward", "compute"])
+def test_selective_checkpoint_around_the_metric_keeps_the_gradient(region):
+    # Selective checkpointing hands saved results to operations by their order. A
+    # recomputation that runs fewer operations than the forward pass gives the
+    # later ones another operation's result, and the gradient changes silently.
+    generator = torch.Generator().manual_seed(0)
+    target = (torch.rand(2, 4096, generator=generator) - 0.5) * 0.5
+    preds = target + (torch.rand(2, 4096, generator=generator) - 0.5) * 0.2
+
+    def policy(context, op, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE
+
+    def later(x):
+        y = x * x
+        y = (y.clone() * x + x).detach() * x + y
+        count = (x.double().sum() + 1).item()
+        return (y / (x.abs().sum() + 1)).sum() + count * x.square().mean()
+
+    def body(metric, x):
+        if region == "update":
+            metric.update(x, target)
+            return later(x)
+        if region == "forward":
+            return metric(x, target) * later(x)
+        return metric.compute() * later(x)
+
+    results = []
+    for checkpointed in (False, True):
+        metric = Zimtohrli()
+        metric.update(preds[:1], target[:1])
+        x = preds.clone().requires_grad_()
+        if checkpointed:
+            out = checkpoint(
+                lambda a: body(metric, a), x, use_reentrant=False,
+                context_fn=partial(create_selective_checkpoint_contexts, policy))
+        else:
+            out = body(metric, x)
+        out.backward()
+        results.append((out.detach(), x.grad, metric.sum_distance, metric.total))
+    for plain, got in zip(*results):
+        assert torch.equal(plain, got), (plain, got)

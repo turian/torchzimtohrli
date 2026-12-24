@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 from torch import Tensor
+from torch.utils._python_dispatch import _disable_current_modes, _len_torch_dispatch_stack
 
 try:
     from torchmetrics import Metric
@@ -108,6 +109,13 @@ def _outside_func_transforms() -> AbstractContextManager[Any]:
     from torch._functorch.pyfunctorch import temporarily_clear_interpreter_stack
 
     return temporarily_clear_interpreter_stack()
+
+
+def _outside_dispatch_modes() -> AbstractContextManager[Any]:
+    """Suspend dispatch modes, such as selective checkpointing, for state bookkeeping."""
+    if not (_len_torch_dispatch_stack() or torch._ops._len_torch_dispatch_stack_pre_dispatch()):
+        return nullcontext()
+    return _disable_current_modes()
 
 
 def _in_autograd_backward() -> bool:
@@ -302,7 +310,10 @@ class _RestoreOnError:
 def _run_wrapped_compute(
     metric: "Zimtohrli", synced: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> Tensor:
-    with metric._device_guard():
+    # A cached value makes a recomputation skip these operations. The totals carry no
+    # derivative outside forward(), so selective checkpointing need not see them.
+    modes = nullcontext() if metric._inside_forward else _outside_dispatch_modes()
+    with modes, metric._device_guard():
         # After a manual sync() the totals are global. The cached local mean must not
         # answer for them, and the global mean must not be cached for the local totals.
         manual_sync = metric._is_synced
@@ -345,12 +356,16 @@ def _refuse_while_synced(metric: "Zimtohrli", call: str) -> None:
 def _run_wrapped_update(
     metric: "Zimtohrli", counted: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> None:
-    if not metric._enable_grad and _in_autograd_backward():
-        return
+    # A checkpoint recomputes the region during backward. We run the same operations
+    # as in the forward pass, then roll the totals back. Selective checkpointing hands
+    # saved results to operations by their order, so a skipped update would hand ours
+    # to the caller's later operations and change the gradient without an error.
+    recomputing = not metric._enable_grad and _in_autograd_backward()
     _refuse_while_synced(metric, "update")
     # An interrupt can arrive after update has replaced the totals,
     # so we restore the totals together with the count and cache.
-    with metric._device_guard(), metric._restore_on_error():
+    guard = _RestoreOnError(metric, always_restore=True) if recomputing else metric._restore_on_error()
+    with metric._device_guard(), guard:
         counted(*args, **kwargs)
 
 
@@ -462,7 +477,7 @@ class Zimtohrli(Metric):
             return super()._copy_state_dict()
 
     def _detach_state(self) -> None:
-        with self._device_guard(), _exit_inference():
+        with _outside_dispatch_modes(), self._device_guard(), _exit_inference():
             primal_sum = torch.autograd.forward_ad.unpack_dual(self.sum_distance).primal
             self.sum_distance = primal_sum.detach().clone()
             self.total = self.total.detach().clone()
@@ -511,9 +526,11 @@ class Zimtohrli(Metric):
             finally:
                 self._inside_forward = False
             if not recomputing:
-                if isinstance(self._forward_cache, Tensor):
-                    self._forward_cache = self._forward_cache.detach()
-                self._detach_state()
+                # Skipped on recomputation, so selective checkpointing must not see it.
+                with _outside_dispatch_modes():
+                    if isinstance(self._forward_cache, Tensor):
+                        self._forward_cache = self._forward_cache.detach()
+                    self._detach_state()
             return value
 
     @_keeps_state_unwrapped
@@ -812,14 +829,15 @@ class Zimtohrli(Metric):
             raise TypeError(
                 f"Expected incoming 'total' state to be a torch.Tensor, got {type(inc_total).__name__}"
             )
-        _check_state_addition(
-            self.sum_distance,
-            self.total,
-            inc_sum,
-            inc_total,
-            operation="state reduction",
-        )
-        super()._reduce_states(incoming_state)
+        with _outside_dispatch_modes():
+            _check_state_addition(
+                self.sum_distance,
+                self.total,
+                inc_sum,
+                inc_total,
+                operation="state reduction",
+            )
+            super()._reduce_states(incoming_state)
 
     @_keeps_state_unwrapped
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
@@ -876,13 +894,17 @@ class Zimtohrli(Metric):
             )
             batch_sum = values.sum(dtype=self.sum_distance.dtype)
             count = values.numel()
-            _check_state_addition(
-                self.sum_distance,
-                self.total,
-                batch_sum,
-                count,
-                operation="update",
-            )
+            # The totals differ between a forward pass and its recomputation, so we
+            # keep their checks out of sight of selective checkpointing.
+            if self._enable_grad or not _in_autograd_backward():
+                with _outside_dispatch_modes():
+                    _check_state_addition(
+                        self.sum_distance,
+                        self.total,
+                        batch_sum,
+                        count,
+                        operation="update",
+                    )
             if self._enable_grad:
                 # Forward call: preserve reverse/forward AD for batch compute() only.
                 new_sum = (self.sum_distance + batch_sum).to(self.sum_distance)

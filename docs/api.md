@@ -520,15 +520,21 @@ active autograd graph task. We detect that backward graph task through
 `torch._C._current_graph_task_id() != -1`, compute the batch output and its
 autograd graph unchanged during `forward`, and restore the metric's persistent
 state (`sum_distance`, `total`, `update_count`, cached outputs and flags)
-before returning. Direct `update` calls inside a backward graph task return
-without accumulating. Each waveform is therefore counted once while preserving
+before returning. A direct `update` call inside a backward graph task scores
+again and is rolled back the same way. Selective checkpointing needs this: it
+hands saved results to operations by their order, so a skipped call would
+silently change the gradient. Each waveform is therefore counted once while preserving
 the uncheckpointed batch mean and gradients. PyTorch exposes no public
 checkpoint-recomputation predicate, so we rely on this private check. It also
 affects calls made from backward hooks. Any
 `Zimtohrli` call executed inside a tensor or module backward hook or a custom
 `torch.autograd.Function.backward` also sees an active graph task and skips
 persistent state updates (`forward` still returns the batch mean, while
-`update` is a no-op).
+`update` leaves the metric unchanged).
+
+A `compute()` inside a checkpointed region reads the totals again on
+recomputation. We do not change the metric between the forward and backward pass
+if the gradient depends on that value.
 
 This guard covers only counting a batch. `merge_state`, `reset` and
 `load_state_dict` calls inside a checkpointed function run again during
