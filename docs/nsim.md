@@ -34,8 +34,8 @@ of range. Reading these values takes a device-to-host transfer on CUDA and
 data-dependent control flow under `torch.func.vmap` or `torch.compile`, so
 `nsim` does not read them on a CUDA call, under `torch.compile`, or under `vmap`
 over `lengths` (also around `torch.func.grad`). A bad lane then has a NaN
-similarity and a NaN derivative with respect to every element of its `reference`
-and `estimate`, and the other lanes are unchanged. We make the derivative NaN
+similarity and NaN derivatives of every order with respect to every element of its `reference`
+and `estimate`, and the other lanes are unchanged. We make them NaN
 because `torch.func.grad` returns no similarity to inspect, and a zero gradient
 would pass for a real one. The derivative stays NaN when a caller drops the bad
 lane's similarity after the call, so we filter bad lanes out of the operands

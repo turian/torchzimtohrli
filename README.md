@@ -340,7 +340,7 @@ For 44.1 kHz audio we resample before scoring. `resample.py` in
 [our examples](https://github.com/turian/torchzimtohrli/tree/main/examples)
 stacks the aligned prediction and target, applies one filter with one time
 origin, keeps the leading axes and passes 48 kHz tensors through untouched.
-It raises if filter overshoot leaves [−1, 1], and we decide on any clipping or
+It refuses integer samples, raises if filter overshoot leaves [−1, 1], and we decide on any clipping or
 channel mixing ourselves. `fs` describes the samples we pass. Writing
 `fs=48_000` over 44.1 kHz samples changes their time scale, and the scorer
 cannot detect it from the tensor. A tiny nonzero distance says the pair
