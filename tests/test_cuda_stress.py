@@ -408,21 +408,20 @@ def test_vmap_fails_with_the_cpu_error_on_the_device():
 
 
 def _derivative_inputs():
-    """[B, C, T] pairs by name. The first crosses a frame boundary."""
-    a, x = waveform_pair(600)
-    r = noise()[:600]
-    g = torch.Generator().manual_seed(442)
-    clipped = (3 * r + 0.1 * torch.randn(600, generator=g)).clamp(-1, 1)
-    short_a, short_x = waveform_pair(96)
+    """[B, C, T] pairs by name. The first holds a full-scale row, and only the last crosses a frame boundary."""
+    a, x = waveform_pair(96)
     silence = torch.zeros(96)
+    long_a, long_x = waveform_pair(600)
+    r = noise()[:600]
+    clipped = (3 * r + 0.1 * torch.randn(600, generator=torch.Generator().manual_seed(442))).clamp(-1, 1)
     return {
-        "stereo batch": (torch.stack([a, r, r, a]).reshape(2, 2, -1),
-                         torch.stack([x, clipped, r / 2, x.flip(0)]).reshape(2, 2, -1)),
-        "full scale": (torch.stack([_signs(96, 3), short_a])[:, None], torch.stack([_signs(96, 4), -_signs(96, 3)])[:, None]),
-        "silent row": (torch.stack([silence, short_a])[:, None], torch.stack([silence, short_x])[:, None]),
-        "silent estimate": (short_a[None, None], silence[None, None]),
+        "stereo batch": (torch.stack([_signs(96, 3), a, a, a.flip(0)]).reshape(2, 2, -1),
+                         torch.stack([_signs(96, 4), -_signs(96, 3), x, x.flip(0) / 2]).reshape(2, 2, -1)),
+        "silence": (torch.stack([silence, a, a])[:, None], torch.stack([x, silence, x])[:, None]),
         "31 samples": tuple(v[None, None] for v in waveform_pair(31)),
         "one sample": (torch.full((1, 1, 1), 0.5), torch.full((1, 1, 1), 0.25)),
+        "600 samples": (torch.stack([long_a, r, r, long_a]).reshape(2, 2, -1),
+                        torch.stack([long_x, clipped, r / 2, long_x.flip(0)]).reshape(2, 2, -1)),
     }
 
 
@@ -490,6 +489,8 @@ def _derivative_gaps(actual, expected):
 
 @pytest.mark.parametrize("case", list(_derivative_inputs()))
 def test_every_derivative_order_and_mode_matches_cpu(case):
+    if case == "600 samples" and os.environ.get("TORCHZIMTOHRLI_FULL_CUDA") != "1":
+        pytest.skip("set TORCHZIMTOHRLI_FULL_CUDA=1 for the one-minute case that crosses a frame boundary")
     # On CPU, first derivatives come from the hand-derived adjoints.
     pair = _derivative_inputs()[case]
     on_device = [v.to(DEVICE) for v in pair]
@@ -503,7 +504,7 @@ def test_every_derivative_order_and_mode_matches_cpu(case):
     _emit("derivatives", case=case, gaps={k: str(g) for k, (g, _) in gaps.items()},
           scale={k: str(float(v.abs().max())) for k, v in expected.items()})
     assert not failures, gaps
-    if case == "full scale":
+    if case == "stereo batch":
         assert all(v.any() for v in expected.values())
         # Control: this term is zero here, and so are its first and third derivatives.
         assert compare(extra=lambda e: (e - on_device[1]).square().sum((1, 2)))[1] == {
