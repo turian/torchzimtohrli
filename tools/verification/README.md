@@ -48,6 +48,10 @@ that `Zimtohrli` returns around a manual `sync()`, its totals after an
 interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
 `load_state_dict()` do while the metric is synced.
 
+We use `observe_metric_transforms.py` with `verify_wheel.py` to record whether
+`Zimtohrli` state written inside `torch.func.grad` or `jvp` still holds
+transform wrappers, and whether the metric can then be copied and pickled.
+
 ## Replay controls from inputs alone
 
 We use `observe_controls.py` and `observe_resonator.py` with `verify_wheel.py`
