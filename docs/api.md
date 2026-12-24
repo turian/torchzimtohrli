@@ -138,7 +138,7 @@ process restarts. Explicit
 `backend="cuda_fused"` and direct private calls always raise a `RuntimeError`.
 Set `TORCHZIMTOHRLI_STRICT_CUDA_FUSED=1` to make `backend="auto"` fail closed
 with a `RuntimeError` instead of falling back, for example in CI or
-verification. Transient NVRTC/CUDA out-of-memory errors and runtime execution
+verification. This covers gradients that would use the kernels as well as scores. Transient NVRTC/CUDA out-of-memory errors and runtime execution
 errors always propagate without warning or cache poisoning.
 
 We launch on the current stream. CUDA

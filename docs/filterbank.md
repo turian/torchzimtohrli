@@ -166,7 +166,8 @@ inputs. A gradient that is the first call in a process also spends about
 | 64, 1, 256 | 205 | 21.1 | 9.7 | 34 | 143 |
 
 **Wide batches need more memory.** The kernels hold one frame of state per
-lane, about 1.1 MiB, so 64 clips take 143 MiB where the recorded graph took 34.
+lane, about 1.1 MiB. A mono clip uses two lanes, one for each input, so 64 clips
+take 143 MiB where the recorded graph took 34.
 The 16,384-sample autograd cap keeps this bounded: at the 256-sample minimum it
 allows at most 64 mono clips.
 
