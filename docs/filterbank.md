@@ -157,6 +157,13 @@ because the checkpoint sees none of our tensors. A gradient penalty
 pass, so it raises `RuntimeError`. This refuses some calls that would work with
 the recorded graph in both passes.
 
+The forward pass keeps its filter inputs while the checkpoint recomputes the rest,
+so a changed waveform would give a gradient that matches neither pass. We store
+the drive on the checkpoint and compare it with the recomputed one, only for lanes
+that need a gradient. A relative difference above 0.0001 raises `RuntimeError`.
+The recorded graph instead gives the gradient of the recomputed waveform, which
+does not match the returned score either.
+
 We timed forward plus backward inside one non-reentrant checkpoint, on one thread
 with PyTorch 2.14.1 and an Intel Xeon. We report medians of 12 calls from three
 processes, and the growth in peak resident memory on the first call:

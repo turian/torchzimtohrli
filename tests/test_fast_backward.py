@@ -407,13 +407,10 @@ def test_nested_checkpoints_under_jvp(operand):
 
 
 def _count_adjoints(monkeypatch):
-    calls, apply = [], _resonator._Resonate.apply
-
-    def counted(*args):
-        calls.append(1)
-        return apply(*args)
-
-    monkeypatch.setattr(_resonator._Resonate, "apply", counted)
+    calls = []
+    for node in (_resonator._CheckpointedResonate, _resonator._Resonate):
+        apply = node.apply
+        monkeypatch.setattr(node, "apply", lambda *args, f=apply: calls.append(1) or f(*args))
     return calls
 
 

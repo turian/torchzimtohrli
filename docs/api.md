@@ -262,9 +262,14 @@ matches its other saved tensors correctly whichever path its two passes take, an
 checkpointed scores use the [CPU adjoint](filterbank.md#cpu-backward). They keep
 only the filter inputs until backward. A gradient penalty (`create_graph=True`)
 inside a checkpoint raises `RuntimeError` if forward mode then transforms the
-score, as `torch.func.jacfwd` does when it recomputes nested checkpoints. A
-checkpointed forward that carries forward-mode tangents keeps its recorded CPU
-graph until backward.
+score, as `torch.func.jvp` and `torch.func.jacfwd` do when they recompute nested
+checkpoints. Use a single checkpoint there. A checkpointed forward that carries
+forward-mode tangents keeps its recorded CPU graph until backward.
+
+The recomputation must see the same waveforms. If a waveform that needs a gradient
+changes between the two passes, for example through a random draw with
+`preserve_rng_state=False` or a parameter update before backward, we raise
+`RuntimeError` instead of mixing the two calls in one gradient.
 
 These calls use the slower recorded graph, and hooks see every saved tensor:
 selective checkpoints and ordinary checkpoints inside them, scores directly under

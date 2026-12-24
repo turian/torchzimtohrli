@@ -252,6 +252,9 @@ class _UntapedFrameEnergy(_FrameEnergy):
     A checkpoint exists to save memory, so inside one we do not keep the tape.
     """
 
+    # See _CheckpointedResonate.
+    backward = staticmethod(torch._disable_dynamo(_FrameEnergy.backward))
+
     @staticmethod
     def forward(drive, coeff, chunk_size):
         return _run(drive, coeff, chunk_size)

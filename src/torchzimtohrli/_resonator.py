@@ -343,13 +343,24 @@ class _Resonate(torch.autograd.Function):
         return torch.stack(drives[::-1], dim=1), carry_x, carry_y
 
 
+class _CheckpointedResonate(_Resonate):
+    """Keep torch.compile from tracing the loop that create_graph=True records.
+
+    Tracing it took 22 to 52 seconds. Checkpoints load the compiler anyway, but
+    this wrapper would load it on the first ordinary backward.
+    """
+
+    backward = staticmethod(torch._disable_dynamo(_Resonate.backward))
+
+
 def _resonate(excitation: Tensor, x: Tensor, y: Tensor) -> Iterable[tuple[Tensor, Tensor]]:
     """Replay a supplied resonator FIR output, returning each post-update state."""
-    with _private_saves(excitation):
+    with _private_saves(excitation) as hooked:
         if not _plain_reverse(excitation, x, y):
             # This only multiplies by constants and adds, so it saves nothing.
             return _replay(excitation, x, y)
-        xs, ys = _Resonate.apply(excitation, x, y)
+        node = _CheckpointedResonate if hooked else _Resonate
+        xs, ys = node.apply(excitation, x, y)
     return zip(xs.unbind(dim=1), ys.unbind(dim=1))
 
 
