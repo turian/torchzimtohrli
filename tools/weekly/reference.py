@@ -1,4 +1,5 @@
 """Build and run the pinned CPU worker without printing failure inputs."""
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -31,8 +32,17 @@ def campaign(directory, binary, mode, seed, short, long):
     ]
     print("Checking", mode, "on CPU", flush=True)
     # Even an unexpected worker error must not publish a reproducer.
-    result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if result.returncode:
+    with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+        try:
+            child.wait()
+        except BaseException:
+            # The campaign writes its counts before it stops.
+            child.terminate()
+            with suppress(subprocess.TimeoutExpired):
+                child.wait(20)
+            child.kill()
+            raise
+    if child.returncode:
         phase = "reported disagreement" if report.is_file() else "worker or setup failure"
         raise SystemExit(f"Reference campaign failed in {mode} ({phase}). Investigate privately.")
     data = json.loads(report.read_text())

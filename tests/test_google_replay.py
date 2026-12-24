@@ -1,8 +1,12 @@
 """Check that a saved Google comparison replays exactly, with a stand-in for Google's program."""
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -127,7 +131,7 @@ def test_any_nonfinite_score_withholds_the_input(tools, tmp_path, monkeypatch, p
     assert str(STEREO["freq_hz"]) not in (tmp_path / "cases").read_text()
 
 
-@pytest.mark.parametrize("distance,saved,withheld", [(NAN, 0, 1), (None, 0, 0), (1.0, 1, 0)],
+@pytest.mark.parametrize("distance,saved,withheld", [(NAN, 0, 1), (None, 0, 1), (1.0, 1, 0)],
                          ids=["nonfinite", "crash", "finite"])
 def test_a_failure_while_shortening_reports_counts_and_hides_the_longer_case(
         tools, tmp_path, monkeypatch, distance, saved, withheld):
@@ -228,32 +232,161 @@ def test_an_unreadable_record_is_reported_and_the_next_one_replays(tools, tmp_pa
 def test_a_missing_stage_fails(tools, tmp_path, monkeypatch):
     path = tmp_path / "cases"
     monkeypatch.setenv(tools.saved.FILE, str(path))
-    path.write_text("".join(f'{tools.saved.COUNTED}{json.dumps({"stage": name, "compared": count})}\n'
+    path.write_text("".join(f'{tools.saved.COUNTED}{json.dumps({"stage": name, "compared": count, "withheld": 0})}\n'
                             for name, count in (("short", 2), ("long", 0))))
     tools.saved.require_stages(["short"])
     with pytest.raises(SystemExit, match="Expected comparisons in short, long but got short"):
         tools.saved.require_stages(["short", "long"])
+    path.write_text(tools.saved.COUNTED + json.dumps({"stage": "short", "compared": 2, "withheld": 1}))
+    with pytest.raises(SystemExit, match="^Withheld inputs: 1. Investigate privately.$"):
+        tools.saved.require_stages(["short"])
 
 
-def test_a_planted_tie_defect_is_found_replayed_and_gone_after_repair(tools, tmp_path, capsys):
-    # The stand-in scores with the unchanged package. Isolated mode ignores the planted one.
+def stand_in_worker(tmp_path, before="pass", after="pass"):
+    """Write a program that answers like Google's worker, but with the unchanged package's own scores."""
     worker = tmp_path / "worker"
+    # Isolated mode ignores a planted package.
     worker.write_text(f"""#!{sys.executable} -I
 import sys
 sys.path[:0] = {[str(TOOLS / "pyohrli_fuzz"), str(TOOLS / "weekly")]}
-import numpy as np, struct
+import numpy as np, os, struct
+from pathlib import Path
 from branches import score
 from fuzz_driver import GOOGLE_ZIMTOHRLI_COMMIT, float32_to_hex
+from saved_cases import samples_sha256
+log = Path({str(tmp_path / "log")!r})
 print("READY", "SSE2", "0x4000", "0x4000", "stand-in", GOOGLE_ZIMTOHRLI_COMMIT, sep="\\t", flush=True)
 for line in sys.stdin:
     command, number, *paths = line.rstrip().split("\\t")
-    if command == "QUIT":
-        print("BYE", number, sep="\\t", flush=True)
-        break
-    value, length, path, _ = score(*(np.fromfile(name, dtype="<f4") for name in paths[:2]))
+    if command != "EVAL":
+        print({{"QUIT": "BYE", "PING": "PONG"}}[command], number, sep="\\t", flush=True)
+        if command == "QUIT":
+            break
+        continue
+    pair = [np.fromfile(name, dtype="<f4") for name in paths[:2]]
+    with log.open("a") as out:
+        print(*samples_sha256(pair), file=out)
+    count = len(log.read_text().splitlines())
+    {before}
+    value, length, path, _ = score(*pair)
     print("OK", number, float32_to_hex(value), struct.pack(">d", value).hex(), length, path, length, sep="\\t", flush=True)
+    {after}
 """)
     worker.chmod(0o700)
+    return worker
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_the_short_stage_withholds_an_input_whose_comparison_ends_abnormally(tools, tmp_path, when):
+    """Run the whole short mode, as the weekly job does. The tied stage takes the first 12 comparisons."""
+    pytest.importorskip("hypothesis")
+    worker = stand_in_worker(tmp_path, **{when: "if count == 15: os._exit(1)"})
+    cases = tmp_path / "cases"
+    run = subprocess.run(
+        [sys.executable, "-I", str(TOOLS / "pyohrli_fuzz/fuzz_driver.py"), "--worker-bin", str(worker), "--mode", "short",
+         "--seed", "99", "--short-examples", "6", "--path-check-stride", "1"],
+        env={**os.environ, tools.saved.FILE: str(cases)}, capture_output=True, text=True)
+    assert run.returncode == 1
+    text = cases.read_text()
+    tied, short = tools.saved.counts(text)
+    assert (tied["withheld"], short["withheld"]) == (0, 1) and short["compared"]
+    stopped = tuple((tmp_path / "log").read_text().splitlines()[14].split())
+    saved = [pair for record in tools.saved.read(text) for pair in zip(*record["samples_sha256"].values())]
+    assert saved and stopped not in saved
+
+
+@pytest.mark.parametrize("generator", ["waveform", "branch"])
+def test_the_same_samples_stay_withheld(tools, tmp_path, monkeypatch, generator):
+    """Score one input normally, then abnormally, then normally again."""
+    path, google = tmp_path / "cases", Google(tools)
+    monkeypatch.setenv(tools.saved.FILE, str(path))
+    case = {"shape": "blocks", "samples": 1128, "gain": 0, "swap": False, "seed": 3}
+
+    def score(answer):
+        if generator == "branch":
+            tools.branches.compare(answer, case, cases)
+        else:
+            worker = SimpleNamespace(eval_f32_files=lambda ref, est, *_, **__: answer(*(np.fromfile(p, "<f4") for p in (ref, est))))
+            tools.driver._evaluate_pair(worker, tmp_path, *tools.driver._make_waveform_pair(**STEREO), case_label="short_0",
+                                        family="", has_cuda=False, run_eager=True, abs_tol=1e-6, stats=stats, recipe=STEREO)
+
+    def normal(ref, est):
+        return tools.driver._eval_cpp_channel(google, tmp_path, ref, est, tag="stand_in")
+
+    def abnormal(ref, est):
+        raise RuntimeError("worker stopped")
+
+    with tools.driver._start_cases("short", google, "commit") as cases:
+        stats = tools.driver._new_stats(cases)
+        score(normal)
+        assert cases.worst
+        with pytest.raises(RuntimeError):
+            score(abnormal)
+        score(normal)
+    assert cases.summary["withheld"] == 1 and tools.saved.read(path.read_text()) == []
+
+
+def test_the_branch_campaign_withholds_an_input_and_fails(tools, tmp_path, monkeypatch):
+    """The scores all agree, but the worker restarts unexpectedly during the third input."""
+    path, inputs = tmp_path / "cases", []
+
+    class Worker:
+        unexpected_restart_count = 0
+
+        def ping(self):
+            self.unexpected_restart_count += len(inputs) == 3
+
+    def google(ref, est):
+        inputs.append(tools.saved.samples_sha256([ref, est]))
+        value, length, path_sha256, _ = tools.branches.score(ref, est)
+        return SimpleNamespace(distance=value, path_len=length, path_sha256=path_sha256)
+
+    google.worker = Worker()
+    monkeypatch.setenv(tools.saved.FILE, str(path))
+    with pytest.raises(SystemExit, match="0 paths, 0 scores, 1 withheld"):
+        tools.branches.campaign(google, 20261224, 3)
+    (record,) = tools.saved.read(path.read_text())
+    assert [hashes[0] for hashes in record["samples_sha256"].values()] in inputs[:2]
+
+
+def test_a_withheld_input_fails_the_driver(tools, tmp_path, monkeypatch, capsys):
+    """The repeated score of a one-channel input is nonfinite, which counts as no other failure."""
+    recipe = {**STEREO, "channels": 1}
+    nan_alone(tools, monkeypatch)
+    monkeypatch.setattr(tools.driver, "tied_recipe", lambda seed: recipe)
+    monkeypatch.setattr(tools.driver, "exact_tie", lambda *_: True)
+    assert tools.driver.main(["--worker-bin", str(stand_in_worker(tmp_path)), "--mode", "tied"]) == 1
+    output = capsys.readouterr()
+    assert output.err.splitlines()[-1] == "Withheld inputs: 1. Investigate privately."
+    assert str(recipe["freq_hz"]) not in output.out + output.err
+
+
+@pytest.mark.parametrize("stop", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+def test_a_stopped_run_still_reports_the_counts_of_its_campaign(tmp_path, stop):
+    """Stop a run while its campaign is scoring in another process."""
+    worker = stand_in_worker(tmp_path, before="if count == 3: import time; time.sleep(60)")
+    script = f"""
+import os, sys
+from pathlib import Path
+sys.path[:0] = [{str(TOOLS / "weekly")!r}]
+import reference
+os.environ["GITHUB_SHA"] = "local"
+with reference.saved_cases.published():
+    reference.campaign(Path({str(tmp_path)!r}), {str(worker)!r}, "tied", 1, 0, 0)
+"""
+    run = subprocess.Popen([sys.executable, "-I", "-c", script], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    log, deadline = tmp_path / "log", time.monotonic() + 60
+    while not log.exists() or len(log.read_text().splitlines()) < 3:
+        assert run.poll() is None and time.monotonic() < deadline
+        time.sleep(0.1)
+    run.send_signal(stop)
+    output, _ = run.communicate(timeout=40)
+    assert run.returncode
+    assert '"stage": "tied", "compared": 2' in output and '"withheld": 1' in output and "Saved comparison" in output
+
+
+def test_a_planted_tie_defect_is_found_replayed_and_gone_after_repair(tools, tmp_path, capsys):
+    worker = stand_in_worker(tmp_path)
     tools.replay.control(worker)
     assert "Planted defect found" in capsys.readouterr().out
     with pytest.raises(AssertionError, match="missed the planted defect"):

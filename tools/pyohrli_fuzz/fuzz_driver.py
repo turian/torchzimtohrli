@@ -11,6 +11,7 @@ harness, not an approved release tolerance or verification verdict.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import replace
 import hashlib
 import importlib.metadata
@@ -1457,7 +1458,7 @@ def _evaluate_channel_comparison(
             stats["above_threshold_divergences"].append(witness)
 
 
-def _evaluate_pair(
+def _score_pair(
     worker: PersistentPyohrliWorker,
     tmp_dir: Path,
     ref_ct,
@@ -1472,9 +1473,9 @@ def _evaluate_pair(
     verify_path: bool = True,
     verify_paths_enabled: bool = True,
     has_cuda_fused: bool | None = None,
-    recipe: dict[str, Any] | None = None,
     excuse_tie_flips: bool = True,
-) -> None:
+) -> tuple[list[dict[str, Any]], list[float]]:
+    """Return a result row per backend and channel, and every score taken for this input."""
     import torch
     from torchzimtohrli._api import distance as public_distance
     from torchzimtohrli.functional import zimtohrli
@@ -1490,8 +1491,6 @@ def _evaluate_pair(
         backends.append(("cpu", "torch"))
 
     cases = stats["cases_log"]
-    failures_before, excused_before = _count_stage_failures(stats), _count_tie_flips(stats)
-    # Every score taken for this input. One nonfinite score withholds the input.
     scores: list[float] = []
     rows: list[dict[str, Any]] = []
     cpp_results: list[CppEvalResult] = []
@@ -1625,6 +1624,24 @@ def _evaluate_pair(
                 stats=stats,
             )
 
+    return rows, scores
+
+
+def _evaluate_pair(
+    worker: PersistentPyohrliWorker,
+    tmp_dir: Path,
+    ref_ct,
+    est_ct,
+    *,
+    stats: dict[str, Any],
+    recipe: dict[str, Any] | None = None,
+    **options: Any,
+) -> None:
+    """Compare one input with Google and record it only if every comparison ended normally."""
+    cases = stats["cases_log"]
+    failures_before, excused_before = _count_stage_failures(stats), _count_tie_flips(stats)
+    with nullcontext() if cases is None else cases.scoring(worker, ref_ct, est_ct):
+        rows, scores = _score_pair(worker, tmp_dir, ref_ct, est_ct, stats=stats, **options)
     if cases is not None:
         cases.add(
             WAVEFORM_GENERATOR,
@@ -2399,8 +2416,16 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(report.get(k), dict)
     )
     unexpected_restarts = int(report.get("worker_metrics", {}).get("unexpected_restart_count", 0))
-    return 1 if (total_failures > 0 or unexpected_restarts > 0) else 0
+    withheld = sum(
+        report[k]["comparisons"]["withheld"]
+        for k in ("adversarial", "tied", "short", "long")
+        if isinstance(report.get(k), dict)
+    )
+    if withheld:
+        print(f"Withheld inputs: {withheld}. Investigate privately.", file=sys.stderr)
+    return 1 if (total_failures > 0 or unexpected_restarts > 0 or withheld > 0) else 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with saved_cases.stopped_cleanly():
+        raise SystemExit(main())
