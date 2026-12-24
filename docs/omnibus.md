@@ -87,8 +87,9 @@ fix may need a manual PR before the bot can resolve it.
 We keep Torch out of `constraint-dependencies`, because an exact pin there makes
 every Torch proposal fail without opening a PR. `uv.lock` holds the tested
 versions, and `uv lock` keeps them until someone asks for an upgrade. The bot
-moves only the lock. Our tests name the versions they expect, so its PR fails
-until we review the new release and update them.
+moves only the lock. Our [CI workflow](../.github/workflows/ci.yml) names the
+versions it expects, so the bot's PR fails until we review the new release and
+update them.
 
 For an urgent fix we record the advisory, exact package and version, reason and
 expiry in the PR. In `[tool.uv]` we constrain that package to the reviewed

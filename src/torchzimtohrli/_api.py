@@ -226,10 +226,10 @@ def _compiler_disable(fn):
         return fn(*args, **kwargs)
 
     _skip_code_recursively(wrapper.__code__)
+    # Do not set _torchdynamo_orig_callable. torch.compile(entry_point) follows it
+    # past this wrapper and traces the scorer that the wrapper keeps eager.
     wrapper._torchdynamo_disable = True  # type: ignore[attr-defined]
     wrapper._torchdynamo_disable_msg = _COMPILE_DISABLE_REASON  # type: ignore[attr-defined]
-    wrapper._torchdynamo_orig_callable = fn  # type: ignore[attr-defined]
-    wrapper._torchdynamo_wrapper_id = id(wrapper)  # type: ignore[attr-defined]
     wrapper._torchdynamo_disable_recursive = True  # type: ignore[attr-defined]
     return wrapper
 
@@ -247,7 +247,10 @@ def distance(
     Return a scalar channel mean or RMS, or a [C] tensor for reduction="none".
     Lower raw distance indicates greater similarity according to the metric.
     Under ``torch.compile``, scoring executes eagerly across a clean graph
-    break (``fullgraph=True`` raises an unsupported graph-break error).
+    break. With ``fullgraph=True``, compiled code that calls this function
+    raises ``torch._dynamo.exc.Unsupported``. Compiling this function itself
+    raises ``RuntimeError`` from PyTorch 2.13, runs eagerly from 2.7 to 2.12
+    and raises ``torch._dynamo.exc.Unsupported`` before 2.7.
     """
     return _distance(
         reference, estimate, sample_rate=sample_rate, reduction=reduction, batched=False
@@ -265,9 +268,8 @@ def distance_batch(
     """Score matched [B,C,T] float32 waveforms at 48 kHz in [-1,1].
 
     Return [B] channel means or RMS values, or [B,C] for reduction="none".
-    We score each mono or stereo example independently. Under ``torch.compile``,
-    scoring executes eagerly across a clean graph break (``fullgraph=True``
-    raises an unsupported graph-break error).
+    We score each mono or stereo example independently. ``torch.compile``
+    behaves as for :func:`distance`.
     """
     return _distance(
         reference, estimate, sample_rate=sample_rate, reduction=reduction, batched=True

@@ -146,4 +146,5 @@ jobs:
             tests/test_alignment.py::test_equal_costs_stay_equal_at_every_position \
             tests/test_alignment.py::test_costs_add_squares_in_googles_order \
             tests/test_alignment.py::test_order_of_additions_selects_googles_path \
+            tests/test_alignment.py::test_copies_in_a_batch_follow_the_same_tied_path \
             tests/test_ambient_state.py::test_inference_tensors_and_parameters_score_like_plain_inputs

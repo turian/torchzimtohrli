@@ -88,6 +88,7 @@ We change the comparison in a copy of the wheel without creating a commit.
 The archive and module digests distinguish it from the original.
 The observation records runtime versions, device, module location and digest, input hashes, paths,
 costs and scores. We hash the feature and waveform values in order as
-little-endian float32 bytes. We keep the [independent comparison](https://github.com/turian/verifyzimtohrli/issues/90)
-separate from this [installed regression](https://github.com/turian/torchzimtohrli/issues/88).
-It requires the pinned verifier inputs and their own expected decisions.
+little-endian float32 bytes. The same job then runs the
+[independent comparison](https://github.com/turian/verifyzimtohrli/issues/90) as a separate step.
+It requires the pinned verifier inputs and their own expected decisions, which
+this [installed regression](https://github.com/turian/torchzimtohrli/issues/88) does not read.

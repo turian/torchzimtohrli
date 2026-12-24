@@ -242,7 +242,10 @@ grid of local costs one diagonal at a time. One CUDA block per lane then
 computes the prefixes and walks forward, keeping three diagonals in
 34,728 bytes of shared memory per block. We disable multiply-add contraction
 so the discounted product rounds before the addition. We retain the same
-tie order and stop at the first edge.
+tie order and stop at the first edge. These rules assume finite costs. The
+kernel takes the smaller cost with `fmin`, which ignores a NaN operand,
+while the rolling PyTorch walk takes it with `torch.minimum`, which keeps
+it. A NaN cost could therefore send the two walks along different paths.
 
 For $F$ frames we limit each walk grid to $L_c F^2 \leq 64 \times 681^2$
 cells before allocation. When a legal batch of $L$ lanes exceeds that
@@ -279,6 +282,16 @@ Replacing the last estimate by $1-2^{-24}$ makes $(1,2)$ cheaper by
 about $3.85\times10^{-8}$. As a planted mistake, we deliberately round the
 interior prefix costs to binary32 before walking. That restores the tie, and
 our transition check rejects the changed successor at $(1,1)$.
+
+We compare the walk kernel with eager Torch, and time both, on a staged CUDA
+worker from the checkout. `--batch` takes 16 or 32 stereo pairs.
+
+```sh
+uv run --locked --offline --no-sync python -m benchmarks.cuda_walk --batch 16
+```
+
+A missing device, or an environment that cannot compile the kernel, prints
+`BLOCKED` and exits 2.
 
 With `tests/test_cuda_walk.py` we compare every CUDA prefix on supplied
 costs, then check the path on supplied frames. We shift one reversal
