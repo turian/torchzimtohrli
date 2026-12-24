@@ -230,8 +230,9 @@ def test_fused_and_eager_agree_on_the_same_device():
 
 DISPATCH = [
     (4095, "plain", "torch"), (4096, "plain", "cuda_fused"), (4097, "plain", "cuda_fused"),
-    (4096, "grad", "torch"), (4096, "no_grad", "cuda_fused"), (4096, "inference", "cuda_fused"),
-    (4096, "detached_leaf", "cuda_fused"), (16384, "grad", "torch"),
+    (255, "grad", "torch"), (256, "grad", "cuda_fused"), (4096, "grad", "cuda_fused"),
+    (4096, "no_grad", "cuda_fused"), (4096, "inference", "cuda_fused"),
+    (4096, "detached_leaf", "cuda_fused"), (16384, "grad", "cuda_fused"),
     (16384, "plain", "cuda_fused"), (16385, "no_grad", "cuda_fused"),
 ]
 
@@ -299,7 +300,8 @@ def _gradient(reference, estimate, device):
     x = estimate.to(device).clone().requires_grad_()
     with _watch() as seen, _capture_nsim_routes() as routes:
         value = distance(reference.to(device), x)
-    assert seen == {"frontend": 0, "walk": 0}, (
+    launches = int(device == "cuda")
+    assert seen == {"frontend": launches, "walk": launches}, (
         f"gradient-bearing call unexpectedly executed fused kernels: {seen}"
     )
     assert len(routes) == 1, f"expected one NSIM call during gradient pass, got {len(routes)}"
@@ -342,7 +344,7 @@ def test_gradients_match_cpu_on_the_known_gradient_findings(case):
     gap = (g_cpu - g_dev).abs().max().item()
     cosine = torch.nn.functional.cosine_similarity(g_cpu.double(), g_dev.double(), dim=0).item()
     same_zeros = torch.equal(g_cpu == 0, g_dev == 0)
-    _emit("gradient", case=case, backend="torch", distance=[d_cpu, d_dev], max_abs=scale, gap=gap,
+    _emit("gradient", case=case, backend="cuda_fused" if FUSED else "torch", distance=[d_cpu, d_dev], max_abs=scale, gap=gap,
           cosine=cosine, route_length=[len(route_cpu), len(route_dev)],
           zeros=[int((g_cpu == 0).sum()), int((g_dev == 0).sum())])
     assert torch.isfinite(g_dev).all()
@@ -379,7 +381,7 @@ def test_route_change_witness_on_the_device():
         _emit(
             "route-216",
             h=h,
-            grad_backend="torch",
+            grad_backend="cuda_fused" if FUSED else "torch",
             no_grad_backend=step_no_grad_backend,
             route_changed=eager_changed,
             no_grad_route_changed=no_grad_changed,

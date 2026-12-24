@@ -18,6 +18,7 @@ devices are present):
    on a barrier, alternating explicit ``cuda:k`` and implicit
    ``torch.device("cuda")`` under ``torch.cuda.device(k)`` as well as cross-device
    current-device restoration.
+   Gradients cover the same cases and must allocate nothing on the other device.
 4. Isolated ``CUDA_VISIBLE_DEVICES=1,0`` subprocess verification.
 5. Cross-GPU ``Zimtohrli.merge_state`` in both directions (``cuda:1 -> cuda:0``
    and ``cuda:0 -> cuda:1``), skipped cleanly when ``torchmetrics`` is absent.
@@ -689,6 +690,122 @@ def test_concurrent_two_threads_across_cuda0_and_cuda1():
         assert torch.equal(r0, fused_refs[0])
         assert torch.equal(r1, fused_refs[1])
         assert not torch.allclose(r0, r1, atol=1e-4, rtol=0)
+
+
+def _score_and_gradient(preds, target, backend="auto"):
+    x = preds.clone().requires_grad_()
+    scores = zimtohrli(x, target, backend=backend)
+    (gradient,) = torch.autograd.grad(scores.sum(), x)
+    assert scores.device == gradient.device == preds.device
+    return scores.detach(), gradient
+
+
+def _assert_gradient_matches(actual, expected):
+    """Require equal scores and the relative error that test_cuda_gradient.py allows."""
+    assert torch.equal(actual[0], expected[0])
+    error = (actual[1] - expected[1]).norm(dim=-1) / expected[1].norm(dim=-1)
+    assert expected[1].any() and error.max().item() < 1e-5
+
+
+def _allocations(index: int) -> int:
+    """Count every block that PyTorch has ever allocated on a device."""
+    return torch.cuda.memory_stats(index).get("allocation.all.allocated", 0)
+
+
+@multigpu
+def test_gradient_kernels_follow_the_inputs_and_not_the_current_device(monkeypatch):
+    adjoint, ran = _cuda_fused._frontend_adjoint, []
+    monkeypatch.setattr(
+        _cuda_fused, "_frontend_adjoint",
+        lambda drive, *grads: ran.append(drive.device.index) or adjoint(drive, *grads),
+    )
+    visits = [(1, 0), (0, 1), (1, 0), (1, 1), (0, 0)]  # (inputs, current device)
+    try:
+        for seed, (index, current) in enumerate(visits):
+            other = 1 - index
+            pair = [x[:, :1137].to(torch.device("cuda", index)) for x in _audio_pair(600 + seed)]
+            torch.cuda.set_device(current)
+            before = _allocations(other)
+            actual = _score_and_gradient(*pair)
+            torch.cuda.synchronize(index)
+            assert _allocations(other) == before
+            assert torch.cuda.current_device() == current
+            assert ran == [index]
+            ran.clear()
+            _assert_gradient_matches(actual, _score_and_gradient(*pair, backend="torch"))
+            assert not ran
+        # The allocation counter must notice one stray tensor.
+        before = _allocations(0)
+        stray = torch.ones(1, device="cuda:0")
+        assert _allocations(0) == before + 1
+        del stray
+    finally:
+        torch.cuda.set_device(0)
+    handles = [
+        {_kernel_handle_ids(k) for k in _cuda_fused._kernels(torch.device("cuda", i), gradient=True)}
+        for i in (0, 1)
+    ]
+    assert not handles[0] & handles[1]
+
+
+@multigpu
+def test_gradients_from_two_threads_match_the_recorded_graph(monkeypatch):
+    pairs = [
+        [x[:, :1137].to(torch.device("cuda", i)) for x in _audio_pair(700 + i, severe=bool(i))]
+        for i in (0, 1)
+    ]
+    expected = [_score_and_gradient(*pair, backend="torch") for pair in pairs]
+    # Start with empty caches, so both threads also compile at once.
+    monkeypatch.setattr(_cuda_fused, "_kernel_cache", {})
+    barrier = threading.Barrier(2, timeout=60.0)
+    errors: list[BaseException] = []
+    finished = []
+
+    def work(index: int) -> None:
+        try:
+            torch.cuda.set_device(1 - index)
+            for _ in range(5):
+                barrier.wait()
+                actual = _score_and_gradient(*pairs[index])
+                assert torch.cuda.current_device() == 1 - index
+                _assert_gradient_matches(actual, expected[index])
+            finished.append(index)
+        except BaseException as exc:
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in (0, 1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=90.0)
+        assert not thread.is_alive()
+    assert not errors, f"worker thread failed: {errors!r}"
+    assert sorted(finished) == [0, 1]
+    assert {(torch.device("cuda", i), "gradient") for i in (0, 1)} <= set(_cuda_fused._kernel_cache)
+
+
+@multigpu
+def test_a_fresh_process_that_trains_on_cuda1_never_allocates_on_cuda0():
+    script = r"""
+import torch
+from torchzimtohrli import _cuda_fused, zimtohrli
+g = torch.Generator().manual_seed(8)
+target = (torch.rand(2, 1137, generator=g) - 0.5).to("cuda:1")
+x = (target * 0.7).requires_grad_()
+zimtohrli(x, target).sum().backward()
+torch.cuda.synchronize(1)
+assert x.grad.any() and torch.isfinite(x.grad).all()
+assert [k for k in _cuda_fused._kernel_cache if k[1] == "gradient"] == [(torch.device("cuda", 1), "gradient")]
+assert torch.cuda.current_device() == 0
+assert torch.cuda.memory_stats(1)["allocation.all.allocated"] > 0
+assert torch.cuda.memory_stats(0).get("allocation.all.allocated", 0) == 0
+print("ok")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120, check=False
+    )
+    assert result.returncode == 0 and result.stdout.strip() == "ok", result.stderr
 
 
 # ---------------------------------------------------------------------------
