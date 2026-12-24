@@ -406,6 +406,12 @@ validation, alignment and score retrieval. First CUDA calls took 1.66–1.81 s.
 The largest channel gap from Google was 5.96 × 10⁻⁸. These generated
 timing inputs give us no listening evidence.
 
+We give the commands for timing both scorers on one host in
+[the paired timing guide](https://github.com/turian/torchzimtohrli/blob/main/docs/paired.md).
+We track the [Google CPU timing baseline](https://github.com/turian/verifyzimtohrli/issues/92)
+and the [measurements of each scoring stage](https://github.com/turian/torchzimtohrli/issues/23)
+separately.
+
 At our 14-pair checkpoint, batched PyTorch CUDA scoring on the L4 took 1.156 s
 in one trial. Sequential batch-1 PyTorch CUDA calls on the same inputs took
 13.965 s. This compares PyTorch CUDA batching with itself and says nothing
