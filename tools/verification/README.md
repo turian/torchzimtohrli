@@ -174,3 +174,6 @@ the channel axis in the batch record. The loader counts refer to its own
 probe. They show which kernels ran on the loader's inputs, and do not show
 which kernels ran on the quiet inputs. We use [the independent reader](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md)
 for the waveform digest, device checks and comparison with Google.
+
+`observe_nsim_bad_lane.py` records the mapped first, second and third derivatives of the
+internal `nsim` on a batch with one bad lane, from supplied operands.
