@@ -100,3 +100,21 @@ real-audio: real-audio-setup
 	@$(REAL_AUDIO)/study.py check
 	@umask 077; private=$$(mktemp -d); \
 	($(REAL_AUDIO)/stage.py "$$private/odaq") && ($(REAL_AUDIO)/study.py run "$$private/odaq/clips.npz" "$$private/rows.jsonl")
+
+.PHONY: box-wheel
+help: box-wheel-help
+.PHONY: box-wheel-help
+box-wheel-help:
+	@echo "make box-wheel builds the sdist and wheel and checks both installations on a Linux devbox or CI worker."
+
+# The build and installation checks of the CI workflow. The printed manifest and its digest are the receipt.
+box-wheel:
+	@test "$$(uname -s)" = "Linux" || { echo "BLOCKED make box-wheel runs on a Linux devbox or CI worker, not $$(uname -s); run it through devbox run" >&2; exit 2; }
+	@command -v uv >/dev/null || { echo "BLOCKED install uv before running make box-wheel" >&2; exit 2; }
+	test -n "$${UV_PYTHON:-}" || uv python install
+	uv sync --locked --extra metrics
+	build=$$(mktemp -d)/package-build && \
+	    UV_PROJECT_ENVIRONMENT="$$build" uv sync --locked --offline --only-group build && \
+	    uv build --offline --no-build-isolation --python "$$build/bin/python" --sdist && \
+	    uv build --offline --no-build-isolation --python "$$build/bin/python" --wheel dist/*.tar.gz --out-dir dist
+	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -I tools/check_dist.py

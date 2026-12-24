@@ -22,6 +22,12 @@ installed `bakery ci-wait` and GitHub read access. We can also inspect the
 workflow directly on GitHub. We use `make help` to see the available targets.
 We leave deployment disabled.
 
+We run `make box-wheel` on a Linux devbox to build the source archive and
+wheel and to run the installation checks below outside GitHub Actions. We keep
+the printed manifest and its SHA-256 as the record of that run. Unlike CI, this
+target does not cut the network or compare the installed tie with the Rust
+checker.
+
 We pin the uv installer to 0.13.10 and the
 [build backend](https://docs.astral.sh/uv/concepts/build-backend/) to 0.13.13.
 We pin Torch separately for Python 3.15. The [lock](../uv.lock) holds
