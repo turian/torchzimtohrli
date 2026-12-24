@@ -569,6 +569,35 @@ and non-metric behaviors inherited from Google's scorer:
   on `tri3_gain`,
   `d(x, 0.9x) + d(0.9x, 0.5x) = 0.000346 < d(x, 0.5x) = 0.000414` (`+19.7%`).
 
+We pin four further behaviors on supplied waveforms on CPU, in
+[tests/test_blind_spots.py](https://github.com/turian/torchzimtohrli/blob/main/tests/test_blind_spots.py).
+They follow from the pinned forward profile. We have not replayed these
+waveforms through Google's scorer, and we have no listener ratings for them.
+
+- **The walk can skip most of the reference:** the alignment walks forward
+  and [stops at the first edge it reaches](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md).
+  An estimate that falls silent after its first six frames can reach its last
+  frame while the walk is still at reference frame 5 of 20. A chord that
+  fills reference frames 6–19 then never enters the similarity, and the score
+  is below 1/50 of the score of that stretch alone. We cannot treat a small
+  score as evidence that the estimate covers the reference.
+- **The front end is far from flat:** its linear filter cuts 26.8 dB at
+  1,078 Hz and 25.4 dB at 2,801 Hz, and boosts 15.4 dB at 13 kHz, 8.8 dB at
+  22 kHz, 6.6 dB at 24 kHz and 2.2 dB at 0 Hz. Against silence, a constant
+  offset of 0.5 or a 24 kHz alternation at 0.5, both outside human hearing,
+  scores many times higher than a 6 dB gain change on a 1 kHz tone.
+  Callers who want such content ignored must filter both signals themselves.
+- **Descending the score can move a peak the wrong way:** the loudest cell
+  sets the [pair scaling](https://github.com/turian/torchzimtohrli/blob/main/docs/perceptual.md).
+  When one frame of a reference peaks at 1.0 and the estimate's at 0.85,
+  seven steps of SGD on that frame's gain lower it to 0.60 and more than
+  halve the score. The score at the matching gain of 1.0 is higher than at
+  0.85, so the gradient follows the score.
+- **A mixture can score further than its endpoint:** for
+  `x = 0.5 sin(1 kHz) + 0.3 sin(3 kHz)` and `y` with the second term negated,
+  the equal mixture of `x` and `y` scores more than 10 times as far from `x`
+  as `y` does.
+
 On open human-listening corpora (`MEASURED` in
 [verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948)
 and [verifyzimtohrli#368](https://github.com/turian/verifyzimtohrli/issues/368#issuecomment-7835767822)):
