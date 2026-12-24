@@ -28,6 +28,12 @@ def _raising(error):
     return fail
 
 
+def _hide_real_gpu(monkeypatch):
+    """Skip context binding, which a mocked compile cannot do on a GPU host."""
+    # current_stream() needs the real torch.cuda.device class, which these tests replace.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+
 def _fake_nvrtc(*, version=(13, 2), archs=(89, 90), with_cubin=True, payload=b"\x7fELF\x00cubin"):
     calls = []
 
@@ -209,6 +215,7 @@ def test_loader_decision_table(monkeypatch, walk, archs):
     device = torch.device("cuda:0")
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    _hide_real_gpu(monkeypatch)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
     monkeypatch.setitem(
         sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError)
@@ -458,6 +465,7 @@ def test_concurrent_cold_kernel_load_deduplicates_with_negative_control(monkeypa
     driver = SimpleNamespace(cuDriverGetVersion=lambda: (0, 13000))
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    _hide_real_gpu(monkeypatch)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
     monkeypatch.setitem(
         sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError)
@@ -551,6 +559,7 @@ def test_kernels_compile_sass_cubin_even_with_older_minor_driver(
 
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    _hide_real_gpu(monkeypatch)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
     monkeypatch.setitem(sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError))
     monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc, driver=driver))
@@ -582,6 +591,7 @@ def test_ptx_fallback_refuses_older_minor_driver_before_module_load(monkeypatch,
 
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
+    _hide_real_gpu(monkeypatch)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: (9, 0))
     monkeypatch.setitem(sys.modules, "cuda.pathfinder", SimpleNamespace(DynamicLibNotFoundError=OSError))
     monkeypatch.setitem(sys.modules, "cuda.bindings", SimpleNamespace(nvrtc=nvrtc, driver=driver))
@@ -633,6 +643,25 @@ def test_sass_cubin_refuses_older_major_driver_before_module_load(monkeypatch, w
     # Same-major driver 13.0 is allowed on the SASS/CUBIN path.
     driver.cuDriverGetVersion = lambda: (0, 13000)
     assert fused.available.__wrapped__(device)
+
+
+def test_mocked_compiles_leave_a_real_gpu_alone(monkeypatch):
+    # Pose as a GPU host, so that CPU CI notices if one of these four tests reaches CUDA.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_stream", pytest.fail)
+    monkeypatch.setattr(torch.cuda, "Event", pytest.fail)
+    # Read the parameters from the test itself, which lists the frontend case first.
+    cubin_cases = test_kernels_compile_sass_cubin_even_with_older_minor_driver.pytestmark[0].args[1]
+    for walk in (False, True):
+        for check, args in (
+            (test_loader_decision_table, (walk, (89, 90, 120))),
+            (test_concurrent_cold_kernel_load_deduplicates_with_negative_control, (walk,)),
+            (test_kernels_compile_sass_cubin_even_with_older_minor_driver, cubin_cases[walk]),
+            (test_ptx_fallback_refuses_older_minor_driver_before_module_load, (walk,)),
+        ):
+            with monkeypatch.context() as patch:
+                check(patch, *args)
 
 
 @pytest.mark.parametrize("walk", [False, True])

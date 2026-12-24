@@ -20,8 +20,11 @@ check: verify
 box-test:
 	@test "$$(uname -s)" = "Linux" || { echo "BLOCKED make box-test runs on a Linux devbox or CI worker, not $$(uname -s); run it through devbox run or use make test" >&2; exit 2; }
 	@command -v uv >/dev/null || { echo "BLOCKED install uv before running make box-test" >&2; exit 2; }
+	@# A caller that sets UV_PYTHON, such as CI or a devbox, has chosen the interpreter.
+	test -n "$${UV_PYTHON:-}" || uv python install
 	uv sync --locked --extra metrics
-	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest $(PYTEST_ARGS)
+	@uv run --locked --offline --no-sync python -I -c 'import platform, torch; print("Python", platform.python_version(), "(.python-version $(shell cat .python-version)) Torch", torch.__version__)'
+	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest $(PYTEST_ARGS) || { echo "FAIL make box-test: pytest exit $$?" >&2; exit 1; }
 
 deploy:
 	@echo "BLOCKED publication requires independent qualification and approval" >&2; exit 2

@@ -57,9 +57,22 @@ that `Zimtohrli` returns around a manual `sync()`, its totals after an
 interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
 `load_state_dict()` do while the metric is synced.
 
+We use `observe_metric_dist_sync.py` with `verify_wheel.py` to start two `gloo`
+ranks and record what `forward()` and `compute()` return under
+`dist_sync_on_step=True` after one rank rejects a batch and carries on, beside
+each pair's own distance.
+
+We use `observe_compiled_jacobian.py` with `verify_wheel.py` to record what a
+compiled `torch.func.jacrev` returns for a function of the score, and for `a**2`
+before and after it. PyTorch before 2.12 returns zeros without an error.
+
 We use `observe_metric_transforms.py` with `verify_wheel.py` to record whether
 `Zimtohrli` state written inside `torch.func.grad` or `jvp` still holds
 transform wrappers, and whether the metric can then be copied and pickled.
+
+We use `observe_jit_trace.py` with `verify_wheel.py` to record what eager calls
+and `torch.jit.trace` programs return for the valid and invalid estimates that
+the recipe describes, or what tracing itself raises.
 
 ## Replay controls from inputs alone
 
@@ -186,3 +199,6 @@ the channel axis in the batch record. The loader counts refer to its own
 probe. They show which kernels ran on the loader's inputs, and do not show
 which kernels ran on the quiet inputs. We use [the independent reader](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md)
 for the waveform digest, device checks and comparison with Google.
+
+`observe_nsim_bad_lane.py` records the mapped first, second and third derivatives of the
+internal `nsim` on a batch with one bad lane, from supplied operands.
