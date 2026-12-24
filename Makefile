@@ -100,3 +100,12 @@ real-audio: real-audio-setup
 	@$(REAL_AUDIO)/study.py check
 	@umask 077; private=$$(mktemp -d); \
 	($(REAL_AUDIO)/stage.py "$$private/odaq") && ($(REAL_AUDIO)/study.py run "$$private/odaq/clips.npz" "$$private/rows.jsonl")
+
+.PHONY: cpu-speed cpu-speed-help
+help: cpu-speed-help
+cpu-speed-help:
+	@echo "make cpu-speed [BEFORE=DIR] [GOOGLE=DIR] times CPU scoring and backward on a Linux devbox."
+cpu-speed:
+	@test "$$(uname -s)" = "Linux" || { echo "BLOCKED make cpu-speed runs on a Linux devbox" >&2; exit 2; }
+	uv sync --locked --extra metrics
+	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python benchmarks/cpu_speed.py $(if $(BEFORE),--before $(BEFORE)) $(if $(GOOGLE),--google $(GOOGLE))
