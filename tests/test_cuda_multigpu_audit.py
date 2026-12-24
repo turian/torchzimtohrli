@@ -79,8 +79,9 @@ def _is_cuda_literal(node: ast.AST) -> bool:
 def _device_params(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     found: set[str] = set()
     for arg in (*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs):
-        annotation = _dotted_name(arg.annotation) if arg.annotation is not None else None
-        if "device" in arg.arg or (annotation is not None and "device" in annotation.lower()):
+        # Unparsed, so that unions, Optional[...] and string annotations count too.
+        annotation = ast.unparse(arg.annotation) if arg.annotation is not None else ""
+        if "device" in arg.arg or "device" in annotation.lower():
             found.add(arg.arg)
     return found
 
@@ -154,17 +155,15 @@ def scan_source_for_multigpu_hazards(source: str, filename: str = "<string>") ->
     def report(rule: str, lineno: int, message: str) -> None:
         violations.append((rule, lineno, f"{filename}:{lineno}: {message}"))
 
-    fn_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
-        node.name: node
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    # Every definition, since methods and functions often share a name.
+    fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
 
     # Private caches keyed by a raw device: callers must normalize the device first.
     private_device_caches: set[str] = set()
 
     # Dict caches keyed by a device parameter.
-    for name, fn in fn_defs.items():
+    for fn in fns:
+        name = fn.name
         lineno = _raw_device_key_line(fn)
         if lineno is None:
             continue
@@ -183,7 +182,7 @@ def scan_source_for_multigpu_hazards(source: str, filename: str = "<string>") ->
                 stored[node.value] = target.rsplit(".", 1)[-1]
     for node in ast.walk(tree):
         wrapped = _unwrap_cache_call(node, aliases)
-        if wrapped is None or wrapped not in fn_defs or not _device_params(fn_defs[wrapped]):
+        if not any(f.name == wrapped and _device_params(f) for f in fns):
             continue
         if stored.get(node, "").startswith("_"):
             private_device_caches.add(stored[node])
@@ -400,6 +399,18 @@ _CACHE = "unnormalized-device-cache"
                    "class A:\n    def __init__(self):\n"
                    "        self._cached = functools.cache(_probe)\n"
                    "    def f(self, device):\n        return self._cached(device)\n"),
+        # Annotations that are not a plain dotted name.
+        *(
+            ([_CACHE], "from functools import lru_cache\n@lru_cache\n"
+                       f"def table(target: {annotation}):\n    return target\n")
+            for annotation in ("torch.device | None", "Optional[torch.device]", "'torch.device'")
+        ),
+        # A later definition of the same name must not hide an earlier one.
+        ([_CACHE], "_cache = {}\ndef probe(device):\n    _cache[device] = 1\n"
+                   "class A:\n    def probe(self):\n        return 1\n"),
+        ([_CACHE], "import functools\ndef _probe(device):\n    return device\n"
+                   "public = functools.cache(_probe)\n"
+                   "class A:\n    def _probe(self):\n        return 1\n"),
         ([_CACHE], "_cache = {}\ndef probe(device):\n    _cache[device] = 1\n"),
         ([_CACHE], "_cache = {}\ndef probe(device, walk):\n    key = (device, walk)\n"
                    "    return _cache.get(key)\n"),
@@ -497,13 +508,12 @@ def test_profiler_ops_are_all_recorded_by_the_dispatch_census():
     events = prof.events()
     assert audit._unrecorded_profiler_ops(events, recorded) == []
 
-    # CUDA kernels call as_strided inside the in-place writes; the CPU profile does not.
+    # A CUDA kernel can call ops inside an in-place write that the CPU profile lacks.
     writes = {f"aten::{name}" for name, _ in audit._BACKWARD_IN_PLACE.values()} | {"aten::add_"}
     inside = [
-        SimpleNamespace(name="aten::as_strided", cpu_parent=e) for e in events if e.name in writes
+        SimpleNamespace(name="aten::kernel_inner", cpu_parent=e) for e in events if e.name in writes
     ]
     assert {e.cpu_parent.name for e in inside} == writes
-    assert not any(op.startswith("aten.as_strided.") for op in recorded)
     assert audit._unrecorded_profiler_ops([*events, *inside], recorded) == []
 
     # gather, clamp, le and where each call an idle op such as aten::to inside.
@@ -513,6 +523,20 @@ def test_profiler_ops_are_all_recorded_by_the_dispatch_census():
         assert kept != recorded, op
         missed = audit._unrecorded_profiler_ops(events, kept)
         assert f"aten::{name}" in missed, (op, missed)
+
+    # CUDA gather and scatter kernels call as_strided; recording it must not cover them.
+    for name in ("gather", "scatter_add"):
+        names = {f"aten::{name}", f"aten::{name}_"}
+        viewed = [
+            SimpleNamespace(name="aten::as_strided", cpu_parent=e)
+            for e in events
+            if e.name in names
+        ]
+        assert viewed, name
+        kept = {r for r in recorded if r.split(".")[1] not in (name, f"{name}_")}
+        kept.add("aten.as_strided.default")
+        missed = audit._unrecorded_profiler_ops([*events, *viewed], kept)
+        assert {e.cpu_parent.name for e in viewed} <= set(missed), (name, missed)
 
     # Without its recorded twin, an in-place backward write is reported too.
     for twin, (name, _) in audit._BACKWARD_IN_PLACE.items():

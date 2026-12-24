@@ -640,10 +640,17 @@ def _subcell_p0_1() -> dict[str, Any]:
 # a loop over indices does not add one replay per index.
 _VIEW_POSITIONS = {"aten.select.int": (2,), "aten.slice.Tensor": (2, 3)}
 
-# Allocation, conversion and view helpers. TorchDispatchMode does not see them, so one is
-# accepted unrecorded, and a call to one never shows that its caller only wraps other ops.
+# Allocation, conversion and view helpers. One is accepted unrecorded, and a call to one,
+# even a recorded one, never shows that its caller only wraps other ops.
 _IDLE_PROFILER_OPS = frozenset(
-    {"aten::empty", "aten::to", "aten::detach_", "aten::reshape", "aten::_reshape_alias"}
+    {
+        "aten::as_strided",  # CUDA gather and scatter kernels call it
+        "aten::empty",
+        "aten::to",
+        "aten::detach_",
+        "aten::reshape",
+        "aten::_reshape_alias",
+    }
 )
 
 # Backward formulas write these in place. Under TorchDispatchMode autograd runs the
