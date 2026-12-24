@@ -447,6 +447,32 @@ every rank enters the collective even when only a subset of ranks called
 `update()` since the previous `compute()` without `reset()`. Single-process
 `compute()` caching remains intact.
 
+With `dist_sync_on_step=True`, every `forward()` call synchronizes too, so every
+rank must make the same `forward()` and `compute()` calls in the same order. If one
+rank rejects a batch, catches the error and carries on, its next synchronization
+pairs with a different step on the other ranks. Later step means, and even
+`compute()`, can then be wrong without an error, or a rank can wait for the others
+until the process group times out. We therefore check inputs before
+`forward()` and agree across ranks to skip a step, or let the error stop the whole
+run. During evaluation with the default `dist_sync_on_step=False`, a rank may skip
+a batch: only `compute()` synchronizes, and it averages the waveforms that were
+accumulated.
+
+In DDP training outside `join()`, every rank must run backward at every step in
+either mode. If one rank skips a step, DDP combines gradients from different steps,
+and no error appears until a rank runs out of matching steps. A rank without clips
+can run backward on `model(x[:0]).sum()` when the model accepts an empty batch. That
+adds zero to the average.
+
+The value that `forward()` returns with `dist_sync_on_step=True` is the mean over
+all ranks, but its gradient covers only this rank's waveforms. DDP then averages
+those gradients, so using the value as the loss gives `1 / world_size` of the
+full-batch gradient. Multiplying it by `world_size` restores the full-batch
+gradient, for equal and unequal shards alike. This differs from the weight for a
+local batch mean, `world_size * local_count / global_count`. Every rank needs at
+least one clip for the step-synchronized loss, because `zimtohrli()` rejects an empty
+batch.
+
 When training with a local batch mean and DDP's default gradient averaging,
 we multiply the loss by `world_size * local_count / global_count` before
 backward so each waveform carries equal weight even on unequal shards.
