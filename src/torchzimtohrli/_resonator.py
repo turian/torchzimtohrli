@@ -51,6 +51,11 @@ _LINEAR = (
 _LOOKAHEAD = 31
 _DEFAULT_CHUNK = 2048
 
+# Private PyTorch helpers. If a release drops either one, assume that a transform
+# is active. _plain_reverse then always selects the slower recorded graph.
+_transforms_active = getattr(torch._C, "_are_functorch_transforms_active", lambda: True)
+_is_functorch_wrapped = getattr(torch._C._functorch, "is_functorch_wrapped_tensor", lambda _: True)
+
 
 class DriveTrace(NamedTuple):
     """[lane, physical sample] values, with accumulators after each update."""
@@ -103,11 +108,11 @@ def _plain_reverse(*tensors: Tensor) -> bool:
     return (
         torch.is_grad_enabled()
         and not _saved_tensors_hooks_active()
-        and not torch._C._are_functorch_transforms_active()
+        and not _transforms_active()
         and any(t.requires_grad for t in tensors)
         and all(
             t.device.type == "cpu"
-            and not torch._C._functorch.is_functorch_wrapped_tensor(t)
+            and not _is_functorch_wrapped(t)
             and torch.autograd.forward_ad.unpack_dual(t).tangent is None
             for t in tensors
         )

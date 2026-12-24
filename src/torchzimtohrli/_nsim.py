@@ -10,7 +10,7 @@ from itertools import accumulate
 import torch
 from torch import Tensor
 
-from ._inputs import _cuda_device_guard
+from ._inputs import _cuda_device_guard, _is_batched
 
 STRUCTURE_FLOOR = 0.6325126087671703
 
@@ -181,7 +181,7 @@ def validate_nsim_operands(
         return
     with _cuda_device_guard(reference.device):
         invalid_lengths = (lengths < 0) | (lengths > steps)
-        if torch._C._functorch.is_batchedtensor(invalid_lengths) or torch.compiler.is_compiling():
+        if _is_batched(invalid_lengths) or torch.compiler.is_compiling():
             raise RuntimeError(
                 "validate_nsim_operands(check_bounds=True) is not supported under vmap or torch.compile"
             )
@@ -264,10 +264,7 @@ def _nsim_impl(
     validate_operands: bool,
 ) -> Tensor:
     invalid_lengths = (lengths < 0) | (lengths > steps)
-    is_transformed = (
-        torch._C._functorch.is_batchedtensor(invalid_lengths)
-        or torch.compiler.is_compiling()
-    )
+    is_transformed = _is_batched(invalid_lengths) or torch.compiler.is_compiling()
     if validate_operands and is_transformed:
         raise RuntimeError(
             "nsim(..., validate_operands=True) is not supported under vmap or torch.compile"
