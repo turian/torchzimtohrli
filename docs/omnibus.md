@@ -113,7 +113,9 @@ We run `make check-deps` in CI to check weekly Dependabot coverage, the
 14-day cooldown for routine proposals and consistent GitHub Action pins.
 We also check the uv cutoff.
 
-Run `make audit` in a trusted checkout with uv and the GitHub CLI. We look
+Run `make audit` in a trusted checkout with uv. We send `GH_TOKEN` or
+`GITHUB_TOKEN` to GitHub when either is set and otherwise query without
+authentication. We withhold the token from redirected requests. We look
 up release tags for action commits and send package names, ecosystems and
 versions to [OSV](https://osv.dev/). The [audit script](../scripts/dependencies.py)
 checks registry entries in uv and Cargo locks, pinned experiment requirements,
