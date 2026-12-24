@@ -70,6 +70,7 @@ LOCAL_REPO_OVERLAY_PATHS = (
     "scripts/dependencies.py",
 )
 PRIVATE_SANDBOX_REPORT_PATH = "/tmp/pyohrli_fuzz_private_report.json"
+SHRINK_DIR = "/tmp/shrink"
 
 
 @dataclass(frozen=True)
@@ -306,6 +307,12 @@ def validate_cli_args(args: argparse.Namespace, *, repo_root: Path = ROOT) -> st
         raise ValueError("eager_max_samples and eager_stride must be >= 0")
     if getattr(args, "path_check_stride", DEFAULT_PATH_CHECK_STRIDE) < 0:
         raise ValueError("path_check_stride must be >= 0")
+    if (args.mode == "shrink") != (args.output is not None):
+        raise ValueError("--mode shrink needs --output, and no other mode takes it")
+    if args.mutants is not None and args.mode != "shrink":
+        raise ValueError("--mutants needs --mode shrink")
+    if args.shrink_examples <= 0:
+        raise ValueError("shrink_examples must be > 0")
     if args.cpu <= 0 or args.memory <= 0 or args.timeout <= 0:
         raise ValueError("cpu, memory, and timeout must be > 0")
 
@@ -530,6 +537,44 @@ def build_driver_args(
     return driver_args
 
 
+def mutant_names(mutants: Path | None) -> list[str]:
+    """List the directories that each hold one changed copy of the scorer package."""
+    if mutants is None:
+        return []
+    names = sorted(path.name for path in mutants.iterdir() if (path / "torchzimtohrli").is_dir())
+    if not names or not all(re.fullmatch(r"[a-z][a-z-]*", name) for name in names) or "scorer" in names:
+        raise ValueError(f"No usable changed copies of torchzimtohrli in {mutants}")
+    return names
+
+
+def build_shrink_script(args: argparse.Namespace, scorer_commit: str, mutants: list[str]) -> str:
+    """Run the shrinking search on the scorer, then on each changed copy of it."""
+    command = shlex.join([
+        "/opt/python/bin/python3.13", "-u", f"/inputs/harness/{HARNESS_DIR}/shrink.py",
+        "--worker-bin", WORKER_BIN, "--scorer-commit", scorer_commit,
+        "--examples", str(args.shrink_examples), "--seed", str(args.seed),
+        "--threshold", str(args.abs_tol),
+    ])
+    return "; ".join([
+        f"mkdir -m 700 {SHRINK_DIR}",
+        f"{command} --output {SHRINK_DIR}/scorer.jsonl",
+        # PYTHONPATH precedes the installed scorer. Each file names the package it loaded.
+        *(f"echo Changed copy {name}; env PYTHONPATH=/inputs/mutants/{name} {command} "
+          f"--output {SHRINK_DIR}/{name}.jsonl" for name in mutants),
+    ])
+
+
+def fetch_observations(sandbox, output: Path, names: list[str]) -> None:
+    """Copy the private observations here before the sandbox goes, even after a failed run."""
+    output.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for name in names:
+        proc = sandbox.exec("cat", f"{SHRINK_DIR}/{name}.jsonl")
+        text = proc.stdout.read()
+        if proc.wait() == 0:
+            _protocol.write_private_text(output / f"{name}.jsonl", text)
+            print(f"Saved {output / name}.jsonl", flush=True)
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -603,6 +648,7 @@ def run_modal(
                     "UV_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 uv run --locked --offline --no-sync python -I tools/check_dist.py"
                 )
             else:
+                mutants = mutant_names(args.mutants)
                 driver_args = " ".join(
                     shlex.quote(a)
                     for a in build_driver_args(
@@ -613,18 +659,24 @@ def run_modal(
                         else None,
                     )
                 )
+                campaign = (
+                    build_shrink_script(args, scorer_commit, mutants)
+                    if args.mode == "shrink"
+                    else f"/opt/python/bin/python3.13 -u /inputs/harness/{HARNESS_DIR}/fuzz_driver.py {driver_args}"
+                )
                 script = (
                     "set -eu; exec 2>&1; "
                     "cp -a /inputs/repo /tmp/repo; cd /tmp/repo; "
                     "/opt/python/bin/python3.13 -m pip install -q --no-deps --no-build-isolation --no-index -e .; "
                     f"{link_cmd}; "
-                    f"env OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 "
-                    f"/opt/python/bin/python3.13 -u /inputs/harness/{HARNESS_DIR}/fuzz_driver.py {driver_args}"
+                    f"export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1; {campaign}"
                 )
             proc = sandbox.exec("sh", "-c", script, workdir="/tmp")
             for line in proc.stdout:
                 print(sanitize_modal_output_line(line), end="", flush=True)
             rc = proc.wait()
+            if args.mode == "shrink":
+                fetch_observations(sandbox, args.output, ["scorer", *mutant_names(args.mutants)])
             elapsed = round(time.time() - started, 2)
             print(
                 f"PYOHRLI_FUZZ_MODAL_DONE app={app.app_id} sandbox={sandbox.object_id} "
@@ -656,9 +708,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=("all", "gates", "controls", "adversarial", "short", "long"),
+        choices=("all", "gates", "controls", "adversarial", "short", "long", "shrink"),
         default="all",
+        help="shrink searches with shrink.py and leaves the verdict to verifyzimtohrli",
     )
+    parser.add_argument("--shrink-examples", type=int, default=200, help="Inputs per surface for --mode shrink")
+    parser.add_argument("--mutants", type=Path, help="Directory of changed scorer copies to search as well")
+    parser.add_argument("--output", type=Path, help="Private directory for the observations of --mode shrink")
     parser.add_argument("--short-examples", type=int, default=2000)
     parser.add_argument("--long-examples", type=int, default=100)
     parser.add_argument("--seed", type=int, default=20261217)
@@ -687,6 +743,9 @@ def main(argv: list[str] | None = None) -> int:
                 local_repo=args.local_repo,
                 verify_repo=args.verify_repo,
             )
+            if mutant_names(args.mutants):
+                shutil.copytree(args.mutants, stage_dir / "mutants", symlinks=True)
+                check_staged_links(stage_dir / "mutants")
         except ValueError as exc:
             print(f"Invalid modal_fuzz.py configuration: {exc}", file=sys.stderr, flush=True)
             return 2

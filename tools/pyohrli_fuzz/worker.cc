@@ -16,6 +16,9 @@
 //   Request: VERIFY_DISTANCE\t<req_id>\t<ref_f32_path>\t<est_f32_path>\t<num_samples>
 //   Reply:   OK\t<req_id>\t<dist_f32_hex8>\t<dist_f64_hex16>\t<path_len>\t<path_sha256>\t<num_steps>
 //        or  ERR\t<req_id>\t<err_id>\t<single_line_message>
+//   Request: SPECTRA\t<req_id>\t<ref_f32_path>\t<est_f32_path>\t<ref_steps>\t<est_steps>
+//   Reply:   as VERIFY_DISTANCE. The files hold steps x 128 perceptual values.
+//   EVAL and VERIFY_DISTANCE take an optional sixth field, the estimate's own length.
 //   Request: QUIT\t<req_id>
 //   Reply:   BYE\t<req_id>
 //
@@ -305,6 +308,13 @@ std::string CompilerVersion() {
   return oss.str();
 }
 
+bool ParseCount(const std::string& text, size_t& out) {
+  char* endptr = nullptr;
+  const unsigned long long value = std::strtoull(text.c_str(), &endptr, 10);
+  out = static_cast<size_t>(value);
+  return endptr != text.c_str() && *endptr == '\0';
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -369,25 +379,26 @@ int main(int argc, char** argv) {
       std::cout << "PONG\t" << req_id << "\n" << std::flush;
       continue;
     }
-    if (cmd == "EVAL" || cmd == "VERIFY_DISTANCE") {
-      if (parts.size() != 5 || req_id.empty() || parts[2].empty() || parts[3].empty() ||
+    if (cmd == "EVAL" || cmd == "VERIFY_DISTANCE" || cmd == "SPECTRA") {
+      const bool spectra = cmd == "SPECTRA";
+      if ((parts.size() != 6 && (spectra || parts.size() != 5)) || req_id.empty() || parts[2].empty() || parts[3].empty() ||
           parts[4].empty()) {
         std::cout << "ERR\t" << req_id
-                  << "\tprotocol:bad-eval\tExpected EVAL req_id ref_path est_path num_samples\n"
+                  << "\tprotocol:bad-eval\tExpected EVAL req_id ref_path est_path count [est_count]\n"
                   << std::flush;
         continue;
       }
-      char* endptr = nullptr;
-      const unsigned long long n_ull = std::strtoull(parts[4].c_str(), &endptr, 10);
-      if (endptr == parts[4].c_str() || *endptr != '\0') {
+      size_t ref_count = 0;
+      size_t est_count = 0;
+      if (!ParseCount(parts[4], ref_count) || !ParseCount(parts.back(), est_count)) {
         std::cout << "ERR\t" << req_id << "\tprotocol:bad-length\tInvalid num_samples\n"
                   << std::flush;
         continue;
       }
-      const size_t num_samples = static_cast<size_t>(n_ull);
+      const size_t width = spectra ? zimtohrli::kNumRotators : 1;
       std::string io_err;
-      if (!ReadFloat32File(parts[2], num_samples, ref_samples, io_err) ||
-          !ReadFloat32File(parts[3], num_samples, est_samples, io_err)) {
+      if (!ReadFloat32File(parts[2], ref_count * width, ref_samples, io_err) ||
+          !ReadFloat32File(parts[3], est_count * width, est_samples, io_err)) {
         std::cout << "ERR\t" << req_id << "\tworker:io\t" << SanitizeField(io_err) << "\n"
                   << std::flush;
         continue;
@@ -395,16 +406,20 @@ int main(int argc, char** argv) {
 
       try {
         const zimtohrli::Zimtohrli model;
-        auto spec_a = model.Analyze(ref_samples);
-        auto spec_b = model.Analyze(est_samples);
+        const auto load = [&](const std::vector<float>& values, size_t count) {
+          return spectra ? zimtohrli::Spectrogram(count, zimtohrli::kNumRotators, values)
+                         : model.Analyze(values);
+        };
+        auto spec_a = load(ref_samples, ref_count);
+        auto spec_b = load(est_samples, est_count);
         const size_t num_steps = spec_a.num_steps;
 
         float dist = 1.0f;
         std::vector<std::pair<size_t, size_t>> route;
         if (spec_a.num_steps > 0 && spec_b.num_steps > 0) {
-          if (cmd == "VERIFY_DISTANCE") {
-            auto spec_a_direct = model.Analyze(ref_samples);
-            auto spec_b_direct = model.Analyze(est_samples);
+          if (cmd != "EVAL") {
+            auto spec_a_direct = load(ref_samples, ref_count);
+            auto spec_b_direct = load(est_samples, est_count);
             const float direct_dist = model.Distance(spec_a_direct, spec_b_direct);
 
             model.RescaleToMatchEnergy(spec_a, spec_b);
