@@ -294,10 +294,11 @@ def zimtohrli(
     channel is scored independently and pooled per example with
     ``channel_reduction`` (``"mean"`` or ``"rms"``), removing the channel axis.
 
-    The default ``backend="auto"`` uses fused CUDA kernels for compatible
-    forward calls with at least 4,096 samples. CPU, shorter clips, and gradient
-    tracking use ``"torch"``. Explicit ``"cuda_fused"`` requires CUDA and
-    rejects gradient tracking. Under ``torch.compile``, scoring executes
+    The default ``backend="auto"`` uses fused CUDA kernels for compatible calls
+    with at least 4,096 samples, or at least 256 when tracking gradients in
+    ordinary reverse mode. CPU, shorter clips, and other derivatives use
+    ``"torch"``. Explicit ``"cuda_fused"`` requires CUDA and rejects gradient
+    tracking. Under ``torch.compile``, scoring executes
     eagerly across a clean graph break (``fullgraph=True`` raises an
     unsupported graph-break error).
     """

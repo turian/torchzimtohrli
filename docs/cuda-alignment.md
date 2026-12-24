@@ -54,7 +54,7 @@ decisions.
 
 CPU CI skips the CUDA-only tests. [`tools/modal_cuda.py`](../tools/modal_cuda.py) runs
 the tests of a public commit in one ephemeral Modal sandbox (one A100-40GB, two
-CPU cores, 16 GiB, 300 seconds) on a digest-pinned PyTorch 2.14.1+cu130
+CPU cores, 16 GiB, 600 seconds) on a digest-pinned PyTorch 2.14.1+cu130
 image. Without `--run` it only stages the commit.
 
 ```sh
@@ -68,7 +68,7 @@ Arguments after `--` replace the default selection of CUDA test files. The
 default leaves out the CPU guards, the execution contracts and the two
 multi-GPU files. The only Modal GPU accepted is `A100-40GB`, or `none`. We have
 not timed the default selection since the stream, chunking and invariant files
-joined it, so it may not fit the 300-second sandbox.
+joined it, so it may not fit the 600-second sandbox.
 
 `--env TORCHZIMTOHRLI_FULL_CUDA=1` passes an opt-in switch. The script
 header pins the Modal client to 1.7.0, and `make check-deps` scans it. Each

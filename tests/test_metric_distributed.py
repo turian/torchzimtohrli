@@ -1,7 +1,11 @@
 """Mixed-precision cast hardening, MetricCollection, and two-rank gloo sync for Zimtohrli."""
 
+import contextlib
+import copy
 import datetime
+import itertools
 import os
+import pickle
 import socket
 import sys
 import time
@@ -14,6 +18,7 @@ import torch.multiprocessing as mp
 pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
 
 from torchmetrics import MetricCollection
+from torchmetrics.utilities.exceptions import TorchMetricsUserError
 
 from torchzimtohrli import Zimtohrli
 from torchzimtohrli.functional import zimtohrli
@@ -429,6 +434,56 @@ def _check_uneven_gradient(rank, preds, target):
     torch.testing.assert_close(metric.compute(), scores.detach().mean(), rtol=1e-6, atol=1e-7)
 
 
+def _check_training_paths(rank, preds, target):
+    """Accumulation, a rank without clips and join() keep the single-process gradient."""
+    device = preds.device
+    shard = range(0, 1) if rank == 0 else range(1, 3)
+
+    def wrapped():
+        return torch.nn.parallel.DistributedDataParallel(
+            _Gain(device), device_ids=[rank] if device.type == "cuda" else None
+        )
+
+    def total(model, clips):
+        return zimtohrli(model(preds[clips]), target[clips]).sum()
+
+    def direct(*weights):
+        model = _Gain(device)
+        scores = zimtohrli(model(preds), target)
+        (scores * scores.new_tensor(weights)).sum().backward()
+        assert model.gain.grad.abs() > 1e-7
+        return model.gain.grad
+
+    def check(model, *weights):
+        torch.testing.assert_close(model.module.gain.grad, direct(*weights), rtol=1e-4, atol=1e-7)
+
+    third = (1 / 3, 1 / 3, 1 / 3)
+    model = wrapped()
+    for i in shard:  # DDP averages over two ranks, hence the factor 2.
+        with contextlib.nullcontext() if i == shard[-1] else model.no_sync():
+            (total(model, slice(i, i + 1)) * 2 / 3).backward()
+    check(model, *third)
+
+    model = wrapped()
+    (total(model, slice(0, 3)) * 2 / 3 if rank else model(preds[:0]).sum()).backward()
+    check(model, *third)
+
+    model = wrapped()
+    with model.join():  # Rank 1 takes its second step alone, and DDP still divides by two.
+        for i in shard:
+            model.zero_grad()
+            total(model, slice(i, i + 1)).backward()
+            check(model, *((0, 0, 0.5) if i == 2 else (0.5, 0.5, 0)))
+
+    # A step-synchronized mean carries only this rank's share of the gradient, and DDP then averages.
+    # Multiplying by the world size restores the full-batch gradient.
+    for own, weights in ((slice(shard[0], shard[-1] + 1), third), (slice(rank, rank + 1), (0.5, 0.5, 0))):
+        model = wrapped()
+        metric = Zimtohrli(dist_sync_on_step=True).to(device)
+        (metric(model(preds[own]), target[own]) * dist.get_world_size()).backward()
+        check(model, *weights)
+
+
 def _check_rank_overflow(rank, device):
     limit = torch.iinfo(torch.int64).max
     metric = Zimtohrli().to(device)
@@ -478,6 +533,7 @@ def _uneven_ddp_worker(rank: int, world_size: int, port: int, backend: str, samp
         "init_method": f"tcp://127.0.0.1:{port}",
         "rank": rank,
         "world_size": world_size,
+        "timeout": datetime.timedelta(seconds=60),
     }
     if backend == "nccl":
         init_kwargs["device_id"] = device
@@ -516,6 +572,8 @@ def _uneven_ddp_worker(rank: int, world_size: int, port: int, backend: str, samp
         assert metric.total.item() == (6 if rank == 0 else 3)
 
         _check_uneven_gradient(rank, mono_p[5:8], mono_t[5:8])
+        clips = [5, 4, 7]  # Losing any one of them moves every gradient past its tolerance.
+        _check_training_paths(rank, mono_p[clips], mono_t[clips])
         _check_rank_overflow(rank, device)
         computed_mono = metric.compute()
         assert computed_mono.dtype == torch.float32
@@ -702,6 +760,24 @@ def _uneven_compute_cache_worker(
         val_4 = metric.compute()
         assert val_4.dtype == torch.float32
         torch.testing.assert_close(val_4, expected_3, rtol=1e-6, atol=1e-6)
+
+        # A cached local mean must not answer for the synced totals, or the reverse.
+        # Repeated calls keep the global mean until the caller unsyncs.
+        manual = Zimtohrli(sync_on_compute=False).to(device)
+        own = 2 * rank  # Pairs 0 and 2 have different distances.
+        manual.update(preds[own:own + 1], targets[own:own + 1])
+        both = ref_scores[[0, 2]].double().mean().to(torch.float32)
+        assert abs(both.item() - ref_scores[own].item()) > 1e-4
+        for _ in range(2):
+            torch.testing.assert_close(manual.compute(), ref_scores[own], rtol=1e-6, atol=1e-6)
+            manual.sync()
+            for _ in range(2):
+                torch.testing.assert_close(manual.compute(), both, rtol=1e-6, atol=1e-6)
+            manual.unsync()
+            assert manual.total.item() == 1
+            with manual.sync_context():
+                for _ in range(2):
+                    torch.testing.assert_close(manual.compute(), both, rtol=1e-6, atol=1e-6)
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -762,54 +838,146 @@ def test_two_rank_nccl_uneven_update_repeated_compute_no_deadlock_or_stale_cache
     )
 
 
-def test_metric_collection_mono_first_then_stereo_compute_groups_safety():
+@pytest.mark.parametrize("on_step", [False, True])
+def test_update_while_synced_raises_instead_of_losing_the_batch(on_step):
+    preds, target = _mono_pairs()
+    metric = Zimtohrli(
+        dist_sync_on_step=on_step,
+        distributed_available_fn=lambda: True,
+        dist_sync_fn=lambda value, group=None: [value, value],
+    )
+    metric(preds, target)  # Forward updates internally and must still work.
+    metric.sync(dist_sync_fn=metric.dist_sync_fn)
+    for call in (metric.update, metric):
+        with pytest.raises(TorchMetricsUserError, match="unsync"):
+            call(preds, target)
+    other = Zimtohrli()
+    other.persistent(True)
+    other.update(preds, target)
+    # TorchMetrics already refuses merge_state() with dist_sync_on_step.
+    for call in (metric.load_state_dict,) if on_step else (metric.load_state_dict, metric.merge_state):
+        with pytest.raises(TorchMetricsUserError, match="unsync"):
+            call(other.state_dict())
+    assert (metric.total.item(), metric.update_count) == (6, 1)
+    metric.unsync()
+    metric.update(preds, target)
+    assert (metric.total.item(), metric.update_count) == (6, 2)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_compute_leaves_a_manual_sync_in_place(cached):
+    preds, target = _mono_pairs()
+    metric = Zimtohrli(sync_on_compute=False)
+    metric.update(preds, target)
+    count = metric.total.item()
+    if cached:
+        metric.compute()
+    metric.sync(dist_sync_fn=lambda value, group=None: [value, value], distributed_available=lambda: True)
+    with pytest.raises(TypeError):
+        metric.compute("unexpected")  # A failure must not end the sync either.
+    for _ in range(2):
+        metric.compute()
+        assert metric.total.item() == 2 * count
+    with pytest.raises(TorchMetricsUserError, match="unsync"):
+        metric.update(preds, target)
+    metric.unsync()
+    assert metric.total.item() == count
+    assert metric._should_unsync
+
+
+def test_interrupted_unsync_can_be_repeated():
+    class Interrupting(dict):
+        def items(self):
+            yield next(iter(super().items()))
+            raise KeyboardInterrupt
+
+    preds, target = _mono_pairs()
+    metric = Zimtohrli(sync_on_compute=False)
+    metric.update(preds, target)
+    local, count = metric.sum_distance.item(), metric.total.item()
+    metric.sync(dist_sync_fn=lambda value, group=None: [value, value], distributed_available=lambda: True)
+    metric._cache = Interrupting(metric._cache)
+    with pytest.raises(KeyboardInterrupt):
+        metric.unsync()
+    assert (metric.sum_distance.item(), metric.total.item()) == (2 * local, 2 * count)
+    metric._cache = dict(dict.items(metric._cache))
+    metric.unsync()
+    assert (metric.sum_distance.item(), metric.total.item()) == (local, count)
+
+
+def test_interrupted_reset_keeps_the_sum_and_count_together():
+    class Interrupting(torch.Tensor):
+        def detach(self):
+            raise KeyboardInterrupt
+
+    preds, target = _mono_pairs()
+    metric = Zimtohrli()
+    metric.update(preds, target)
+    expected = metric.compute().item()
+    # TorchMetrics clears sum_distance, then asks for the default count.
+    metric._defaults["total"] = torch.tensor(0).as_subclass(Interrupting)
+    with pytest.raises(KeyboardInterrupt):
+        metric.reset()
+    metric.update(preds, target)
+    assert metric.compute().item() == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.parametrize("setting", [{"backend": "torch"}, {"sync_on_compute": False}, {"dist_sync_on_step": True}],
+                         ids=lambda setting: next(iter(setting)))
+def test_each_setting_separates_metrics_with_equal_totals(setting):
+    collection = MetricCollection({"plain": Zimtohrli(), "other": Zimtohrli(**setting)})
+    collection.update(*_mono_pairs())
+    assert len(collection.compute_groups) == 2
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_metrics_pickled_by_old_releases_stay_apart(rebuilt):
+    collection = MetricCollection({"mono": Zimtohrli(), "stereo": Zimtohrli(channel_dim=-2)})
+    for metric in collection.values():
+        metric._defaults = dict(metric._defaults)  # Releases through 0.9.5 pickled this.
+    collection = pickle.loads(pickle.dumps(collection))
+    if rebuilt:
+        collection = MetricCollection(dict(collection.items()))
+    preds, target = _mono_pairs()
+    collection.update(preds[:2, None, :], target[:2, None, :])
+    assert len(collection.compute_groups) == 2
+
+
+@pytest.mark.parametrize("copied", [lambda m: m, copy.deepcopy, lambda m: pickle.loads(pickle.dumps(m))],
+                         ids=["original", "deepcopy", "pickle"])
+@pytest.mark.parametrize("groups", [True, False])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_collection_keeps_differently_configured_metrics_apart(reverse, groups, copied):
+    # One-channel batches give all three metrics the same state. TorchMetrics must not then
+    # treat them as one metric, or the stereo batch is scored with the first one's settings.
     mono_p, mono_t = _mono_pairs()
-    mono_p = mono_p[:2, None, :]  # [2, 1, 96]
-    mono_t = mono_t[:2, None, :]  # [2, 1, 96]
     stereo_p, stereo_t = _stereo_pairs()
-    stereo_p = stereo_p[:2]  # [2, 2, 96]
-    stereo_t = stereo_t[:2]  # [2, 2, 96]
+    batches = [(mono_p[:2, None, :], mono_t[:2, None, :]), (stereo_p[:2], stereo_t[:2])]
+    settings = [{}, {"channel_dim": -2}, {"channel_dim": -2, "channel_reduction": "rms"}]
+    if reverse:
+        settings.reverse()
+    names = ["a", "b", "c"]
+    collection = copied(MetricCollection(
+        {name: Zimtohrli(**kwargs) for name, kwargs in zip(names, settings, strict=True)},
+        compute_groups=groups,
+    ))
+    for batch in batches:
+        collection.update(*batch)
+    results = collection.compute()
+    expected = [
+        torch.cat([zimtohrli(*batch, **kwargs).double().flatten() for batch in batches]).mean().float()
+        for kwargs in settings
+    ]
+    assert min(abs(x - y).item() for x, y in itertools.combinations(expected, 2)) > 1e-4
+    for name, value in zip(names, expected, strict=True):
+        torch.testing.assert_close(results[name], value, rtol=1e-6, atol=1e-7)
 
-    # Standalone references for [B, 1, T] followed by [B, 2, T].
-    ref_mono = Zimtohrli()
-    ref_stereo_rms = Zimtohrli(channel_dim=-2, channel_reduction="rms")
-    for p, t in ((mono_p, mono_t), (stereo_p, stereo_t)):
-        ref_mono.update(p, t)
-        ref_stereo_rms.update(p, t)
-    expected_mono = ref_mono.compute()
-    expected_stereo_rms = ref_stereo_rms.compute()
-    assert ref_mono.total.item() == 6 and ref_stereo_rms.total.item() == 4
-    assert abs(expected_mono.item() - expected_stereo_rms.item()) > 1e-4
 
-    # Safe configuration: compute_groups=False keeps mixed-channel Zimtohrli metrics independent.
-    safe = MetricCollection(
-        {
-            "mono": Zimtohrli(),
-            "stereo_rms": Zimtohrli(channel_dim=-2, channel_reduction="rms"),
-        },
-        compute_groups=False,
-    )
-    safe.update(mono_p, mono_t)
-    safe.update(stereo_p, stereo_t)
-    safe_out = safe.compute()
-    assert safe["mono"].total.item() == 6
-    assert safe["stereo_rms"].total.item() == 4
-    torch.testing.assert_close(safe_out["mono"], expected_mono, rtol=0, atol=0)
-    torch.testing.assert_close(safe_out["stereo_rms"], expected_stereo_rms, rtol=0, atol=0)
-
-    # Negative control: TorchMetrics' default compute_groups=True merges both metrics after the
-    # [B, 1, T] batch (identical initial state) and then skips updating stereo_rms on [B, 2, T].
-    unsafe = MetricCollection(
-        {
-            "mono": Zimtohrli(),
-            "stereo_rms": Zimtohrli(channel_dim=-2, channel_reduction="rms"),
-        },
-        compute_groups=True,
-    )
-    unsafe.update(mono_p, mono_t)
-    assert len(unsafe.compute_groups) == 1
-    unsafe.update(stereo_p, stereo_t)
-    unsafe_out = unsafe.compute()
-    assert unsafe["stereo_rms"].total.item() == 6
-    torch.testing.assert_close(unsafe_out["stereo_rms"], expected_mono, rtol=0, atol=0)
-    assert abs(unsafe_out["stereo_rms"].item() - expected_stereo_rms.item()) > 1e-4
+def test_identical_metrics_still_share_a_compute_group():
+    preds, target = _mono_pairs()
+    collection = MetricCollection({"a": Zimtohrli(), "b": Zimtohrli()})
+    collection.update(preds[:1], target[:1])
+    assert len(collection.compute_groups) == 1
+    collection.update(preds[1:], target[1:])
+    for value in collection.compute().values():
+        torch.testing.assert_close(value, zimtohrli(preds, target).double().mean().float(), rtol=1e-6, atol=1e-7)
