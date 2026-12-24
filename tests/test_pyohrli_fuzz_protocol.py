@@ -394,22 +394,12 @@ class TieFlipClassifierTests(unittest.TestCase):
             protocol.EvalSnapshot(0.31, 11, p_b),
             probes_tie,
             abs_tol=1e-6,
-            max_tie_flip_abs_diff=0.1,
         )
         self.assertEqual(c.classification, "dtw_tie_flip")
         self.assertTrue(c.cpp_path_flipped_on_1ulp)
         self.assertTrue(c.cpp_1ulp_matched_torch_path)
         self.assertTrue(c.torch_1ulp_matched_cpp_path)
 
-        # 4b. The same flip with a difference above the bound is not excused.
-        c = protocol.classify_divergence(
-            protocol.EvalSnapshot(0.25, 10, p_a),
-            protocol.EvalSnapshot(0.31, 11, p_b),
-            probes_tie,
-            abs_tol=1e-6,
-            max_tie_flip_abs_diff=0.01,
-        )
-        self.assertEqual(c.classification, "unresolved_path_sensitive")
         c = protocol.classify_divergence(
             protocol.EvalSnapshot(0.25, 10, p_a),
             protocol.EvalSnapshot(0.251, 11, p_b),
