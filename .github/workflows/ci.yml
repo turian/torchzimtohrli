@@ -128,6 +128,14 @@ jobs:
           tail -n +1 -f --pid="$pid" "$RUNNER_TEMP/metrics-suite.log"
           status="$(cat "$RUNNER_TEMP/metrics-suite.status")"
           exit "$status"
+      - name: Dry-run the CUDA stress battery on CPU
+        if: matrix.python == '3.13.18'
+        env:
+          TORCHZIMTOHRLI_STRESS_DEVICE: cpu
+          OMP_NUM_THREADS: "2"
+          MKL_NUM_THREADS: "2"
+        run: |
+          uv run --locked --offline --no-sync python -m pytest -q --durations=5 tests/test_cuda_stress.py
       - name: Record CPU recurrence drift on the pinned diagnostic inputs
         if: matrix.python == '3.13.18'
         env:

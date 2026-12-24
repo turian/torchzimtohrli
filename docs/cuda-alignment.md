@@ -70,6 +70,17 @@ multi-GPU files. The only Modal GPU accepted is `A100-40GB`, or `none`. We have
 not timed the default selection since the stream, chunking and invariant files
 joined it, so it may not fit the 600-second sandbox.
 
+The GPU worker does not install from `uv.lock`, which resolves the CPU build of
+Torch on Linux. It keeps the Torch of the image, installs the script’s
+`PACKAGES` with pip, and then installs the staged commit with
+`pip install --no-deps --no-build-isolation --no-index -e .`. A test keeps the
+`PACKAGES` versions equal to `uv.lock`. Their transitive dependencies are not
+pinned.
+
+`--gpu none`, or a `cpu-` `--flavor` on Hugging Face, sets
+`TORCHZIMTOHRLI_STRESS_DEVICE=cpu`, so the stress battery runs its
+device-neutral checks on CPU. CI runs the same dry run on Python 3.13.
+
 `--env TORCHZIMTOHRLI_FULL_CUDA=1` passes an opt-in switch. The script
 header pins the Modal client to 1.7.0, and `make check-deps` scans it. Each
 invocation is one metered attempt, so we record its app or job ID, exit
