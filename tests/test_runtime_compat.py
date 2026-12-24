@@ -10,6 +10,8 @@ import sys
 import numpy as np
 import pytest
 import torch
+import torch.autograd.forward_ad as forward_ad
+from torch.utils.checkpoint import checkpoint
 
 from torchzimtohrli import _inputs, zimtohrli, zimtohrli_details, zimtohrli_to_mos
 from torchzimtohrli._api import distance, distance_batch
@@ -384,3 +386,50 @@ assert "torch._dynamo" not in sys.modules
         check=False,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# Nested checkpoints under forward mode (PyTorch's error, see docs/api.md)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pullback", ["backward", "dual_level", "jvp", "jacfwd"])
+def test_nested_checkpoints_give_the_documented_derivative(pullback):
+    gen = torch.Generator().manual_seed(3)
+    reference = torch.rand((1, 64), generator=gen) * 1.6 - 0.8
+    estimate = (reference * 0.5).requires_grad_()
+    weight = torch.tensor(1.0, requires_grad=True)
+
+    def keep(region):  # every checkpoint option at its default
+        return lambda *args: checkpoint(region, *args, use_reentrant=False)
+
+    first = keep(lambda d, w: d.sin() + w)
+    second = keep(lambda d, w: d.sin() + w.sin())
+
+    def outer(e, w):
+        d = zimtohrli(e, reference).sum()
+        return first(d, w) + second(d, w)
+
+    out = keep(outer)(estimate, weight)
+    row = lambda c: torch.autograd.grad(out, weight, c)[0]
+    one = torch.tensor(1.0)
+    right = 1 + weight.detach().cos()
+
+    if pullback == "backward":
+        assert torch.allclose(row(one), right)
+    elif pullback == "dual_level":
+        with forward_ad.dual_level():
+            tangent = forward_ad.unpack_dual(row(forward_ad.make_dual(one, one))).tangent
+        assert torch.allclose(tangent, right)
+    else:
+        forward = {
+            "jvp": lambda: torch.func.jvp(row, (one,), (one,))[1],
+            "jacfwd": lambda: torch.func.jacfwd(row)(one),
+        }[pullback]
+        # TorchVersion orders pre-releases before the release.
+        if torch.__version__ < {"jvp": "2.5", "jacfwd": "2.12"}[pullback]:
+            with pytest.raises(RuntimeError):
+                forward()
+        else:
+            # Wrong. If PyTorch stops returning this, revisit the note in docs/api.md.
+            assert torch.allclose(forward(), torch.tensor(2.0))

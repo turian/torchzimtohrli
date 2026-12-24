@@ -502,16 +502,17 @@ recomputation, so we call them outside it. Reading a saved tensor outside
 backward, for example `loss.grad_fn._saved_self`, also recomputes the region.
 The check does not catch that case, and the metric counts the batch again.
 
-Before PyTorch 2.12, a gradient through nested checkpoints can be wrong without
-an error, in PyTorch alone as well as around our scores. We saw this only when
-all of these held: one non-reentrant checkpoint inside another,
-`determinism_check="none"` (not the default), early stopping left on (the
-default), and `torch.func.jvp` applied to the backward pass. We recommend PyTorch
-2.12 or later for this. On an earlier version, keep the default
-`determinism_check`, or do not apply `jvp` or `jacfwd` to the backward pass of
-nested checkpoints. With the default check, the cases we tried either raised or
-gave the right value. We add no error of our own: a score cannot tell from its
-own call whether the checkpoints around or beside it will be affected.
+Do not apply `torch.func.jvp` or `torch.func.jacfwd` to the backward pass of
+nested non-reentrant checkpoints. PyTorch can then return a wrong gradient
+without an error, with all checkpoint options at their defaults and whether or
+not the region calls our scores. Upgrading does not avoid this. We reproduced
+wrong values with `jvp` from 2.5 to 2.16 and with `jacfwd` from 2.12 to 2.16, and
+`determinism_check` does not guard against them. Plain backward gave the right
+gradient in every case we tried, as did `torch.autograd.forward_ad.dual_level`
+around the backward pass. We add no error of our own, because a score cannot
+tell whether forward mode will follow, and an affected checkpoint need not call
+torchzimtohrli.
+[`tests/test_runtime_compat.py`](../tests/test_runtime_compat.py) pins an example.
 
 Our [mixed-precision and distributed checks](../tests/test_metric_distributed.py)
 exercise parent and direct casts past 65,504 and `2**24`, combined device/dtype
