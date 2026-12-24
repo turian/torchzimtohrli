@@ -151,6 +151,10 @@ points) checks `torch.cuda.is_current_stream_capturing()` on the input device
 and raises a `RuntimeError` instructing the caller to run eagerly outside
 graph capture.
 
+Scoring under `torch.jit.trace` raises a `RuntimeError`. A trace records tensor
+operations only, so the recorded program would skip the input range and
+finiteness checks.
+
 Every public scoring entry point (`zimtohrli`, `zimtohrli_details`,
 `Zimtohrli.forward`, and the internal update and compute
 helpers invoked through `Zimtohrli._wrap_update` and `Zimtohrli._wrap_compute`,
