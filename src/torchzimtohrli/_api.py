@@ -213,10 +213,10 @@ def _compiler_disable(fn):
         return fn(*args, **kwargs)
 
     _skip_code_recursively(wrapper.__code__)
+    # Do not set _torchdynamo_orig_callable. torch.compile(entry_point) follows it
+    # past this wrapper and traces the scorer that the wrapper keeps eager.
     wrapper._torchdynamo_disable = True  # type: ignore[attr-defined]
     wrapper._torchdynamo_disable_msg = _COMPILE_DISABLE_REASON  # type: ignore[attr-defined]
-    wrapper._torchdynamo_orig_callable = fn  # type: ignore[attr-defined]
-    wrapper._torchdynamo_wrapper_id = id(wrapper)  # type: ignore[attr-defined]
     wrapper._torchdynamo_disable_recursive = True  # type: ignore[attr-defined]
     return wrapper
 
