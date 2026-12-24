@@ -108,7 +108,7 @@ def _fused_chunks(reference: Tensor, estimate: Tensor, *, fused: bool) -> tuple[
         return ()
     if not available(reference.device):
         reason = _unavailable_reason(reference.device)
-        if reason is not None and reason != _UNAVAILABLE:
+        if reason is not None and reason not in _SILENT_REASONS:
             raise _KernelLoadError(reason)
         return ()
     return chunks
@@ -160,7 +160,7 @@ def _cuda_walk(local: Tensor, *, audit: bool = False) -> tuple[Tensor, Tensor, T
         raise ValueError("expected strided CUDA costs")
     if not available(local.device):
         reason = _unavailable_reason(local.device)
-        if reason is not None and reason != _UNAVAILABLE:
+        if reason is not None and reason not in _SILENT_REASONS:
             raise _KernelLoadError(reason)
         raise RuntimeError(reason or _UNAVAILABLE)
     with torch.cuda.device(local.device):

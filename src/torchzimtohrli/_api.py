@@ -64,7 +64,7 @@ def _forward_backend(pcm: Tensor, chunk_size: int | None) -> str:
         reason = _unavailable_reason(pcm.device)
         if _strict_cuda_fused():
             raise RuntimeError(reason or _UNAVAILABLE)
-        if reason is not None and reason != _UNAVAILABLE:
+        if reason is not None and reason not in _SILENT_REASONS:
             _warn_fallback_once(pcm.device, reason)
         return "torch"
     return "cuda_fused"

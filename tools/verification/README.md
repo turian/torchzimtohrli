@@ -37,7 +37,10 @@ We keep these observations on the study worker and disable them for timing.
 We use `observe_score_laws.py` with `verify_wheel.py` to record the CPU path,
 operator input dtypes, trailing sums and ordered mono scores for a supplied JSON
 recipe. Each score matrix uses references as rows and predictions as columns.
-We also return one scalar call and a permuted batch for each matrix. We keep
+We also return one scalar call and a permuted batch for each matrix. The recipe
+supplies one alignment lane, and we reject any other number. We record the `exp`
+and `sqrt` input dtypes by calling those two helpers directly, so a public
+scorer that skipped one would need its own observation. We keep
 the witnesses, wheel edits and verdicts in [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/issues/399).
 
 We use `observe_walk_paths.py` with `verify_wheel.py` to record the ordered

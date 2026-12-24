@@ -9,6 +9,11 @@ visibility=public
 
 fail() { echo "FAIL $*" >&2; exit 1; }
 read_visibility() { gh api "repos/$repo" --jq .visibility; }
+# Read main as a stranger would: no token, and no user, system or checkout git settings.
+read_anonymously() {
+    env -i PATH="$PATH" HOME=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
+        git -C / ls-remote "https://github.com/$repo.git" refs/heads/main
+}
 case "${1:-check}" in
     check) ;;
     apply)
@@ -29,3 +34,10 @@ esac
 actual=$(read_visibility)
 echo "$repo visibility is $actual"
 test "$actual" = "$visibility"
+remote=$(read_anonymously) || fail "an anonymous reader cannot read $repo"
+sha=${remote%%[!0-9a-f]*}
+printf '%s\n' "$sha" | grep -Eqx '[0-9a-f]{40}' || fail "the anonymous read returned no main commit"
+if [ "${1:-check}" = apply ]; then
+    test "$sha" = "$2" || fail "the anonymous read of main is not at $2"
+fi
+echo "RECEIPT source-visibility repo=$repo visibility=$actual anonymous_main=$sha checked_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
