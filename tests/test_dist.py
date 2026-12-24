@@ -25,6 +25,11 @@ from tools.check_dist import (
 )
 
 
+def _data_files(package):
+    """List the files beside the modules in a package directory."""
+    return {path.name for path in package.iterdir() if path.is_file() and path.suffix != ".py"}
+
+
 def write_modules(path, modules):
     """Write actual package members for the standard-library retrieval check."""
     if path.suffix == ".whl":
@@ -267,11 +272,15 @@ class DistributionChecks(unittest.TestCase):
     def test_distribution_inventory_matches_runtime_modules(self):
         package = Path(__file__).resolve().parents[1] / "src" / NAME
         self.assertEqual({path.stem for path in package.glob("*.py")}, MODULES)
-        self.assertEqual(
-            {path.name for path in package.iterdir() if path.is_file() and path.suffix != ".py"},
-            PACKAGE_DATA,
-        )
+        self.assertEqual(_data_files(package), PACKAGE_DATA)
         self.assertEqual((package / "py.typed").read_bytes(), b"")
+
+    def test_inventory_ignores_only_finder_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            for name in ("__init__.py", "py.typed", ".DS_Store", "stray.wav"):
+                (package / name).write_bytes(b"")
+            self.assertEqual(_data_files(package), {"py.typed", "stray.wav"})
 
     def test_gpu_capabilities_require_the_complete_profile(self):
         data = (ROOT / "src" / NAME / "gpu-capabilities.json").read_bytes()

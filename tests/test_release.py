@@ -598,3 +598,12 @@ def test_torch_215_runs_only_on_the_primary_interpreter():
     for invalid in ((), primary + primary, (release.BUILD,)):
         with pytest.raises(ValueError, match="required_steps"):
             release.installation_log(job, required_steps=invalid)
+
+
+@pytest.mark.parametrize("name", ["ci", "platform-smoke"])
+def test_every_main_commit_keeps_its_own_run(name):
+    # GitHub cancels a waiting run when a newer one joins its concurrency group,
+    # and a release needs the push run of its exact commit.
+    workflow = (release.ROOT / f".github/workflows/{name}.yml").read_text()
+    group = "${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}"
+    assert f'\nconcurrency:\n  group: "{group}"\n' in workflow
