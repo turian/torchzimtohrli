@@ -7,6 +7,9 @@ plugin that applies the mutant named by ``PROBE_MUTANT``.
 """
 
 import argparse
+import shlex
+import runpy
+import hashlib
 import collections
 import json
 import math
@@ -729,89 +732,129 @@ def waveform_search(deadline):
     emit("waveform_search", tried=dict(tried), hits=hits, seconds=round(time.monotonic() - start))
 
 
-def grid_time():
-    """Time the one-kernel cost grid against main's per-diagonal torch.sum, and compare bits."""
+_GOOGLE_HARNESS = r"""
+#include <cstddef>
+#include <iostream>
+#include <utility>
+#include <vector>
+#include "zimt/zimtohrli.h"
+int main() {
+  size_t rows, cols;
+  std::cin >> rows >> cols;
+  std::vector<float> a(rows * 128), b(cols * 128);
+  auto read = [](std::vector<float>& v) {
+    for (float& x : v) { unsigned word; std::cin >> std::hex >> word; __builtin_memcpy(&x, &word, 4); }
+    std::cin >> std::dec;
+  };
+  read(a);
+  read(b);
+  zimtohrli::Spectrogram left(rows, 128, std::move(a)), right(cols, 128, std::move(b));
+  std::cout << "[";
+  const char* sep = "";
+  for (const auto& [i, j] : zimtohrli::DTW(left, right)) {
+    std::cout << sep << "[" << i << "," << j << "]";
+    sep = ",";
+  }
+  std::cout << "]" << std::endl;
+}
+"""
+
+
+def google_witness():
+    """Run pinned Google's DTW and the path observer, at this commit and at main, on the witnesses."""
+    import urllib.request
+
     from torchzimtohrli._api import _diagnose
 
-    new_grid, google_cost = _alignment._local_grid, _alignment._local_cost
+    def fetch(url, digest=None):
+        data = urllib.request.urlopen(url, timeout=120).read()
+        if digest and hashlib.sha256(data).hexdigest() != digest:
+            raise RuntimeError(f"digest mismatch for {url}")
+        return data
 
-    def sum_cost(diff):
-        return diff.square_().sum(dim=-1).pow_(_alignment._POWER) if diff.is_cuda else google_cost(diff)
+    def unpack(data, where):
+        where.mkdir(parents=True)
+        (where / "a.tgz").write_bytes(data)
+        subprocess.run(["tar", "-xzf", "a.tgz", "--strip-components=1"], cwd=where, check=True)
 
-    def diagonals(a, b):
-        grid = a.new_full((a.shape[0], a.shape[1], a.shape[1]), torch.nan, dtype=torch.float64)
-        _alignment._delta_pass(a, b, once=True, grid=grid)
-        return grid
+    audit = runpy.run_path(str(ROOT / "tools/cuda_audit.py"))
+    work = Path(tempfile.mkdtemp())
+    unpack(fetch(audit["GOOGLE_ZIMTOHRLI_URL"], audit["GOOGLE_ZIMTOHRLI_SHA256"]), work / "g")
+    unpack(fetch(audit["HIGHWAY_URL"], audit["HIGHWAY_SHA256"]), work / "hwy")
+    main_commit = "2736b9a683bf50fa30459eb66eb81acf098e0d1e"
+    unpack(fetch(f"https://codeload.github.com/turian/torchzimtohrli/tar.gz/{main_commit}"), work / "main")
+    (work / "harness.cc").write_text(_GOOGLE_HARNESS)
+    sources = [work / "harness.cc", work / "g/cpp/zimt/zimtohrli.cc"]
+    sources += [p for p in (work / f"hwy/hwy/{n}.cc" for n in
+                ("abort", "aligned_allocator", "per_target", "print", "targets", "timer", "nanobenchmark"))
+                if p.exists() and p.stem != "nanobenchmark"]
+    flags = shlex.split(audit["PYOHRLI_CXXFLAGS"])
+    subprocess.run(["g++", "-std=c++17", *flags, f"-I{work / 'g/cpp'}", f"-I{work / 'hwy'}",
+                    *map(str, sources), "-o", str(work / "google")], check=True)
+    version = subprocess.check_output(["g++", "--version"], text=True).splitlines()[0]
+    emit("google_build", compiler=version, flags=flags, source=audit["GOOGLE_ZIMTOHRLI_COMMIT"])
 
-    def main_grid(a, b):
-        _alignment._local_cost = sum_cost
-        try:
-            return diagonals(a, b)
-        finally:
-            _alignment._local_cost = google_cost
+    def words(row):
+        return "".join(f"{w & 0xffffffff:08x}" for w in row.contiguous().view(torch.int32).tolist())
 
-    def bits(x):
-        return x.nan_to_num(nan=-1.0).view(torch.int64)
+    def grid(name, a, b):
+        palette = []
+        sides = []
+        for frames in (a[0], b[0]):
+            index = []
+            for row in frames:
+                word = words(row)
+                if word not in palette:
+                    palette.append(word)
+                index.append(palette.index(word))
+            sides.append(index)
+        return {"name": name, "palette": palette, "reference": sides[0], "estimate": sides[1]}
 
-    generator = torch.Generator(device="cuda").manual_seed(11)
+    fixture = json.loads(fetch("https://raw.githubusercontent.com/turian/verifyzimtohrli/"
+                               "7a176e3ff1a2afd5ef588a9f57e9c3cb8913ef24/fixtures/alignment/tied-paths.json"))
+    cases = list(ties())
+    grids = [grid("five_frames", cases[0][1], cases[0][2]),
+             grid("five_frames_repeated", cases[1][1], cases[1][2])]
+    known = fixture["sum_order"]
+    grids.append({"name": "sum_order", "palette": known["palette"],
+                  "reference": known["reference"], "estimate": known["estimate"]})
+
+    ref, est = torch.zeros(2, 16 * 564)
+    for x, entries in ((ref, ((1128, "0x1.dd1ff20000000p-20"), (2256, "0x1.3e154c0000000p-21"),
+                              (2820, "0x1.3e154c0000000p-21"), (4760, "0x1p0"))),
+                       (est, ((1128, "0x1.3e154c0000000p-19"), (1692, "0x1.3e154c0000000p-20"),
+                              (3384, "0x1.3e154c0000000p-20"), (4760, "0x1p0")))):
+        for index, word in entries:
+            x[index] = float.fromhex(word)
+    ref[5324::564] = 0.125
     with torch.no_grad():
-        for label, lanes, frames, scale in (
-            ("plain", 3, 200, 30.0), ("tiny", 2, 90, 1e-20), ("subnormal", 2, 90, 1e-41),
-            ("huge", 2, 90, 1e18), ("large_batch", 28, 681, 30.0), ("two_frames", 1, 2, 30.0),
-        ):
-            a, b = (torch.rand(2, lanes, frames, 128, device="cuda", generator=generator) - 0.5) * scale
-            got = new_grid(a, b)
-            emit("bits", case=label, equal_to_per_diagonal=bool(torch.equal(bits(got), bits(diagonals(a, b)))),
-                 torch_sum_differs=int((bits(got) != bits(main_grid(a, b))).sum()))
+        trace = _diagnose(ref[None, None], est[None, None])
+    grids.append(grid("waveform", trace.scaled_reference, trace.scaled_estimate))
 
-        for label, x, y in ties():
-            paths, lengths = _alignment.align(x, y)
-            want = paths[0, :lengths[0]].tolist()
-            paths, lengths = _alignment.align(x.cuda(), y.cuda(), fused=True)
-            emit("tie", case=label, cuda_path_equals_cpu=paths[0, :lengths[0]].tolist() == want)
+    (work / "grids.json").write_text(json.dumps(grids))
+    observer = ROOT / "tools/verification/observe_sum_order.py"
+    observed = {}
+    for label, source in (("fix", ROOT / "src"), ("main", work / "main/src")):
+        out = subprocess.check_output([sys.executable, str(observer), str(work / "grids.json")],
+                                      env={**os.environ, "PYTHONPATH": str(source)}, text=True)
+        observed[label] = json.loads(out)
+    emit("observer", sha256=hashlib.sha256(observer.read_bytes()).hexdigest(), main=main_commit)
 
-    def timed(call, repeats):
-        call()
-        torch.cuda.synchronize()
-        times = []
-        for _ in range(repeats):
-            start = time.perf_counter()
-            call()
-            torch.cuda.synchronize()
-            times.append(time.perf_counter() - start)
-        return times
-
-    def compare(label, call, repeats):
-        times = {"main": [], "new": []}
-        for _ in range(3):
-            for name in times:
-                _alignment._local_grid = main_grid if name == "main" else new_grid
-                _alignment._local_cost = sum_cost if name == "main" else google_cost
-                times[name] += timed(call, repeats)
-        _alignment._local_grid, _alignment._local_cost = new_grid, google_cost
-        median = {k: round(sorted(v)[len(v) // 2] * 1000, 3) for k, v in times.items()}
-        emit("grid_time", case=label, median_ms=median, ratio=round(median["new"] / median["main"], 3))
-
-    generator = torch.Generator().manual_seed(7)
-    for label, batch, samples, grad in (
-        ("1s", 1, 48000, False), ("8s", 1, 384000, False), ("batch8_1s", 8, 48000, False),
-        ("batch28_8s", 28, 384000, False), ("grad_16000", 1, 16000, True),
-    ):
-        y = (torch.rand((batch, samples), generator=generator) - 0.5).cuda()
-        z = (y + 0.01 * torch.rand((batch, samples), generator=generator).cuda()).clamp(-1, 1)
-
-        def call():
-            with torch.set_grad_enabled(grad):
-                preds = z.clone().requires_grad_(grad)
-                score = zimtohrli(preds, y, backend="auto" if grad else "cuda_fused")
-                if grad:
-                    score.sum().backward()
-
-        compare(label, call, 3 if "28" in label else 7)
-
-    a, b = torch.rand(2, 8, 681, 128, device="cuda").unbind(0)
-    with torch.no_grad():
-        compare("rolling_walk_8x681", lambda: _alignment.align(a, b), 3)
+    for k, case in enumerate(grids):
+        frames = [[case["palette"][i] for i in case[side]] for side in ("reference", "estimate")]
+        text = f"{len(frames[0])} {len(frames[1])}\n" + "\n".join(
+            word[n:n + 8] for side in frames for word in side for n in range(0, 1024, 8))
+        google = json.loads(subprocess.check_output([str(work / "google")], input=text, text=True))
+        row = dict(case=case["name"], frames=[len(frames[0]), len(frames[1])], google=google)
+        for label in observed:
+            row[label] = observed[label][k]
+        if case["name"] == "sum_order":
+            letters = "".join({(1, 1): "D", (1, 0): "A", (0, 1): "B"}[(q[0] - p[0], q[1] - p[1])]
+                              for p, q in zip(google, google[1:]))
+            row["harness_matches_recorded_google"] = letters == known["google_path"]
+        emit("paths", **row)
+        if case["name"].startswith("five_frames"):
+            emit("grid", **case)
 
 
 def main():
@@ -822,7 +865,7 @@ def main():
     deadline = time.monotonic() + args.budget
     emit("environment", gpu=torch.cuda.get_device_name(0), torch=torch.__version__)
     failed = 0
-    for stage in (grid_time,):
+    for stage in (google_witness,):
         try:
             stage()
         except Exception as error:
