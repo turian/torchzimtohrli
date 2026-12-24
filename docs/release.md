@@ -155,6 +155,43 @@ environments alongside the qualification receipts:
    stream-ID assertions. Our recorded pairs (L4 and L40S) have no NVLink, so NVLink
    pairs with peer access enabled are untested.
 
+#### Dispatching the four checks
+
+[`tools/gpu_release/checks.json`](../tools/gpu_release/checks.json) maps each check above to
+one table entry. The CPU suite fails if either side drops or renames a check.
+
+| Check | Identifier | GPUs | What runs |
+| --- | --- | --- | --- |
+| Multi-architecture SASS/CUBIN sweep | `architecture-sweep` | `T4`, `A10`, `A100-40GB`, `L40S`, `H200`, `B200`, `RTX-PRO-6000`, `B300` (advisory) | probe processes `cubin-load`, `parity` |
+| Older-driver / newer-NVRTC compatibility | `older-driver` | `H200` | BLOCKED |
+| Sanitizer checks | `sanitizer` | `L4` | `tools/cuda_audit.py` |
+| Multi-GPU device and stream isolation | `multi-gpu` | `L40S:2` | probe processes `cupti`, `isolation` |
+
+The [Go dispatcher](../tools/gpu_release/dispatch.go) rents one sandbox per check and GPU. We
+build it because `go run` does not keep its exit status. It
+prints the plan by default, and `-run` rents the paid GPUs one after another. It needs Go, uv
+and a Modal login.
+
+```sh
+go build -C tools/gpu_release -o "$PWD/dist/gpu_release" .
+dist/gpu_release -commit "$SHA"
+dist/gpu_release -commit "$SHA" -run
+```
+
+For the sweep and the two-GPU check, the [probe](../tools/gpu_release/probe.py) runs inside the
+sandbox as two separate pytest processes. Each process names tests that must run and pass, so a
+skip fails it. The dispatcher accepts a cell only with one record from the probe and table of
+that commit. The sanitizer check keeps [its own worker](../tools/cuda_audit.py) on an L4,
+judged by its exit status. A failure on the advisory B300 is still a failure, and so is a B300
+that cannot be rented.
+
+The older-driver check is **BLOCKED**: no launcher requires driver 580, the pinned image has no
+NVRTC 13.2, and no forced-PTX crash control exists. A full dispatch therefore never passes yet.
+The dispatcher exits 0 for a pass, 1 for a failure and 2 when blocked or limited to one check
+with `-check`. This is our own qualification. It does not replace the
+[verifier](https://github.com/turian/verifyzimtohrli/issues/300).
+**No GPU has run these commands yet (`UNMEASURED`).**
+
 We keep restricted inputs, predictions and private worker details out of public artifacts.
 
 ## Decide

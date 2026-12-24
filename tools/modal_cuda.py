@@ -10,7 +10,9 @@ Jobs (``--platform hf``): one job on ``--flavor`` with a ten-minute timeout;
 it takes no ``--gpu``.
 Without ``--run`` we only stage and print the plan. With it, the commit must be
 downloadable from public GitHub. Arguments after ``--``
-replace the default pytest selection. Run with ``uv run --script``.
+replace the default pytest selection. ``--probe CHECK`` runs one release check
+from tools/gpu_release/checks.json instead of pytest (Modal only).
+Run with ``uv run --script``.
 See docs/cuda-alignment.md.
 """
 
@@ -110,6 +112,14 @@ WORKER = ('exec 2>&1; nvidia-smi --query-gpu=name,driver_version,memory.total --
           'python -c "$ENVIRONMENT_PROBE"; exec python -u -m pytest -q -rs -s -p no:cacheprovider "$@"')
 
 
+def probe_worker():
+    """The same worker, ending in the release probe instead of one pytest process."""
+    head, separator, _ = WORKER.rpartition("exec python -u -m pytest")
+    if not separator:
+        raise RuntimeError("WORKER no longer ends in pytest")
+    return head + 'exec python -u tools/gpu_release/probe.py "$@"'
+
+
 def expectation(gpu):
     """Return the shell export that tells the worker which device we rented."""
     expected = {}
@@ -159,7 +169,7 @@ def modal_run(args, archive, tests):
             device = "export TORCHZIMTOHRLI_STRESS_DEVICE=cpu; " if gpu is None else ""
             script = ("set -eu; mkdir /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
                       f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {device}{args.exports}"
-                      f"{'' if gpu is None else expectation(gpu)}{WORKER}")
+                      f"{'' if gpu is None else expectation(gpu)}{probe_worker() if args.probe else WORKER}")
             process = sandbox.exec("sh", "-c", script, "worker", *tests)
             for line in process.stdout:
                 print(line, end="", flush=True)
@@ -186,6 +196,8 @@ def main():
     parser.add_argument("--gpu", choices=CHOICES,
                         help="Modal GPU (default A100-40GB), or none for CPU only. The run "
                              "fails unless that device appears")
+    parser.add_argument("--probe", metavar="CHECK",
+                        help="Run this release check instead of pytest; Modal GPU only")
     parser.add_argument("--flavor", default="t4-small", help="Hugging Face Jobs flavor")
     parser.add_argument("--env", action="append", default=[], metavar="TORCHZIMTOHRLI_X=1",
                         help="Opt-in test switch; repeatable. No other variables are passed.")
@@ -205,10 +217,13 @@ def main():
     gpu = args.platform == "hf" or args.gpu != "none"
     if gpu and any(e.startswith("TORCHZIMTOHRLI_STRESS_DEVICE=") for e in args.env):
         parser.error("a GPU run needs no TORCHZIMTOHRLI_STRESS_DEVICE; use --gpu none for a dry run")
+    if args.probe and (not re.fullmatch("[a-z-]+", args.probe) or tests or args.platform != "modal"
+                       or args.gpu == "none"):
+        parser.error("--probe takes a check name, a Modal GPU and no tests")
     args.exports = "".join(f"export {e}; " for e in args.env)
     if args.run:
         require_public_commit(args.commit)
-    tests = tests or list(TESTS)
+    tests = ["--check", args.probe] if args.probe else tests or list(TESTS)
     if args.platform == "hf":
         command = hf_command(args, tests)
         print(" ".join(shlex.quote(c) for c in command[:8]), "...", flush=True)

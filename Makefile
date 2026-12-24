@@ -40,6 +40,14 @@ google-replay:
 	@uv sync --quiet --locked --extra metrics
 	@OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -I tools/weekly/replay.py "$(CASE)"
 
+.PHONY: dispatch-test
+help: dispatch-help
+.PHONY: dispatch-help
+dispatch-help:
+	@echo "make dispatch-test runs the Go tests of the GPU release dispatcher. It rents nothing."
+dispatch-test:
+	go test -C tools/gpu_release ./...
+
 .PHONY: maintenance-help
 help: maintenance-help
 maintenance-help:
