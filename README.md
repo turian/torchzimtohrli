@@ -336,8 +336,8 @@ after pair energy rescaling. We avoid trailing zero-padding to match batch
 lengths because it can change frame energies and alignment, and long shared
 silent tails can dilute dissimilarity.
 
-For 44.1 kHz audio we resample before scoring.
-[examples/resample.py](https://github.com/turian/torchzimtohrli/blob/main/examples/resample.py)
+For 44.1 kHz audio we resample before scoring. `resample.py` in
+[our examples](https://github.com/turian/torchzimtohrli/tree/main/examples)
 stacks the aligned prediction and target, applies one filter with one time
 origin, keeps the leading axes and passes 48 kHz tensors through untouched.
 It raises if filter overshoot leaves [−1, 1], and we decide on any clipping or
