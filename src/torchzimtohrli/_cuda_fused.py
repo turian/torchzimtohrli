@@ -866,7 +866,7 @@ def _frontend_adjoint(drive: Tensor, grad_drive: Tensor, grad_energy: Tensor) ->
             grid=(lanes, 1, 1), block=(128, 1, 1),
             args=[
                 # A kernel reads memory and misses a lazy negation mark.
-                drive.T.contiguous(), grad_energy.resolve_neg().contiguous(), total,
+                drive.T.contiguous(), grad_energy.contiguous(), total,
                 drive.new_empty(lanes, frames, 128, 8), drive.new_empty(lanes, _filterbank._BLOCK, 128, 4),
                 *coeff, samples, lanes,
             ],
