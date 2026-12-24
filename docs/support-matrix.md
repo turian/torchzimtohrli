@@ -96,8 +96,8 @@ No row above qualifies a new artifact.
    Repeat the minimum, Linux CPU and cross-platform installs, including
    a worker-thread operation and scoring on Python 3.15 with Torch ≥2.15.
    Repeat the paired comparisons and changed-input controls on the proposed
-   wheel, including every case in [the table above](#what-did-095-get-wrong).
-   For each claimed GPU, record the actual model, memory, compute capability, driver, Torch and NVRTC versions and executed backend.
+   wheel. For each claimed GPU, record the actual model, memory, compute
+   capability, driver, Torch and NVRTC versions and executed backend.
    Report the [four CUDA checks](release.md#custom-cuda-verification-matrix)
    separately, including the older-driver controls and two-device isolation.
 2. **After separately approved publication**, download both files from PyPI,
