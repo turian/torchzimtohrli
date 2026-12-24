@@ -1,7 +1,8 @@
 """Record the thread's modes after interrupted Zimtohrli metric calls, without verdicts.
 
-We raise KeyboardInterrupt at every trace event in the listed files while the caller is
-inside torch.inference_mode, and catch it outside the caller's block.
+We raise KeyboardInterrupt at every trace event in metric.py and torch's grad_mode.py while
+the caller is inside torch.inference_mode, and catch it inside that block. We read the modes
+there, again after the block, and again after dropping the traceback.
 """
 
 from collections import Counter
@@ -33,7 +34,7 @@ def _tracer(stop, seen):
 
 
 def _call(invoke, stop):
-    """Return the trace events seen and the exception raised at event ``stop``."""
+    """Raise at event ``stop``. Return events seen, the exception and the modes in the block."""
     metric = Zimtohrli()
     seen, kept = [0], None
     with torch.inference_mode():
@@ -44,7 +45,8 @@ def _call(invoke, stop):
             kept = error
         finally:
             sys.settrace(None)
-    return seen[0], kept
+        inside = (torch.is_inference_mode_enabled(), torch.is_grad_enabled())
+    return seen[0], kept, inside
 
 
 def _modes():
@@ -58,13 +60,13 @@ def _modes():
 
 
 def _interrupt(invoke, stop):
-    """Return the modes after the caller's block, then after dropping the traceback."""
-    kept = _call(invoke, stop)[1]
+    """Return the modes inside the caller's block, after it, then without the traceback."""
+    _, kept, inside = _call(invoke, stop)
     call = "interrupted" if kept is not None else "swallowed"
     held = _modes()
     kept = None  # The traceback can hold the last reference to a mode guard.
     gc.collect(0)
-    return (call, *held, *_modes())
+    return (call, *inside, *held, *_modes())
 
 
 def _isolated(function, *args):
@@ -77,7 +79,7 @@ def _operation(invoke):
     _isolated(_call, invoke, 0)  # Warm up lazy imports before counting events.
     points = _isolated(_call, invoke, 0)[0]
     outcomes = Counter(_isolated(_interrupt, invoke, stop) for stop in range(1, points + 1))
-    names = ("call", "inference", "grad", "requires_grad")
+    names = ("call", "inside_inference", "inside_grad", "inference", "grad", "requires_grad")
     released = ("released_inference", "released_grad", "released_requires_grad")
     return {
         "points": points,

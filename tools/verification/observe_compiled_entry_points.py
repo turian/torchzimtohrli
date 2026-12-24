@@ -1,4 +1,4 @@
-"""Record torch.compile applied to each public scoring function itself, without verdicts."""
+"""Record torch.compile applied to each scoring function itself, without verdicts."""
 
 import hashlib
 import json
