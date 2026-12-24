@@ -114,7 +114,7 @@ jobs:
           PYTHON
           "$torch_only/bin/python" -m pytest -q
       - name: Test the source tree
-        run: uv run --locked --offline --no-sync python -m pytest -q
+        run: make box-test BOX_PYTHON="$UV_PYTHON" PYTEST_ARGS=-q
       - name: Record CPU recurrence drift on the pinned diagnostic inputs
         if: matrix.python == '3.13.18'
         env:

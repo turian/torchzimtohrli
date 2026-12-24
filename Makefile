@@ -4,6 +4,8 @@
 OMP_NUM_THREADS ?= 1
 MKL_NUM_THREADS ?= 1
 PYTEST_ARGS ?= -q -rfEs
+# CI passes its matrix interpreter. A box may set UV_PYTHON to one we do not test.
+BOX_PYTHON ?= $(shell cat .python-version)
 
 help:
 	@echo "make test and make verify (alias check) wait for the GitHub CPU and distribution checks."
@@ -17,11 +19,17 @@ test verify:
 
 check: verify
 
+# The pinned interpreter may be one that uv manages, which some machines turn off.
+box-test decision-margins: export UV_PYTHON := $(BOX_PYTHON)
+box-test decision-margins: export UV_NO_MANAGED_PYTHON := 0
+
 box-test:
 	@test "$$(uname -s)" = "Linux" || { echo "BLOCKED make box-test runs on a Linux devbox or CI worker, not $$(uname -s); run it through devbox run or use make test" >&2; exit 2; }
 	@command -v uv >/dev/null || { echo "BLOCKED install uv before running make box-test" >&2; exit 2; }
+	uv python install "$(BOX_PYTHON)"
 	uv sync --locked --extra metrics
-	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest $(PYTEST_ARGS)
+	@uv run --locked --offline --no-sync python -I -c 'import platform, torch; print("Python", platform.python_version(), "Torch", torch.__version__)'
+	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest $(PYTEST_ARGS) || { echo "FAIL make box-test: pytest exit $$?" >&2; exit 1; }
 
 deploy:
 	@echo "BLOCKED publication requires independent qualification and approval" >&2; exit 2
