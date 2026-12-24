@@ -146,7 +146,7 @@ We found no published formal verification of Google’s specification or referen
   axial tie-breaking priority in alignment. Swapping two waveforms
   [changed Google’s dissimilarity score from 0.01363 to 0.00958](https://github.com/turian/torchzimtohrli/issues/180),
   and three waveforms
-  [violated the triangle inequality](https://github.com/turian/verifyzimtohrli/pull/213).
+  [violated the triangle inequality](https://github.com/turian/verifyzimtohrli#the-triangle-inequality-fails-on-waveforms).
   We record these failures as guardrails for callers who assume metric axioms.
 
 ## Our contribution
