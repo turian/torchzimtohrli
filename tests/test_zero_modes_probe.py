@@ -164,7 +164,7 @@ def _():
 for src in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
     @case(f"{src} leaf cast to the input dtype", "raise-free")
     def _(src=src):
-        leaf = EST.to(src).requires_grad_()
+        leaf = EST.to(src).detach().clone().requires_grad_()
         SCORE(leaf.to(DTYPE), REF).sum().backward()
         want = grad_of(est=EST.to(src).to(DTYPE))
         assert leaf.grad.dtype == src, leaf.grad.dtype
