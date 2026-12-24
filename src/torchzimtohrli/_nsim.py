@@ -15,6 +15,21 @@ from ._inputs import _cuda_device_guard, _is_batched, _is_vmap_tensor
 
 STRUCTURE_FLOOR = 0.6325126087671703
 
+# Below PyTorch's parallel grain of 32,768, and a multiple of every vector width.
+_POW_BLOCK = 16_384
+
+
+def _pow(values: Tensor, exponent: float) -> Tensor:
+    # On CPU, PyTorch raises most elements with a vector routine and the
+    # leftovers of each thread's share with std::pow, which can differ in the
+    # last bit. A large batch splits over threads, so the same element could
+    # get another value than when its pair is scored alone. One thread per
+    # block leaves no leftovers in our [lanes, steps, 128] tensors.
+    if values.is_cuda or values.numel() <= _POW_BLOCK:
+        return values.pow(exponent)
+    blocks = values.flatten().split(_POW_BLOCK)
+    return torch.cat([block.pow(exponent) for block in blocks]).view_as(values)
+
 
 def _is_mapped(tensor: Tensor) -> bool:
     # _is_vmap_tensor also finds a batch under an outer grad. _is_batched still
@@ -351,9 +366,9 @@ def _nsim_impl(
 
     c1, c3 = 26.426389124321354, 1.9522719384622791
     numerator = 2 * _sqrt(mean_a * mean_b) + c1
-    intensity = (numerator / (mean_a.abs() + mean_b.abs() + c1)).pow(1.0500187278772866)
+    intensity = _pow(numerator / (mean_a.abs() + mean_b.abs() + c1), 1.0500187278772866)
     structure_base = (cov + c3) / (_sqrt(var_a) * _sqrt(var_b) + c3)
-    structure = structure_base.clamp_min(STRUCTURE_FLOOR).pow(0.25808223975919764)
+    structure = _pow(structure_base.clamp_min(STRUCTURE_FLOOR), 0.25808223975919764)
 
     # Google widens each factor before multiplying, then narrows the quotient
     # to float before clamping the similarity. The caller computes 1 - NSIM.

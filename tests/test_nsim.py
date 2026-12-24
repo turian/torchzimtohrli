@@ -1,6 +1,7 @@
 """Compare aligned operands with direct sums over explicit rectangles."""
 
 import math
+import platform
 import struct
 from fractions import Fraction
 
@@ -790,3 +791,41 @@ def test_cuda_trailing_sum_prefix_cancellation_matches_cpu():
             )
         assert torch.equal(jvp_cpu, expected_jvp)
         assert torch.equal(jvp_gpu.cpu(), jvp_cpu)
+
+
+def test_batched_lanes_match_single_lanes_across_thread_splits(monkeypatch):
+    """PyTorch splits a large contiguous power over threads, and the leftovers
+    of each share can use another routine. A lane then got another intensity in
+    a batch than alone. See verifyzimtohrli#188."""
+    generator = torch.Generator().manual_seed(0)
+    reference, noise = torch.rand(2, 61, 11, 128, generator=generator).unbind()
+    # Unequal levels keep the intensity away from 1, where the routines agree.
+    reference = 200 * reference
+    estimate = torch.linspace(0, 1, 61)[:, None, None] * reference + noise
+    paths = torch.arange(11).reshape(1, 11, 1).repeat(61, 1, 2)
+    lengths = torch.full((61,), 11)
+
+    def differing(threads):
+        torch.set_num_threads(threads)
+        batch, single, count = {}, {}, 0
+        nsim(reference, estimate, paths, lengths, trace=batch)
+        for lane in range(61):
+            row = slice(lane, lane + 1)
+            nsim(reference[row], estimate[row], paths[row], lengths[row], trace=single)
+            for key in ("intensity", "structure"):
+                count += int((batch[key][row] != single[key]).sum())
+        return count
+
+    previous = torch.get_num_threads()
+    try:
+        counts = [differing(threads) for threads in (3, 5, 7, 9, 11, 13)]
+        assert counts == [0] * 6
+        # Planted mistake: one power over the whole batch. Other processors
+        # need not have the two routines, so we require it only on x86.
+        monkeypatch.setattr(_nsim, "_pow", torch.Tensor.pow)
+        planted = sum(differing(threads) for threads in (3, 5, 7, 9, 11, 13))
+        print("PLANTED", planted)
+        if platform.machine() in ("x86_64", "AMD64"):
+            assert planted > 0
+    finally:
+        torch.set_num_threads(previous)
