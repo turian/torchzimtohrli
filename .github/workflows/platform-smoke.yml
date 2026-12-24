@@ -130,8 +130,9 @@ jobs:
           )
           PYTHON
           # Two pytest processes side by side, each on one thread. The step fails if either does.
+          # Tests that start ranks run afterwards, with no other test process beside them.
           log="$RUNNER_TEMP/smoke-alongside.log"
-          "$SMOKE_PY" -m pytest -q -p no:cacheprovider \
+          "$SMOKE_PY" -m pytest -q -p no:cacheprovider -m "not ranks" \
             tests/test_public_api_snapshot.py \
             tests/test_compile_and_dtype.py \
             > "$log" 2>&1 &
@@ -154,4 +155,5 @@ jobs:
             || status=$?
           wait "$alongside" || status=$?
           cat "$log"
+          "$SMOKE_PY" -m pytest -q -m ranks tests/test_public_api_snapshot.py || status=$?
           exit "$status"

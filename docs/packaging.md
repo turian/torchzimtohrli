@@ -98,7 +98,8 @@ in two [pytest-xdist](https://pytest-xdist.readthedocs.io/) workers limited to
 one thread. pytest-xdist is a locked test-only dependency, so the published
 package metadata is unchanged. Tests marked `ranks` start several ranks that
 talk over Gloo with deadlines. We run them afterwards, one at a time, with no
-other test process beside them. We mark each new test of this kind.
+other test process beside them. The platform smoke job does the same. We mark each
+new test of this kind.
 
 [PyTorch’s advisory](https://github.com/pytorch/pytorch/security/advisories/GHSA-v32g-mr63-3j83)
 affects untrusted checkpoint loading on 2.14.0 and 2.14.1 and lists
