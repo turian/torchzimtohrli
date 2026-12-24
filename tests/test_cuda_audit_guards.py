@@ -458,10 +458,11 @@ def test_cuda_audit_refuses_unbounded_spend(flags, monkeypatch):
     assert refusal.value.code == 2
 
 
-def test_modal_launcher_refuses_other_gpus(monkeypatch):
+@pytest.mark.parametrize("gpu", ("H100", "A100-80GB"))
+def test_modal_launcher_refuses_other_gpus(gpu, monkeypatch):
     """Only the release matrix's devices can be rented."""
     monkeypatch.setattr(modal_cuda, "stage", lambda *_: pytest.fail("staged"))
-    monkeypatch.setattr("sys.argv", ["modal_cuda.py", "--commit", "0" * 40, "--gpu", "A100-80GB"])
+    monkeypatch.setattr("sys.argv", ["modal_cuda.py", "--commit", "0" * 40, "--gpu", gpu])
     with pytest.raises(SystemExit) as refusal:
         modal_cuda.main()
     assert refusal.value.code == 2

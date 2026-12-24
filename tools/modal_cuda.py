@@ -48,7 +48,6 @@ GPUS = {
     "A100-40GB": ((8, 0), ("NVIDIA A100-SXM4-40GB", "NVIDIA A100-PCIE-40GB"),
                   ("NVIDIA A100 80GB PCIe", "NVIDIA A100-SXM4-80GB"), (37, 41)),
     "L40S": ((8, 9), ("NVIDIA L40S",), (), (43, 48)),
-    "H100": ((9, 0), ("NVIDIA H100 80GB HBM3", "NVIDIA H100 PCIe"), (), (77, 81)),
     "H200": ((9, 0), ("NVIDIA H200",), ("NVIDIA H100 80GB HBM3", "NVIDIA H100 PCIe"), (137, 142)),
     "B200": ((10, 0), ("NVIDIA B200",), (), (176, 192)),
     "B300": ((10, 3), ("NVIDIA B300 SXM6 AC",), (), (264, 288)),
