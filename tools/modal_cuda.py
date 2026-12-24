@@ -25,7 +25,8 @@ IMAGE = "pytorch/pytorch@sha256:3c0b174a1339193a5bcc4b37d737c9f5ca3c4782a2293d38
 PACKAGES = ("torchmetrics==1.9.0", "pytest==9.2.0", "packaging==26.4", "numpy==2.5.5",
             "scipy==1.18.1", "uv-build==0.13.13")
 TESTS = ("tests/test_cuda_stress.py", "tests/test_cuda.py", "tests/test_cuda_alignment.py",
-         "tests/test_cuda_fused.py", "tests/test_cuda_loader.py", "tests/test_cuda_walk.py")
+         "tests/test_cuda_fused.py", "tests/test_cuda_gradient.py", "tests/test_cuda_loader.py",
+         "tests/test_cuda_walk.py")
 SOURCE = "https://codeload.github.com/turian/torchzimtohrli/tar.gz/"
 # Print the device, driver, runtime, build and the precision and determinism flags in force.
 ENVIRONMENT = r"""
