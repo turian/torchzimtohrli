@@ -85,7 +85,7 @@ def test_installed_gradient_binds_the_short_cpu_probe_to_the_wheel(manifest):
     ref, python = manifest["commit"], manifest["build"]["python"]
     sdist, wheel = manifest["artifacts"]
     row = {
-        "protocol": "directional-f32-v3", "case": "signs-96", "device": "cpu",
+        "protocol": "directional-f32-v4", "case": "signs-96", "device": "cpu",
         "commit": ref, "wheel_sha256": wheel["sha256"], "python": python, "torch": "2.14.1+cpu",
         "direction_sha256": "af9e0bca34fb027d42931072f757d030c5adb4db8548e2c66cd2b946b95aa3ff",
         "verdict": "PASS", "directional_verdict": "AGREEMENT",
@@ -464,7 +464,7 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
                          "archive_sha256": wheel_sha, "observation": obs},
                     ])
                     grad_row = {
-                        "protocol": "directional-f32-v3", "case": "signs-96", "device": "cpu",
+                        "protocol": "directional-f32-v4", "case": "signs-96", "device": "cpu",
                         "commit": ref, "wheel_sha256": wheel_sha, "python": python, "torch": "2.14.1+cpu",
                         "direction_sha256": "af9e0bca34fb027d42931072f757d030c5adb4db8548e2c66cd2b946b95aa3ff",
                         "verdict": "PASS", "directional_verdict": "AGREEMENT",
