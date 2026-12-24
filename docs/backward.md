@@ -44,6 +44,12 @@ this direction before evaluating the gradient. These synthetic development
 cases supply no held-out evidence. A resolved short control cannot clear
 an unresolved longer case.
 
+CI runs `signs-96`, `signs-1137` and `gain-1137`, and its
+[gate](../tools/probe_gate.jq) requires `signs-96` to pass. We let a long
+case report `BLOCKED` only when its sweep is `UNRESOLVED` and the gradient
+still agrees with the slopes. A `projection` disagreement or a gradient that
+changes on replay fails the job, as do the other `BLOCKED` reasons.
+
 In the [reported CPU and L4 runs](https://github.com/turian/torchzimtohrli/issues/8#issuecomment-7730292674)
 the short sign sweep agreed on both devices. Both long sweeps remained
 unresolved. For example, on the L4 the fine gain slope was about 0.000427,

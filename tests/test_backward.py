@@ -1,6 +1,8 @@
 """Development controls for continuous gradients on a selected route."""
 
 import json
+from pathlib import Path
+import subprocess
 
 import pytest
 import torch
@@ -480,3 +482,25 @@ def test_silence_is_a_tie_diagnostic(gradient_device):
     report = assess_sweep(result, difference_rows(x, x, torch.ones_like(x), g))
     assert report["directional_verdict"] == "BRANCH_UNSTABLE"
     assert report["directional_reasons"][0]["side"] == "original"
+
+
+@pytest.mark.parametrize("case", ["signs-96", "signs-1137", "gain-1137"])
+@pytest.mark.parametrize("plant", [None, "negated", "halved", "changes on replay"])
+def test_ci_gate_rejects_a_planted_gradient(monkeypatch, capsys, case, plant):
+    real, calls = probe_gradients.zimtohrli, []
+
+    def planted(x, reference, **kwargs):
+        if x.requires_grad and plant:
+            calls.append(1)
+            scale = {"negated": -1.0, "halved": 0.5}.get(plant, 1 + 1e-4 * len(calls))
+            x.register_hook(lambda g: g * scale)
+        return real(x, reference, **kwargs)
+
+    monkeypatch.setattr(probe_gradients, "zimtohrli", planted)
+    status = probe_gradients.main(["--device", "cpu", "--case", case])
+    gate = subprocess.run(
+        ["jq", "-e", "-c", "--arg", "probe", case, "--argjson", "code", str(status),
+         "-f", Path(__file__).parents[1] / "tools/probe_gate.jq"],
+        input=capsys.readouterr().out, text=True, capture_output=True,
+    )
+    assert (gate.returncode == 0) == (plant is None), (status, gate.stdout, gate.stderr)
