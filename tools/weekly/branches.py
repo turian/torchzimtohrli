@@ -1,0 +1,149 @@
+"""Steer short inputs into rare scoring branches and keep the worst Google difference.
+
+Each case is a small JSON recipe. A successful campaign prints its worst case
+after minimization. A failed one prints counts only, as the other campaigns do.
+"""
+from collections import Counter
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from fuzz_driver import DEFAULT_ABS_TOL, _eval_cpp_channel, float32_to_hex, hash_alignment_path
+from torchzimtohrli import _alignment, _api, _perceptual
+from torchzimtohrli.functional import zimtohrli
+
+HOP = 564
+SHAPES = ("blocks", "silence", "onset", "gain", "clip")
+LENGTHS = tuple(sorted({1, 2, 31, 32, 33} | {HOP * k + d for k in range(1, 15) for d in (-1, 0, 1)}))
+# Exponents of two. Below 2^-126 the samples are subnormal, and 2^-149 is the smallest.
+GAINS = (0, -1, -6, -12, -20, -60, -126, -149)
+BRANCHES = ("exact tie", "exact tie with sound in both", "off-diagonal path", "reference peak larger", "estimate peak larger",
+            "equal peaks", "silent input", "subnormal input", "single frame")
+
+
+def recipe(seed, index):
+    rng = np.random.default_rng([seed, index])
+    return {
+        "shape": SHAPES[index % len(SHAPES)],
+        "samples": int(rng.choice(LENGTHS) if rng.random() < 0.7 else rng.integers(1, LENGTHS[-1])),
+        "gain": int(rng.choice(GAINS)) if rng.random() < 0.5 else 0,
+        "swap": bool(rng.integers(2)),
+        "seed": int(rng.integers(2**31)),
+    }
+
+
+def make(case):
+    """Return a (reference, estimate) pair. Shortening a recipe keeps the same prefix."""
+    n, rng = case["samples"], np.random.default_rng(case["seed"])
+    full = LENGTHS[-1]
+    noise = rng.uniform(-1, 1, full)
+    tone = np.sin(np.arange(full) * rng.uniform(0.004, 2.2))
+    if case["shape"] == "blocks":
+        # Reorder a few exactly repeated blocks, one of them silent.
+        bank = np.stack((noise[:HOP], tone[:HOP], np.zeros(HOP)))
+        order = rng.integers(3, size=(2, full // HOP + 1))
+        if rng.random() < 0.5:
+            order[1] = np.roll(order[0], 1)
+        a, b = (bank[row].ravel()[:full] for row in order)
+    elif case["shape"] == "silence":
+        a, b = noise, np.full(full, rng.choice([0.0, -0.0]))
+        if rng.random() < 0.3:
+            a = np.zeros(full)
+    elif case["shape"] == "onset":
+        first = int(rng.integers(0, 5)) * HOP + int(rng.integers(-1, 2))
+        second = first + int(rng.choice([-HOP, -1, 0, 1, HOP]))
+        a, b = (np.where(np.arange(full) < start, 0, tone) for start in (first, second))
+    elif case["shape"] == "gain":
+        a, b = noise, noise * 2.0 ** int(rng.choice(GAINS)) * rng.choice([-1, 1])
+    else:
+        a = np.where(tone >= 0, 1.0, -1.0)
+        b = np.where(np.arange(full) % 2, 1.0, -1.0) if rng.random() < 0.5 else np.ones(full)
+    if case["swap"]:
+        a, b = b, a
+    return tuple((x[:n] * 2.0 ** case["gain"]).astype(np.float32) for x in (a, b))
+
+
+def score(ref, est):
+    """Score with the installed public call, then replay the same input for its path."""
+    x, y = torch.from_numpy(ref), torch.from_numpy(est)
+    with torch.no_grad():
+        value = zimtohrli(y, x, backend="torch").item()
+        _, stages = _api._score(x[None, None], y[None, None], diagnostics=True, backend="torch")
+        if float32_to_hex(value) != float32_to_hex(stages.distances.item()):
+            raise AssertionError("Public and diagnostic scores differ")
+        trace = _alignment.alignment_trace(stages.scaled_reference, stages.scaled_estimate)
+        maxima, _ = _perceptual._maxima(stages.reference, stages.estimate)
+    length = int(stages.lengths)
+    path = [tuple(pair) for pair in stages.paths[0, :length].tolist()]
+    best, margin = trace.successors[0, :length - 1].amin(-1), trace.margins[0, :length - 1]
+    peak_a, peak_b = maxima[0].tolist()
+    tiny = np.finfo(np.float32).tiny
+    tie = bool(((margin == 0) & (best < _alignment._BORDER)).any())
+    hit = {
+        "exact tie": tie,
+        "exact tie with sound in both": tie and bool(ref.any() and est.any()),
+        "off-diagonal path": any(i != j for i, j in path),
+        "reference peak larger": peak_a > peak_b,
+        "estimate peak larger": peak_a < peak_b,
+        "equal peaks": peak_a == peak_b,
+        "silent input": not ref.any() or not est.any(),
+        "subnormal input": any(0 < abs(z).max() < tiny for z in (ref, est)),
+        "single frame": stages.scaled_reference.shape[1] == 1,
+    }
+    return value, length, hash_alignment_path(path), {name for name in BRANCHES if hit[name]}
+
+
+def compare(google, case):
+    """Return (absolute score difference, same path, branches reached)."""
+    ref, est = make(case)
+    value, length, path, hit = score(ref, est)
+    expected = google(ref, est)
+    difference = abs(value - expected.distance)
+    return difference, (length, path) == (expected.path_len, expected.path_sha256), hit
+
+
+def minimize(google, case, difference):
+    """Shorten the case, then drop its gain, without reducing the difference."""
+    for key, choices in (("samples", LENGTHS), ("gain", (0,))):
+        for value in choices:
+            if key == "samples" and value >= case["samples"]:
+                break
+            smaller = {**case, key: value}
+            found, same_path, _ = compare(google, smaller)
+            # A nonfinite difference also fails. Keep the recipe out of the public log.
+            if not same_path or not found <= DEFAULT_ABS_TOL:
+                raise SystemExit("Branch campaign failed while shortening. Investigate privately.")
+            if found >= difference:
+                case, difference = smaller, found
+                break
+    return case, difference
+
+
+def campaign(google, seed, count):
+    worst, largest, reached, failed, exact = None, -1.0, Counter(), Counter(), 0
+    for index in range(count):
+        case = recipe(seed, index)
+        difference, same_path, hit = compare(google, case)
+        reached.update(hit)
+        exact += difference == 0
+        failed["path"] += not same_path
+        # Written so that a nonfinite difference also fails.
+        failed["score"] += not difference <= DEFAULT_ABS_TOL
+        if difference > largest:
+            worst, largest = case, difference
+    if failed.total():
+        raise SystemExit(f"Branch campaign failed ({failed['path']} paths, {failed['score']} scores). "
+                         "Investigate privately.")
+    missing = [name for name in BRANCHES if not reached[name]]
+    if missing:
+        raise SystemExit(f"Branch campaign never reached: {', '.join(missing)}")
+    print("branch examples", count, "exact scores", exact, "reached", json.dumps(reached), flush=True)
+    worst, largest = minimize(google, worst, largest)
+    print("Worst branch case", json.dumps({"difference_in_2^-24": largest * 2**24, **worst}), flush=True)
+    return worst, largest
+
+
+def native(worker, directory):
+    return lambda ref, est: _eval_cpp_channel(worker, Path(directory), ref, est)
