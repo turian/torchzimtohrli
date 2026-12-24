@@ -27,7 +27,10 @@ from tools.check_dist import (
 
 def _data_files(package):
     """List the files beside the modules in a package directory."""
-    return {path.name for path in package.iterdir() if path.is_file() and path.suffix != ".py"}
+    return {
+        path.name for path in package.iterdir()
+        if path.is_file() and path.suffix != ".py" and path.name != ".DS_Store"
+    }
 
 
 def write_modules(path, modules):
