@@ -280,8 +280,9 @@ def _plain_reverse(*tensors: Tensor) -> bool:
 
     Where we hide our saves, we ignore a transform that wraps none of them. A
     checkpoint can run its forward normally and its recomputation inside
-    torch.func.vmap. If the region itself calls backward with create_graph=True, that inner backward
-    saves tensors too, and they match only if both passes use the same node.
+    torch.func.vmap. If the region itself calls backward with create_graph=True,
+    that inner backward saves tensors too, and they match only if both passes use
+    the same node.
     Under any other hook, both passes use the recorded graph.
     """
     return (

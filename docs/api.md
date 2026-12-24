@@ -280,8 +280,9 @@ filtered waveform raises `RuntimeError` instead.
 
 These calls use the slower recorded graph, and hooks see every saved tensor:
 selective checkpoints and ordinary checkpoints inside them, scores directly under
-`torch.autograd.graph.save_on_cpu` or your own saved-tensor hooks, all CUDA calls
-(also with the [gradient kernels](filterbank.md#cuda-backward)), and every checkpoint before PyTorch 2.12.
+`torch.autograd.graph.save_on_cpu` or your own saved-tensor hooks, and every
+checkpoint before PyTorch 2.12. Every CUDA checkpoint does too, so it does not use
+the faster [CUDA gradient kernels](filterbank.md#cuda-backward).
 
 This leaves two errors in PyTorch itself, which can give a wrong gradient without
 a warning when a checkpoint uses `determinism_check="none"`:
