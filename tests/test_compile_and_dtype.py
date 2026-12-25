@@ -289,14 +289,15 @@ square = torch.func.jacrev(lambda a: a**2)
 seven = torch.linspace(0.5, 1.5, 7)
 try:
     check("a later jacrev", compiled(square)(seven), square(seven))
-except NotImplementedError:
+except torch._dynamo.exc.BackendCompilerFailed as error:
     # PyTorch 2.4 may be unable to compile any jacrev. We stop here only if a fresh process without
     # our package fails the same way. The steps below all compile a jacrev.
-    if torch.torch_version.TorchVersion(torch.__version__) >= "2.5":
+    missing = "Cannot access storage of TensorWrapper"
+    if torch.torch_version.TorchVersion(torch.__version__) >= "2.5" or missing not in str(error):
         raise
     plain = "import torch; torch.compile(torch.func.jacrev(lambda a: a**2), backend='aot_eager')(torch.ones(7))"
     fresh = subprocess.run([sys.executable, "-c", plain], capture_output=True, text=True, timeout=60)
-    assert "Cannot access storage of TensorWrapper" in fresh.stderr, f"only fails after our error:\n{fresh.stderr}"
+    assert missing in fresh.stderr, f"only fails after our error:\n{fresh.stderr}"
     sys.exit(0)
 
 # 3. We refuse nothing else, even where the check is on. We turn it on for every release, so that
