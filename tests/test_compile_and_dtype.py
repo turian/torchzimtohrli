@@ -552,10 +552,6 @@ def test_torch_compile_aot_eager_and_fullgraph_functional_with_planted_control()
 
 
 @_REQUIRES_COMPILE
-@pytest.mark.skipif(
-    torch.torch_version.TorchVersion(torch.__version__) < "2.6",
-    reason="the compiled Jacobian limit is unmeasured before PyTorch 2.6",
-)
 def test_compiled_jacobian_is_right_or_refused():
     _run_compile_subprocess(_COMPILED_JACOBIAN_SCRIPT)
 
