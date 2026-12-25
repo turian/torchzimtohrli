@@ -127,3 +127,8 @@ real-audio: real-audio-setup
 	@$(REAL_AUDIO)/study.py check
 	@umask 077; private=$$(mktemp -d); \
 	($(REAL_AUDIO)/stage.py "$$private/odaq") && ($(REAL_AUDIO)/study.py run "$$private/odaq/clips.npz" "$$private/rows.jsonl")
+
+.PHONY: zz-speed
+zz-speed:
+	uv sync --locked --extra metrics
+	OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 uv run --locked --offline --no-sync python benchmarks/zz_speed_profile.py cpu
