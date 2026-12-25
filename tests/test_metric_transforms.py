@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import pickle
+import sys
 
 import pytest
 import torch
@@ -115,6 +116,20 @@ def test_refused_unsync_inside_a_transform_keeps_the_wrappers_out(transform):
     _TRANSFORMS[transform](body)
     assert refused == [True]
     _assert_plain(metric)
+
+
+def test_missing_private_helper_falls_back_without_import_error(monkeypatch):
+    # A None entry in sys.modules makes the from-import raise ImportError.
+    monkeypatch.setitem(sys.modules, "torch._functorch.pyfunctorch", None)
+    seen = []
+
+    def body(value):
+        with metric_module._outside_func_transforms():
+            seen.append(True)
+        return value * 2
+
+    torch.func.grad(body)(torch.tensor(0.0))
+    assert seen == [True]
 
 
 def test_missing_unwrapper_keeps_the_state_tensor(monkeypatch):

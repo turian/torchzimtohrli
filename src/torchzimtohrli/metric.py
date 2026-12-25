@@ -105,7 +105,11 @@ def _outside_func_transforms() -> AbstractContextManager[Any]:
     peek = getattr(torch._C._functorch, "peek_interpreter_stack", None)
     if peek is None or peek() is None:
         return nullcontext()
-    from torch._functorch.pyfunctorch import temporarily_clear_interpreter_stack
+    try:
+        from torch._functorch.pyfunctorch import temporarily_clear_interpreter_stack
+    except ImportError:
+        # A PyTorch release that moves the private helper must not break construction.
+        return nullcontext()
 
     return temporarily_clear_interpreter_stack()
 
