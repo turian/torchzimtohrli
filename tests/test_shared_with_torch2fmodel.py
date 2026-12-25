@@ -1,0 +1,186 @@
+"""Fail when code we share with turian/torch2fmodel changes in one repository only.
+
+Neither repository imports the other. Both pin one SHA-256 for each shared definition, so this runs
+offline. After a change here, port it, then update the hash in both repositories.
+
+A hash covers the syntax tree after these rewrites, so comments, docstrings and layout do not count:
+- torchzimtohrli, Zimtohrli, zimtohrli( and sum_distance become torch2fmodel, TwoFModel,
+  two_f_model( and sum_score. torch.distributed. becomes dist. and torch2fmodel.two_f_model( loses
+  its module.
+- torch2fmodel suspends torch.func transforms around a whole method (@_isolated) and we strip
+  their wrappers afterwards (@_keeps_state_unwrapped) or suspend them around a few lines. Both
+  decorators and `with _outside_func_transforms():` are ignored, so that handling is not compared.
+- self._device_guard() reads as _cuda_device_guard(self.sum_score.device).
+- The fields that only name the build are ignored in an observation.
+- An observer's observe_recipe in compiled_jacobian.py is compared from its first inner function on.
+  The lines before load inputs in each scorer's own dtype.
+"""
+import ast
+import hashlib
+from pathlib import Path
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+METRIC = "src/torchzimtohrli/metric.py"
+AUDIT = "tools/multigpu_audit.py"
+DIST_SYNC = "tools/verification/observe_metric_dist_sync.py"
+SYNC_RESET = "tools/verification/observe_metric_sync_reset.py"
+COMPILED = "tools/verification/observe_compiled_jacobian.py"
+
+# Keyed by the file names in torch2fmodel, so that both repositories pin the same keys.
+SHARED = {
+    "metric.py": (METRIC, (
+        "_INTEGER_STATE_DTYPES", "_INT64_MAX", "_scalar_float", "_scalar_int", "_distributed_sync_active",
+        "_distributed_available", "_in_autograd_backward", "_check_state_addition", "_refuse_while_synced",
+        "_ScopedKeysView", "_ScopedDefaults", "_RestoreOnError", "_run_wrapped_update",
+        "TwoFModel._canonicalize_loaded_state", "TwoFModel._normalize_merge_state",
+        "TwoFModel._restore_on_error", "TwoFModel._wrap_compute", "TwoFModel._wrap_update",
+        "TwoFModel._check_ranks_in_step", "TwoFModel.sync", "TwoFModel.unsync", "TwoFModel.merge_state",
+        "TwoFModel.load_state_dict",
+    )),
+    "reducers.py": (METRIC, ("_exit_inference",)),
+    "multigpu_audit.py": (AUDIT, ("_VIEW_POSITIONS", "_unrecorded_profiler_ops", "_backward_in_place_replays")),
+    "metric_dist_sync.py": (DIST_SYNC, ("_pair", "_outcome", "observe_rank", "observe", "observe_recipe")),
+    "metric_sync_reset.py": (SYNC_RESET, ("_Interrupting", "_InterruptingItems", "observe", "observe_recipe")),
+    "compiled_jacobian.py": (COMPILED, ("_compiled", "observe_recipe")),
+}
+
+FINGERPRINTS = {
+    "metric.py:_INTEGER_STATE_DTYPES": "6988a13a9ed11d0cb809aacd529d1eaa3bf4703969ab2ae45937656feea952e2",
+    "metric.py:_INT64_MAX": "5b78d064f75edaafba9b3fb16ccf25fbeda84a6eb985c2b1f89fbab7408bec05",
+    "metric.py:_scalar_float": "6a69db0c83036fb2e86f42307f2d7de7aa1ac0cfa39f5ee8496d98d6a60b323c",
+    "metric.py:_scalar_int": "f340c55c1b211a03d3fc6346949e82e92b0b8fe052a4a48ecf4676381cefb3f7",
+    "metric.py:_distributed_sync_active": "11df77586a8a0d32ff1146aeeac1ad0b66533c305f9af6067b773941ece9a729",
+    "metric.py:_distributed_available": "7cd17e4186f3ca1d647f51191799847b0507719816cd2626b68e91f3c1d8ca48",
+    "metric.py:_in_autograd_backward": "9e3c25e57f4881d3a611cbfded496e3f068bd0babf4fb64e4a3cf7eb5cf79492",
+    "metric.py:_check_state_addition": "1afae1a6964d8346eebcaf84aa726f13fb0870c212cb79226dca3933b1415e4f",
+    "metric.py:_refuse_while_synced": "1b01223c3424ccbc1791f24f8eb1ef811d1e935ec2606f3faf7085ae704b2ef7",
+    "metric.py:_ScopedKeysView": "ed6490dd4ef9733e9814a2eba13459615ed32ebd092364d8ba9afd39474dd8d2",
+    "metric.py:_ScopedDefaults": "96e3254b14a1375b42118edc2553f5f2d148f013bb0ae5d9ed523cf8e8a85aff",
+    "metric.py:_RestoreOnError": "dd613a6f887cf3c484819f678eb985c8be2aa3db16919f6291f4d8334b7edb6e",
+    "metric.py:_run_wrapped_update": "159f33f913b93bd29e30232196e6d0bd8d23a3de444b0c468a3df060ac13e6b0",
+    "metric.py:TwoFModel._canonicalize_loaded_state": "f73b29b3736b2b87c5a3ed9faf7fcb65a4c8b8ff23a45837e416f8ed3ab3598e",
+    "metric.py:TwoFModel._normalize_merge_state": "0dd37cecbea6ed03df12a06b6eb1827b10974485fdcf1980c9d818f4a6da6bb9",
+    "metric.py:TwoFModel._restore_on_error": "30c12d50cdcdfeb80c1bad1fb2de108e28966ec4b1e191736afe0c048ff0b66d",
+    "metric.py:TwoFModel._wrap_compute": "b78a23e3a560dad759887ed465cbbd18f7d649cd1b3b3a723f1e99b3555679f7",
+    "metric.py:TwoFModel._wrap_update": "501afeb47652113e925eabe849f2c00d929f50c6c6b9bb7aa2ebc27b4eb77ddf",
+    "metric.py:TwoFModel._check_ranks_in_step": "111080e89b56acd53f865961eccda1577d169662c6613fc45ef81c63a0b1981e",
+    "metric.py:TwoFModel.sync": "d379eebb6ce94b76eb66ace5902c9bdba1e09b857c135f2bb96ffe98245b4d6d",
+    "metric.py:TwoFModel.unsync": "9b562559257c372060596ec4152f220db09a9357b800d3a7fd67e51b3a93f8a1",
+    "metric.py:TwoFModel.merge_state": "edee5471765354bb7b6d19ddc84a0e33402a9f181049484087e379e9bd2fa1e9",
+    "metric.py:TwoFModel.load_state_dict": "21830f54c98579e5c03a9dd4188f2fc219362141070c9c1cc8c7814896dc6ef0",
+    "reducers.py:_exit_inference": "7906a3a8efeece2ee8aa832fd1fb6b77048af8b85e89c50bdd194732beb2720d",
+    "multigpu_audit.py:_VIEW_POSITIONS": "abc97dc628e85aa64ff26957dff379f27b0dde1cfb15b26fcbd5122d716c9ad3",
+    "multigpu_audit.py:_unrecorded_profiler_ops": "acf82c6b676055e4f576563eb71420726090bf3d8de15e614029f483cde29458",
+    "multigpu_audit.py:_backward_in_place_replays": "3eaa2b2cfbef24aa4bec83549b6970411b048725836c5bd3d2e26838775cc930",
+    "metric_dist_sync.py:_pair": "81c8eef099d785776b8350dd97a272b1ee305d710a111d5f74e1941f483fd707",
+    "metric_dist_sync.py:_outcome": "ef861c16558dcd20f71f4c88bf6f89bdddf48698418b2b711c99928ddea137b0",
+    "metric_dist_sync.py:observe_rank": "a77fb161146017a26c16b06ae786e770e06d226869764558de32fe603ed9263b",
+    "metric_dist_sync.py:observe": "a3b0a9f98f79cdb5723a74f7411c52e7d12b712b90e9c979ca099086407abe63",
+    "metric_dist_sync.py:observe_recipe": "aa9c8364fe413f73e9082c80733e9c4c7a65872a3517ff366c8a0198c15a5586",
+    "metric_sync_reset.py:_Interrupting": "b1f1e37044b3e08f56b91afbf6186c238d954c57a86f1504a7127625551e87b6",
+    "metric_sync_reset.py:_InterruptingItems": "531de9706fc3377bb070f1ce43d15b6601c71ee03489c9daaa7ed32444484e08",
+    "metric_sync_reset.py:observe": "ea0969491ebadf554b3b2b7c7a714df428bd1ab0c9408c10f0ff5a7fecb50f09",
+    "metric_sync_reset.py:observe_recipe": "349af4408523e9e6b0d83b7feb5651f3f611bfea658d7096d83d6faec6dba01e",
+    "compiled_jacobian.py:_compiled": "9f881119569cc108dfa650f0e64097273569e2ce876048fc61e820e09890f178",
+    "compiled_jacobian.py:observe_recipe": "74183d1934abb1f0feaff67e44ecc220b1ec517dbc509e39b94ad0587a68810c",
+}
+
+_RENAMES = (("torchzimtohrli", "torch2fmodel"), ("Zimtohrli", "TwoFModel"), ("sum_distance", "sum_score"),
+            ("torch.distributed.", "dist."),
+            ("zimtohrli(", "two_f_model("), ("torch2fmodel.two_f_model(", "two_f_model("))
+_TRANSFORM_DECORATORS = {"_isolated", "_keeps_state_unwrapped"}
+_BUILD_FIELDS = {"schema", "recipe_sha256", "python", "torch", "torchmetrics", "torch2fmodel_version"}
+
+
+class _Normalize(ast.NodeTransformer):
+    def _definition(self, node):
+        if ast.get_docstring(node) is not None:
+            node.body = node.body[1:]
+        node.decorator_list = [d for d in node.decorator_list
+                               if not (isinstance(d, ast.Name) and d.id in _TRANSFORM_DECORATORS)]
+        self.generic_visit(node)
+        return node
+
+    visit_FunctionDef = visit_ClassDef = _definition
+
+    def visit_With(self, node):
+        self.generic_visit(node)
+        names = [ast.unparse(item.context_expr) for item in node.items]
+        return node.body if names == ["_outside_func_transforms()"] else node
+
+    def visit_Call(self, node):
+        self.generic_visit(node)
+        match = re.fullmatch(r"(self|metric)\._device_guard\(\)", ast.unparse(node))
+        if match:
+            return ast.parse(f"_cuda_device_guard({match[1]}.sum_score.device)", mode="eval").body
+        return node
+
+    def visit_Dict(self, node):
+        self.generic_visit(node)
+        # A key of None unpacks installation.receipt(), which holds only build fields.
+        kept = [(key, value) for key, value in zip(node.keys, node.values)
+                if key is not None and not (isinstance(key, ast.Constant) and key.value in _BUILD_FIELDS)]
+        node.keys, node.values = [k for k, _ in kept], [v for _, v in kept]
+        return node
+
+
+def _canonical(node):
+    """Like ast.dump, but without the empty fields that differ between Python versions.
+
+    Python 3.15 gives every import is_lazy=0. A lazy import sets it, so that one still counts.
+    """
+    if isinstance(node, list):
+        return "[" + ",".join(map(_canonical, node)) + "]"
+    if not isinstance(node, ast.AST):
+        return repr(node)
+    fields = ",".join(f"{name}={_canonical(value)}" for name, value in ast.iter_fields(node)
+                      if value is not None and value != [] and (name, value) != ("is_lazy", 0))
+    return f"{type(node).__name__}({fields})"
+
+
+def _find(body, name):
+    for node in body:
+        targets = node.targets if isinstance(node, ast.Assign) else []
+        if getattr(node, "name", None) == name or any(getattr(t, "id", None) == name for t in targets):
+            return node
+    raise LookupError(f"No definition of {name}")
+
+
+def fingerprint(source, qualified, *, from_first_function=False):
+    for old, new in _RENAMES:
+        source = source.replace(old, new)
+    node = ast.parse(source)
+    for name in qualified.split("."):
+        node = _find(node.body, name)
+    node = _Normalize().visit(node)
+    if from_first_function:
+        start = next(i for i, child in enumerate(node.body) if isinstance(child, ast.FunctionDef))
+        node = node.body[start:]
+    return hashlib.sha256(_canonical(node).encode()).hexdigest()
+
+
+class SharedCode(unittest.TestCase):
+    maxDiff = None
+
+    def test_shared_definitions_have_not_drifted(self):
+        actual = {}
+        for label, (path, names) in SHARED.items():
+            source = (ROOT / path).read_text(encoding="utf-8")
+            for name in names:
+                actual[f"{label}:{name}"] = fingerprint(
+                    source, name, from_first_function=(path, name) == (COMPILED, "observe_recipe"))
+        self.assertEqual(actual, FINGERPRINTS, "Shared code changed. Port the change to turian/torch2fmodel, "
+                         "then update the hash here and in its tests/test_shared_with_torchzimtohrli.py.")
+
+    def test_a_change_shows_and_a_comment_does_not(self):
+        source = 'def f(x):\n    """Doc."""\n    return x > 0\n'
+        same = "def f(x):\n    # Another comment.\n    return x > 0\n"
+        self.assertEqual(fingerprint(source, "f"), fingerprint(same, "f"))
+        self.assertNotEqual(fingerprint(source, "f"), fingerprint(source.replace(">", ">="), "f"))
+
+
+if __name__ == "__main__":
+    unittest.main()

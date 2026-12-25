@@ -11,7 +11,6 @@ sandbox fetches the audio and is terminated after at most 900 seconds. Without
 """
 
 import argparse
-import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -20,16 +19,6 @@ sys.path.append(str(Path(__file__).resolve().parent))
 import cuda_audit as audit
 
 TIMEOUT = 900
-# The versions of tools/cuda_audit.py. The editable install needs uv-build, the Google build setuptools.
-PACKAGES = (
-    "torchmetrics==1.9.0",
-    "pytest==9.2.0",
-    "packaging==26.4",
-    "numpy==2.5.5",
-    "scipy==1.18.1",
-    "uv-build==0.13.13",
-    "setuptools==84.2.1",
-)
 
 
 def main():
@@ -52,38 +41,17 @@ def main():
 
 
 def run(args, archive, extra):
-    import modal
-
-    image = (
-        modal.Image.from_registry(audit.IMAGE)
-        .env({"PIP_BREAK_SYSTEM_PACKAGES": "1", "DEBIAN_FRONTEND": "noninteractive"})
-        .run_commands(
-            "set -eu; apt-get update && apt-get install -y --no-install-recommends "
-            "g++ python3-dev curl ca-certificates && rm -rf /var/lib/apt/lists/*"
-        )
-        .pip_install(*PACKAGES)
-        .run_commands(audit._BUILD_PYOHRLI_CMD)
-        .add_local_file(archive, remote_path="/inputs/source.tar.gz")
-        .add_local_file(args.manifest, remote_path="/inputs/manifest.json")
+    image = audit.modal_image(archive, (
+        "set -eu; apt-get update && apt-get install -y --no-install-recommends "
+        "g++ python3-dev curl ca-certificates && rm -rf /var/lib/apt/lists/*"
+    )).add_local_file(args.manifest, remote_path="/inputs/manifest.json")
+    observer = ["python", "-u", "tools/verification/observe_fsd50k.py", "/inputs/manifest.json",
+                "--pyohrli-dir", audit.PYOHRLI_DIR, *extra]
+    return audit.modal_exec(
+        image, "torchzimtohrli-fsd50k-observer", "L4", TIMEOUT,
+        lambda ids: f"{ids} commit={args.commit} image={audit.IMAGE}",
+        observer,
     )
-    app = modal.App("torchzimtohrli-fsd50k-observer")
-    with modal.enable_output(), app.run():
-        sandbox = modal.Sandbox.create("sleep", str(TIMEOUT), app=app, image=image, gpu="L4",
-                                       cpu=(4, 4), memory=(16384, 16384), timeout=TIMEOUT)
-        try:
-            print(f"app={app.app_id} sandbox={sandbox.object_id} commit={args.commit} image={audit.IMAGE}",
-                  flush=True)
-            observer = ["python", "-u", "tools/verification/observe_fsd50k.py", "/inputs/manifest.json",
-                        "--pyohrli-dir", audit.PYOHRLI_DIR, *extra]
-            process = sandbox.exec("sh", "-c", (
-                "set -eu; exec 2>&1; mkdir -p /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
-                "python -m pip install -q --no-deps --no-build-isolation --no-index -e .; "
-                f"exec {shlex.join(observer)}"))
-            for line in process.stdout:
-                print(line, end="", flush=True)
-            return process.wait()
-        finally:
-            sandbox.terminate()
 
 
 if __name__ == "__main__":
