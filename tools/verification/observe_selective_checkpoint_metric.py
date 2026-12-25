@@ -88,7 +88,9 @@ def observe_recipe(raw):
     if recipe["schema"] != "selective-checkpoint-metric-recipe-v1":
         raise ValueError(f"Unsupported recipe {recipe['schema']!r}")
     generator = torch.Generator().manual_seed(recipe["seed"])
-    target = _noise((2, recipe["samples"]), generator)
+    # A tone in noise: white noise in white noise scores a distance near zero.
+    time = torch.arange(recipe["samples"]) / 48_000
+    target = (0.5 * torch.sin(2 * torch.pi * 1000 * time)).repeat(2, 1)
     preds = target + 0.4 * _noise((2, recipe["samples"]), generator)
     # The run without a checkpoint goes first, so it also builds any cached tables.
     results = [{"name": case["name"],
