@@ -10,6 +10,11 @@ verification run. We keep them outside the wheel and source distribution.
 by commit separately from the wheel under test. The verifier supplies the
 inputs and checks the observations against its own expectations.
 
+`observe_sum_order.py` returns the fused and rolling CUDA paths on frames
+that the verifier supplies, to compare the
+[order of additions](https://github.com/turian/torchzimtohrli/issues/491) with
+Google's.
+
 We check the installed files and wheel identity in `verify_wheel.py` before
 loading the scorer. We record device use in `odaq_device.py` and return paths,
 lengths and prefix costs in `observe_walk.py`. The separate `observe_ranks.py`

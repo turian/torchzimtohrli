@@ -6,7 +6,7 @@ import torch
 from benchmarks.cuda_walk import _check, _time
 from test_alignment import _prefix, _walk
 from test_cuda import _DeviceWatch
-from torchzimtohrli import _alignment
+from torchzimtohrli import _alignment, _cuda_fused
 from torchzimtohrli._alignment import _cuda_walk as cuda_walk
 from torchzimtohrli._alignment import align, alignment_trace
 
@@ -76,13 +76,16 @@ def test_fused_alignment_rejects_changed_axial_tie_and_recovers(monkeypatch):
     expected = align(a, b)
     assert expected[0][0, :4].tolist() == [[0, 0], [1, 1], [2, 1], [3, 1]]
     _check(expected, align(a, b, fused=True))
-    original = _alignment._reverse_start
+    original = _alignment._local_grid
 
-    def early(n, k, lo):
-        return original(n, k, lo) - int(k == 3)
+    def shifted(reference, estimate):
+        # Give one cell the delta of the neighbouring estimate frame.
+        grid = original(reference, estimate)
+        grid[estimate[:, 1, 0] == 1, 2, 1] = 1
+        return grid
 
     with monkeypatch.context() as fault:
-        fault.setattr(_alignment, "_reverse_start", early)
+        fault.setattr(_alignment, "_local_grid", shifted)
         wrong, lengths = align(a, b, fused=True)
         assert wrong[0, :4].tolist() == [[0, 0], [1, 1], [1, 2], [1, 3]]
         assert torch.equal(lengths, expected[1]) and torch.equal(wrong[1], expected[0][1])
@@ -93,7 +96,7 @@ def test_fused_alignment_rejects_changed_axial_tie_and_recovers(monkeypatch):
         _check(expected, align(a.detach().requires_grad_(), b, fused=True))
         _check(expected, align(a[..., :1], b[..., :1], fused=True))
         # A one-cell batch shortfall splits across bounded walks; a single-lane
-        # shortfall must switch to rolling before the faulty reversal.
+        # shortfall must switch to rolling before the faulty grid.
         fault.setattr(_alignment, "_MAX_GRID_CELLS", 2 * 4 * 4 - 1)
         chunked_wrong, chunked_lengths = align(a, b, fused=True)
         assert torch.equal(chunked_wrong, wrong) and torch.equal(chunked_lengths, lengths)
@@ -136,3 +139,40 @@ def test_all_prefixes_and_first_edge_against_scalar_walk(rows, cols):
         assert lengths[lane] == len(path)
         assert paths[lane, :len(path)].tolist() == path
         assert not paths[lane, len(path):].any()
+
+
+def _order_tie():
+    """Frames where adding the same squares in another order changes the path."""
+    words = """
+        3f28a547 3ec5a511 415ac7f9 4156927d 419e917f 4052d0bd 3ff7f212 40949ae5
+        3faf69c5 3fe43997 41759af1 412a2b9b 3f576be2 4182b317 41934cce 40c5cd8d
+        418c0ece 416c39f0 410c2c0a 413fe5d6 40a91c69 40913d4c 404800da 40611538
+    """.split()
+    palette = torch.tensor([int(word, 16) for word in words]).int().view(torch.float32).view(3, 8)
+    palette = torch.nn.functional.pad(palette, (0, 120))
+    return palette[[1, 0, 1, 0, 1]][None], palette[[1, 1, 2, 2, 1]][None]
+
+
+@cuda
+@pytest.mark.parametrize("fused", [False, True])
+def test_addition_order_tie_follows_the_cpu_path(fused):
+    a, b = _order_tie()
+    paths, lengths = align(a.cuda(), b.cuda(), fused=fused)
+    assert paths[0, : lengths[0]].tolist() == [[0, 0], [1, 1], [2, 1], [3, 2], [4, 3]]
+
+
+@cuda
+def test_both_cuda_sums_add_in_googles_order():
+    generator = torch.Generator().manual_seed(491)
+    a, b = torch.rand((2, 3, 24, 128), generator=generator) * 30 - 15
+    squares = (a[:, 1:, None] - b[:, None, 1:]).double().square()
+    totals = [squares[..., lane].clone() for lane in range(4)]
+    for k in range(4, 128):
+        totals[k % 4] += squares[..., k]
+    expected = (totals[0] + totals[2]) + (totals[1] + totals[3])
+    powered = expected.cuda().pow_(_alignment._POWER)
+    assert torch.equal(_alignment._local_grid(a.cuda(), b.cuda())[:, 1:, 1:], powered)
+    diff = (a[:, 1:, None] - b[:, None, 1:]).double().cuda()
+    assert torch.equal(_alignment._google_sum(diff).cpu(), expected)
+    # Torch's own sum differs on these cells, so the check can fail.
+    assert not torch.equal(squares.cuda().sum(dim=-1).cpu(), expected)
