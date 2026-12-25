@@ -214,7 +214,11 @@ def float32_ulp_distance(hex_a: str, hex_b: str) -> int | None:
 
 
 def nsim_ulp_distance(dist_hex_a: str, dist_hex_b: str) -> int | None:
-    """Return unsigned IEEE-754 binary32 ULP distance on NSIM = float32(1.0 - d), or None."""
+    """Return unsigned IEEE-754 binary32 ULP distance on NSIM = float32(1.0 - d), or None.
+
+    The value is exact only when NSIM is at least 0.5. Below that, binary32 is finer
+    than the step of d, so the recovered NSIM is not the scorer's own.
+    """
     val_a = hex_to_float32(dist_hex_a)
     val_b = hex_to_float32(dist_hex_b)
     if not (math.isfinite(val_a) and math.isfinite(val_b)):
