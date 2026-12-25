@@ -53,8 +53,9 @@ class _Coefficients(NamedTuple):
 def _exp_f32(value: Tensor) -> Tensor:
     # CPU SLEEF and CUDA expf can miss the binary32 exp by up to two steps,
     # which cancellation in 1 - weight magnifies to 128 steps. Keep the input
-    # arithmetic in float32 and round back before the next op, matching C++
-    # ChunkedAnalyzer's std::exp(float) and 1.0f - weight_value.
+    # arithmetic in float32 and round back before the next op. This gives the
+    # bits of C++ ChunkedAnalyzer's std::exp(float) at the 564 window offsets,
+    # not at every binary32 input (see docs/filterbank.md).
     return value.double().exp().float()
 
 
