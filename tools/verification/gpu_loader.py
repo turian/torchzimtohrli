@@ -1,6 +1,7 @@
 """Observe one installed wheel in a fresh CUDA process. The verifier judges the record."""
 
 import collections
+import contextlib
 from hashlib import sha256
 import importlib.metadata
 import json
@@ -41,6 +42,35 @@ def binary_format(data):
     return "unknown"
 
 
+def counted(counts, name, function):
+    """Count under ``name`` each call of ``function`` that returns."""
+    def invoke(*args, **kwargs):
+        value = function(*args, **kwargs)
+        counts[name] += 1
+        return value
+
+    return invoke
+
+
+@contextlib.contextmanager
+def watched(extra=dict):
+    """Record every module that PyTorch loads, with ``extra()``, and count its kernels' launches."""
+    import torch.cuda._utils as cuda_utils
+
+    modules, counts, load = [], collections.Counter(), cuda_utils._cuda_load_module
+
+    def record_load(binary, names):
+        functions = load(binary, names)
+        modules.append({
+            "names": list(names), **extra(), "sha256": sha256(binary).hexdigest(),
+            "artifact_format": binary_format(binary),
+        })
+        return {name: counted(counts, name, functions[name]) for name in names}
+
+    with patch.object(cuda_utils, "_cuda_load_module", record_load):
+        yield modules, counts
+
+
 def operands():
     # Exact binary32 samples. Lane one is identical, the others differ.
     t = torch.arange(3 * 5640, dtype=torch.int64).reshape(3, 5640)
@@ -52,7 +82,6 @@ def operands():
 
 
 def observe(wheel):
-    import torch.cuda._utils as cuda_utils
     from cuda.bindings import driver, nvrtc
 
     wheel_hash = installed_wheel(wheel)
@@ -64,27 +93,8 @@ def observe(wheel):
     nv_status, major, minor = nvrtc.nvrtcVersion()
     if status != 0 or nv_status != 0:
         raise RuntimeError(f"version queries failed: {status}, {nv_status}")
-    modules = []
     calls = {}
-    counts = collections.Counter()
-    load = cuda_utils._cuda_load_module
     drive = _api.drive
-
-    def counted(name, function):
-        def invoke(*args, **kwargs):
-            value = function(*args, **kwargs)
-            counts[name] += 1
-            return value
-
-        return invoke
-
-    def record_load(binary, names):
-        functions = load(binary, names)
-        modules.append({
-            "names": list(names), "device": torch.cuda.current_device(),
-            "sha256": sha256(binary).hexdigest(), "artifact_format": binary_format(binary),
-        })
-        return {name: counted(name, functions[name]) for name in names}
 
     def call(name, function, *args, **kwargs):
         counts.clear()
@@ -104,8 +114,8 @@ def observe(wheel):
 
     pair = operands()
     preds, target = [x.cuda(device) for x in pair]
-    with patch.object(cuda_utils, "_cuda_load_module", record_load), patch.object(
-        _api, "drive", counted("drive", drive)
+    with watched(lambda: {"device": torch.cuda.current_device()}) as (modules, counts), patch.object(
+        _api, "drive", counted(counts, "drive", drive)
     ):
         fused = call("explicit", zimtohrli, preds, target, backend="cuda_fused")
         auto = call("auto", zimtohrli, preds, target, backend="auto")
