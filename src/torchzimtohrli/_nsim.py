@@ -11,9 +11,35 @@ import torch
 from torch import Tensor
 from torch.autograd import forward_ad
 
-from ._inputs import _cuda_device_guard, _is_batched, _is_vmap_tensor
+from ._inputs import _compiler_disable, _cuda_device_guard, _is_batched, _is_vmap_tensor
 
 STRUCTURE_FLOOR = 0.6325126087671703
+
+# Below PyTorch's parallel grain of 32,768, and a multiple of every vector width.
+_POW_BLOCK = 16_384
+
+# The CUDA form of _loop_trailing_sum: one thread per line of [before, length, after],
+# with the same binary32 additions and subtractions in the same order.
+_SUM_SOURCE = r"""
+extern "C" __global__ void trailing_sum(
+    const float* values, float* output, int lines, int length, int after, int width
+) {
+    int line = blockIdx.x * blockDim.x + threadIdx.x;
+    if (line >= lines) return;
+    int start = line / after * length * after + line % after;
+    const float* v = values + start;
+    float* out = output + start;
+    float running = v[0];
+    out[0] = running;
+    for (int t = 1; t < length; ++t) {
+        running += v[t * after];
+        out[t * after] = running;
+    }
+    // Descending, so the prefix that we subtract is still in place.
+    for (int t = length - 1; t >= width; --t)
+        out[t * after] -= out[(t - width) * after];
+}
+"""
 
 
 def _is_mapped(tensor: Tensor) -> bool:
@@ -40,41 +66,72 @@ def _window_sum(values: Tensor, width: int, dim: int, *, leading: bool) -> Tenso
     return padded.unfold(dim, window, 1).sum(dim=-1)
 
 
+def _loop_trailing_sum(values: Tensor, width: int, dim: int) -> Tensor:
+    prefix = torch.stack(tuple(accumulate(values.unbind(dim))), dim=dim)
+    if width >= values.size(dim):
+        return prefix
+    head = prefix.narrow(dim, 0, width)
+    tail = prefix.narrow(dim, width, values.size(dim) - width)
+    past = prefix.narrow(dim, 0, values.size(dim) - width)
+    return torch.cat((head, tail - past), dim=dim)
+
+
+def _kernel_trailing_sum(values: Tensor, width: int, dim: int) -> Tensor:
+    from ._cuda_fused import _kernels
+
+    (trailing_sum,) = _kernels(values.device, nsim=True)
+    # A kernel reads memory and misses a lazy negation mark.
+    values = values.resolve_neg().contiguous()
+    output = torch.empty_like(values)
+    length = values.size(dim)
+    after = math.prod(values.shape[dim + 1 :])
+    lines = values.numel() // length
+    trailing_sum(
+        grid=((lines + 255) // 256, 1, 1), block=(256, 1, 1),
+        args=[values, output, lines, length, after, min(width, length)],
+    )
+    return output
+
+
 class _TrailingSum(torch.autograd.Function):
     generate_vmap_rule = True
 
     @staticmethod
-    def forward(values: Tensor, width: int, dim: int) -> Tensor:
+    def forward(values: Tensor, width: int, dim: int, fused: bool) -> Tensor:
         # Keep the left-to-right float32 prefix-sum subtraction of Google C++
         # WindowMean (cpp/zimt/zimtohrli.h:395-481). Widening or switching to a
         # direct active-window sum changes prefix rounding; on the reported
         # 17-second valid-audio witness, direct active-window summation
         # differed from pinned Google C++ by 4.77e-7 (torchzimtohrli#289).
         with _cuda_device_guard(values.device):
-            prefix = torch.stack(tuple(accumulate(values.unbind(dim))), dim=dim)
-            if width >= values.size(dim):
-                return prefix
-            head = prefix.narrow(dim, 0, width)
-            tail = prefix.narrow(dim, width, values.size(dim) - width)
-            past = prefix.narrow(dim, 0, values.size(dim) - width)
-            return torch.cat((head, tail - past), dim=dim)
+            # Under vmap a tensor has no memory of its own to hand to a kernel.
+            if (
+                fused
+                and values.is_cuda
+                and values.dtype == torch.float32
+                and 0 < values.numel() < 2**31
+                and not _is_mapped(values)
+            ):
+                return _kernel_trailing_sum(values, width, dim)
+            return _loop_trailing_sum(values, width, dim)
 
     @staticmethod
     def setup_context(ctx, inputs, output) -> None:
-        _, width, dim = inputs
+        _, width, dim, _ = inputs
         ctx.width = width
         ctx.dim = dim
 
     @staticmethod
-    def backward(ctx, grad_output: Tensor) -> tuple[Tensor, None, None]:
+    @_compiler_disable
+    def backward(ctx, grad_output: Tensor) -> tuple[Tensor, None, None, None]:
         # Differentiate strictly over the local window so large or non-finite
         # gradients at causally disconnected frames cannot cancel or poison.
         with _cuda_device_guard(grad_output.device):
-            return _window_sum(grad_output, ctx.width, ctx.dim, leading=True), None, None
+            return _window_sum(grad_output, ctx.width, ctx.dim, leading=True), None, None, None
 
     @staticmethod
     def jvp(
-        ctx, grad_values: Tensor | None, _grad_width: None, _grad_dim: None
+        ctx, grad_values: Tensor | None, _grad_width: None, _grad_dim: None, _grad_fused: None
     ) -> Tensor | None:
         if grad_values is None:
             return None
@@ -84,7 +141,7 @@ class _TrailingSum(torch.autograd.Function):
             return _window_sum(grad_values, ctx.width, ctx.dim, leading=False)
 
 
-def _trailing_sum(values: Tensor, width: int, dim: int) -> Tensor:
+def _trailing_sum(values: Tensor, width: int, dim: int, *, fused: bool = False) -> Tensor:
     if width < 0:
         raise ValueError("width must be non-negative")
     dim = dim + values.ndim if dim < 0 else dim
@@ -92,7 +149,7 @@ def _trailing_sum(values: Tensor, width: int, dim: int) -> Tensor:
         return values.clone()
     if width == 0:
         return values * 0
-    return _TrailingSum.apply(values, width, dim)
+    return _TrailingSum.apply(values, width, dim, fused)
 
 
 def _sqrt_f32(values: Tensor) -> Tensor:
@@ -110,7 +167,18 @@ def _pow(values: Tensor, exponent: float) -> Tensor:
     # float64 operands keep the binary64 exponent. A 0-dim CPU tensor serves
     # every device, so we pin it against torch.set_default_device.
     dtype = torch.float64 if values.dtype == torch.float64 else torch.float32
-    return values.pow(torch.tensor(exponent, dtype=dtype, device="cpu"))
+    power = torch.tensor(exponent, dtype=dtype, device="cpu")
+    # On CPU, PyTorch raises most elements with a vector routine and the
+    # leftovers of each thread's share with std::pow, which can differ in the
+    # last bit. A large batch splits over threads, so the same element could
+    # get another value than when its pair is scored alone. One thread per
+    # block leaves no leftovers in our [lanes, steps, 128] tensors. Under
+    # torch.func.vmap, numel() counts one mapped example, so this does not
+    # cover a large mapped batch of small examples.
+    if values.is_cuda or values.numel() <= _POW_BLOCK:
+        return values.pow(power)
+    blocks = values.flatten().split(_POW_BLOCK)
+    return torch.cat([block.pow(power) for block in blocks]).view_as(values)
 
 
 def _sqrt(values: Tensor) -> Tensor:
@@ -244,6 +312,7 @@ def nsim(
     trace: dict[str, Tensor] | None = None,
     step_similarity_out: Tensor | None = None,
     validate_operands: bool = False,
+    fused: bool = False,
 ) -> Tensor:
     """Return one similarity per lane using ordered path coordinates [L,P,2].
 
@@ -257,6 +326,9 @@ def nsim(
     On production CUDA (``validate_operands=False``), no scalar reads occur;
     out-of-bounds lanes are masked before ``gather`` and yield ``NaN``, with
     ``NaN`` derivatives of every order with respect to ``reference`` and ``estimate``.
+
+    ``fused=True`` takes the window sums in one CUDA kernel each, with the same bits.
+    CPU, binary64 and mapped tensors keep the recorded operations.
     """
     lanes, frames_a, frames_b, steps, bins = _validate_nsim_metadata(
         reference,
@@ -282,6 +354,7 @@ def nsim(
             trace=trace,
             step_similarity_out=step_similarity_out,
             validate_operands=validate_operands,
+            fused=fused,
         )
 
 
@@ -301,6 +374,7 @@ def _nsim_impl(
     trace: dict[str, Tensor] | None,
     step_similarity_out: Tensor | None,
     validate_operands: bool,
+    fused: bool,
 ) -> Tensor:
     invalid_lengths = (lengths < 0) | (lengths > steps)
     # Test is_compiling first: torch.compile cannot trace the mapped check.
@@ -356,8 +430,10 @@ def _nsim_impl(
     reciprocal = area.double().reciprocal().to(reference.dtype)[:, None, None]
 
     def mean(values: Tensor) -> Tensor:
-        rows = _trailing_sum(values, step_window, 1)
-        windows = _trailing_sum(rows, channel_window, 2)
+        # Pass the keyword only when set, so that a replacement may take three arguments.
+        options = {"fused": True} if fused else {}
+        rows = _trailing_sum(values, step_window, 1, **options)
+        windows = _trailing_sum(rows, channel_window, 2, **options)
         return (windows * reciprocal).masked_fill(~valid, 0)
 
     mean_a, mean_b = mean(a), mean(b)
@@ -396,7 +472,11 @@ def _nsim_impl(
             structure=structure.masked_fill(~valid, 0),
             pre_clamp=pre_clamp,
         )
-    similarity = pre_clamp.clamp(0, 1)
+    # Exact NSIM never exceeds 1 (Cauchy-Schwarz and the AM-GM inequality), so the
+    # clamp only removes binary32 rounding. Keep its value, but differentiate the
+    # unclamped similarity: Torch 2.14 and later give the clamp a zero slope at 1,
+    # which silently erased the whole gradient of a small degradation.
+    similarity = pre_clamp.clamp(0, 1).detach() + (pre_clamp - pre_clamp.detach())
     if not host_checked:
         return _nan_lanes(similarity, invalid_lanes, reference, estimate)
     return similarity

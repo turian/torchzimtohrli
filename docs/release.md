@@ -10,7 +10,8 @@ CI discards its archives. Public release needs a retained wheel and sdist, indep
 
 We compare the [GPU manifest](../src/torchzimtohrli/gpu-capabilities.json)
 with the expected bytes in both the wheel and the source archive.
-The custom tier lists the bank, fir, resonate and walk kernels compiled with NVRTC.
+The custom tier lists the bank, bank_adjoint, fir, local_grid, resonate,
+resonate_adjoint, trailing_sum and walk kernels compiled with NVRTC.
 We check the pinned wheel independently in
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/issues/300).
 Only runtime observations establish which code actually ran.
@@ -86,6 +87,16 @@ in the primary manifest and require identical original observations for
 the sdist and wheel on each interpreter. We check the deliberate tie fault and the
 restored execution. For workflows that include the extra Torch 2.15
 step we also require that step to pass on the shared interpreter.
+That step logs one `INSTALLED_WHEEL` receipt. We require Torch 2.15.0+cpu, the
+TorchMetrics version in the commit's `uv.lock`, and the primary manifest's
+commit, interpreter, manifest and wheel digests, module count and test counts.
+One earlier revision ran the step without the receipt, and there we check only
+that the step passed. We read workflow and lock files from the local checkout,
+so we run the command inside a clone that holds the commit. A missing Git
+object blocks the check. GitHub may serve only a combined log per job. A
+missing combined log fails with `expected one job log`. A failed step fails
+the run, so the check stops first with `concluded failure`. A skipped step in
+a successful job fails with `did not pass`.
 The historical log reader reports step completion separately from the
 primary manifest. It cannot recover any discarded package bytes.
 
@@ -139,10 +150,12 @@ execution, we run four standalone GPU checks and record their run IDs and
 environments alongside the qualification receipts:
 
 1. **Multi-architecture SASS/CUBIN sweep.** We run
-   `tools/modal_cuda.py --gpu <T4|A100|A10G|L40S|H100|B200|RTX_PRO_6000>`
+   `tools/modal_cuda.py --gpu <T4|A10|A100-40GB|L40S|H200|B200|RTX-PRO-6000>`
    across the target architectures (`sm_75` through `sm_120`), verifying
    `\x7fELF` CUBIN module loads and fused-versus-eager parity across
-   `tests/test_cuda_*.py`.
+   `tests/test_cuda_*.py`. On each architecture we also run the sweep and
+   gradient [observers](../tools/verification/README.md#observe-the-cuda-gradient-kernels)
+   on the retained wheel for the [verifier's sweep](https://github.com/turian/verifyzimtohrli/blob/main/docs/gpu-sweep.md).
 2. **Older-driver / newer-NVRTC compatibility.** We test a host driver older
    than the bundled NVRTC within the same CUDA major release (for example,
    driver `580` / CUDA `13.0` with NVRTC `13.2.x` on H200), together with a
@@ -151,9 +164,15 @@ environments alongside the qualification receipts:
    `initcheck` and `synccheck`) with `PYTORCH_NO_CUDA_MEMORY_CACHING=1` and a
    fail-closed out-of-bounds negative control.
 4. **Multi-GPU device and stream isolation.** We run `tests/test_cuda_multigpu.py`
-   on a multi-GPU host (`2×L40S` via `--gpu L40S:2`) with CUPTI device and
+   on a multi-GPU host (`2×L40S` via `--gpu L40S:2 -- tests/test_cuda_multigpu.py`) with CUPTI device and
    stream-ID assertions. Our recorded pairs (L4 and L40S) have no NVLink, so NVLink
    pairs with peer access enabled are untested.
+
+### Search for differences from Google
+
+Before a release, and whenever we change the pinned Google revision, we run the
+[shrinking search](../tools/pyohrli_fuzz/README.md#shorten-a-difference) on the
+commit to be released and record its verdict, Modal run and cost.
 
 We keep restricted inputs, predictions and private worker details out of public artifacts.
 

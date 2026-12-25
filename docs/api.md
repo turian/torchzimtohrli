@@ -98,7 +98,8 @@ of at least 4,096 samples when the device, NVRTC bindings and PyTorch
 loader support them. The stateful metric and reference-first helpers
 share this selection. For ordinary reverse mode we select the forward
 kernels and [two gradient kernels](filterbank.md#cuda-backward) from 256
-samples. We use ordinary PyTorch on CPU, for smaller clips, for explicit
+samples. Both cases also take the [window sum kernel](nsim.md).
+We use ordinary PyTorch on CPU, for smaller clips, for explicit
 chunking, inside saved-tensor hooks and transforms, and for forward-mode
 derivatives.
 We never move a waveform to the CPU to select an implementation.
@@ -125,7 +126,7 @@ back with a warning in four cases.
   driver version.
 - NVRTC does not support the GPU architecture (`sm_XY`).
 - A non-OOM NVRTC compilation or module load failure occurs, for either the
-  front-end, gradient or alignment walk kernels.
+  front-end, gradient, alignment walk or window sum kernels.
 - The device, driver or NVRTC query itself fails, or NVRTC returns a malformed
   version.
 
@@ -155,49 +156,66 @@ Scoring under `torch.jit.trace` raises a `RuntimeError`. A trace records tensor
 operations only, so the recorded program would skip the input range and
 finiteness checks.
 
+We compile the model and leave the scorer as it is:
+
+```python
+model = torch.compile(model)
+loss = zimtohrli(model(noisy), clean).mean()
+loss.backward()
+```
+
 Every public scoring entry point (`zimtohrli`, `zimtohrli_details`,
 `Zimtohrli.forward`, and the internal update and compute
 helpers invoked through `Zimtohrli._wrap_update` and `Zimtohrli._wrap_compute`,
 as well as internal `_api.distance` and `_api.distance_batch`)
-is also decorated with `@torch.compiler.disable`. Under
+is also decorated with `@torch.compiler.disable`. So are our custom backward
+functions and the metric's `reset`, `merge_state`, `sync` and `unsync`. Under
 `torch.compile(..., fullgraph=False)` (the default), outer model and loss
 operations compile around a clean graph break while torchzimtohrli executes
-eagerly with bitwise forward and backward parity. With `fullgraph=True`,
+eagerly with bitwise forward and backward parity, also in a compiled training
+step that calls `backward()`. A compiled model may round its own output
+differently from the eager model, and our score then differs too. With `fullgraph=True`,
 compiled user code that calls a scoring entry point raises
 `torch._dynamo.exc.Unsupported`, naming the disabled boundary. Compiling an
 entry point itself, as in `torch.compile(zimtohrli, fullgraph=True)`, leaves
 nothing to trace: PyTorch 2.13 and later raise `RuntimeError` ("found no
 compiled frames"), 2.7 to 2.12 run it eagerly without an error, and releases
 before 2.7 raise `torch._dynamo.exc.Unsupported`.
+With `mode="reduce-overhead"` on CUDA, PyTorch reuses the memory of a compiled
+function's outputs, so we call `.clone()` on any output we keep for a later step.
+`zimtohrli_to_mos` is plain tensor arithmetic and does compile. Its check for
+negative or non-finite distances then does not run.
 We never unroll recurrences or contract floating-point operations, and no
 global precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
 
-**Known limit: before PyTorch 2.12, a compiled Jacobian can be silently zero.**
-On these versions, do not apply `torch.compile` to a `torch.func.jacrev` or
-`torch.func.vjp` call that reaches our score. Use PyTorch 2.12 or later, leave
-that call uncompiled, or take the gradient of a scalar loss with
-`torch.func.grad`.
+**Before PyTorch 2.12, we refuse a compiled Jacobian.** There, `torch.compile`
+around a `torch.func.jacrev` or `torch.func.vjp` call that reaches our score
+raises `RuntimeError`. PyTorch could return zeros from such a call without an
+error, as in `torch.compile(torch.func.jacrev(lambda a: 1 - zimtohrli(a, target)))`. Use
+PyTorch 2.12 or later, or take the gradient of a scalar loss with
+`loss.backward()` or `torch.func.grad`. We do not refuse those, or
+`torch.func.hessian`. Otherwise keep the whole derivative out of `torch.compile`:
+the `jacrev` or `vjp` call, and also the function that `vjp` returns.
 
-- With more arithmetic after the score, as in
-  `torch.compile(torch.func.jacrev(lambda a: 1 - zimtohrli(a, target)))`, the
-  result can be all zeros, with no error.
-- With the score alone, or a model followed by the score, the result is right,
-  also when we call the same compiled function again, as long as no earlier call
-  has done the damage below.
-- After any compiled `jacrev` that reaches our score, including a right one, any
-  other compiled `jacrev` in the process can return zeros, at any input shape
-  and even if it was compiled earlier and was right. This includes `jacrev` of
-  the score alone. `torch._dynamo.reset()` restores them until the next such
-  call.
-
-The fault is in PyTorch, where a graph break inside such a call can trigger it
-without our package. We raise no error. While our score runs, we cannot see
-whether arithmetic follows it, so an error would also stop calls that return
-the right result, and it would not protect later calls. We measured on CPU with
-`backend="aot_eager"`: 2.6.0, 2.7.1 and 2.8.0 to 2.11.0 showed the limit and
-2.12.0, 2.13.0 and
-2.14.1 did not. We did not measure CUDA or versions before 2.6.0.
+- **What we measured.** On CPU with `backend="aot_eager"`, PyTorch 2.6.0 to 2.11.0
+  returned zeros without our check, and 2.12.0 did not. On 2.4.0 our tests require
+  our error, but we have not measured whether it would return zeros. We have not
+  measured 2.5, CUDA or the default compiler backend.
+- **Cause.** The fault is in PyTorch. Our score runs outside the compiled graph,
+  and PyTorch then compiles the second half of `jacrev` on its own, without the
+  history it needs. A graph break in any other code has the same effect.
+- **We also refuse calls that could be right,** such as `jacrev` of the score
+  alone. While our score runs, we cannot see what follows it.
+- **After the error,** call `torch._dynamo.reset()` before you compile another
+  `jacrev` or `vjp` in that process. Until then PyTorch can return zeros for it,
+  even if it does not use torchzimtohrli.
+- **What we cannot catch.** If `torch.func.vjp` runs uncompiled but the function
+  it returns runs inside `torch.compile`, the gradient can still be zero without
+  an error. Our score has already run, so we cannot raise. This includes
+  `torch.compiler.disable` on the `torch.func.vjp` call alone, inside a compiled
+  function. Disable one function that makes both calls instead.
+- torchzimtohrli 0.9.5 and earlier raise no error.
 
 ## Shapes and units
 
@@ -321,8 +339,9 @@ and use `F` allocated frames per waveform.
 - The combined input and the drive each contain `2*L*T` float32 values.
   At the forward limits each uses 187.5 MiB. The two unscaled spectra
   together use `2*L*F*128*4` bytes, about 42.6 MiB at 681 frames.
-- We compute at most one diagonal of `L*F*128` binary64 differences at
-  once. The fused CUDA walk also stores `8*L_c*F*F` bytes of local costs
+- The rolling walk computes at most one diagonal of `L*F*128` binary64
+  differences at once. The fused CUDA walk instead fills its grid in one
+  kernel from the float32 frames. It stores `8*L_c*F*F` bytes of local costs
   per launch up to 226.45 MiB. For up to 28 lanes above this cap, we
   split the lanes into bounded balanced chunks of `L_c` lanes and release
   each grid before the next chunk. We keep the rolling PyTorch walk for
@@ -477,13 +496,19 @@ every rank enters the collective even when only a subset of ranks called
 `compute()` caching remains intact.
 
 With `dist_sync_on_step=True`, every `forward()` call synchronizes too, so every
-rank must make the same `forward()` and `compute()` calls in the same order. If one
-rank rejects a batch, catches the error and carries on, its next synchronization
-pairs with a different step on the other ranks. Later step means, and even
-`compute()`, can then be wrong without an error, or a rank can wait for the others
-until the process group times out. We therefore check inputs before
-`forward()` and agree across ranks to skip a step, or let the error stop the whole
-run. During evaluation with the default `dist_sync_on_step=False`, a rank may skip
+rank must make the same `forward()` and `compute()` calls in the same order. Before
+each synchronization the ranks compare how many `forward()` calls they have made
+and whether each is inside one. If `forward()` rejects a batch on one rank and that
+rank carries on, to another `forward()` or to `compute()`, every rank raises
+`RuntimeError` at the next synchronization. The metric refuses every later one,
+and `reset()` does not clear this, so continuing needs a newly constructed metric.
+The comparison has limits. It cannot see a batch that a rank skips
+before calling `forward()`: step means can then be wrong without an error until the
+counts differ at a later synchronization. It does not run with a custom
+`dist_sync_fn`. A rank that stops calling the metric still leaves the others waiting
+until the process group times out. We therefore check inputs before `forward()` and
+agree across ranks to skip a step, or let the error stop the whole run. During
+evaluation with the default `dist_sync_on_step=False`, a rank may skip
 a batch: only `compute()` synchronizes, and it averages the waveforms that were
 accumulated.
 
@@ -523,6 +548,18 @@ affects calls made from backward hooks. Any
 `torch.autograd.Function.backward` also sees an active graph task and skips
 persistent state updates (`forward` still returns the batch mean, while
 `update` is a no-op).
+
+Selective activation checkpointing (`context_fn`) hands saved results to
+operations by their order. While it is active, we run a direct `update`,
+`compute()` outside `forward` and the copies of the running totals outside
+dispatch modes, so the policy does not see them. Your own `TorchDispatchMode`
+does not see them either during that time. The
+scorer in `forward` stays visible to the policy and modifies some of its own
+tensors in place. A policy that saves those raises an error in backward.
+
+A `compute()` inside a checkpointed region reads the totals again on
+recomputation. We do not change the metric between the forward and backward pass
+if the gradient depends on that value.
 
 This guard covers only counting a batch. `merge_state`, `reset` and
 `load_state_dict` calls inside a checkpointed function run again during

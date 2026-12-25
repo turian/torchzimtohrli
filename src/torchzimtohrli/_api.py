@@ -1,15 +1,13 @@
 """Reference-first waveform scoring, with independent batch and channel lanes."""
 
 from dataclasses import dataclass
-from functools import wraps
-import sys
 
 import torch
 from torch import Tensor
 
 from ._alignment import align
 from ._filterbank import frame_energy
-from ._inputs import _autocast_disabled, _cuda_device_guard, prepare_pair
+from ._inputs import _autocast_disabled, _compiler_disable, _cuda_device_guard, prepare_pair
 from ._nsim import nsim, reduce_channels
 from ._perceptual import perceptual, scale_pair
 from ._resonator import drive
@@ -142,13 +140,31 @@ def _score(
                     paths, lengths = align(scaled_a, scaled_b)
             else:
                 paths, lengths = align(scaled_a, scaled_b)
+        options = {}
+        if backend == "cuda_fused" and scaled_a.is_cuda:
+            from ._cuda_fused import (
+                _KernelLoadError,
+                _kernels,
+                _record_load_failure,
+                _strict_cuda_fused,
+                _warn_fallback_once,
+            )
+
+            try:
+                _kernels(scaled_a.device, nsim=True)
+                options["fused"] = True
+            except _KernelLoadError as exc:
+                if not auto or _strict_cuda_fused():
+                    raise
+                _record_load_failure(scaled_a.device, str(exc))
+                _warn_fallback_once(scaled_a.device, str(exc))
         if diagnostics:
             step_similarity = paths.new_full(paths.shape[:-1], float("nan"), dtype=torch.float64)
             similarity = nsim(
-                scaled_a, scaled_b, paths, lengths, step_similarity_out=step_similarity
+                scaled_a, scaled_b, paths, lengths, step_similarity_out=step_similarity, **options
             )
         else:
-            similarity = nsim(scaled_a, scaled_b, paths, lengths)
+            similarity = nsim(scaled_a, scaled_b, paths, lengths, **options)
         distances = (1 - similarity).reshape(batch, channels)
         if not torch.isfinite(distances).all():
             raise FloatingPointError("nonfinite channel distance")
@@ -188,50 +204,6 @@ def _distance(
         distances, _ = _score(a, b)
         result = reduce_channels(distances, reduction)
         return result if batched else result[0]
-
-
-_COMPILE_DISABLE_REASON = (
-    "torchzimtohrli executes eagerly to preserve its exact numerical profile "
-    "and CUDA kernel dispatch"
-)
-
-
-def _skip_code_recursively(code) -> None:
-    """Skip wrapper and callees in C++ eval_frame without importing torch._dynamo."""
-    dynamo_c = getattr(torch._C, "_dynamo", None)
-    eval_frame = getattr(dynamo_c, "eval_frame", None)
-    set_strategy = getattr(eval_frame, "set_code_exec_strategy", None)
-    strategy_cls = getattr(eval_frame, "_FrameExecStrategy", None)
-    action_cls = getattr(eval_frame, "_FrameAction", None)
-    if set_strategy is not None and strategy_cls is not None and action_cls is not None:
-        set_strategy(code, strategy_cls(action_cls.SKIP, action_cls.SKIP))
-
-
-def _compiler_disable(fn):
-    """Disable TorchDynamo lazily so importing torchzimtohrli never imports torch._dynamo."""
-    disabled = None
-
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        nonlocal disabled
-        if sys.modules.get("torch._dynamo") is not None:
-            target = disabled
-            if target is None:
-                try:
-                    target = torch.compiler.disable(fn, reason=_COMPILE_DISABLE_REASON)
-                except TypeError:
-                    target = torch.compiler.disable(fn)
-                disabled = target
-            return target(*args, **kwargs)
-        return fn(*args, **kwargs)
-
-    _skip_code_recursively(wrapper.__code__)
-    # Do not set _torchdynamo_orig_callable. torch.compile(entry_point) follows it
-    # past this wrapper and traces the scorer that the wrapper keeps eager.
-    wrapper._torchdynamo_disable = True  # type: ignore[attr-defined]
-    wrapper._torchdynamo_disable_msg = _COMPILE_DISABLE_REASON  # type: ignore[attr-defined]
-    wrapper._torchdynamo_disable_recursive = True  # type: ignore[attr-defined]
-    return wrapper
 
 
 @_compiler_disable

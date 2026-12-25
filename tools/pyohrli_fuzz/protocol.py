@@ -962,10 +962,23 @@ class PersistentPyohrliWorker:
         est_path: Path,
         num_samples: int,
         *,
+        est_samples: int | None = None,
         verify_distance: bool = False,
     ) -> CppEvalResult:
         cmd = "VERIFY_DISTANCE" if verify_distance else "EVAL"
-        resp = self._send_and_receive(cmd, str(ref_path), str(est_path), str(int(num_samples)))
+        counts = [num_samples] if est_samples is None else [num_samples, est_samples]
+        return self._evaluate(cmd, ref_path, est_path, counts)
+
+    def eval_spectra_files(
+        self, ref_path: Path, est_path: Path, ref_steps: int, est_steps: int
+    ) -> CppEvalResult:
+        """Scale, align and compare two supplied [steps, 128] perceptual spectrograms."""
+        return self._evaluate("SPECTRA", ref_path, est_path, [ref_steps, est_steps])
+
+    def _evaluate(
+        self, cmd: str, ref_path: Path, est_path: Path, counts: Sequence[int]
+    ) -> CppEvalResult:
+        resp = self._send_and_receive(cmd, str(ref_path), str(est_path), *(str(int(n)) for n in counts))
         if (
             resp.kind != "OK"
             or resp.dist_f32_hex is None

@@ -32,6 +32,7 @@ Because this harness drives Google's C++ code with adversarial inputs, any refer
 - [`branches.py`](../weekly/branches.py): Steers short inputs toward exact alignment ties, silence, onsets at frame edges, gains down to the smallest subnormal and single frames. We fail if a named branch is never reached, a path differs or a score differs by more than the triage threshold. We otherwise shorten the worst case and save it. We run it in the [weekly workflow](../../.github/workflows/weekly.yml), where GitHub's runner supplies the compiler and Google's source.
 - [`saved_cases.py`](saved_cases.py): Saves comparisons as recipes that rebuild their inputs, and counts the comparisons that ran.
 - [`replay.py`](../weekly/replay.py): Rebuilds saved comparisons and scores them again. The weekly job also uses it to plant a wrong tie-break, find it, replay it in a new process and confirm that the real scorer passes.
+- [`shrink.py`](shrink.py): Searches six kinds of input with Hypothesis and shortens the first difference in each, as described [below](#shorten-a-difference). It records observations and gives no verdict.
 - [`modal_fuzz.py`](modal_fuzz.py): Modal launcher (`uv run --script tools/pyohrli_fuzz/modal_fuzz.py`). Dry-runs staging unless `--run` is passed. Modal uploads what a file link points to, so we exit with code 2 on a staged link that points outside the hashed files of its tree. It installs only the wheels whose hashes [`requirements.lock`](requirements.lock) names, then builds the scorer's wheel and installs that. A sandbox's private witness report is discarded when the sandbox is terminated, so we reproduce a failing case outside it to keep its witness.
 
 ## Tie-flip classification
@@ -69,6 +70,25 @@ We therefore added `tied_clicks`: quiet clicks on frame boundaries, which tie ab
 Google's own result on a tied input depends on how its program is built, because the C library sets the last bits of `cosf`, `sinf`, `logf` and `expf`. Zig links its own copies of these functions. A Clang build through Zig took another path than glibc on six tied inputs we checked, and changed four of the scores by up to `0.0011`. With glibc, Google matched our scores and paths on all six. Each saved comparison therefore names the compiler, the C library and a hash of these four functions' results. Compare those before treating a difference as a scorer bug.
 
 The weekly job compares only the six known inputs. To search fresh ones, run `fuzz_driver.py --worker-bin BIN --mode tied --tied-examples 300 --seed 77`. With glibc 2.41, those 300 followed Google's path and differed by at most `6e-8`. Fresh tied inputs may still fail about once in 4,000, depending on how Google's program was built. On [4,096 others](https://github.com/turian/torchzimtohrli/issues/421), our scorer and Google's own AVX2 build both left the path of Google's SSE2 build on the same one.
+
+## Shorten a difference
+
+The short and long campaigns above generate inputs but do not shorten them. We run `shrink.py` before a release and after a change of the reference pin. It compares CPU `torch` and `cuda_fused` with Google on six kinds of input:
+
+| Kind | Inputs | What we call |
+| --- | --- | --- |
+| `short` | fewer than 564 samples | public scorer |
+| `boundary` | 564k and one sample either side, for k up to 20 | public scorer |
+| `unequal` | two clips of different lengths | our internal stages, because the public scorer refuses such a pair. We check the refusal too |
+| `channels` | 2 to 8 independent channels in one call | public scorer |
+| `views` | interleaved, strided and repeated channels that are not contiguous in memory | public scorer |
+| `spectra` | two supplied spectrograms whose alignment costs tie or nearly tie | our internal scaling, alignment and similarity stages |
+
+We write every comparison to a private file in the order it ran, so it holds the first differing input as well as the shortened one. The launcher copies the files out of the sandbox before it is terminated. Exit 0 means only that the search finished. [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/blob/main/docs/comparison.md) plants the mistakes, sets the budget and gives the verdict:
+
+```sh
+make -C ../verifyzimtohrli differential-fuzz TORCH="$PWD" OUT="$(mktemp -d)/search"
+```
 
 ## Usage
 

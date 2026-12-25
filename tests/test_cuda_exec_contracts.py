@@ -522,10 +522,11 @@ def test_cuda_16_thread_cold_nvrtc_compile_race():
             baseline_serial = data["serial"]
         else:
             assert data["serial"] == baseline_serial, f"trial {trial}: cross-process drift"
-        # Exactly 1 compile for frontend.cu + 1 compile for walk.cu; 15 hits each during race + 1 serial
-        assert data["kernel_misses"] == 2, f"trial {trial}: expected 2 misses, got {data}"
-        assert data["kernel_currsize"] == 2, f"trial {trial}: expected currsize 2, got {data}"
-        assert data["kernel_hits"] == 32, f"trial {trial}: expected 32 hits, got {data}"
+        # One compile each for frontend.cu, nsim.cu and walk.cu. The 17 scores (16 racing, 1
+        # serial) ask for kernels 238 times in all, so every other request is a hit.
+        assert data["kernel_misses"] == 3, f"trial {trial}: expected 3 misses, got {data}"
+        assert data["kernel_currsize"] == 3, f"trial {trial}: expected currsize 3, got {data}"
+        assert data["kernel_hits"] == 235, f"trial {trial}: expected 235 hits, got {data}"
         # Availability probe also runs strictly once per device
         assert data["avail_misses"] == 1, f"trial {trial}: expected 1 avail miss, got {data}"
         assert data["avail_currsize"] == 1

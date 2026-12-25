@@ -17,7 +17,7 @@ import torch
 from torch import Tensor
 
 from . import _filterbank, _resonator
-from ._inputs import _needs_grad, check_extent
+from ._inputs import _compiler_disable, _needs_grad, check_extent
 
 # One thread per output sample. Preserve the four groups of eight products,
 # including the right-hand zero padding within each individual waveform.
@@ -603,7 +603,9 @@ def _bind_context(device: torch.device) -> None:
         torch.cuda.Event().record(torch.cuda.current_stream(device))
 
 
-def _compile_kernels(device: torch.device, *, walk: bool = False, gradient: bool = False):
+def _compile_kernels(
+    device: torch.device, *, walk: bool = False, gradient: bool = False, nsim: bool = False
+):
     # The CUDA wheel supplies NVRTC. These kernels need no CUDA toolkit
     # headers, filesystem lookup, external compiler or build directory.
     from cuda.bindings import nvrtc
@@ -622,10 +624,16 @@ def _compile_kernels(device: torch.device, *, walk: bool = False, gradient: bool
         _require_supported_target(
             nvrtc, (major, minor), driver_ver, nvrtc_ver, use_cubin=use_cubin,
         )
-        if walk:
-            from ._alignment import _WALK_SOURCE
+        if nsim:
+            from ._nsim import _SUM_SOURCE
 
-            source, filename, names = _WALK_SOURCE, b"walk.cu", ["walk"]
+            source, filename = _SUM_SOURCE, b"nsim.cu"
+            names = ["trailing_sum"]
+        elif walk:
+            from ._alignment import _GRID_SOURCE, _WALK_SOURCE
+
+            source, filename = _WALK_SOURCE + _GRID_SOURCE, b"walk.cu"
+            names = ["walk", "local_grid"]
         elif gradient:
             source, filename = _RESONATE_ADJOINT + _BANK_ADJOINT, b"gradient.cu"
             names = ["resonate_adjoint", "bank_adjoint"]
@@ -686,7 +694,7 @@ def _check_not_capturing(device: torch.device) -> None:
 
 
 # Lock invariants for the kernel cache:
-# - A key is (device, walk flag or "gradient"). Its lock is not reentrant and is
+# - A key is (device, walk flag, "gradient" or "nsim"). Its lock is not reentrant and is
 #   held across _compile_kernels, so nothing under it may call _kernels for the
 #   same key.
 # - _kernel_hits and _kernel_misses change only under _kernel_locks_guard, so
@@ -727,10 +735,10 @@ def _kernels_cache_info() -> _CacheInfo:
 
 
 @wraps(_compile_kernels)
-def _kernels(device: torch.device, *, walk: bool = False, gradient: bool = False):
+def _kernels(device: torch.device, *, walk: bool = False, gradient: bool = False, nsim: bool = False):
     global _kernel_hits, _kernel_misses
     normalized = _normalize_device(device)
-    key = (normalized, "gradient" if gradient else bool(walk))
+    key = (normalized, "nsim" if nsim else "gradient" if gradient else bool(walk))
     cached = _kernel_cache.get(key)
     if cached is not None:
         with _kernel_locks_guard:
@@ -750,7 +758,9 @@ def _kernels(device: torch.device, *, walk: bool = False, gradient: bool = False
             raise _KernelLoadError(failed)
         try:
             # Tests replace the compiler with stubs that take only walk.
-            options = {"gradient": True} if gradient else {"walk": bool(walk)}
+            options = (
+                {"nsim": True} if nsim else {"gradient": True} if gradient else {"walk": bool(walk)}
+            )
             compiled = _compile_kernels(normalized, **options)
         except _KernelLoadError as exc:
             # Publish the failure before releasing the per-key lock so waiting
@@ -896,6 +906,7 @@ class _Frontend(torch.autograd.Function):
         return signal, energy
 
     @staticmethod
+    @_compiler_disable
     def backward(ctx, grad_signal, grad_energy):
         pcm, signal = ctx.saved_tensors
         create_graph = torch.is_grad_enabled()

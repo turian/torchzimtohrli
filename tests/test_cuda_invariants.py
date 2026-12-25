@@ -31,7 +31,7 @@ import pytest
 import torch
 
 from test_alignment import _prefix, _walk
-from torchzimtohrli import _alignment, _cuda_fused, _filterbank, _inputs, _resonator
+from torchzimtohrli import _alignment, _cuda_fused, _filterbank, _inputs, _nsim, _resonator
 from torchzimtohrli._api import _score
 from torchzimtohrli.functional import zimtohrli
 
@@ -261,7 +261,8 @@ def test_nvrtc_all_supported_archs_compile_frontend_and_walk():
     frontend_source = _cuda_fused._FIR + _cuda_fused._RESONATE + _cuda_fused._BANK
     programs = (
         (frontend_source, b"frontend.cu", ("fir", "resonate", "bank")),
-        (_alignment._WALK_SOURCE, b"walk.cu", ("walk",)),
+        (_alignment._WALK_SOURCE + _alignment._GRID_SOURCE, b"walk.cu", ("walk", "local_grid")),
+        (_nsim._SUM_SOURCE, b"nsim.cu", ("trailing_sum",)),
     )
     can_cubin = _has_cubin_api(nvrtc)
 
@@ -314,7 +315,7 @@ def test_sass_disassembly_forbids_unintended_fma_with_negative_control():
     frontend_source = _cuda_fused._FIR + _cuda_fused._RESONATE + _cuda_fused._BANK
     arch_flag = f"--gpu-architecture=sm_{arch}".encode()
 
-    # Production --fmad=false: zero FFMA in fir and resonate, zero DFMA in walk.
+    # Production --fmad=false: zero FFMA in fir and resonate, zero DFMA in walk and local_grid.
     frontend_cubin = _nvrtc_compile(
         nvrtc, frontend_source, b"frontend.cu", [arch_flag, b"--fmad=false"], cubin=True
     )
@@ -329,16 +330,18 @@ def test_sass_disassembly_forbids_unintended_fma_with_negative_control():
     # bank uses explicit __fmaf_rn, confirming the parser observes real FFMA opcodes.
     assert "FFMA" in frontend_ops["bank"]
 
+    walk_source = _alignment._WALK_SOURCE + _alignment._GRID_SOURCE
     walk_cubin = _nvrtc_compile(
-        nvrtc, _alignment._WALK_SOURCE, b"walk.cu", [arch_flag, b"--fmad=false"], cubin=True
+        nvrtc, walk_source, b"walk.cu", [arch_flag, b"--fmad=false"], cubin=True
     )
     assert walk_cubin.startswith(b"\x7fELF")
     walk_ops = _disassemble_opcodes_by_function(walk_cubin)
     assert "walk" in walk_ops and len(walk_ops["walk"]) > 0
     assert "DFMA" not in walk_ops["walk"]
+    assert "local_grid" in walk_ops and "DFMA" not in walk_ops["local_grid"]
 
     # Fail-closed negative control: --fmad=true must introduce FFMA in fir/resonate
-    # (and DFMA in walk) and be caught by the same check.
+    # (and DFMA in walk and local_grid) and be caught by the same check.
     frontend_fmad_cubin = _nvrtc_compile(
         nvrtc, frontend_source, b"frontend.cu", [arch_flag, b"--fmad=true"], cubin=True
     )
@@ -347,10 +350,11 @@ def test_sass_disassembly_forbids_unintended_fma_with_negative_control():
     assert "FFMA" in frontend_fmad_ops["resonate"]
 
     walk_fmad_cubin = _nvrtc_compile(
-        nvrtc, _alignment._WALK_SOURCE, b"walk.cu", [arch_flag, b"--fmad=true"], cubin=True
+        nvrtc, walk_source, b"walk.cu", [arch_flag, b"--fmad=true"], cubin=True
     )
     walk_fmad_ops = _disassemble_opcodes_by_function(walk_fmad_cubin)
     assert "DFMA" in walk_fmad_ops["walk"]
+    assert "DFMA" in walk_fmad_ops["local_grid"]
 
 
 # ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -66,7 +67,10 @@ class WeeklyReference(unittest.TestCase):
             cases = Path(tmp) / "cases"
             cases.touch()
             output = io.StringIO()
+            # The stand-ins end within milliseconds, so poll them more often than the weekly run does.
+            clock = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: time.sleep(0.05))
             with (mock.patch.object(reference, "DRIVER", driver), mock.patch.dict(reference.LIMITS, {mode: 3}),
+                  mock.patch.object(reference, "time", clock),
                   mock.patch.dict(os.environ, {reference.saved_cases.FILE: str(cases), "GITHUB_SHA": "test"}),
                   redirect_stdout(output), redirect_stderr(output)):
                 code = 0

@@ -236,47 +236,50 @@ class CompareTimings(unittest.TestCase):
     def test_reject_corruption_in_either_record(self):
         for side, mutations in enumerate(
             (
-                dict(
-                    profile="challenge",
-                    workers=3,
-                    schema=True,
-                    status="BLOCKED",
-                    harness_sha256="f" * 64,
-                    sha256=timing.CHALLENGE,
-                    wrapper_sha256="a" * 64,
-                    shape=[True, 2, 512],
-                    warmup=0,
-                    sample_rate=44_100,
-                    dtype="<f8",
-                    seconds=[0.0, 8.0],
-                    p95_seconds=4.0,
-                    channel_distances=[[0.0, 0.25]],
-                    pair_sha256_order=["estimate", "reference"],
+                (
+                    ("profile", "challenge", "profile"),
+                    ("workers", 3, "counts"),
+                    ("schema", True, "schema"),
+                    ("status", "BLOCKED", "status"),
+                    ("harness_sha256", "f" * 64, "harness_sha256"),
+                    ("sha256", timing.CHALLENGE, "Google extension"),
+                    ("wrapper_sha256", "a" * 64, "wrapper_sha256"),
+                    ("shape", [True, 2, 512], "shape"),
+                    ("warmup", 0, "warmup"),
+                    ("sample_rate", 44_100, "sample_rate"),
+                    ("dtype", "<f8", "dtype"),
+                    ("seconds", [0.0, 8.0], "seconds"),
+                    ("p95_seconds", 4.0, "p95"),
+                    ("channel_distances", [[0.0, 0.25]], "distance batch"),
+                    ("pair_sha256_order", ["estimate", "reference"], "pair_sha256_order"),
                 ),
-                dict(
-                    device="cpu",
-                    mode="portable",
-                    backend="torch",
-                    resolved_backend="unknown",
-                    scope="resident",
-                    workers=True,
-                    case="checkpoint",
-                    call_shape=[2, 512],
-                    operand_order=["reference", "estimate"],
-                    scorer_sha256="A" * 64,
-                    synchronization="unsynchronized",
-                    repeated_distances="CHANGED",
-                    repeats=3,
-                    median_seconds=1.0,
-                    audio_seconds_per_second=1.0,
-                    first_call_seconds=float("inf"),
-                    channel_distances=[[0.0, True], [0.75, 1.0]],
-                    pair_sha256=[],
+                (
+                    ("device", "cpu", "device"),
+                    ("mode", "portable", "functional mode"),
+                    ("backend", "torch", "backend"),
+                    ("resolved_backend", "unknown", "resolved_backend"),
+                    ("scope", "resident", "scope"),
+                    ("workers", True, "workers"),
+                    ("case", "checkpoint", "case length"),
+                    ("call_shape", [2, 512], "call_shape"),
+                    ("operand_order", ["reference", "estimate"], "operand_order"),
+                    ("scorer_sha256", "A" * 64, "scorer_sha256"),
+                    ("synchronization", "unsynchronized", "synchronization"),
+                    ("repeated_distances", "CHANGED", "repeated_distances"),
+                    ("repeats", 3, "seconds"),
+                    ("median_seconds", 1.0, "median"),
+                    ("audio_seconds_per_second", 1.0, "throughput"),
+                    ("first_call_seconds", float("inf"), "first_call_seconds"),
+                    ("channel_distances", [[0.0, True], [0.75, 1.0]], "distance"),
+                    ("pair_sha256", [], "pair_sha256"),
                 ),
             )
         ):
-            for key, value in mutations.items():
-                with self.subTest(side=side, field=key), self.assertRaises(ValueError):
+            for key, value, rejected in mutations:
+                with (
+                    self.subTest(side=side, field=key),
+                    self.assertRaisesRegex(ValueError, f"unmatched {rejected}$"),
+                ):
                     pair = reports()
                     pair[side][key] = value
                     timing.compare(*pair)
