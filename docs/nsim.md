@@ -184,6 +184,13 @@ sequential float32 prefix-sum subtraction in forward evaluation and keep
 direct local window sums in `backward` and `jvp` so gradients remain
 strictly local.
 
+On the fused CUDA path, one [kernel](../src/torchzimtohrli/_nsim.py) per window
+sum performs the same binary32 additions and subtractions in the same order as
+the loop, in place of one launch for every step or band. CPU, `backend="torch"`
+and mapped tensors keep the loop. Its [tests](../tests/test_cuda_trailing_sum.py)
+compare the two bit for bit and plant a wider running sum and a skipped
+subtraction.
+
 SIMD fused operations, powers and reduction order can change rounding. We
 still require native traces and frozen tolerances for
 [numerical qualification](https://github.com/turian/torchzimtohrli/issues/21).

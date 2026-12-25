@@ -31,7 +31,7 @@ import pytest
 import torch
 
 from test_alignment import _prefix, _walk
-from torchzimtohrli import _alignment, _cuda_fused, _filterbank, _inputs, _resonator
+from torchzimtohrli import _alignment, _cuda_fused, _filterbank, _inputs, _nsim, _resonator
 from torchzimtohrli._api import _score
 from torchzimtohrli.functional import zimtohrli
 
@@ -262,6 +262,7 @@ def test_nvrtc_all_supported_archs_compile_frontend_and_walk():
     programs = (
         (frontend_source, b"frontend.cu", ("fir", "resonate", "bank")),
         (_alignment._WALK_SOURCE + _alignment._GRID_SOURCE, b"walk.cu", ("walk", "local_grid")),
+        (_nsim._SUM_SOURCE, b"nsim.cu", ("trailing_sum",)),
     )
     can_cubin = _has_cubin_api(nvrtc)
 
