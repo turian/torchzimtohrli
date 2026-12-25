@@ -11,6 +11,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from ._inputs import _compiler_disable
 from ._nsim import _sqrt_f32
 from ._resonator import _plain_reverse
 
@@ -223,6 +224,7 @@ class _FrameEnergy(torch.autograd.Function):
         return energy
 
     @staticmethod
+    @_compiler_disable
     def backward(ctx, grad):
         drive, *tape = ctx.saved_tensors
         if torch.is_grad_enabled():

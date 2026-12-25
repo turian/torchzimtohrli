@@ -11,7 +11,7 @@ import torch
 from torch import Tensor
 from torch.autograd import forward_ad
 
-from ._inputs import _cuda_device_guard, _is_batched, _is_vmap_tensor
+from ._inputs import _compiler_disable, _cuda_device_guard, _is_batched, _is_vmap_tensor
 
 STRUCTURE_FLOOR = 0.6325126087671703
 
@@ -69,6 +69,7 @@ class _TrailingSum(torch.autograd.Function):
         ctx.dim = dim
 
     @staticmethod
+    @_compiler_disable
     def backward(ctx, grad_output: Tensor) -> tuple[Tensor, None, None]:
         # Differentiate strictly over the local window so large or non-finite
         # gradients at causally disconnected frames cannot cancel or poison.
