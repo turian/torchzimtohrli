@@ -582,7 +582,7 @@ and non-metric behaviors inherited from Google's scorer:
   `d(x, 0.9x) + d(0.9x, 0.5x) = 0.000346 < d(x, 0.5x) = 0.000414` (`+19.7%`).
 
 We pin four further behaviors on supplied waveforms on CPU, in
-[tests/test_blind_spots.py](https://github.com/turian/torchzimtohrli/blob/main/tests/test_blind_spots.py).
+`tests/test_blind_spots.py` in our [tests](https://github.com/turian/torchzimtohrli/tree/main/tests).
 They follow from the pinned forward profile. We have not replayed these
 waveforms through Google's scorer, and we have no listener ratings for them.
 
