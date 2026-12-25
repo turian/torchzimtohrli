@@ -340,6 +340,8 @@ def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch
     monkeypatch.setitem(
         sys.modules, "torch.cuda._utils", SimpleNamespace(_cuda_load_module=fake_load_module)
     )
+    # Skip context binding, which a mocked compile cannot do on a GPU host.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     _cuda_fused._kernels.cache_clear()
     try:
         current = 0

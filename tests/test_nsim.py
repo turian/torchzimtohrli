@@ -1,6 +1,7 @@
 """Compare aligned operands with direct sums over explicit rectangles."""
 
 import math
+import platform
 import struct
 from fractions import Fraction
 
@@ -816,3 +817,60 @@ def test_cuda_trailing_sum_prefix_cancellation_matches_cpu():
             )
         assert torch.equal(jvp_cpu, expected_jvp)
         assert torch.equal(jvp_gpu.cpu(), jvp_cpu)
+
+
+def test_batched_lanes_match_single_lanes_across_thread_splits(monkeypatch):
+    """PyTorch splits a large contiguous power over threads, and the leftovers
+    of each share can use another routine. A lane then got another intensity in
+    a batch than alone. See verifyzimtohrli#188."""
+    generator = torch.Generator().manual_seed(0)
+    reference, noise = torch.rand(2, 61, 11, 128, generator=generator).unbind()
+    # Unequal levels keep the intensity away from 1, where the routines agree.
+    reference = 200 * reference
+    estimate = torch.linspace(0, 1, 61)[:, None, None] * reference + noise
+    paths = torch.arange(11).reshape(1, 11, 1).repeat(61, 1, 2)
+    lengths = torch.full((61,), 11)
+
+    def differing(threads):
+        torch.set_num_threads(threads)
+        batch, single, count = {}, {}, 0
+        nsim(reference, estimate, paths, lengths, trace=batch)
+        for lane in range(61):
+            row = slice(lane, lane + 1)
+            nsim(reference[row], estimate[row], paths[row], lengths[row], trace=single)
+            for key in ("intensity", "structure"):
+                count += int((batch[key][row] != single[key]).sum())
+        return count
+
+    # NSIM's few leftover elements may happen to agree, so for the planted
+    # mistake we fill a batch with one value on which the routines differ.
+    exponent = 1.0500187278772866
+    values = torch.rand(1 << 16, generator=generator)
+    power = torch.tensor(exponent)
+
+    previous = torch.get_num_threads()
+    try:
+        assert differing(3) == 0
+        torch.set_num_threads(1)
+        vector = values.pow(power)
+        # Strided memory takes std::pow for every element.
+        scalar = torch.stack((values, values), dim=1)[:, 0].pow(power)
+        found = (vector != scalar).nonzero()
+        # Other processors need not have two routines that differ.
+        if platform.machine() not in ("x86_64", "AMD64") and not len(found):
+            return
+        index = int(found[0])
+        batch = values[index].repeat(61, 11, 128)
+        expected = vector[index].expand_as(batch)
+        # 85,888 elements over PyTorch's grain of 32,768 make at most three
+        # shares, so three threads give the widest split.
+        torch.set_num_threads(3)
+        assert torch.equal(_nsim._pow(batch, exponent), expected)
+        # Planted mistake: one power over the whole batch.
+        monkeypatch.setattr(_nsim, "_POW_BLOCK", batch.numel())
+        planted = int((_nsim._pow(batch, exponent) != expected).sum())
+        print("PLANTED", planted)
+        if platform.machine() in ("x86_64", "AMD64"):
+            assert planted > 0
+    finally:
+        torch.set_num_threads(previous)
