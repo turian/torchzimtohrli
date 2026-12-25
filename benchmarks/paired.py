@@ -66,9 +66,49 @@ def compare(google, cuda, batch):
     )
 
 
-def timed_cuda(call, decisions, count=1):
+def observe_walks(stack):
+    """Record each compiled alignment walk that actually launches, with its grid shape."""
+    from torchzimtohrli import _alignment
+
+    walk = getattr(_alignment, "_cuda_walk", None)
+    if not callable(walk):
+        raise Unavailable("installed scorer does not expose the compiled walk")
+    launches = []
+
+    def record(local, **options):
+        launches.append(list(local.shape))
+        return walk(local, **options)
+
+    stack.callback(setattr, _alignment, "_cuda_walk", walk)
+    _alignment._cuda_walk = record
+    return launches
+
+
+def scorer_order(row):
+    """Alternate which scorer runs first, so neither always follows the other."""
+    return ("google", "cuda") if row % 2 == 0 else ("cuda", "google")
+
+
+def warm_drift(first, warm):
+    """Compare two (Google, CUDA) score arrays for the same inputs.
+
+    Google's CPU scorer must repeat its bits. CUDA gets the same cap as the
+    comparison with Google.
+    """
+    import numpy as np
+
+    if not np.array_equal(first[0], warm[0]):
+        raise measure.InvalidMeasurement("Google scores changed on the warm replay")
+    error = np.abs(np.asarray(warm[1], dtype="<f8") - first[1])
+    if not (error <= 1e-6 + 1e-5 * np.abs(first[1])).all():
+        raise measure.InvalidMeasurement("CUDA scores drifted on the warm replay")
+    return dict(cuda_max_abs_difference=float(error.max()))
+
+
+def timed_cuda(call, decisions, walks, count=1):
     import torch
 
+    walks.clear()
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     start = time.perf_counter()
@@ -81,7 +121,10 @@ def timed_cuda(call, decisions, count=1):
     decisions.clear()
     if not math.isfinite(elapsed) or elapsed <= 0:
         raise measure.InvalidMeasurement("invalid CUDA time")
-    return host, dict(cuda_seconds=elapsed, peak_allocated_bytes=torch.cuda.max_memory_allocated())
+    return host, dict(
+        cuda_seconds=elapsed, peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+        walk_launches=list(walks),
+    )
 
 
 def run(args, stack, native):
@@ -112,20 +155,33 @@ def run(args, stack, native):
     rows, controls = [], {}
     with torch.no_grad():
         decisions = measure.observe_dispatch(stack)
-        for index, inputs_hash in batches(inputs, x, y):
-            start = time.perf_counter()
-            google = np.array(score(), dtype="<f8")
-            elapsed = time.perf_counter() - start
-            if not math.isfinite(elapsed) or elapsed <= 0:
-                raise measure.InvalidMeasurement("invalid Google time")
-            result, timing = timed_cuda(lambda: zimtohrli(preds.cuda(), target.cuda()), decisions)
+        walks = observe_walks(stack)
+        repeated = []
+        for row, (index, inputs_hash) in enumerate(batches(inputs, x, y)):
+            order = scorer_order(row)
+            for scorer in order:
+                if scorer == "google":
+                    start = time.perf_counter()
+                    google = np.array(score(), dtype="<f8")
+                    elapsed = time.perf_counter() - start
+                    if not math.isfinite(elapsed) or elapsed <= 0:
+                        raise measure.InvalidMeasurement("invalid Google time")
+                else:
+                    result, timing = timed_cuda(
+                        lambda: zimtohrli(preds.cuda(), target.cuda()), decisions, walks
+                    )
             rows.append(dict(
-                inputs_sha256=inputs_hash, google_seconds=elapsed, **timing,
+                inputs_sha256=inputs_hash, order=list(order), google_seconds=elapsed, **timing,
                 **compare(google, result.numpy(), batch),
             ))
+            if row < 2:
+                repeated.append((google, result.numpy()))
+            if row == 1:
+                drift = warm_drift(*repeated)
             if index == 1:
                 replay, controls["reference_first"] = timed_cuda(
-                    lambda: distance_batch(target.cuda(), preds.cuda(), reduction="none"), decisions
+                    lambda: distance_batch(target.cuda(), preds.cuda(), reduction="none"),
+                    decisions, walks,
                 )
                 torch.testing.assert_close(replay, result, atol=1e-6, rtol=1e-5)
                 if batch == 14:
@@ -133,7 +189,7 @@ def run(args, stack, native):
                         lambda: torch.stack([
                             distance(a.cuda(), b.cuda(), reduction="none")
                             for a, b in zip(target, preds, strict=True)
-                        ]), decisions, batch,
+                        ]), decisions, walks, batch,
                     )
                     torch.testing.assert_close(sequential, result, atol=1e-6, rtol=1e-5)
 
@@ -145,7 +201,7 @@ def run(args, stack, native):
         del stats["seconds"]  # Already recorded alongside the input hashes.
         summary[name] = dict(mean_seconds=mean(times), **stats)
     return dict(
-        first=first, warm=warm, trials=trials, controls=controls,
+        first=first, warm=warm, warm_replay=drift, trials=trials, controls=controls,
         summary=summary,
         google_sha256=native["sha256"], wrapper_sha256=native["wrapper_sha256"],
         harness_sha256=digest(Path(__file__).read_bytes()),

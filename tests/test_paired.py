@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import ExitStack
 
 import numpy as np
 import pytest
@@ -51,6 +52,42 @@ def test_cap_uses_unrounded_google_channels():
             paired.compare(goal, invalid, 1)
 
 
+def test_scorer_order_alternates_and_covers_both():
+    orders = [paired.scorer_order(row) for row in range(5)]
+    assert orders[0] == orders[2] == orders[4] == ("google", "cuda")
+    assert orders[1] == orders[3] == ("cuda", "google")
+
+
+def test_warm_replay_drift_fails_on_either_scorer():
+    google = np.array([[0.5, 0.0]], dtype="<f8")
+    cuda = np.array([[0.5, 0.0]], dtype="<f4")
+    assert paired.warm_drift((google, cuda), (google, cuda)) == {"cuda_max_abs_difference": 0.0}
+    close = cuda + np.array([[0.0, 5e-7]], dtype="<f4")
+    assert 0 < paired.warm_drift((google, cuda), (google, close))["cuda_max_abs_difference"] < 1e-6
+    with pytest.raises(measure.InvalidMeasurement, match="CUDA"):
+        paired.warm_drift((google, cuda), (google, cuda + np.array([[0.0, 2e-6]], dtype="<f4")))
+    with pytest.raises(measure.InvalidMeasurement, match="CUDA"):
+        paired.warm_drift((google, cuda), (google, cuda + np.nan))
+    with pytest.raises(measure.InvalidMeasurement, match="Google"):
+        paired.warm_drift((google, cuda), (np.nextafter(google, 1), cuda))
+
+
+def test_walk_observer_records_each_launch_and_restores(monkeypatch):
+    from torchzimtohrli import _alignment
+
+    def fake(local, **options):
+        return local.sum()
+
+    monkeypatch.setattr(_alignment, "_cuda_walk", fake)
+    with ExitStack() as stack:
+        launches = paired.observe_walks(stack)
+        assert launches == []
+        assert _alignment._cuda_walk(np.ones((2, 3, 3))) == 18
+        assert _alignment._cuda_walk(np.ones((1, 3, 3))) == 9
+        assert launches == [[2, 3, 3], [1, 3, 3]]
+    assert _alignment._cuda_walk is fake
+
+
 def test_bad_native_stage_never_reports_timings_or_paths(tmp_path, capsys):
     args = ["--native-dir", str(tmp_path), "--google-sha256", "0" * 64]
     assert paired.main([*args, "--batch", "1"]) == 2
@@ -79,6 +116,10 @@ def test_installed_checkpoint():
     assert report["first"]["inputs_sha256"] == report["warm"]["inputs_sha256"]
     trials = report["trials"]
     assert len(trials) == 3 and len({r["inputs_sha256"] for r in [report["warm"], *trials]}) == 4
+    orders = [row["order"] for row in [report["first"], report["warm"], *trials]]
+    assert orders == [list(paired.scorer_order(row)) for row in range(5)]
+    assert report["warm_replay"]["cuda_max_abs_difference"] <= 1e-6 + 1e-5
+    assert all(row["walk_launches"] for row in trials)
     for key in ("google", "cuda"):
         times = sorted(t[f"{key}_seconds"] for t in trials)
         stats = report["summary"][key]
