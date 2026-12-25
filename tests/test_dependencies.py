@@ -968,12 +968,13 @@ def test_missing_loose_or_duplicated_build_backend_pin_fails(tmp_path):
          f'{locked}\nsource = {{ registry = "https://example.invalid/simple" }}', "from PyPI"),
         (lock, 'hash = "sha256:215416892214', 'hash = "md5:215416892214', "Expected SHA-256 hashes"),
         *((name, pin, new, message)
-          for name in (launcher, "tools/modal_cuda.py", "tools/multigpu_audit.py", "tools/pyohrli_fuzz/modal_fuzz.py")
+          for name in (launcher, "tools/modal_cuda.py", "tools/modal_fsd50k.py", "tools/multigpu_audit.py",
+                       "tools/pyohrli_fuzz/modal_fuzz.py")
           for new, message in (('"uv-build"', "exact pinned package"),
                                ('"uv-build==0.13.12"', f"in {name}"), (f"{pin}, {pin}", f"in {name}"))),
         *((name, pin + end, new, f"in {name}")
-          for name, end in ((launcher, ","), ("tools/modal_cuda.py", ")"), ("tools/multigpu_audit.py", ","),
-                            ("tools/pyohrli_fuzz/modal_fuzz.py", ","))
+          for name, end in ((launcher, ","), ("tools/modal_cuda.py", ")"), ("tools/modal_fsd50k.py", ","),
+                            ("tools/multigpu_audit.py", ","), ("tools/pyohrli_fuzz/modal_fuzz.py", ","))
           for new in (end.strip(","), f"# {pin}\n{end.strip(',')}")),
         (package, "test -z", "uv run --with uv_build==0.13.12 test -z", "Align uv-build"),
         (package, "test -z", "uv run --with uv-build test -z", "exact pinned package"),

@@ -336,8 +336,9 @@ and use `F` allocated frames per waveform.
 - The combined input and the drive each contain `2*L*T` float32 values.
   At the forward limits each uses 187.5 MiB. The two unscaled spectra
   together use `2*L*F*128*4` bytes, about 42.6 MiB at 681 frames.
-- We compute at most one diagonal of `L*F*128` binary64 differences at
-  once. The fused CUDA walk also stores `8*L_c*F*F` bytes of local costs
+- The rolling walk computes at most one diagonal of `L*F*128` binary64
+  differences at once. The fused CUDA walk instead fills its grid in one
+  kernel from the float32 frames. It stores `8*L_c*F*F` bytes of local costs
   per launch up to 226.45 MiB. For up to 28 lanes above this cap, we
   split the lanes into bounded balanced chunks of `L_c` lanes and release
   each grid before the next chunk. We keep the rolling PyTorch walk for
