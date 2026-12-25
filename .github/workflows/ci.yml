@@ -116,7 +116,8 @@ jobs:
           PYTHON
           # A rank test in any other file would run beside the other suite.
           # tests/test_dist.py only names the example, as one the archives do not run.
-          found="$({ grep -lE 'init_process_group|torch\.multiprocessing|mp\.spawn|observe_metric_dist_sync' tests/test_*.py
+          # tests/test_shared_with_torch2fmodel.py only names the observer, to hash its code.
+          found="$({ grep -lE 'init_process_group|torch\.multiprocessing|mp\.spawn|observe_metric_dist_sync' tests/test_*.py | grep -vx tests/test_shared_with_torch2fmodel.py
                      grep -l 'distributed_eval\.py' tests/test_*.py | grep -vx tests/test_dist.py
                    } | sort -u | paste -sd' ')"
           if [[ "$found" != "$RANK_FILE $RANK_OBSERVER ${RANK_TEST%%::*}" ]]; then
@@ -153,7 +154,7 @@ jobs:
         if: matrix.python == '3.13.18'
         env:
           TORCHZIMTOHRLI_TEST_INDUCTOR: "1"
-        run: uv run --locked --offline --no-sync python -m pytest -q tests/test_compile_and_dtype.py -k default_compiler
+        run: make default-compiler
       - name: Record CPU recurrence drift on the pinned diagnostic inputs
         if: matrix.python == '3.13.18'
         env:

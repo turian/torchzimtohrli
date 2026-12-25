@@ -29,6 +29,32 @@ box-test:
 	@uv run --locked --offline --no-sync python -I -c 'import platform, torch; print("Python", platform.python_version(), "(.python-version $(shell cat .python-version)) Torch", torch.__version__)'
 	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest -n $(PYTEST_WORKERS) $(PYTEST_ARGS) || { echo "FAIL make box-test: pytest exit $$?" >&2; exit 1; }
 
+# A skipped test also exits 0, so these targets require the line "1 passed".
+# $(1) is the Python to run and $(2) the test.
+ONE_PASSED = log=$$(mktemp); status=0; $(1) -m pytest -q -rs --color=no $(2) > "$$log" 2>&1 || status=$$?; cat "$$log"; \
+	{ test $$status = 0 && grep -Eq '^1 passed(, [0-9]+ warnings?)? in ' "$$log"; } || { echo "FAIL $@: expected exactly one passed test" >&2; exit 1; }
+TORCHZIMTOHRLI_TEST_INDUCTOR ?= 1
+
+.PHONY: default-compiler
+default-compiler:
+	uv sync --locked --extra metrics
+	export TORCHZIMTOHRLI_TEST_INDUCTOR="$(TORCHZIMTOHRLI_TEST_INDUCTOR)"; \
+	$(call ONE_PASSED,uv run --locked --offline --no-sync python,tests/test_compile_and_dtype.py::test_compiled_step_runs_with_the_default_compiler)
+
+# The documented compiled Jacobian limit, on an older PyTorch than uv.lock pins.
+# The wheel below is for CPython 3.13 on x86-64 Linux.
+.PHONY: compiled-limit
+compiled-limit:
+	@test -n "$(TORCH)" && test -n "$(TORCH_SHA256)" || { echo "BLOCKED set TORCH and TORCH_SHA256" >&2; exit 2; }
+	@# As in box-test: a caller that sets UV_PYTHON, such as CI or a devbox, has chosen the interpreter.
+	set -e; test -n "$${UV_PYTHON:-}" || uv python install; \
+	export UV_PROJECT_ENVIRONMENT="$$(mktemp -d)/venv"; py="$$UV_PROJECT_ENVIRONMENT/bin/python"; \
+	uv sync --locked --extra metrics; \
+	uv --no-config pip install --python "$$py" --no-index --no-deps --require-hashes \
+		"torch @ https://download-r2.pytorch.org/whl/cpu/torch-$(TORCH)%2Bcpu-cp313-cp313-manylinux_2_28_x86_64.whl#sha256=$(TORCH_SHA256)"; \
+	"$$py" -I -c 'import sys, torch; print(sys.version, torch.__version__); assert torch.__version__ == "$(TORCH)+cpu"'; \
+	$(call ONE_PASSED,"$$py",tests/test_compile_and_dtype.py::test_compiled_jacobian_limit_is_as_documented)
+
 deploy:
 	@echo "BLOCKED publication requires independent qualification and approval" >&2; exit 2
 
@@ -50,6 +76,7 @@ maintenance-help:
 	@echo "make decision-margins measures on a Linux devbox how often rounding could change the alignment path."
 	@echo "make lock refreshes uv.lock with the reviewed installer."
 	@echo "make check-deps checks update rules. make audit queries GitHub and OSV for advisories."
+	@echo "make default-compiler and make compiled-limit TORCH=X TORCH_SHA256=Y each require one torch.compile test to pass, on Linux."
 	@echo "make cite prints BibTeX for this commit. make update-citation refreshes the citation."
 
 .PHONY: cite update-citation check-deps audit check-uv
