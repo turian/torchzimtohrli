@@ -45,6 +45,14 @@ probe](https://github.com/turian/verifyzimtohrli/issues/7) distinguishes
 two routes even when an application only returns one number. We do not
 assume these supplied frames arise from waveforms.
 
+Stopping at the first edge is a choice of this walk, which we reproduce from
+Google’s implementation. It is not part of dynamic time warping, whose usual
+path joins both corners. It can also matter on audio. In a [native
+example](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502)
+removing a late impulse left a dissimilarity of exactly zero in both Google’s
+C++ and torchzimtohrli, while a forced diagonal path did not. We have not
+measured whether that difference is audible.
+
 ## Does every time window have an aligned step?
 
 No. During inference a pair can have a valid distance and no aligned steps
