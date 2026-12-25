@@ -261,7 +261,7 @@ def test_nvrtc_all_supported_archs_compile_frontend_and_walk():
     frontend_source = _cuda_fused._FIR + _cuda_fused._RESONATE + _cuda_fused._BANK
     programs = (
         (frontend_source, b"frontend.cu", ("fir", "resonate", "bank")),
-        (_alignment._WALK_SOURCE, b"walk.cu", ("walk",)),
+        (_alignment._WALK_SOURCE + _alignment._GRID_SOURCE, b"walk.cu", ("walk", "local_grid")),
     )
     can_cubin = _has_cubin_api(nvrtc)
 
@@ -312,8 +312,9 @@ def test_sass_disassembly_forbids_unintended_fma_with_negative_control():
         assert cubin.startswith(b"\x7fELF")
         return _disassemble_opcodes_by_function(cubin)
 
+    walk_source = _alignment._WALK_SOURCE + _alignment._GRID_SOURCE
     for arch in archs:
-        # Production --fmad=false: zero FFMA in fir and resonate, zero DFMA in walk.
+        # Production --fmad=false: zero FFMA in fir and resonate, zero DFMA in walk and local_grid.
         frontend_ops = opcodes(frontend_source, b"frontend.cu", arch, b"--fmad=false")
         for name in ("fir", "resonate", "bank"):
             assert frontend_ops.get(name), f"failed to parse SASS for {name} on sm_{arch}"
@@ -321,17 +322,19 @@ def test_sass_disassembly_forbids_unintended_fma_with_negative_control():
         assert "FFMA" not in frontend_ops["resonate"], f"sm_{arch}"
         # bank uses explicit __fmaf_rn, confirming the parser observes real FFMA opcodes.
         assert "FFMA" in frontend_ops["bank"], f"sm_{arch}"
-        walk_ops = opcodes(_alignment._WALK_SOURCE, b"walk.cu", arch, b"--fmad=false")
-        assert walk_ops.get("walk"), f"failed to parse SASS for walk on sm_{arch}"
-        assert "DFMA" not in walk_ops["walk"], f"sm_{arch}"
+        walk_ops = opcodes(walk_source, b"walk.cu", arch, b"--fmad=false")
+        for name in ("walk", "local_grid"):
+            assert walk_ops.get(name), f"failed to parse SASS for {name} on sm_{arch}"
+            assert "DFMA" not in walk_ops[name], f"{name} on sm_{arch}"
 
         # Fail-closed negative control: --fmad=true must introduce FFMA in fir/resonate
-        # (and DFMA in walk) and be caught by the same check.
+        # (and DFMA in walk and local_grid) and be caught by the same check.
         fused_ops = opcodes(frontend_source, b"frontend.cu", arch, b"--fmad=true")
         assert "FFMA" in fused_ops["fir"], f"sm_{arch}"
         assert "FFMA" in fused_ops["resonate"], f"sm_{arch}"
-        fused_walk = opcodes(_alignment._WALK_SOURCE, b"walk.cu", arch, b"--fmad=true")
+        fused_walk = opcodes(walk_source, b"walk.cu", arch, b"--fmad=true")
         assert "DFMA" in fused_walk["walk"], f"sm_{arch}"
+        assert "DFMA" in fused_walk["local_grid"], f"sm_{arch}"
 
 
 def test_nvrtc_rejects_a_walk_ring_beyond_shared_memory():

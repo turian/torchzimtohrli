@@ -9,6 +9,7 @@ import re
 import struct
 import subprocess
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -306,19 +307,23 @@ def check_manifest(log, ref, python, *, expected_lock_sha256, tie_replay=False, 
         check_installed_ties(lines, manifest)
     return {"manifest_sha256": digest, "archives": {i["filename"]: i["sha256"] for i in artifacts},
             "installed_tests": {i["filename"]: i["installed_tests"] for i in artifacts},
+            "module_counts": {i["filename"]: len(i["module_sha256"]) for i in artifacts},
             "installed_tie_checked": tie_replay,
             "installed_gradient": check_installed_gradient(lines, manifest, gradient_replay)}
 
 
-def check_compatibility(log, ref, receipt):
+def check_compatibility(log, ref, receipt, lock):
     lines = (line.partition(" ")[2] for line in log.decode().splitlines())
     rows = [json.loads(line.removeprefix("INSTALLED_WHEEL "))
             for line in lines if line.startswith("INSTALLED_WHEEL ")]
     if len(rows) != 1:
         raise ValueError("expected exactly one INSTALLED_WHEEL receipt")
     row = rows[0]
+    # The step syncs the metrics extra from the commit's lock before replacing Torch.
+    torchmetrics, = (p["version"] for p in tomllib.loads(lock.decode())["package"] if p["name"] == "torchmetrics")
     expected = {
         "commit": ref, "python": PYTHONS["CPU compatibility"], "torch": "2.15.0+cpu",
+        "torchmetrics": torchmetrics, "module_count": receipt["module_counts"][WHEEL],
         "manifest_sha256": receipt["manifest_sha256"], "wheel_sha256": receipt["archives"][WHEEL],
         "installed_tests": receipt["installed_tests"][WHEEL],
     }
@@ -542,7 +547,8 @@ def check_run(run, ref):
     if jobs["total_count"] != len(PYTHONS) or sorted(j["name"] for j in jobs["jobs"]) != sorted(PYTHONS):
         raise ValueError("incomplete or unexpected Python job matrix")
     receipts = {}
-    lock_sha256 = hashlib.sha256(source_blob(ref, "uv.lock")).hexdigest()
+    lock = source_blob(ref, "uv.lock")
+    lock_sha256 = hashlib.sha256(lock).hexdigest()
     required_by_job = workflow_required_steps(source_blob(ref, ".github/workflows/ci.yml").decode(), ref=ref)
     gradient_replay = requires_installed_gradient(ref)
     torch_215 = TORCH_215 in required_by_job["CPU compatibility"]
@@ -557,7 +563,7 @@ def check_run(run, ref):
             if name == "CPU compatibility" and torch_215 and ref != TORCH_215_STEP_ONLY:
                 step, = (s for s in job["steps"] if s["name"] == TORCH_215)
                 log = step_log(logs, f"{name}/{step['number']}_{TORCH_215}.txt")
-                receipts[name]["torch_215"] = check_compatibility(log, ref, receipts[name])
+                receipts[name]["torch_215"] = check_compatibility(log, ref, receipts[name], lock)
     print(json.dumps({"ref": ref, "run": run["html_url"], "attempt": run["run_attempt"],
                       "uv_lock_sha256": lock_sha256, "torch_215_step_checked": torch_215,
                       "package_checks": receipts}, indent=2))
