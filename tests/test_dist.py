@@ -19,7 +19,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools.check_dist import (
-    ARCHIVES, INFO, LICENSES, MODULES, NAME, PACKAGE_DATA, PREFIX, PROBE, ROOT, SCHEMA, VERSION,
+    ARCHIVES, BATCH_EXAMPLE, INFO, LICENSES, METRIC_EXAMPLES, MODULES, NAME, PACKAGE_DATA, PREFIX, PROBE, ROOT,
+    SCHEMA, TORCH_EXAMPLES, VERSION,
     _change_tie, _check_reviewed_modules, _direction_receipt, _executed_tests, _module_hashes, _probe_reason,
     _package_fields, _stage_archive, _stage_installed_tests, _wheel_files, check_retrieval,
     validate, validate_wheel, verify_manifest,
@@ -427,6 +428,13 @@ class DistributionChecks(unittest.TestCase):
         for unreadable in (None, b"Traceback", b"[]", b"{}"):
             self.assertEqual(_probe_reason(unreadable), "no report")
 
+    def test_every_example_runs_from_the_archives_or_is_the_known_exception(self):
+        # It needs the loopback interface, which is down in the offline job's network namespace.
+        exceptions = {"examples/distributed_eval.py"}
+        installed = {"examples/score_wav.py", *TORCH_EXAMPLES, *METRIC_EXAMPLES, BATCH_EXAMPLE}
+        examples = {f"examples/{path.name}" for path in (ROOT / "examples").glob("*.py")}
+        self.assertEqual(examples, installed | exceptions)
+
     def test_installed_scripts_match_producer_before_staging(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -434,7 +442,9 @@ class DistributionChecks(unittest.TestCase):
             work.mkdir()
             public = ("examples/score_wav.py", "tests/test_api.py", "tests/test_metric.py", "tests/test_wav.py")
             scripts = (
-                *public, "examples/tensors.py", "tools/installed_tie.py", "tests/test_installed_tie.py",
+                *public, "examples/long_clips.py", "examples/resample.py", "examples/train.py",
+                "examples/evaluate.py", "examples/tensors.py", "examples/batched_backward.py",
+                "tools/installed_tie.py", "tests/test_installed_tie.py",
                 "tools/probe_gradients.py", "tests/test_public_api_snapshot.py",
             )
             for path in scripts:

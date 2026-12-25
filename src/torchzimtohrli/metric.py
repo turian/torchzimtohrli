@@ -467,6 +467,7 @@ class Zimtohrli(Metric):
             self.sum_distance = primal_sum.detach().clone()
             self.total = self.total.detach().clone()
 
+    @_compiler_disable
     @_keeps_state_unwrapped
     def reset(self) -> None:
         # An interrupted reset must not leave a zero sum beside the old count.
@@ -516,6 +517,7 @@ class Zimtohrli(Metric):
                 self._detach_state()
             return value
 
+    @_compiler_disable
     @_keeps_state_unwrapped
     def sync(
         self,
@@ -573,6 +575,7 @@ class Zimtohrli(Metric):
                 "to synchronize this metric again, even after reset(). Stop the run"
             )
 
+    @_compiler_disable
     @_keeps_state_unwrapped
     def unsync(self, should_unsync: bool = True) -> None:
         """Return to the local totals, or stay synced if interrupted."""
@@ -821,6 +824,7 @@ class Zimtohrli(Metric):
         )
         super()._reduce_states(incoming_state)
 
+    @_compiler_disable
     @_keeps_state_unwrapped
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
         """Merge incoming running totals onto this metric's device without mutating the source."""
