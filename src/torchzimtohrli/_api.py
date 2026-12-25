@@ -1,15 +1,13 @@
 """Reference-first waveform scoring, with independent batch and channel lanes."""
 
 from dataclasses import dataclass
-from functools import wraps
-import sys
 
 import torch
 from torch import Tensor
 
 from ._alignment import align
 from ._filterbank import frame_energy
-from ._inputs import _autocast_disabled, _cuda_device_guard, prepare_pair
+from ._inputs import _autocast_disabled, _compiler_disable, _cuda_device_guard, prepare_pair
 from ._nsim import nsim, reduce_channels
 from ._perceptual import perceptual, scale_pair
 from ._resonator import drive
@@ -189,50 +187,6 @@ def _distance(
         distances, _ = _score(a, b)
         result = reduce_channels(distances, reduction)
         return result if batched else result[0]
-
-
-_COMPILE_DISABLE_REASON = (
-    "torchzimtohrli executes eagerly to preserve its exact numerical profile "
-    "and CUDA kernel dispatch"
-)
-
-
-def _skip_code_recursively(code) -> None:
-    """Skip wrapper and callees in C++ eval_frame without importing torch._dynamo."""
-    dynamo_c = getattr(torch._C, "_dynamo", None)
-    eval_frame = getattr(dynamo_c, "eval_frame", None)
-    set_strategy = getattr(eval_frame, "set_code_exec_strategy", None)
-    strategy_cls = getattr(eval_frame, "_FrameExecStrategy", None)
-    action_cls = getattr(eval_frame, "_FrameAction", None)
-    if set_strategy is not None and strategy_cls is not None and action_cls is not None:
-        set_strategy(code, strategy_cls(action_cls.SKIP, action_cls.SKIP))
-
-
-def _compiler_disable(fn):
-    """Disable TorchDynamo lazily so importing torchzimtohrli never imports torch._dynamo."""
-    disabled = None
-
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        nonlocal disabled
-        if sys.modules.get("torch._dynamo") is not None:
-            target = disabled
-            if target is None:
-                try:
-                    target = torch.compiler.disable(fn, reason=_COMPILE_DISABLE_REASON)
-                except TypeError:
-                    target = torch.compiler.disable(fn)
-                disabled = target
-            return target(*args, **kwargs)
-        return fn(*args, **kwargs)
-
-    _skip_code_recursively(wrapper.__code__)
-    # Do not set _torchdynamo_orig_callable. torch.compile(entry_point) follows it
-    # past this wrapper and traces the scorer that the wrapper keeps eager.
-    wrapper._torchdynamo_disable = True  # type: ignore[attr-defined]
-    wrapper._torchdynamo_disable_msg = _COMPILE_DISABLE_REASON  # type: ignore[attr-defined]
-    wrapper._torchdynamo_disable_recursive = True  # type: ignore[attr-defined]
-    return wrapper
 
 
 @_compiler_disable

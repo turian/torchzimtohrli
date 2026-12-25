@@ -8,8 +8,9 @@ on:
 permissions:
   contents: read
 
+# GitHub cancels a waiting run when a newer one joins its group, so each main commit has its own.
 concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}"
+  group: "${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}"
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -130,10 +131,13 @@ jobs:
           )
           PYTHON
           # Two pytest processes side by side, each on one thread. The step fails if either does.
+          # The recipe that starts distributed ranks runs afterwards, with nothing beside it.
+          ranks=tests/test_public_api_snapshot.py::RunnableExamplesSmoke::test_distributed_eval_recipe
           log="$RUNNER_TEMP/smoke-alongside.log"
           "$SMOKE_PY" -m pytest -q -p no:cacheprovider \
             tests/test_public_api_snapshot.py \
             tests/test_compile_and_dtype.py \
+            --deselect="$ranks" \
             > "$log" 2>&1 &
           alongside=$!
           status=0
@@ -154,4 +158,41 @@ jobs:
             || status=$?
           wait "$alongside" || status=$?
           cat "$log"
+          "$SMOKE_PY" -m pytest -q "$ranks" || status=$?
           exit "$status"
+      - name: Check metric checkpoint recomputation on the Torch floor
+        # The metric detects recomputation through a private PyTorch call.
+        if: matrix.torch == '2.4.0'
+        shell: bash
+        run: |
+          "$SMOKE_PY" -m pytest -q -rs tests/test_metric.py -k checkpoint
+
+  # The limit docs/api.md states for PyTorch before 2.12. The locked PyTorch does not show it.
+  compiled-limit:
+    name: Compiled Jacobian limit (Torch ${{ matrix.torch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - torch: "2.8.0"
+            sha256: 8f81dedb4c6076ec325acc3b47525f9c550e5284a18eae1d9061c543f7b6e7de
+          - torch: "2.11.0"
+            sha256: 45025d7752dbc6b4c784c03afaee9c5f19730ce084b2e43fc9a2fe1677d9ff86
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      UV_PYTHON: "3.13.18"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10"
+          checksum: bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
+          enable-cache: false
+      - name: Check the documented compiled Jacobian limit on an affected PyTorch
+        run: make compiled-limit TORCH=${{ matrix.torch }} TORCH_SHA256=${{ matrix.sha256 }}

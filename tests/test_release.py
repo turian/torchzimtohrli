@@ -405,7 +405,7 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
     workflow_text = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
     required_by_job = release.workflow_required_steps(workflow_text)
     ref = "a" * 40
-    lock_bytes = b"reviewed-lock-contents"
+    lock_bytes = b'[[package]]\nname = "torchmetrics"\nversion = "1.9.0"\n'
     lock_sha = hashlib.sha256(lock_bytes).hexdigest()
     module_sha = "b" * 64
     sdist, = release.FILES - {release.WHEEL}
@@ -485,6 +485,7 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
                         "commit": ref, "python": python, "torch": "2.15.0+cpu",
                         "manifest_sha256": manifest_sha, "wheel_sha256": wheel_sha,
                         "installed_tests": {"test_api": 2, "test_metric": 3, "test_wav": 1},
+                        "torchmetrics": "1.9.0", "module_count": 1,
                     }
                     logs.writestr(
                         f"{job_name}/{compat_step['number']}_{release.TORCH_215}.txt",
@@ -598,3 +599,12 @@ def test_torch_215_runs_only_on_the_primary_interpreter():
     for invalid in ((), primary + primary, (release.BUILD,)):
         with pytest.raises(ValueError, match="required_steps"):
             release.installation_log(job, required_steps=invalid)
+
+
+@pytest.mark.parametrize("name", ["ci", "platform-smoke"])
+def test_every_main_commit_keeps_its_own_run(name):
+    # GitHub cancels a waiting run when a newer one joins its concurrency group,
+    # and a release needs the push run of its exact commit.
+    workflow = (release.ROOT / f".github/workflows/{name}.yml").read_text()
+    group = "${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}"
+    assert f'\nconcurrency:\n  group: "{group}"\n' in workflow

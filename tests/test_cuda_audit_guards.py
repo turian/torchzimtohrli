@@ -6,6 +6,9 @@ import ast
 from dataclasses import replace
 import json
 from pathlib import Path
+import shlex
+import tomllib
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -457,12 +460,74 @@ def test_cuda_audit_refuses_unbounded_spend(flags, monkeypatch):
     assert refusal.value.code == 2
 
 
-def test_modal_launcher_refuses_other_gpus(monkeypatch):
+@pytest.mark.parametrize("gpu", ("H100", "A100-80GB"))
+def test_modal_launcher_refuses_other_gpus(gpu, monkeypatch):
+    """Only the release matrix's devices can be rented."""
     monkeypatch.setattr(modal_cuda, "stage", lambda *_: pytest.fail("staged"))
-    monkeypatch.setattr("sys.argv", ["modal_cuda.py", "--commit", "0" * 40, "--gpu", "H100"])
+    monkeypatch.setattr("sys.argv", ["modal_cuda.py", "--commit", "0" * 40, "--gpu", gpu])
     with pytest.raises(SystemExit) as refusal:
         modal_cuda.main()
     assert refusal.value.code == 2
+
+
+def _probe(monkeypatch, gpu, *, devices, fused=True):
+    """Run the worker's environment probe against a described machine."""
+    import sys
+    from types import SimpleNamespace
+
+    import torchzimtohrli
+
+    none = SimpleNamespace(fp32_precision="none")
+    fake = SimpleNamespace(
+        __version__="fake", version=SimpleNamespace(cuda="13.0"),
+        get_float32_matmul_precision=lambda: "highest",
+        are_deterministic_algorithms_enabled=lambda: False,
+        device=lambda *a: a,
+        backends=SimpleNamespace(
+            fp32_precision="none",
+            cudnn=SimpleNamespace(version=lambda: 0, deterministic=False, benchmark=False,
+                                  fp32_precision="none"),
+            cuda=SimpleNamespace(matmul=none)),
+        cuda=SimpleNamespace(
+            is_available=lambda: bool(devices), device_count=lambda: len(devices),
+            get_device_name=lambda i: devices[i][0],
+            get_device_capability=lambda i: devices[i][1],
+            get_device_properties=lambda i: SimpleNamespace(total_memory=devices[i][2] * 2**30)))
+    monkeypatch.setitem(sys.modules, "torch", fake)
+    monkeypatch.setattr(torchzimtohrli, "_cuda_fused", SimpleNamespace(available=lambda _: fused))
+    export = modal_cuda.expectation(gpu)
+    monkeypatch.setenv("EXPECTED_GPU", shlex.split(export.removesuffix("; "))[1].split("=", 1)[1])
+    exec(modal_cuda.ENVIRONMENT, {})
+
+
+L40S = ("NVIDIA L40S", (8, 9), 45)
+
+
+@pytest.mark.parametrize("gpu, devices, fused", (
+    ("L40S", [], True),
+    (None, [], True),
+    ("L40S", [L40S], False),
+    ("L40S", [("Tesla T4", (7, 5), 15)], True),
+    ("L40S", [("NVIDIA L40S", (8, 6), 45)], True),
+    ("L40S:2", [L40S], True),
+    ("L40S:2", [L40S, ("Tesla T4", (7, 5), 15)], True),
+    ("A100-40GB", [("NVIDIA H100 PCIe", (9, 0), 80)], True),
+    ("L40S", [("NVIDIA L40S", (8, 9), 24)], True),
+    ("A100-40GB", [("NVIDIA A100 80GB PCIe", (8, 0), 40)], True),
+))
+def test_gpu_run_fails_without_the_requested_device(gpu, devices, fused, monkeypatch):
+    with pytest.raises(SystemExit, match="GPU_CHECK FAILED"):
+        _probe(monkeypatch, gpu, devices=devices, fused=fused)
+
+
+@pytest.mark.parametrize("gpu, devices", (
+    ("L40S", [L40S]),
+    ("L40S:2", [L40S, L40S]),
+    ("A100-40GB", [("NVIDIA A100 80GB PCIe", (8, 0), 80)]),
+    (None, [L40S]),
+))
+def test_gpu_run_accepts_the_requested_device(gpu, devices, monkeypatch):
+    _probe(monkeypatch, gpu, devices=devices)
 
 
 @pytest.mark.parametrize("launcher", ("modal_cuda", "cuda_audit"))
@@ -494,3 +559,43 @@ def test_hugging_face_route_refuses_gpu_instead_of_renting_one(gpu, monkeypatch)
     with pytest.raises(SystemExit) as refusal:
         modal_cuda.main()
     assert refusal.value.code == 2
+
+
+@pytest.mark.parametrize("flavor, dry_run", (("cpu-basic", True), ("cpu-upgrade", True), ("t4-small", False)))
+def test_hugging_face_cpu_flavor_is_a_dry_run(flavor, dry_run, monkeypatch):
+    commands = []
+    monkeypatch.setattr(modal_cuda, "require_public_commit", lambda _: None)
+    monkeypatch.setattr(modal_cuda.subprocess, "run",
+                        lambda command, **_: commands.append(command) or SimpleNamespace(returncode=0))
+    argv = ["modal_cuda.py", "--commit", "0" * 40, "--platform", "hf", "--flavor", flavor, "--run"]
+    monkeypatch.setattr("sys.argv", argv)
+    assert modal_cuda.main() == 0
+    (command,) = commands
+    script = command[command.index("-c") + 1]
+    assert ("export TORCHZIMTOHRLI_STRESS_DEVICE=cpu; " in script) == dry_run
+    # The worker stops a run that expects a GPU and finds none.
+    assert ("export EXPECTED_GPU=" in script) != dry_run
+
+    monkeypatch.setattr("sys.argv", [*argv, "--env", "TORCHZIMTOHRLI_STRESS_DEVICE=cpu"])
+    if dry_run:
+        assert modal_cuda.main() == 0
+    else:
+        with pytest.raises(SystemExit) as refusal:
+            modal_cuda.main()
+        assert refusal.value.code == 2
+
+
+def test_worker_packages_match_the_lock():
+    """The GPU worker installs PACKAGES with pip, so uv.lock cannot pin them for it."""
+    with open(REPO_ROOT / "uv.lock", "rb") as stream:
+        locked = {}
+        for package in tomllib.load(stream)["package"]:
+            locked.setdefault(package["name"], set()).add(package["version"])
+
+    def differing(pins):
+        return [pin for pin in pins if {pin.partition("==")[2]} != locked.get(pin.partition("==")[0])]
+
+    assert differing(modal_cuda.PACKAGES) == []
+    # Negative controls: another version, no version and an unlocked package.
+    for bad in ("numpy==2.5.4", "numpy", "not-locked==1.0"):
+        assert differing((bad,)) == [bad]

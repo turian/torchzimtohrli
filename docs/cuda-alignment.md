@@ -53,7 +53,7 @@ sensitivity to small numerical errors therefore rests on the exact alignment
 decisions.
 
 CPU CI skips the CUDA-only tests. [`tools/modal_cuda.py`](../tools/modal_cuda.py) runs
-the tests of a public commit in one ephemeral Modal sandbox (one A100-40GB, two
+the tests of a public commit in one ephemeral Modal sandbox (by default one A100-40GB, two
 CPU cores, 16 GiB, 600 seconds) on a digest-pinned PyTorch 2.14.1+cu130
 image. Without `--run` it only stages the commit.
 
@@ -66,9 +66,23 @@ uv run --script tools/modal_cuda.py --commit "$sha" --platform hf --flavor t4-sm
 
 Arguments after `--` replace the default selection of CUDA test files. The
 default leaves out the CPU guards, the execution contracts and the two
-multi-GPU files. The only Modal GPU accepted is `A100-40GB`, or `none`. We have
+multi-GPU files. `--gpu` accepts the release matrix's devices, `L40S:2` or `none`. The worker
+stops before the tests unless CUDA, the fused kernels and the requested device
+name, compute capability, memory size and count are present. A Hugging Face job checks CUDA
+and the fused kernels only. We have
 not timed the default selection since the stream, chunking and invariant files
 joined it, so it may not fit the 600-second sandbox.
+
+The GPU worker does not install from `uv.lock`, which resolves the CPU build of
+Torch on Linux. It keeps the Torch of the image, installs the script’s
+`PACKAGES` with pip, and then installs the staged commit with
+`pip install --no-deps --no-build-isolation --no-index -e .`. A test keeps the
+`PACKAGES` versions equal to `uv.lock`. Their transitive dependencies are not
+pinned.
+
+`--gpu none`, or a `cpu-` `--flavor` on Hugging Face, sets
+`TORCHZIMTOHRLI_STRESS_DEVICE=cpu`, so the stress battery runs its
+device-neutral checks on CPU. CI runs the same dry run on Python 3.13.
 
 `--env TORCHZIMTOHRLI_FULL_CUDA=1` passes an opt-in switch. The script
 header pins the Modal client to 1.7.0, and `make check-deps` scans it. Each
