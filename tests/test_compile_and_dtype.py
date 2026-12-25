@@ -216,6 +216,9 @@ for name, expected_fn, fn in [
 # Before PyTorch 2.12 a compiled jacrev or vjp over our score could return zeros. We refuse
 # such a call there, and later releases must give the eager gradient.
 _COMPILED_JACOBIAN_SCRIPT = r"""
+import subprocess
+import sys
+
 import torch
 import torch._dynamo
 from torchzimtohrli import _inputs as guard
@@ -284,7 +287,17 @@ for name, eager in lossy:
 # 2. After an error, torch._dynamo.reset() leaves a compiled jacrev without our score right.
 square = torch.func.jacrev(lambda a: a**2)
 seven = torch.linspace(0.5, 1.5, 7)
-check("a later jacrev", compiled(square)(seven), square(seven))
+try:
+    check("a later jacrev", compiled(square)(seven), square(seven))
+except NotImplementedError:
+    # PyTorch 2.4 may be unable to compile any jacrev. We stop here only if a fresh process without
+    # our package fails the same way. The steps below all compile a jacrev.
+    if torch.torch_version.TorchVersion(torch.__version__) >= "2.5":
+        raise
+    plain = "import torch; torch.compile(torch.func.jacrev(lambda a: a**2), backend='aot_eager')(torch.ones(7))"
+    fresh = subprocess.run([sys.executable, "-c", plain], capture_output=True, text=True, timeout=60)
+    assert "Cannot access storage of TensorWrapper" in fresh.stderr, f"only fails after our error:\n{fresh.stderr}"
+    sys.exit(0)
 
 # 3. We refuse nothing else, even where the check is on. We turn it on for every release, so that
 #    this also tests how we recognize the call on the release that runs here.

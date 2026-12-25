@@ -198,9 +198,9 @@ PyTorch 2.12 or later, or take the gradient of a scalar loss with
 the `jacrev` or `vjp` call, and also the function that `vjp` returns.
 
 - **What we measured.** On CPU with `backend="aot_eager"`, PyTorch 2.6.0 to 2.11.0
-  returned zeros without our check, and 2.12.0 did not. Our tests also require
-  the zeros and our error on 2.4.0. We have not measured 2.5, CUDA or the default
-  compiler backend.
+  returned zeros without our check, and 2.12.0 did not. On 2.4.0 our tests require
+  our error, but we have not measured whether it would return zeros. We have not
+  measured 2.5, CUDA or the default compiler backend.
 - **Cause.** The fault is in PyTorch. Our score runs outside the compiled graph,
   and PyTorch then compiles the second half of `jacrev` on its own, without the
   history it needs. A graph break in any other code has the same effect.
