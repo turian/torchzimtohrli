@@ -387,7 +387,10 @@ batch state (`total == 0`) or with the previous grad mode unrestored.
 `load_state_dict` validates and losslessly promotes any supplied
 `sum_distance` to `torch.float64` (finite and non-negative) and `total` to
 `torch.int64` (non-negative, with `sum_distance == 0` whenever `total == 0`)
-before mutating state. It rejects invalid dtypes, layouts, shapes, values,
+before mutating state. A `torch.Tensor` subclass keeps its type: the loaded
+state is a promoted copy of that subclass, with `assign=False` as with
+`assign=True`. We leave it in place because removing the type would break
+subclasses that hold their data outside the base tensor. It rejects invalid dtypes, layouts, shapes, values,
 inconsistent zero-count sums, or cross-`meta` transfers (`assign=False`)
 atomically, leaving prior state and `_computed` untouched. Direct
 `metric.load_state_dict(..., strict=True)` calls also roll back atomically on

@@ -214,6 +214,9 @@ extern "C" __global__ void bank_adjoint(
 
 
 _UNAVAILABLE = "cuda_fused requires compatible CUDA bindings, NVRTC and PyTorch"
+_NO_PATHFINDER = f"{_UNAVAILABLE}; could not import cuda.pathfinder"
+# Ordinary installations lack these, so automatic dispatch neither warns nor caches them.
+_SILENT_REASONS = (_UNAVAILABLE, _NO_PATHFINDER)
 _STRICT_ENV = "TORCHZIMTOHRLI_STRICT_CUDA_FUSED"
 _NVRTC_ERROR_OUT_OF_MEMORY = 1
 _GRAPH_CAPTURE_UNSUPPORTED = (
@@ -415,7 +418,7 @@ def _unavailable_reason(device: torch.device) -> str | None:
     try:
         from cuda.pathfinder import DynamicLibNotFoundError
     except (ImportError, OSError):
-        return _UNAVAILABLE
+        return _NO_PATHFINDER
     try:
         from cuda.bindings import nvrtc
         from torch.cuda._utils import _cuda_load_module
@@ -538,7 +541,7 @@ def _available_cached(device: torch.device) -> bool:
         result = _probe_available(device)
         reason = _probe_result.reason
         with _available_locks_guard:
-            if not result and reason is not None and reason != _UNAVAILABLE:
+            if not result and reason is not None and reason not in _SILENT_REASONS:
                 _load_failure_cache[device] = reason
             _available_cache[device] = result
             _available_misses += 1
@@ -792,7 +795,7 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
     check_extent(lanes // 2, samples)
     if not available(pcm.device):
         reason = _unavailable_reason(pcm.device)
-        if reason is not None and reason != _UNAVAILABLE:
+        if reason is not None and reason not in _SILENT_REASONS:
             raise _KernelLoadError(reason)
         raise RuntimeError(reason or _UNAVAILABLE)
     with torch.cuda.device(pcm.device):

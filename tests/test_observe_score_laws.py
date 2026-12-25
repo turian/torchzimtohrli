@@ -5,16 +5,29 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
 import torch
 
 from torchzimtohrli import zimtohrli
 
 
-def test_score_law_observer():
+def _score_law_observer():
     path = Path(__file__).resolve().parents[1] / "tools/verification/observe_score_laws.py"
     spec = importlib.util.spec_from_file_location("observe_score_laws", path)
     observer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(observer)
+    return observer
+
+
+def test_score_law_observer_requires_one_alignment_lane():
+    lane = [[0.0], [1.0]]
+    raw = json.dumps({"reference": [lane, lane], "estimate": [lane, lane]}).encode()
+    with pytest.raises(ValueError, match="one alignment lane"):
+        _score_law_observer().observe(raw)
+
+
+def test_score_law_observer():
+    observer = _score_law_observer()
     waves = [[0.5, -0.5, 0.0], [0.0] * 3, [0.25, 0.0, 0.25]]
     raw = json.dumps({
         "reference": [[[0.0], [1.0]]],
@@ -33,6 +46,11 @@ def test_score_law_observer():
     assert measured["rows"] == expected
     assert measured["reverse_first"] == expected[0][::-1]
     assert measured["single"] == zimtohrli(signals[1], signals[0]).item()
+    # Each cell alone, with rows indexing the reference and columns the prediction.
+    for i, reference in enumerate(signals):
+        for j, prediction in enumerate(signals):
+            assert zimtohrli(prediction, reference).item() == measured["rows"][i][j]
+    assert measured["single"] == measured["rows"][0][1]
 
 
 def test_quiet_band_observer_orders_pairs_and_channels():

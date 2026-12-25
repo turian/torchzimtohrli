@@ -142,6 +142,22 @@ def require_public_commit(commit):
         raise SystemExit(f"{commit} is not downloadable from public GitHub ({error}); push it first")
 
 
+def run_in_sandbox(modal, name, image, *, gpu, cpus, seconds, banner, command):
+    """Stream one command from an ephemeral 16 GiB sandbox, and always terminate it."""
+    app = modal.App(name)
+    with modal.enable_output(), app.run():
+        sandbox = modal.Sandbox.create("sleep", str(seconds), app=app, image=image, gpu=gpu,
+                                       cpu=(cpus, cpus), memory=(16384, 16384), timeout=seconds)
+        try:
+            print(banner(f"app={app.app_id} sandbox={sandbox.object_id}"), flush=True)
+            process = sandbox.exec(*command)
+            for line in process.stdout:
+                print(line, end="", flush=True)
+            return process.wait()
+        finally:
+            sandbox.terminate()
+
+
 def modal_run(args, archive, tests):
     import modal
 
@@ -149,23 +165,14 @@ def modal_run(args, archive, tests):
     image = (modal.Image.from_registry(IMAGE).env({"PIP_BREAK_SYSTEM_PACKAGES": "1"})
              .pip_install(*PACKAGES)
              .add_local_file(archive, remote_path="/inputs/source.tar.gz"))
-    app = modal.App("torchzimtohrli-cuda-stress")
     gpu = None if args.gpu == "none" else args.gpu
-    with modal.enable_output(), app.run():
-        sandbox = modal.Sandbox.create("sleep", "600", app=app, image=image, gpu=gpu,
-                                       cpu=(2, 2), memory=(16384, 16384), timeout=600)
-        try:
-            print(f"app={app.app_id} sandbox={sandbox.object_id} modal={modal.__version__} "
-                  f"gpu={args.gpu} image={IMAGE} commit={args.commit}", flush=True)
-            script = ("set -eu; mkdir /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
-                      f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {args.exports}"
-                      f"{'' if gpu is None else expectation(gpu)}{WORKER}")
-            process = sandbox.exec("sh", "-c", script, "worker", *tests)
-            for line in process.stdout:
-                print(line, end="", flush=True)
-            return process.wait()
-        finally:
-            sandbox.terminate()
+    script = ("set -eu; mkdir /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
+              f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {args.exports}"
+              f"{'' if gpu is None else expectation(gpu)}{WORKER}")
+    return run_in_sandbox(modal, "torchzimtohrli-cuda-stress", image, gpu=gpu, cpus=2, seconds=600,
+                          banner=lambda ids: f"{ids} modal={modal.__version__} gpu={args.gpu} "
+                                             f"image={IMAGE} commit={args.commit}",
+                          command=("sh", "-c", script, "worker", *tests))
 
 
 def hf_command(args, tests):
