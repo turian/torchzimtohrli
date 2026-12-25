@@ -84,7 +84,7 @@ The short and long campaigns above generate inputs but do not shorten them. We r
 | `views` | interleaved, strided and repeated channels that are not contiguous in memory | public scorer |
 | `spectra` | two supplied spectrograms whose alignment costs tie or nearly tie | our internal scaling, alignment and similarity stages |
 
-We write every comparison to a private file in the order it ran, so it holds the first differing input as well as the shortened one. The launcher copies the files out of the sandbox before it is terminated. Exit 0 means only that the search finished. [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/blob/main/docs/comparison.md#search-for-a-difference-and-shorten-it) plants the mistakes, sets the budget and gives the verdict:
+We write every comparison to a private file in the order it ran, so it holds the first differing input as well as the shortened one. The launcher copies the files out of the sandbox before it is terminated. Exit 0 means only that the search finished. [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/blob/main/docs/comparison.md) plants the mistakes, sets the budget and gives the verdict:
 
 ```sh
 make -C ../verifyzimtohrli differential-fuzz TORCH="$PWD" OUT="$(mktemp -d)/search"
