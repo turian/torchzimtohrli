@@ -50,7 +50,7 @@ compiled-limit:
 	uv --no-config pip install --python "$$py" --no-index --no-deps --require-hashes \
 		"torch @ https://download-r2.pytorch.org/whl/cpu/torch-$(TORCH)%2Bcpu-cp313-cp313-manylinux_2_28_x86_64.whl#sha256=$(TORCH_SHA256)"; \
 	"$$py" -I -c 'import sys, torch; print(sys.version, torch.__version__); assert torch.__version__ == "$(TORCH)+cpu"'; \
-	$(call ONE_PASSED,"$$py",tests/test_compile_and_dtype.py::test_compiled_jacobian_limit_is_as_documented)
+	$(call ONE_PASSED,"$$py",tests/test_compile_and_dtype.py::test_compiled_jacobian_is_right_or_refused)
 
 deploy:
 	@echo "BLOCKED publication requires independent qualification and approval" >&2; exit 2

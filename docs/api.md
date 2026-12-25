@@ -188,31 +188,33 @@ We never unroll recurrences or contract floating-point operations, and no
 global precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
 
-**Known limit: before PyTorch 2.12, a compiled Jacobian can be silently zero.**
-On these versions, do not apply `torch.compile` to a `torch.func.jacrev` or
-`torch.func.vjp` call that reaches our score. Use PyTorch 2.12 or later, leave
-that call uncompiled, or take the gradient of a scalar loss with
-`torch.func.grad`.
+**Before PyTorch 2.12, we refuse a compiled Jacobian.** There, `torch.compile`
+around a `torch.func.jacrev` or `torch.func.vjp` call that reaches our score
+raises `RuntimeError`. PyTorch could return zeros from such a call without an
+error, as in `torch.compile(torch.func.jacrev(lambda a: 1 - zimtohrli(a, target)))`. Use
+PyTorch 2.12 or later, or take the gradient of a scalar loss with
+`loss.backward()` or `torch.func.grad`. We do not refuse those, or
+`torch.func.hessian`. Otherwise keep the whole derivative out of `torch.compile`:
+the `jacrev` or `vjp` call, and also the function that `vjp` returns.
 
-- With more arithmetic after the score, as in
-  `torch.compile(torch.func.jacrev(lambda a: 1 - zimtohrli(a, target)))`, the
-  result can be all zeros, with no error.
-- With the score alone, or a model followed by the score, the result is right,
-  also when we call the same compiled function again, as long as no earlier call
-  has done the damage below.
-- After any compiled `jacrev` that reaches our score, including a right one, any
-  other compiled `jacrev` in the process can return zeros, at any input shape
-  and even if it was compiled earlier and was right. This includes `jacrev` of
-  the score alone. `torch._dynamo.reset()` restores them until the next such
-  call.
-
-The fault is in PyTorch, where a graph break inside such a call can trigger it
-without our package. We raise no error. While our score runs, we cannot see
-whether arithmetic follows it, so an error would also stop calls that return
-the right result, and it would not protect later calls. We measured on CPU with
-`backend="aot_eager"`: 2.6.0, 2.7.1 and 2.8.0 to 2.11.0 showed the limit and
-2.12.0, 2.13.0 and
-2.14.1 did not. We did not measure CUDA or versions before 2.6.0.
+- **What we measured.** On CPU with `backend="aot_eager"`, PyTorch 2.6.0 to 2.11.0
+  returned zeros without our check, and 2.12.0 did not. On 2.4.0 our tests require
+  our error, but we have not measured whether it would return zeros. We have not
+  measured 2.5, CUDA or the default compiler backend.
+- **Cause.** The fault is in PyTorch. Our score runs outside the compiled graph,
+  and PyTorch then compiles the second half of `jacrev` on its own, without the
+  history it needs. A graph break in any other code has the same effect.
+- **We also refuse calls that could be right,** such as `jacrev` of the score
+  alone. While our score runs, we cannot see what follows it.
+- **After the error,** call `torch._dynamo.reset()` before you compile another
+  `jacrev` or `vjp` in that process. Until then PyTorch can return zeros for it,
+  even if it does not use torchzimtohrli.
+- **What we cannot catch.** If `torch.func.vjp` runs uncompiled but the function
+  it returns runs inside `torch.compile`, the gradient can still be zero without
+  an error. Our score has already run, so we cannot raise. This includes
+  `torch.compiler.disable` on the `torch.func.vjp` call alone, inside a compiled
+  function. Disable one function that makes both calls instead.
+- torchzimtohrli 0.9.5 and earlier raise no error.
 
 ## Shapes and units
 
