@@ -5,6 +5,7 @@ looks them up once. We compare its results with those of this process.
 """
 
 import importlib.util
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -162,8 +163,8 @@ def expected(tmp_path_factory):
     return str(path)
 
 
-@pytest.mark.parametrize("missing", [*((name,) for name in HELPERS), HELPERS], ids="+".join)
-def test_scores_and_gradients_match_without_the_helpers(expected, missing):
+def _start(expected, missing):
+    """Start a fresh process that checks the package without the missing helpers."""
     script = f"""
 import sys
 sys.path[:0] = {[str(Path(__file__).parent), str(Path(__file__).parents[1]), *sys.path]!r}
@@ -186,9 +187,37 @@ for name, home in homes.items():
 import test_missing_torch_helpers as checks
 checks._check_without({missing!r}, {expected!r})
 """
-    run = subprocess.run([sys.executable, "-I", "-W", "ignore", "-c", script], capture_output=True, text=True)
-    assert run.returncode == 0, run.stderr
-    assert "checked" in run.stdout
+    return subprocess.Popen([sys.executable, "-I", "-W", "ignore", "-c", script],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+@pytest.fixture(scope="module")
+def processes(request, expected):
+    """Start the processes of all selected cases together, so idle cores can run them."""
+    started = {}
+
+    def process(missing):
+        if missing not in started:
+            started[missing] = _start(expected, missing)
+        return started[missing]
+
+    # A pytest-xdist worker collects every case but runs only some, so it starts each when asked.
+    if "PYTEST_XDIST_WORKER" not in os.environ:
+        for item in request.session.items:
+            if getattr(item, "originalname", None) == test_scores_and_gradients_match_without_the_helpers.__name__:
+                process(item.callspec.params["missing"])
+    yield process
+    for run in started.values():
+        run.kill()  # Does nothing to a process whose test has waited for it.
+        run.communicate()
+
+
+@pytest.mark.parametrize("missing", [*((name,) for name in HELPERS), HELPERS], ids="+".join)
+def test_scores_and_gradients_match_without_the_helpers(processes, missing):
+    run = processes(missing)
+    stdout, stderr = run.communicate()
+    assert run.returncode == 0, stderr
+    assert "checked" in stdout
 
 
 def _check_without(missing, expected):
