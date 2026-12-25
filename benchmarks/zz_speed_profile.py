@@ -156,6 +156,8 @@ def median_runs(call, repeats):
 
 def measure(pairs, samples, backward, repeats):
     reference, estimate = waveforms(pairs, samples)
+    if CUDA and backward is not None:
+        torch.cuda.reset_peak_memory_stats()
     totals, (_, score, grad) = median_runs(lambda: public(reference, estimate, backward), repeats)
     fwd, bwd, distances, staged_grad = staged(reference, estimate, backward)
     row = dict(kind="case", pairs=pairs, samples=samples, backward=backward, repeats=repeats,
