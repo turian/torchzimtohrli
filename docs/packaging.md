@@ -133,10 +133,18 @@ archive in its own temporary environment outside the checkout. We remove
 the sdist build backend before exercising the installed code. The
 [installation probe](../tools/check_dist.py) checks the import location and
 injects the checkout to confirm rejection. With Torch alone, it verifies that
-`import torchzimtohrli` and the [PCM16 WAV](../examples/score_wav.py) example
-run and that accessing `Zimtohrli` raises `ModuleNotFoundError` naming
+`import torchzimtohrli` and the [PCM16 WAV](../examples/score_wav.py),
+[resampling](../examples/resample.py), [training](../examples/train.py) and
+[long clip](../examples/long_clips.py) examples run and that accessing
+`Zimtohrli` raises `ModuleNotFoundError` naming
 `torchzimtohrli[metrics]`. It then installs the locked `metrics` extra and runs
-the [tensor](../examples/tensors.py) example before adding test dependencies.
+the [tensor](../examples/tensors.py), [evaluation](../examples/evaluate.py) and
+[batched backward](../examples/batched_backward.py) examples before adding test
+dependencies. We write a small generated batch for the last one. We do not run the
+[two-rank evaluation](../examples/distributed_eval.py) here, because it needs the
+loopback interface, which is down in the offline job's network namespace. The
+[platform workflow](../.github/workflows/platform-smoke.yml) runs the two-rank
+example on Linux and macOS with a separate installation built from the same commit.
 We then add the locked test group and check the
 [0.9.4 public names and signatures](../tests/test_public_api_snapshot.py)
 against both installations. We require executed public API, TorchMetrics and
