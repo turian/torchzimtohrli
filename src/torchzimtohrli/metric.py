@@ -122,6 +122,10 @@ def _outside_selective_checkpoint() -> AbstractContextManager[Any]:
     the forward pass and its recomputation must stay out of its sight. We leave every
     other dispatch mode alone: export needs its own to run its fake tensors.
     """
+    # PyTorch before 2.5 has no selective checkpointing, and asking for the mode stack
+    # there changes warnings.filters.
+    if not hasattr(torch_checkpoint, "create_selective_checkpoint_contexts"):
+        return nullcontext()
     checkpoint_modes = tuple(
         mode
         for name in ("_CachingTorchDispatchMode", "_CachedTorchDispatchMode")
@@ -500,6 +504,7 @@ class Zimtohrli(Metric):
             self.sum_distance = primal_sum.detach().clone()
             self.total = self.total.detach().clone()
 
+    @_compiler_disable
     @_keeps_state_unwrapped
     def reset(self) -> None:
         # An interrupted reset must not leave a zero sum beside the old count.
@@ -551,6 +556,7 @@ class Zimtohrli(Metric):
                     self._detach_state()
             return value
 
+    @_compiler_disable
     @_keeps_state_unwrapped
     def sync(
         self,
@@ -608,6 +614,7 @@ class Zimtohrli(Metric):
                 "to synchronize this metric again, even after reset(). Stop the run"
             )
 
+    @_compiler_disable
     @_keeps_state_unwrapped
     def unsync(self, should_unsync: bool = True) -> None:
         """Return to the local totals, or stay synced if interrupted."""
@@ -856,6 +863,7 @@ class Zimtohrli(Metric):
         )
         super()._reduce_states(incoming_state)
 
+    @_compiler_disable
     @_keeps_state_unwrapped
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
         """Merge incoming running totals onto this metric's device without mutating the source."""
