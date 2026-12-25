@@ -37,7 +37,7 @@ MODULES = {
     "_perceptual", "_resonator", "functional", "metric",
 }
 CAPABILITIES = "gpu-capabilities.json"
-GPU_CAPABILITIES = b'{"schema":"gpu-capabilities-v1","tier":"custom","kernels":["bank","bank_adjoint","fir","local_grid","resonate","resonate_adjoint","walk"]}\n'
+GPU_CAPABILITIES = b'{"schema":"gpu-capabilities-v1","tier":"custom","kernels":["bank","bank_adjoint","fir","local_grid","resonate","resonate_adjoint","trailing_sum","walk"]}\n'
 PACKAGE_DATA = {"py.typed", CAPABILITIES}
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
 PUBLIC_SUITES = ("test_api", "test_metric", "test_wav")

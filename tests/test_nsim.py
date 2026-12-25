@@ -157,7 +157,7 @@ def test_first_window_shift_distinguishes_widened_prefixes(monkeypatch):
     assert torch.equal(means(), expected)
     original = _nsim._trailing_sum
 
-    def widened(values, width, dim):
+    def widened(values, width, dim, **options):
         return original(values.double(), width, dim).to(values.dtype)
 
     with monkeypatch.context() as patch:
@@ -633,7 +633,7 @@ def test_trailing_sum_prefix_cancellation_matches_google_reference_and_local_der
 
     # Planted negative control: substituting direct active-window summation recovers
     # the exact Fraction variance 0.25 and breaks parity with pinned Google C++ WindowMean.
-    def direct_trailing_sum(values: torch.Tensor, width: int, dim: int) -> torch.Tensor:
+    def direct_trailing_sum(values: torch.Tensor, width: int, dim: int, **options) -> torch.Tensor:
         return _nsim._window_sum(values, width, dim, leading=False)
 
     with monkeypatch.context() as patch:

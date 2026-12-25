@@ -140,13 +140,31 @@ def _score(
                     paths, lengths = align(scaled_a, scaled_b)
             else:
                 paths, lengths = align(scaled_a, scaled_b)
+        options = {}
+        if backend == "cuda_fused" and scaled_a.is_cuda:
+            from ._cuda_fused import (
+                _KernelLoadError,
+                _kernels,
+                _record_load_failure,
+                _strict_cuda_fused,
+                _warn_fallback_once,
+            )
+
+            try:
+                _kernels(scaled_a.device, nsim=True)
+                options["fused"] = True
+            except _KernelLoadError as exc:
+                if not auto or _strict_cuda_fused():
+                    raise
+                _record_load_failure(scaled_a.device, str(exc))
+                _warn_fallback_once(scaled_a.device, str(exc))
         if diagnostics:
             step_similarity = paths.new_full(paths.shape[:-1], float("nan"), dtype=torch.float64)
             similarity = nsim(
-                scaled_a, scaled_b, paths, lengths, step_similarity_out=step_similarity
+                scaled_a, scaled_b, paths, lengths, step_similarity_out=step_similarity, **options
             )
         else:
-            similarity = nsim(scaled_a, scaled_b, paths, lengths)
+            similarity = nsim(scaled_a, scaled_b, paths, lengths, **options)
         distances = (1 - similarity).reshape(batch, channels)
         if not torch.isfinite(distances).all():
             raise FloatingPointError("nonfinite channel distance")

@@ -32,7 +32,7 @@ PACKAGES = ("torchmetrics==1.9.0", "pytest==9.2.0", "packaging==26.4", "numpy==2
 TESTS = ("tests/test_cuda_stress.py", "tests/test_cuda.py", "tests/test_cuda_alignment.py",
          "tests/test_cuda_fused.py", "tests/test_cuda_gradient.py", "tests/test_cuda_loader.py",
          "tests/test_cuda_walk.py", "tests/test_cuda_streams.py", "tests/test_cuda_walk_chunking.py",
-         "tests/test_cuda_invariants.py")
+         "tests/test_cuda_invariants.py", "tests/test_cuda_trailing_sum.py")
 # CUDA test files outside the default run: the guards run on CPU, the multi-GPU files
 # need two devices, and the execution contracts are selected after "--".
 NOT_DEFAULT = ("tests/test_cuda_audit_guards.py", "tests/test_cuda_exec_contracts.py",

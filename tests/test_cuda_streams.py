@@ -313,7 +313,7 @@ def test_all_fused_kernels_launch_on_current_non_default_stream_in_cupti():
             zimtohrli(preds_src, target_src, backend="cuda_fused")
 
     _assert_kernels_on_stream(
-        device, stream_a, ("fir", "resonate", "bank", "walk"), _run_public
+        device, stream_a, ("fir", "resonate", "bank", "walk", "trailing_sum"), _run_public
     )
 
 

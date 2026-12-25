@@ -98,7 +98,8 @@ of at least 4,096 samples when the device, NVRTC bindings and PyTorch
 loader support them. The stateful metric and reference-first helpers
 share this selection. For ordinary reverse mode we select the forward
 kernels and [two gradient kernels](filterbank.md#cuda-backward) from 256
-samples. We use ordinary PyTorch on CPU, for smaller clips, for explicit
+samples. Both cases also take the [window sum kernel](nsim.md).
+We use ordinary PyTorch on CPU, for smaller clips, for explicit
 chunking, inside saved-tensor hooks and transforms, and for forward-mode
 derivatives.
 We never move a waveform to the CPU to select an implementation.
@@ -125,7 +126,7 @@ back with a warning in four cases.
   driver version.
 - NVRTC does not support the GPU architecture (`sm_XY`).
 - A non-OOM NVRTC compilation or module load failure occurs, for either the
-  front-end, gradient or alignment walk kernels.
+  front-end, gradient, alignment walk or window sum kernels.
 - The device, driver or NVRTC query itself fails, or NVRTC returns a malformed
   version.
 
