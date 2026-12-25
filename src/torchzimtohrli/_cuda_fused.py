@@ -17,7 +17,7 @@ import torch
 from torch import Tensor
 
 from . import _filterbank, _resonator
-from ._inputs import _needs_grad, check_extent
+from ._inputs import _compiler_disable, _needs_grad, check_extent
 
 # One thread per output sample. Preserve the four groups of eight products,
 # including the right-hand zero padding within each individual waveform.
@@ -623,9 +623,10 @@ def _compile_kernels(device: torch.device, *, walk: bool = False, gradient: bool
             nvrtc, (major, minor), driver_ver, nvrtc_ver, use_cubin=use_cubin,
         )
         if walk:
-            from ._alignment import _WALK_SOURCE
+            from ._alignment import _GRID_SOURCE, _WALK_SOURCE
 
-            source, filename, names = _WALK_SOURCE, b"walk.cu", ["walk"]
+            source, filename = _WALK_SOURCE + _GRID_SOURCE, b"walk.cu"
+            names = ["walk", "local_grid"]
         elif gradient:
             source, filename = _RESONATE_ADJOINT + _BANK_ADJOINT, b"gradient.cu"
             names = ["resonate_adjoint", "bank_adjoint"]
@@ -896,6 +897,7 @@ class _Frontend(torch.autograd.Function):
         return signal, energy
 
     @staticmethod
+    @_compiler_disable
     def backward(ctx, grad_signal, grad_energy):
         pcm, signal = ctx.saved_tensors
         create_graph = torch.is_grad_enabled()

@@ -155,20 +155,35 @@ Scoring under `torch.jit.trace` raises a `RuntimeError`. A trace records tensor
 operations only, so the recorded program would skip the input range and
 finiteness checks.
 
+We compile the model and leave the scorer as it is:
+
+```python
+model = torch.compile(model)
+loss = zimtohrli(model(noisy), clean).mean()
+loss.backward()
+```
+
 Every public scoring entry point (`zimtohrli`, `zimtohrli_details`,
 `Zimtohrli.forward`, and the internal update and compute
 helpers invoked through `Zimtohrli._wrap_update` and `Zimtohrli._wrap_compute`,
 as well as internal `_api.distance` and `_api.distance_batch`)
-is also decorated with `@torch.compiler.disable`. Under
+is also decorated with `@torch.compiler.disable`. So are our custom backward
+functions and the metric's `reset`, `merge_state`, `sync` and `unsync`. Under
 `torch.compile(..., fullgraph=False)` (the default), outer model and loss
 operations compile around a clean graph break while torchzimtohrli executes
-eagerly with bitwise forward and backward parity. With `fullgraph=True`,
+eagerly with bitwise forward and backward parity, also in a compiled training
+step that calls `backward()`. A compiled model may round its own output
+differently from the eager model, and our score then differs too. With `fullgraph=True`,
 compiled user code that calls a scoring entry point raises
 `torch._dynamo.exc.Unsupported`, naming the disabled boundary. Compiling an
 entry point itself, as in `torch.compile(zimtohrli, fullgraph=True)`, leaves
 nothing to trace: PyTorch 2.13 and later raise `RuntimeError` ("found no
 compiled frames"), 2.7 to 2.12 run it eagerly without an error, and releases
 before 2.7 raise `torch._dynamo.exc.Unsupported`.
+With `mode="reduce-overhead"` on CUDA, PyTorch reuses the memory of a compiled
+function's outputs, so we call `.clone()` on any output we keep for a later step.
+`zimtohrli_to_mos` is plain tensor arithmetic and does compile. Its check for
+negative or non-finite distances then does not run.
 We never unroll recurrences or contract floating-point operations, and no
 global precision or determinism setting changes. See the
 [measurements and checks](streaming.md#automatic-cuda-forward-scoring).
@@ -321,8 +336,9 @@ and use `F` allocated frames per waveform.
 - The combined input and the drive each contain `2*L*T` float32 values.
   At the forward limits each uses 187.5 MiB. The two unscaled spectra
   together use `2*L*F*128*4` bytes, about 42.6 MiB at 681 frames.
-- We compute at most one diagonal of `L*F*128` binary64 differences at
-  once. The fused CUDA walk also stores `8*L_c*F*F` bytes of local costs
+- The rolling walk computes at most one diagonal of `L*F*128` binary64
+  differences at once. The fused CUDA walk instead fills its grid in one
+  kernel from the float32 frames. It stores `8*L_c*F*F` bytes of local costs
   per launch up to 226.45 MiB. For up to 28 lanes above this cap, we
   split the lanes into bounded balanced chunks of `L_c` lanes and release
   each grid before the next chunk. We keep the rolling PyTorch walk for
@@ -477,13 +493,19 @@ every rank enters the collective even when only a subset of ranks called
 `compute()` caching remains intact.
 
 With `dist_sync_on_step=True`, every `forward()` call synchronizes too, so every
-rank must make the same `forward()` and `compute()` calls in the same order. If one
-rank rejects a batch, catches the error and carries on, its next synchronization
-pairs with a different step on the other ranks. Later step means, and even
-`compute()`, can then be wrong without an error, or a rank can wait for the others
-until the process group times out. We therefore check inputs before
-`forward()` and agree across ranks to skip a step, or let the error stop the whole
-run. During evaluation with the default `dist_sync_on_step=False`, a rank may skip
+rank must make the same `forward()` and `compute()` calls in the same order. Before
+each synchronization the ranks compare how many `forward()` calls they have made
+and whether each is inside one. If `forward()` rejects a batch on one rank and that
+rank carries on, to another `forward()` or to `compute()`, every rank raises
+`RuntimeError` at the next synchronization. The metric refuses every later one,
+and `reset()` does not clear this, so continuing needs a newly constructed metric.
+The comparison has limits. It cannot see a batch that a rank skips
+before calling `forward()`: step means can then be wrong without an error until the
+counts differ at a later synchronization. It does not run with a custom
+`dist_sync_fn`. A rank that stops calling the metric still leaves the others waiting
+until the process group times out. We therefore check inputs before `forward()` and
+agree across ranks to skip a step, or let the error stop the whole run. During
+evaluation with the default `dist_sync_on_step=False`, a rank may skip
 a batch: only `compute()` synchronizes, and it averages the waveforms that were
 accumulated.
 

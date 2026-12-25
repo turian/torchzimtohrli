@@ -894,11 +894,9 @@ def test_out_of_memory_releases_memory_and_leaves_the_metric_intact():
 @torch.no_grad()
 @pytest.mark.parametrize("lanes,frames", [(8, 681), (28, 682)])
 def test_walk_peak_memory_matches_the_documented_grid(lanes, frames):
-    # docs/api.md: the fused walk stores the 8*L*F*F-byte grid. During
-    # _delta_pass the reversed float32 estimate, one float32 diagonal of
-    # differences and its binary64 copy are live together, 16*L*(F-1)*128
-    # bytes above the grid. We bound the peak by the grid plus two binary64
-    # and one float32 L*F*128 diagonals and 1 MiB; an extra grid copy fails.
+    # docs/api.md: the fused walk stores the 8*L*F*F-byte grid. One kernel
+    # fills it from the float32 frames, so only the paths and lengths join it.
+    # We allow 2 MiB for them and the allocator; a diagonal of differences fails.
     g = torch.Generator(device="cuda").manual_seed(lanes)
     a, b = torch.rand(2, lanes, frames, 128, device="cuda", generator=g)
     _alignment.align(a[:1, :2], b[:1, :2], fused=True)  # Load the kernel first.
@@ -909,7 +907,7 @@ def test_walk_peak_memory_matches_the_documented_grid(lanes, frames):
         _alignment.align(a, b, fused=True)
     peak = torch.cuda.max_memory_allocated() - base
     grid = 8 * lanes * frames * frames
-    bound = grid + 2 * 8 * lanes * frames * 128 + 4 * lanes * frames * 128 + (1 << 20)
+    bound = grid + (1 << 21)
     _emit("walk-memory", lanes=lanes, frames=frames, peak=peak, grid=grid, bound=bound,
           walks=seen["walk"])
     assert seen["walk"] == 1
