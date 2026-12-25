@@ -512,6 +512,7 @@ def test_interrupt_sweep_preserves_grad_mode_and_state(mode, caller, monkeypatch
             if filename in ("metric.py", "grad_mode.py") or index % 10 == 0
         ]
         assert selected
+        missed = 0
         for stop in selected:
             torch.set_grad_enabled(grad_enabled)
             metric = make_metric()
@@ -538,6 +539,11 @@ def test_interrupt_sweep_preserves_grad_mode_and_state(mode, caller, monkeypatch
                     sys.settrace(None)
                 inside = _modes()
             where = f"{mode}@{stop} ({points[stop - 1]})"
+            # One-time work can change the event count between runs, so a run can end
+            # before the chosen point. Nothing was interrupted then.
+            if seen < stop:
+                missed += 1
+                continue
             assert kept is not None, f"{where} swallowed KeyboardInterrupt"
             with context():
                 entry = _modes()
@@ -564,6 +570,7 @@ def test_interrupt_sweep_preserves_grad_mode_and_state(mode, caller, monkeypatch
                 before_followup = metric.total.item()
                 metric.update(preds, target)
                 assert metric.total.item() == before_followup + 1
+        assert missed * 10 < len(selected), f"{missed} of {len(selected)} points never ran"
     finally:
         torch.set_grad_enabled(saved_grad)
 
