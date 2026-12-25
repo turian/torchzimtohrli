@@ -54,7 +54,9 @@ assert channels.shape == (2, 1) and pooled.shape == (2,)
 Releases after 0.9.5 accept `return_alignment=True` and return
 `(details, alignment)`. Release 0.9.5 raises `TypeError` for this option.
 We have not yet included the option or its result types in the interface we
-plan to keep stable in 1.x. The ordinary scores use the same alignment and reduction. The extra tensors
+plan to keep stable in 1.x. We do not export `ZimtohrliAlignment` or
+`AlignmentWindows` from the top-level `torchzimtohrli` package. We receive them
+as return values. The ordinary scores use the same alignment and reduction. The extra tensors
 are detached and stay on the input device. For a channel score shape of
 `[..., C]` we keep `C=1` even for mono. The padded path capacity `P` can
 vary with input length. `valid_steps` and `last_frames` are properties, so
@@ -79,6 +81,9 @@ one to `sample_count` windows. Frame `i` belongs to interval
 All window fields have shape `[..., C, count]`. We count repeated
 assignments in `step_counts` and distinct frame labels in `visited_frames`.
 We compare the latter with `total_frames` for partial coverage.
+`total_frames` depends only on the sample count and `count`, so every row is a
+view of the same `count` values, and writing to one row writes to all. We clone it before
+writing. Each row sums to the number of frame labels.
 `has_steps` means at least one step contributed. A window can have
 no frame label at all when we choose very fine intervals.
 

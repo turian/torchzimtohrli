@@ -14,6 +14,27 @@ cover the Python package. The
 [independent numerical checks](https://github.com/turian/verifyzimtohrli/issues/9)
 require their own frozen fixtures, budgets, hardware and candidate digest.
 
+## Which checks need committed source?
+
+A receipt that names a commit is only useful if the bytes came from that
+commit.
+
+| Check | What it requires |
+| --- | --- |
+| The CI package build and the [distribution audit](../tools/check_dist.py) | No modified or untracked files. The audit also compares the archived module digests with the `HEAD` objects. |
+| [`make cite`](../tools/citation.py) | No modified tracked files. |
+| [Recurrence drift report](recurrence.md#recording-the-drift) | No modified or untracked files. |
+| [Modal fuzzing with `--local-repo`](../tools/pyohrli_fuzz/modal_fuzz.py) | No uncommitted files outside its listed overlay paths. |
+| [Publication tests](../tests/test_publish.py) | Modules as committed at `HEAD`, because they build candidates from the working tree. |
+
+The [detached verification](installed.md) of a retrieved manifest and archives
+needs no Git checkout. The distribution unit test for it reads its module
+fixtures from `HEAD`, so uncommitted module edits do not change them.
+
+The lock keeps Torch 2.14.1 on CPython through 3.14, although newer releases
+exist, so that replays run on the version behind our recorded bit-level
+results. We move it in a reviewed change and check 2.15 separately.
+
 ## Reproduce the development checks
 
 We run `make test` or `make verify` at a pushed commit to wait for the
