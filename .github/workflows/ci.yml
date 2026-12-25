@@ -34,6 +34,7 @@ jobs:
       UV_PYTHON: ${{ matrix.python }}
       # These start distributed ranks, so they run with no other test process beside them.
       RANK_FILE: tests/test_metric_distributed.py
+      RANK_OBSERVER: tests/test_observe_metric_dist_sync.py
       RANK_TEST: tests/test_public_api_snapshot.py::RunnableExamplesSmoke::test_distributed_eval_recipe
       SWEEP_TEST: tests/test_metric_walk.py::test_interrupt_sweep_preserves_grad_mode_and_state
     steps:
@@ -74,13 +75,8 @@ jobs:
             status=0
             uv run --locked --offline --no-sync python -I tools/probe_gradients.py \
               --device cpu --case "$probe" > "$RUNNER_TEMP/$probe.json" || status=$?
-            jq -e -c --arg probe "$probe" --argjson code "$status" '
-              select(.case == $probe and .device == "cpu") |
-              {case, verdict, reason, direction_sha256, directional_verdict,
-               finest: (.steps[-1] | {projection, slope, budget}), decrease: .descent.decrease}
-              | if ($code == 0 and .verdict == "PASS") or
-                   ($code == 2 and .verdict == "BLOCKED" and $probe != "signs-96")
-                then . else error(tostring) end' "$RUNNER_TEMP/$probe.json"
+            jq -e -c --arg probe "$probe" --argjson code "$status" \
+              -f tools/probe_gate.jq "$RUNNER_TEMP/$probe.json"
           done
       - name: Check the software citation and update policy
         if: startsWith(matrix.python, '3.13.')
@@ -118,8 +114,11 @@ jobs:
               raise SystemExit("expected ModuleNotFoundError for torchzimtohrli.Zimtohrli")
           PYTHON
           # A rank test in any other file would run beside the other suite.
-          found="$(grep -lE 'init_process_group|distributed_eval\.py|torch\.multiprocessing|mp\.spawn' tests/test_*.py | paste -sd' ')"
-          if [[ "$found" != "$RANK_FILE ${RANK_TEST%%::*}" ]]; then
+          # tests/test_dist.py only names the example, as one the archives do not run.
+          found="$({ grep -lE 'init_process_group|torch\.multiprocessing|mp\.spawn|observe_metric_dist_sync' tests/test_*.py
+                     grep -l 'distributed_eval\.py' tests/test_*.py | grep -vx tests/test_dist.py
+                   } | sort -u | paste -sd' ')"
+          if [[ "$found" != "$RANK_FILE $RANK_OBSERVER ${RANK_TEST%%::*}" ]]; then
             echo "Run the tests that start ranks alone; files that mention ranks: $found" >&2
             exit 1
           fi
@@ -129,7 +128,7 @@ jobs:
           # the rank tests and the interrupt sweep, which has failed on a worker.
           (
             status=0
-            make box-test PYTEST_WORKERS=2 PYTEST_ARGS="-q --durations=15 --ignore=$RANK_FILE --deselect=$RANK_TEST --deselect=$SWEEP_TEST" || status=$?
+            make box-test PYTEST_WORKERS=2 PYTEST_ARGS="-q --durations=15 --ignore=$RANK_FILE --ignore=$RANK_OBSERVER --deselect=$RANK_TEST --deselect=$SWEEP_TEST" || status=$?
             echo "$status" > "$RUNNER_TEMP/metrics-suite.status"
           ) > "$RUNNER_TEMP/metrics-suite.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/metrics-suite.pid"
@@ -140,7 +139,12 @@ jobs:
           tail -n +1 -f --pid="$pid" "$RUNNER_TEMP/metrics-suite.log"
           status="$(cat "$RUNNER_TEMP/metrics-suite.status")"
           [[ "$status" == 0 ]] || exit "$status"
-          make box-test PYTEST_ARGS="-q --durations=15 $RANK_FILE $RANK_TEST $SWEEP_TEST"
+          make box-test PYTEST_ARGS="-q --durations=15 $RANK_FILE $RANK_OBSERVER $RANK_TEST $SWEEP_TEST"
+      - name: Score inside torch.compile with its default compiler
+        if: matrix.python == '3.13.18'
+        env:
+          TORCHZIMTOHRLI_TEST_INDUCTOR: "1"
+        run: uv run --locked --offline --no-sync python -m pytest -q tests/test_compile_and_dtype.py -k default_compiler
       - name: Record CPU recurrence drift on the pinned diagnostic inputs
         if: matrix.python == '3.13.18'
         env:
