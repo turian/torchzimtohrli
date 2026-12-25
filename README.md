@@ -177,6 +177,13 @@ separately from the training limits below.
 
 ### Known limitations of torchzimtohrli
 
+- **0.9.5 can return a wrong result without an error in some known cases.** They
+  involve quiet impulses on CPU, manual metric syncs, mixed metric collections,
+  one kind of second derivative and `torch.jit.trace`. With
+  `dist_sync_on_step=True`, step means are also wrong after one rank rejects a
+  batch and carries on. Before PyTorch 2.12, a compiled Jacobian can be zero. We list
+  [each case and its status](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md).
+  No published release has any of the fixes.
 - **Rounding can change the alignment.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
   an earlier CPU build returned 0.00958 where Google returned 0.01363.
   Our regression checks Google’s scores and paths in both argument orders.
