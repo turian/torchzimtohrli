@@ -546,6 +546,18 @@ affects calls made from backward hooks. Any
 persistent state updates (`forward` still returns the batch mean, while
 `update` is a no-op).
 
+Selective activation checkpointing (`context_fn`) hands saved results to
+operations by their order. While it is active, we run a direct `update`,
+`compute()` outside `forward` and the copies of the running totals outside
+dispatch modes, so the policy does not see them. Your own `TorchDispatchMode`
+does not see them either during that time. The
+scorer in `forward` stays visible to the policy and modifies some of its own
+tensors in place. A policy that saves those raises an error in backward.
+
+A `compute()` inside a checkpointed region reads the totals again on
+recomputation. We do not change the metric between the forward and backward pass
+if the gradient depends on that value.
+
 This guard covers only counting a batch. `merge_state`, `reset` and
 `load_state_dict` calls inside a checkpointed function run again during
 recomputation, so we call them outside it. Reading a saved tensor outside
