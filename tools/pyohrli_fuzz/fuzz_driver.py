@@ -1091,7 +1091,8 @@ def _check_stereo_and_backend_parity(
         and math.isfinite(exp_rms)
         and abs(public_rms - exp_rms) <= 1e-6
     )
-    if not (all_pub_finite and mean_ok and rms_ok):
+    # Forced eager CUDA reuses the public calls of the dispatched backend, which reports them.
+    if bkn == expected_public_backend and not (all_pub_finite and mean_ok and rms_ok):
         findings.append(
             {
                 "observation_origin": "executed_public_call",
@@ -1303,6 +1304,9 @@ def _evaluate_channel_comparison(
     if replay_err is not None:
         bstat["stereo_mono_replay_mismatches"] += 1
         stats["stereo_mono_replay_mismatches"] += 1
+        # The replayed path is not comparable with Google's, so the channel was skipped.
+        bstat["paths_skipped"] += 1
+        stats["paths_skipped"] += 1
         if len(stats["above_threshold_divergences"]) < 50:
             stats["above_threshold_divergences"].append(replay_err)
         return

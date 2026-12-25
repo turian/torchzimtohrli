@@ -399,12 +399,13 @@ def stage_inputs(
     includes_git_metadata = False
     if local_repo and verify_repo:
         # Clean detached checkout bound explicitly to scorer_commit (not arbitrary checked-out branch).
-        subprocess.run(
-            ["git", "clone", "--no-hardlinks", "--no-checkout", str(repo_root), str(repo_dir)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        # Fetch that commit alone. A clone would upload every local branch and stash.
+        for command in (
+            ["git", "init", "--quiet", str(repo_dir)],
+            ["git", "-C", str(repo_dir), "fetch", "--quiet", "--depth=1", "--no-tags",
+             "--no-write-fetch-head", repo_root.resolve().as_uri(), scorer_commit],
+        ):
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(
             ["git", "-C", str(repo_dir), "checkout", "--detach", "--quiet", scorer_commit],
             check=True,
@@ -421,12 +422,6 @@ def stage_inputs(
             raise RuntimeError(
                 f"Staged checkout HEAD {staged_head} != requested scorer_commit {scorer_commit}"
             )
-        subprocess.run(
-            ["git", "-C", str(repo_dir), "remote", "remove", "origin"],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
         includes_git_metadata = True
     else:
         archive = subprocess.run(
