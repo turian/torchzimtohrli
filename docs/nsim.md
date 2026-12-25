@@ -151,6 +151,10 @@ spacing, which rounds up and increases the mean by $2^{-19}$. In a
 neighboring lane with only eight valid steps, the ninth position stays
 masked in both runs.
 
+Exact similarity never exceeds 1, so the final clamp only removes rounding. We
+return the clamped value and differentiate the unclamped one. Otherwise PyTorch
+2.14 and later give a similarity that rounds to 1 an all-zero gradient.
+
 We use a zero gradient convention for nonpositive square-root arguments,
 including zero RMS. This keeps inactive entries and negative direct-call
 arguments finite without claiming differentiability at a branch boundary.
