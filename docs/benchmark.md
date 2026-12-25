@@ -231,6 +231,7 @@ and numerical agreement with Google.
 
 ## Investigate a difference
 
+We [time Google CPU and default CUDA scoring together](paired.md) on one host.
 We [profile the forward stages](stages.md) before selecting an optimization.
 We compare [a compact alignment prototype](compact-alignment.md) on supplied
 local costs and [replay filterbank coefficients](coefficient-replay.md)

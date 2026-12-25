@@ -157,6 +157,26 @@ def test_chunked_full_path_keeps_lookahead_and_pending_energy():
     torch.testing.assert_close(whole.distances, distance_batch(x, y, reduction="none"))
 
 
+def test_averaging_independent_crops_is_rejected_as_chunking():
+    a, x = waveform_pair(1693)
+    reference, estimate = a[None, None], x[None, None]
+    whole = distance_batch(reference, estimate, reduction="none")
+
+    def check(score):
+        torch.testing.assert_close(score, whole, rtol=0, atol=_BATCH_ATOL)
+
+    # Splitting the recurrence carries its state across the cut.
+    check(_diagnose(reference, estimate, chunk_size=564).distances)
+
+    # Scoring the same pieces independently restarts the filters, maxima and alignment.
+    crops = list(zip(reference.split(564, -1), estimate.split(564, -1), strict=True))
+    weighted = sum(
+        r.shape[-1] * distance_batch(r, e, reduction="none") for r, e in crops
+    ) / reference.shape[-1]
+    with pytest.raises(AssertionError):
+        check(weighted)
+
+
 def test_stereo_batch_gradient_crosses_frame_cut(replay_device, monkeypatch):
     # Two distinct channels, each with one sample in the final partial frame.
     a, x = (v.to(replay_device) for v in waveform_pair(565))
