@@ -4,6 +4,9 @@
 OMP_NUM_THREADS ?= 1
 MKL_NUM_THREADS ?= 1
 PYTEST_ARGS ?= -q -rfEs
+# pytest-xdist processes, each on OMP_NUM_THREADS threads; 0 runs the suite in one process. CI sets 2
+# and leaves out the tests that must run alone (ci.yml). Never auto, which takes every core.
+PYTEST_WORKERS ?= 0
 
 help:
 	@echo "make test and make verify (alias check) wait for the GitHub CPU and distribution checks."
@@ -24,7 +27,7 @@ box-test:
 	test -n "$${UV_PYTHON:-}" || uv python install
 	uv sync --locked --extra metrics
 	@uv run --locked --offline --no-sync python -I -c 'import platform, torch; print("Python", platform.python_version(), "(.python-version $(shell cat .python-version)) Torch", torch.__version__)'
-	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest $(PYTEST_ARGS) || { echo "FAIL make box-test: pytest exit $$?" >&2; exit 1; }
+	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest -n $(PYTEST_WORKERS) $(PYTEST_ARGS) || { echo "FAIL make box-test: pytest exit $$?" >&2; exit 1; }
 
 # A skipped test also exits 0, so these targets require the line "1 passed".
 # $(1) is the Python to run and $(2) the test.
