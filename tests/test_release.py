@@ -575,6 +575,19 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
     assert execute(omit_torch_215_in_jobs=True, ci_text=historical_ci) == 0
 
 
+def test_only_a_historical_workflow_may_use_the_older_install_step_name(monkeypatch):
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+    old = "Check both clean installations without networking"
+    renamed = workflow.read_text().replace(release.TIE_INSTALL, old)
+    ref = "a" * 40
+    monkeypatch.setattr(release, "_predates_baseline", lambda commit: False)
+    with pytest.raises(ValueError, match="missing qualification steps"):
+        release.workflow_required_steps(renamed, ref=ref)
+    monkeypatch.setattr(release, "_predates_baseline", lambda commit: commit == ref)
+    required = release.workflow_required_steps(renamed, ref=ref)
+    assert all(old in steps for steps in required.values())
+
+
 def test_torch_215_runs_only_on_the_primary_interpreter():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
     required = release.workflow_required_steps(workflow.read_text())

@@ -399,7 +399,7 @@ on the same host. A single Google CPU worker was 3.8× faster at batch size 1
 (0.254 s vs. 0.967 s), and four Google CPU workers had the lower batch time at
 14 and 16 pairs.
 
-| Stereo pairs | Google CPU workers | Google CPU | PyTorch L4 | L4 audio seconds per second |
+| Stereo pairs | Google CPU workers | Google CPU time | PyTorch L4 time | L4 audio seconds per second |
 | ---: | ---: | ---: | ---: | ---: |
 | 1 | 1 | 0.254 s | 0.967 s | 8.3 |
 | 14 | 4 | 1.047 s | 1.204 s | 93.0 |
@@ -412,6 +412,12 @@ disjoint batches after a first call and a replay. We include transfers,
 validation, alignment and score retrieval. First CUDA calls took 1.66–1.81 s.
 The largest channel gap from Google was 5.96 × 10⁻⁸. These generated
 timing inputs give us no listening evidence.
+
+We give the commands for timing both scorers on one host in
+[the paired timing guide](https://github.com/turian/torchzimtohrli/blob/main/docs/paired.md).
+We track the [Google CPU timing baseline](https://github.com/turian/verifyzimtohrli/issues/92)
+and the [measurements of each scoring stage](https://github.com/turian/torchzimtohrli/issues/23)
+separately.
 
 At our 14-pair checkpoint, batched PyTorch CUDA scoring on the L4 took 1.156 s
 in one trial. Sequential batch-1 PyTorch CUDA calls on the same inputs took

@@ -12,9 +12,11 @@ import tempfile
 import textwrap
 import unittest
 import zipfile
+from email.message import Message
 from pathlib import Path
 
 from scripts.publish import (
+    require_optional_metrics,
     STAGING_WORKFLOW,
     expected_staging_artifact_name,
     verify_pair,
@@ -22,6 +24,7 @@ from scripts.publish import (
 )
 from scripts.stage import check_stage
 from tools import check_dist as dist
+from metrics_requirement_cases import ACCEPTED, REJECTED
 
 
 def digest(data):
@@ -144,6 +147,25 @@ class Promotion(unittest.TestCase):
                 changed, changed_pin, _ = candidate(**change)
                 verify_pair(changed, changed_pin, COMMIT)
         self.assertEqual(verify_pair(bundle, pin, COMMIT), hashes)
+
+    def test_shared_metrics_requirement_cases(self):
+        def fields(requirement):
+            message = Message()
+            message["Provides-Extra"] = "metrics"
+            for line in (
+                "torch>=2.4.0 ; python_full_version < '3.15'",
+                "torch>=2.15 ; python_full_version >= '3.15'",
+                requirement,
+            ):
+                message["Requires-Dist"] = line
+            return message
+
+        for line in ACCEPTED:
+            with self.subTest(accepted=line):
+                require_optional_metrics(fields(line), "archive")
+        for line in REJECTED:
+            with self.subTest(rejected=line), self.assertRaisesRegex(ValueError, "invalid release requirements"):
+                require_optional_metrics(fields(line), "archive")
 
     def test_served_retry_window_exceeds_fastly_negative_cache(self):
         workflow = (dist.ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")

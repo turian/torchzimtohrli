@@ -74,6 +74,8 @@ For device work we check the [full batch](batch.md) and the
 We use [forward stage timings](stages.md) to locate expensive operations. We [time Google's CPU scorer and our CUDA call on one host](paired.md).
 For the filterbank we [replay coefficients](coefficient-replay.md) to isolate
 device differences and [compare recurrences](recurrence.md) to measure drift.
+To locate where two CPU replays first differ we record the
+[two-control CPU witness](cpu-witness.md).
 The [compact alignment prototype](compact-alignment.md) compares storage
 for the same path decisions.
 

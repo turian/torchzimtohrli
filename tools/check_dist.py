@@ -489,6 +489,10 @@ def _exercise_observers(work: Path, commit: str, wheel_sha256: str, env: dict) -
         "gpu_loader", "test_gpu_loader_install",
     ):
         (work / f"{name}.py").write_bytes(_reviewed_blob(commit, f"tools/verification/{name}.py"))
+    # The launcher tests use the verifier's names for the launcher and its scorer.
+    for name, path in (("verify-wheel.py", "tools/verification/verify_wheel.py"),
+                       ("odaq.py", "benchmarks/odaq.py")):
+        (work / name).write_bytes(_reviewed_blob(commit, path))
     venv = work / ".venv"
     python = venv / "bin/python"
     (work / "walk.json").write_text(json.dumps([[[[0], [1]], [[1], [0]]]]))
@@ -500,11 +504,10 @@ def _exercise_observers(work: Path, commit: str, wheel_sha256: str, env: dict) -
         [python, "-IB", "test_gpu_loader_install.py", venv / ARCHIVES[1], wheel_sha256],
         cwd=work, check=True, env=env,
     )
-    # The separate launcher integration requires the verifier's /odaq.py mount.
     subprocess.run(
-        [python, "-IB", "test_odaq_device.py", "DeviceTest.test_coverage",
-         "DeviceTest.test_devices", "DeviceTest.test_nsim_coverage"],
-        cwd=work, check=True, env=env,
+        [python, "-IB", "test_odaq_device.py"], cwd=work, check=True,
+        env=dict(env, VIRTUAL_ENV=str(venv), ZIMT_WHEEL_SHA256=wheel_sha256,
+                 ZIMT_ODAQ_SCRIPT=str(work / "odaq.py")),
     )
     # SciPy belongs to the locked development environment only.
     ranks = subprocess.check_output([sys.executable, "-IB", "observe_ranks.py"], cwd=work,

@@ -45,6 +45,14 @@ probe](https://github.com/turian/verifyzimtohrli/issues/7) distinguishes
 two routes even when an application only returns one number. We do not
 assume these supplied frames arise from waveforms.
 
+Stopping at the first edge is a choice of this walk, which we reproduce from
+Google’s implementation. It is not part of dynamic time warping, whose usual
+path joins both corners. It can also matter on audio. In a [native
+example](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502)
+removing a late impulse left a dissimilarity of exactly zero in both Google’s
+C++ and torchzimtohrli, while a forced diagonal path did not. We have not
+measured whether that difference is audible.
+
 ## Does every time window have an aligned step?
 
 No. During inference a pair can have a valid distance and no aligned steps
@@ -258,7 +266,9 @@ the eager route for singleton grids, larger single-lane grids, inputs
 above 28 lanes beyond 681 frames, gradients that do not use the
 [CUDA gradient kernels](filterbank.md#cuda-backward), and other layouts.
 For example, at 1,030 or 1,447 frames we split 28 lanes into two 14-lane
-CUDA walks.
+CUDA walks. The 681- and 1,447-frame limits are the
+[input limits](../README.md#inputs-and-limits) of 384,000 and 816,000 samples,
+at one frame per 564 samples rounded up.
 
 ## Checking the walk
 

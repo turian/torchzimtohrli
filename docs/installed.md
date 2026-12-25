@@ -71,7 +71,10 @@ uv run --locked --offline --no-sync python -I tools/check_dist.py \
   --verify-manifest dist/manifest.json --expected-sha256 "$EXPECTED_SHA256"
 ```
 
-This mode uses only the standard library. We check the exact manifest
+This mode uses only the standard library and, unlike the audit that writes
+the manifest, reads no Git objects. It can run on retrieved files without a
+checkout. It checks the archives against the reviewed manifest, not against
+source. We check the exact manifest
 bytes before opening either archive. For the manifest and both archives,
 we require POSIX `O_NOFOLLOW` and `O_NONBLOCK`. We inspect the open
 descriptor and read only regular files through that descriptor. This
