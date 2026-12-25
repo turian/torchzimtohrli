@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
+import os
+import pkgutil
 import statistics
 import subprocess
 import sys
@@ -30,11 +33,11 @@ def _sample_pair(length: int = 16, *, device: str = "cpu") -> tuple[torch.Tensor
     return est, ref
 
 
-def _run_compile_subprocess(code: str) -> str:
+def _run_compile_subprocess(code: str, *args: str) -> str:
     """Execute torch.compile checks in an isolated subprocess so Dynamo weakref caches
     never perturb sys.settrace-based interrupt tests in the main pytest process."""
     proc = subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, "-c", code, *args],
         capture_output=True,
         text=True,
         timeout=120,
@@ -105,7 +108,8 @@ import inspect
 import sys
 import torch
 from torchzimtohrli import zimtohrli, zimtohrli_details, zimtohrli_to_mos
-from torchzimtohrli._api import _COMPILE_DISABLE_REASON, distance, distance_batch
+from torchzimtohrli._api import distance, distance_batch
+from torchzimtohrli._inputs import _COMPILE_DISABLE_REASON
 
 _HAS_DISABLE_REASON = "reason" in inspect.signature(torch.compiler.disable).parameters
 
@@ -302,7 +306,7 @@ import inspect
 import sys
 import torch
 from torchzimtohrli import Zimtohrli
-from torchzimtohrli._api import _COMPILE_DISABLE_REASON
+from torchzimtohrli._inputs import _COMPILE_DISABLE_REASON
 
 _HAS_DISABLE_REASON = "reason" in inspect.signature(torch.compiler.disable).parameters
 
@@ -381,6 +385,85 @@ for label, expected_fn, fn in [
 """
 
 
+_COMPILED_STEP_SCRIPT = r"""
+import importlib.util
+from pathlib import Path
+import sys
+import torch
+import torch._dynamo
+import torchzimtohrli as tz
+from torchzimtohrli._nsim import _TrailingSum as PLANTED
+
+BACKEND = sys.argv[1]
+ROOT = Path(tz.__file__).parent
+SCORE = tz.zimtohrli
+METRIC = tz.Zimtohrli if importlib.util.find_spec("torchmetrics") is not None else None
+same_bits = torch.equal
+target = torch.linspace(-0.75, 0.75, 1200, dtype=torch.float32)
+preds = (target.roll(5) * 0.65).contiguous()
+
+# Count the package's own functions that TorchDynamo compiles. There must be none, except
+# "wrapper" and "checked", which only pass their arguments on to a function that stays eager.
+compiled = []
+def record(code, _new):
+    if Path(code.co_filename).parent == ROOT and code.co_name not in ("wrapper", "checked"):
+        compiled.append(f"{Path(code.co_filename).name}:{code.co_name}")
+torch._dynamo.convert_frame.register_bytecode_hook(record)
+
+def compile_(fn):
+    torch._dynamo.reset()
+    compiled.clear()
+    return torch.compile(fn, backend=BACKEND)
+
+# 1. The whole step inside torch.compile, with backward. On CPU, PyTorch runs our
+#    custom backward functions while TorchDynamo is still watching.
+def step(x, r):
+    loss = SCORE((x * 0.5).clamp(-0.875, 0.875), r).sum() * 0.5
+    loss.backward()
+    return loss.detach()
+
+def run(fn):
+    x = preds.detach().clone().requires_grad_(True)
+    return fn(x, target), x.grad
+
+loss_e, grad_e = run(step)
+loss_c, grad_c = run(compile_(step))
+assert not compiled, f"TorchDynamo compiled our code in a compiled step: {compiled}"
+assert same_bits(loss_e, loss_c) and same_bits(grad_e, grad_c), "compiled step differs from eager"
+assert bool(torch.isfinite(grad_c).all() and grad_c.any())
+
+# 2. A metric's bound method. Older PyTorch lost self here.
+if METRIC is not None:
+    m = METRIC()
+    value = compile_(m.forward)(preds, target)
+    assert not compiled and same_bits(value, METRIC()(preds, target)) and int(m.total) == 1
+
+# 3. Metric state written inside a compiled step. With mode="reduce-overhead" on CUDA,
+#    PyTorch reuses the memory of a compiled graph's outputs, so state must come from eager code.
+if METRIC is not None:
+    other = METRIC()
+    other.update(preds, target)
+    def reset_and_merge(x, r):
+        m.reset()
+        m.update(x, r)
+        m.merge_state(other)
+        m.unsync(should_unsync=False)
+        return m.compute()
+    value = compile_(reset_and_merge)(preds, target)
+    assert not compiled, f"TorchDynamo compiled our metric: {compiled}"
+    assert same_bits(value, other.compute()) and int(m.total) == 2
+
+# Planted mistake: one backward function without the decorator. The count must see it.
+orig = PLANTED.backward
+PLANTED.backward = staticmethod(orig.__wrapped__)
+try:
+    run(compile_(step))
+finally:
+    PLANTED.backward = staticmethod(orig)
+assert any(name.endswith(":backward") for name in compiled), "the count misses a compiled backward function"
+"""
+
+
 def test_import_and_eager_calls_do_not_load_dynamo_or_mutate_warnings():
     """Importing torchzimtohrli and eager scoring stay fast (3-run median < 100 ms) without loading torch._dynamo."""
     samples_ms = [
@@ -395,7 +478,7 @@ def test_import_and_eager_calls_do_not_load_dynamo_or_mutate_warnings():
 
 def test_public_entries_carry_compiler_disable_marker():
     """Every public scoring entry point carries lazy @torch.compiler.disable metadata (all Pythons)."""
-    from torchzimtohrli._api import _COMPILE_DISABLE_REASON
+    from torchzimtohrli._inputs import _COMPILE_DISABLE_REASON
 
     entries = [zimtohrli, zimtohrli_details, distance, distance_batch]
     if _HAS_TORCHMETRICS:
@@ -414,6 +497,39 @@ def test_public_entries_carry_compiler_disable_marker():
         assert getattr(fn, "_torchdynamo_disable_recursive", False) is True
         # torch.compile(fn) would follow this attribute and trace the scorer.
         assert not hasattr(fn, "_torchdynamo_orig_callable")
+
+
+def test_every_custom_backward_stays_eager():
+    """TorchDynamo would otherwise trace these for a minute per input shape in a compiled CPU step."""
+    import torchzimtohrli
+
+    for module in pkgutil.iter_modules(torchzimtohrli.__path__):
+        if module.name != "metric":  # needs torchmetrics and defines no custom function
+            importlib.import_module(f"torchzimtohrli.{module.name}")
+    functions = [f for f in torch.autograd.Function.__subclasses__() if f.__module__.startswith("torchzimtohrli.")]
+    assert len(functions) >= 4
+    for function in functions:
+        # A custom function may define vjp instead of backward.
+        name = "backward" if "backward" in vars(function) else "vjp"
+        assert getattr(getattr(function, name), "_torchdynamo_disable", False), (
+            f"{function.__qualname__}.{name} needs @_compiler_disable"
+        )
+
+
+@_REQUIRES_COMPILE
+def test_compiled_step_leaves_our_code_eager():
+    """A compiled step that calls backward never compiles our code."""
+    _run_compile_subprocess(_COMPILED_STEP_SCRIPT, "aot_eager")
+
+
+@_REQUIRES_COMPILE
+@pytest.mark.skipif(
+    os.environ.get("TORCHZIMTOHRLI_TEST_INDUCTOR") != "1",
+    reason="set TORCHZIMTOHRLI_TEST_INDUCTOR=1 where g++ is installed",
+)
+def test_compiled_step_runs_with_the_default_compiler():
+    """The same contract with Inductor, which users get by default and which generates C++."""
+    _run_compile_subprocess(_COMPILED_STEP_SCRIPT, "inductor")
 
 
 @_REQUIRES_COMPILE
