@@ -116,6 +116,14 @@ We print only counts, the candidate score digest and the comparison status.
 Termination that skips Python cleanup, such as a crash, can leave a partial pair
 of report and `.batch-order.json` file. We use a result only when the command
 exited successfully and, for a batched comparison, both files exist.
+The two links are separate operations, so an interruption between them leaves
+the sidecar alone and blocks the next run on that name.
+
+We require exclusive ownership of the destination directory. Before removing
+our sidecar we compare it with the file we created, but another writer could
+replace it between that check and the removal. If the removal itself fails,
+the command raises that `OSError`, keeps the failed report link as its context
+and leaves the sidecar in place.
 
 A successful exit means we completed the diagnostic. We report a score
 difference without assigning a tolerance. Invalid evidence or a failed

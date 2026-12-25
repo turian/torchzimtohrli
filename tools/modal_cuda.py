@@ -7,7 +7,8 @@
 Modal (default): one ephemeral sandbox, one A100-40GB (or another ``--gpu``),
 at most two CPU cores, 16 GiB and 600 seconds, always terminated. Hugging Face
 Jobs (``--platform hf``): one job on ``--flavor`` with a ten-minute timeout;
-it takes no ``--gpu``.
+it takes no ``--gpu``. Without a GPU (``--gpu none`` or a ``cpu-`` flavor) the
+stress battery runs on the CPU as a dry run.
 Without ``--run`` we only stage and print the plan. With it, the commit must be
 downloadable from public GitHub. Arguments after ``--``
 replace the default pytest selection. Run with ``uv run --script``.
@@ -141,15 +142,14 @@ def require_public_commit(commit):
         raise SystemExit(f"{commit} is not downloadable from public GitHub ({error}); push it first")
 
 
-def run_in_sandbox(modal, name, image, *, gpu, cpus, seconds, banner, detail, command):
+def run_in_sandbox(modal, name, image, *, gpu, cpus, seconds, banner, command):
     """Stream one command from an ephemeral 16 GiB sandbox, and always terminate it."""
     app = modal.App(name)
     with modal.enable_output(), app.run():
         sandbox = modal.Sandbox.create("sleep", str(seconds), app=app, image=image, gpu=gpu,
                                        cpu=(cpus, cpus), memory=(16384, 16384), timeout=seconds)
         try:
-            print(f"{banner}app={app.app_id} sandbox={sandbox.object_id} modal={modal.__version__} {detail}",
-                  flush=True)
+            print(banner(f"app={app.app_id} sandbox={sandbox.object_id}"), flush=True)
             process = sandbox.exec(*command)
             for line in process.stdout:
                 print(line, end="", flush=True)
@@ -166,22 +166,24 @@ def modal_run(args, archive, tests):
              .pip_install(*PACKAGES)
              .add_local_file(archive, remote_path="/inputs/source.tar.gz"))
     gpu = None if args.gpu == "none" else args.gpu
-    device = "export TORCHZIMTOHRLI_STRESS_DEVICE=cpu; " if gpu is None else ""
     script = ("set -eu; mkdir /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
-              f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {device}{args.exports}"
+              f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {args.exports}"
               f"{'' if gpu is None else expectation(gpu)}{WORKER}")
     return run_in_sandbox(modal, "torchzimtohrli-cuda-stress", image, gpu=gpu, cpus=2, seconds=600,
-                          banner="", detail=f"gpu={args.gpu} image={IMAGE} commit={args.commit}",
+                          banner=lambda ids: f"{ids} modal={modal.__version__} gpu={args.gpu} "
+                                             f"image={IMAGE} commit={args.commit}",
                           command=("sh", "-c", script, "worker", *tests))
 
 
 def hf_command(args, tests):
     # The job downloads the public commit itself, so the commit must be pushed.
+    # A cpu- flavor is a dry run, so it expects no GPU.
+    expected = "" if args.flavor.startswith("cpu-") else expectation(None)
     script = (f"set -eu; export PIP_BREAK_SYSTEM_PACKAGES=1; cd /tmp; python -c 'import sys, urllib.request; "
               f"urllib.request.urlretrieve(sys.argv[1], \"s.tgz\")' {SOURCE}{args.commit}; "
               "mkdir repo; tar xzf s.tgz -C repo --strip-components=1; cd repo; "
               f"python -m pip install -q {' '.join(PACKAGES)}; "
-              f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {args.exports}{expectation(None)}{WORKER}")
+              f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {args.exports}{expected}{WORKER}")
     return ["hf", "jobs", "run", "--flavor", args.flavor, "--timeout", "10m",
             f"docker.io/{IMAGE}", "sh", "-c", script, "worker", *tests]
 
@@ -209,10 +211,12 @@ def main():
         parser.error("--commit must be a full 40-character lowercase commit")
     if not all(re.fullmatch(r"TORCHZIMTOHRLI_[A-Z_]+=[\w.-]*", e) for e in args.env):
         parser.error("--env accepts only TORCHZIMTOHRLI_NAME=value switches")
-    gpu = args.platform == "hf" or args.gpu != "none"
+    gpu = not args.flavor.startswith("cpu-") if args.platform == "hf" else args.gpu != "none"
     if gpu and any(e.startswith("TORCHZIMTOHRLI_STRESS_DEVICE=") for e in args.env):
-        parser.error("a GPU run needs no TORCHZIMTOHRLI_STRESS_DEVICE; use --gpu none for a dry run")
-    args.exports = "".join(f"export {e}; " for e in args.env)
+        parser.error("a GPU run needs no TORCHZIMTOHRLI_STRESS_DEVICE; "
+                     "use --gpu none or a cpu- --flavor for a dry run")
+    device = [] if gpu else ["TORCHZIMTOHRLI_STRESS_DEVICE=cpu"]
+    args.exports = "".join(f"export {e}; " for e in [*device, *args.env])
     if args.run:
         require_public_commit(args.commit)
     tests = tests or list(TESTS)

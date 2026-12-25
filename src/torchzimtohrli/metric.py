@@ -5,10 +5,15 @@ from contextlib import AbstractContextManager, nullcontext
 import copy
 from functools import partial, wraps
 import math
+import sys
 from typing import Any
 
 import torch
 from torch import Tensor
+from torch.utils._python_dispatch import (
+    _disable_current_modes,
+    _get_current_dispatch_mode_stack,
+)
 
 try:
     from torchmetrics import Metric
@@ -105,9 +110,41 @@ def _outside_func_transforms() -> AbstractContextManager[Any]:
     peek = getattr(torch._C._functorch, "peek_interpreter_stack", None)
     if peek is None or peek() is None:
         return nullcontext()
-    from torch._functorch.pyfunctorch import temporarily_clear_interpreter_stack
+    try:
+        from torch._functorch.pyfunctorch import temporarily_clear_interpreter_stack
+    except ImportError as error:
+        raise RuntimeError(
+            f"torchzimtohrli cannot suspend torch.func transforms with PyTorch {torch.__version__}; "
+            "create and synchronize Zimtohrli metrics outside torch.func transforms"
+        ) from error
 
     return temporarily_clear_interpreter_stack()
+
+
+def _outside_selective_checkpoint() -> AbstractContextManager[Any]:
+    """Hide operations from selective activation checkpointing, when it is active.
+
+    It hands saved results to operations by their order, so work that differs between
+    the forward pass and its recomputation must stay out of its sight. We leave every
+    other dispatch mode alone: export needs its own to run its fake tensors.
+    """
+    # We do not import it: that loads sympy and changes warnings.filters. If nothing
+    # else has imported it, no checkpoint can be active.
+    torch_checkpoint = sys.modules.get("torch.utils.checkpoint")
+    if torch_checkpoint is None:
+        return nullcontext()
+    checkpoint_modes = tuple(
+        mode
+        for name in ("_CachingTorchDispatchMode", "_CachedTorchDispatchMode")
+        if (mode := getattr(torch_checkpoint, name, None)) is not None
+    )
+    # PyTorch before 2.5 has no selective checkpointing, and asking for the mode stack
+    # there changes warnings.filters.
+    if not checkpoint_modes:
+        return nullcontext()
+    if any(isinstance(mode, checkpoint_modes) for mode in _get_current_dispatch_mode_stack()):
+        return _disable_current_modes()
+    return nullcontext()
 
 
 def _in_autograd_backward() -> bool:
@@ -302,7 +339,10 @@ class _RestoreOnError:
 def _run_wrapped_compute(
     metric: "Zimtohrli", synced: Callable, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> Tensor:
-    with metric._device_guard():
+    # A cached value makes a recomputation skip these operations. The totals carry no
+    # derivative outside forward(), so selective checkpointing need not see them.
+    modes = nullcontext() if metric._inside_forward else _outside_selective_checkpoint()
+    with modes, metric._device_guard():
         # After a manual sync() the totals are global. The cached local mean must not
         # answer for them, and the global mean must not be cached for the local totals.
         manual_sync = metric._is_synced
@@ -350,7 +390,13 @@ def _run_wrapped_update(
     _refuse_while_synced(metric, "update")
     # An interrupt can arrive after update has replaced the totals,
     # so we restore the totals together with the count and cache.
-    with metric._device_guard(), metric._restore_on_error():
+    # Selective checkpointing hands saved results to operations by their order, and the
+    # recomputation returns above. A direct update carries no derivative, so we keep it
+    # out of sight in the forward pass too. An update that carries the derivative runs in
+    # both passes. forward() with full_state_update or dist_sync_on_step also makes one
+    # that does not, so we choose by the same flag as the early return.
+    modes = nullcontext() if metric._enable_grad else _outside_selective_checkpoint()
+    with metric._device_guard(), modes, metric._restore_on_error():
         counted(*args, **kwargs)
 
 
@@ -458,7 +504,9 @@ class Zimtohrli(Metric):
         self._scope_defaults()
 
     def _copy_state_dict(self) -> dict[str, Any]:
-        with self._device_guard(), _exit_inference():
+        # A recomputation must copy the current totals, not receive the copies that
+        # selective checkpointing saved in the forward pass.
+        with _outside_selective_checkpoint(), self._device_guard(), _exit_inference():
             return super()._copy_state_dict()
 
     def _detach_state(self) -> None:
@@ -467,6 +515,7 @@ class Zimtohrli(Metric):
             self.sum_distance = primal_sum.detach().clone()
             self.total = self.total.detach().clone()
 
+    @_compiler_disable
     @_keeps_state_unwrapped
     def reset(self) -> None:
         # An interrupted reset must not leave a zero sum beside the old count.
@@ -511,11 +560,14 @@ class Zimtohrli(Metric):
             finally:
                 self._inside_forward = False
             if not recomputing:
-                if isinstance(self._forward_cache, Tensor):
-                    self._forward_cache = self._forward_cache.detach()
-                self._detach_state()
+                # Skipped on recomputation, so selective checkpointing must not see it.
+                with _outside_selective_checkpoint():
+                    if isinstance(self._forward_cache, Tensor):
+                        self._forward_cache = self._forward_cache.detach()
+                    self._detach_state()
             return value
 
+    @_compiler_disable
     @_keeps_state_unwrapped
     def sync(
         self,
@@ -573,6 +625,7 @@ class Zimtohrli(Metric):
                 "to synchronize this metric again, even after reset(). Stop the run"
             )
 
+    @_compiler_disable
     @_keeps_state_unwrapped
     def unsync(self, should_unsync: bool = True) -> None:
         """Return to the local totals, or stay synced if interrupted."""
@@ -821,6 +874,7 @@ class Zimtohrli(Metric):
         )
         super()._reduce_states(incoming_state)
 
+    @_compiler_disable
     @_keeps_state_unwrapped
     def merge_state(self, incoming_state: dict[str, Any] | Metric) -> None:
         """Merge incoming running totals onto this metric's device without mutating the source."""

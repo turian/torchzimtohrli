@@ -167,31 +167,46 @@ extern "C" __global__ void planted_divergent_syncthreads(float* dst) {
 """
 
 
-def modal_run(args: argparse.Namespace, archive: Path) -> int:
+def modal_image(archive: Path, system_setup: str):
+    """Return the pinned image with the Google build and the staged commit."""
     import modal
 
-    image = (
+    return (
         modal.Image.from_registry(IMAGE)
         .env({"PIP_BREAK_SYSTEM_PACKAGES": "1", "DEBIAN_FRONTEND": "noninteractive"})
-        .run_commands(_SANITIZER_CMD)
+        .run_commands(system_setup)
         .pip_install(*PACKAGES)
         .run_commands(_BUILD_PYOHRLI_CMD)
         .add_local_file(archive, remote_path="/inputs/source.tar.gz")
     )
-    worker_flags = ["--worker", "--pyohrli-dir", PYOHRLI_DIR]
-    if args.skip_cpp:
-        worker_flags.append("--skip-cpp")
+
+
+def modal_exec(image, app_name: str, gpu: str, timeout: int, banner, command: list[str]) -> int:
+    """Install the staged commit in one bounded sandbox, run ``command`` there and terminate it."""
+    import modal
 
     script = (
         "set -eu; exec 2>&1; "
         "mkdir -p /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
         "python -m pip install -q --no-deps --no-build-isolation --no-index -e .; "
-        f"exec python -u tools/cuda_audit.py {' '.join(shlex.quote(f) for f in worker_flags)}"
+        f"exec {shlex.join(command)}"
     )
-    return modal_cuda.run_in_sandbox(
-        modal, "torchzimtohrli-cuda-audit", image, gpu=args.gpu, cpus=4, seconds=args.timeout,
-        banner="CUDA_AUDIT_MODAL ", detail=f"gpu={args.gpu} image={IMAGE} commit={args.commit}",
-        command=("sh", "-c", script),
+    return modal_cuda.run_in_sandbox(modal, app_name, image, gpu=gpu, cpus=4, seconds=timeout,
+                                     banner=banner, command=("sh", "-c", script))
+
+
+def modal_run(args: argparse.Namespace, archive: Path) -> int:
+    import modal
+
+    image = modal_image(archive, _SANITIZER_CMD)
+    command = ["python", "-u", "tools/cuda_audit.py", "--worker", "--pyohrli-dir", PYOHRLI_DIR]
+    if args.skip_cpp:
+        command.append("--skip-cpp")
+    return modal_exec(
+        image, "torchzimtohrli-cuda-audit", args.gpu, args.timeout,
+        lambda ids: f"CUDA_AUDIT_MODAL {ids} modal={modal.__version__} gpu={args.gpu} "
+                    f"image={IMAGE} commit={args.commit}",
+        command,
     )
 
 

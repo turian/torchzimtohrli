@@ -255,7 +255,7 @@ def test_loader_decision_table(monkeypatch, walk, archs):
         if expected_allowed:
             assert reason is None
             kernels = fused._kernels.__wrapped__(device, walk=walk)
-            assert len(kernels) == (1 if walk else 3) and len(loaded) == 1
+            assert len(kernels) == (2 if walk else 3) and len(loaded) == 1
         else:
             assert reason is not None and "backend='torch'" in reason
             if driver_v is None:
@@ -542,7 +542,7 @@ def test_concurrent_cold_kernel_load_deduplicates_with_negative_control(monkeypa
 
 @pytest.mark.parametrize("walk,expected_file,expected_names", [
     (False, b"frontend.cu", ["fir", "resonate", "bank"]),
-    (True, b"walk.cu", ["walk"]),
+    (True, b"walk.cu", ["walk", "local_grid"]),
 ])
 def test_kernels_compile_sass_cubin_even_with_older_minor_driver(
     monkeypatch, walk, expected_file, expected_names
@@ -613,7 +613,7 @@ def test_ptx_fallback_refuses_older_minor_driver_before_module_load(monkeypatch,
     )
     assert fused.available.__wrapped__(device)
     kernels = fused._kernels.__wrapped__(device, walk=walk)
-    assert len(kernels) == (1 if walk else 3)
+    assert len(kernels) == (2 if walk else 3)
     assert ("compile", [b"--gpu-architecture=compute_90", b"--fmad=false"]) in calls
     assert ("ptx",) in calls
     assert loaded[0][0] == ptx
@@ -834,16 +834,16 @@ def test_real_cuda_loads_sass_cubin_for_frontend_and_walk(monkeypatch):
     monkeypatch.setattr(_utils, "_cuda_load_module", spy_load)
     frontend_kernels = fused._kernels.__wrapped__(device, walk=False)
     walk_kernels = fused._kernels.__wrapped__(device, walk=True)
-    assert len(frontend_kernels) == 3 and len(walk_kernels) == 1
+    assert len(frontend_kernels) == 3 and len(walk_kernels) == 2
     assert len(seen) == 2
     for binary, expected_names in zip(
-        (seen[0][0], seen[1][0]), (["fir", "resonate", "bank"], ["walk"]), strict=True
+        (seen[0][0], seen[1][0]), (["fir", "resonate", "bank"], ["walk", "local_grid"]), strict=True
     ):
         assert isinstance(binary, bytes)
         assert binary.startswith(b"\x7fELF"), "expected ELF SASS CUBIN, not PTX"
         assert b"\x00" in binary, "expected binary ELF CUBIN with embedded NUL bytes"
     assert seen[0][1] == ["fir", "resonate", "bank"]
-    assert seen[1][1] == ["walk"]
+    assert seen[1][1] == ["walk", "local_grid"]
     print(
         "CUDA_CUBIN_LOADER "
         + json.dumps({

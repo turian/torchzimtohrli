@@ -10,6 +10,11 @@ verification run. We keep them outside the wheel and source distribution.
 by commit separately from the wheel under test. The verifier supplies the
 inputs and checks the observations against its own expectations.
 
+`observe_sum_order.py` returns the fused and rolling CUDA paths on frames
+that the verifier supplies, to compare the
+[order of additions](https://github.com/turian/torchzimtohrli/issues/491) with
+Google's.
+
 We check the installed files and wheel identity in `verify_wheel.py` before
 loading the scorer. We record device use in `odaq_device.py` and return paths,
 lengths and prefix costs in `observe_walk.py`. The separate `observe_ranks.py`
@@ -59,7 +64,8 @@ each pair's own distance.
 
 We use `observe_compiled_jacobian.py` with `verify_wheel.py` to record what a
 compiled `torch.func.jacrev` returns for a function of the score, and for `a**2`
-before and after it. PyTorch before 2.12 returns zeros without an error.
+before and after it. PyTorch before 2.12 can return zeros without an error, so
+there it reports the error that our scorer raises instead.
 
 We use `observe_metric_transforms.py` with `verify_wheel.py` to record whether
 `Zimtohrli` state written inside `torch.func.grad` or `jvp` still holds
@@ -145,6 +151,22 @@ non-reentrant checkpoint, and list the graph nodes of each run. An optional argu
 such as `cuda:0` selects a GPU. The checkpoint stands alone, with no other hook around
 it. The node names show whether it used the recorded graph, as on `main`, or the
 hand-written pass from the `checkpoint-adjoint` branch, which is not on `main` yet. The verifier derives the expected gradient itself.
+
+## Observe the CUDA gradient kernels
+
+We use `observe_gpu_gradient.py` to record whether the two gradient kernels ran on a GPU,
+and what they returned. We copy it with `observe_front_end_gradient.py` and `gpu_loader.py`
+from one pinned commit to a directory outside both checkouts.
+
+```console
+python -I observe_gpu_gradient.py "$WHEEL" < recipe.json > gradient.json
+```
+
+The recipe is the one above. We compare the installed modules with the wheel, record the
+bytes and format of each loaded binary, and count the kernels that finish in each case.
+We return the gradients of both lanes that the kernels receive: the case and its reversal
+in time. A graph node's name is not enough: its backward pass can fall back to recorded
+operations. The verifier judges the counts and the gradients.
 
 ## Observe the memory that the CUDA adjoint hands its kernels
 

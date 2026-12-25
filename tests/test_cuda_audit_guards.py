@@ -8,6 +8,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import shlex
+import tomllib
 from types import SimpleNamespace
 
 import pytest
@@ -607,7 +608,7 @@ def test_shared_sandbox_is_bounded_and_always_terminated(fails, capsys):
     def run():
         return modal_cuda.run_in_sandbox(
             modal, "name", "image", gpu="L4", cpus=4, seconds=900,
-            banner="B ", detail="d", command=("sh",),
+            banner=lambda ids: f"B {ids} modal={modal.__version__} d", command=("sh",),
         )
 
     if fails:
@@ -617,3 +618,43 @@ def test_shared_sandbox_is_bounded_and_always_terminated(fails, capsys):
         assert run() == 3
         assert capsys.readouterr().out == "B app=app sandbox=box modal=0 d\nran\n"
     assert events == [(("sleep", "900"), "L4", (4, 4), 900), "terminated"]
+
+
+@pytest.mark.parametrize("flavor, dry_run", (("cpu-basic", True), ("cpu-upgrade", True), ("t4-small", False)))
+def test_hugging_face_cpu_flavor_is_a_dry_run(flavor, dry_run, monkeypatch):
+    commands = []
+    monkeypatch.setattr(modal_cuda, "require_public_commit", lambda _: None)
+    monkeypatch.setattr(modal_cuda.subprocess, "run",
+                        lambda command, **_: commands.append(command) or SimpleNamespace(returncode=0))
+    argv = ["modal_cuda.py", "--commit", "0" * 40, "--platform", "hf", "--flavor", flavor, "--run"]
+    monkeypatch.setattr("sys.argv", argv)
+    assert modal_cuda.main() == 0
+    (command,) = commands
+    script = command[command.index("-c") + 1]
+    assert ("export TORCHZIMTOHRLI_STRESS_DEVICE=cpu; " in script) == dry_run
+    # The worker stops a run that expects a GPU and finds none.
+    assert ("export EXPECTED_GPU=" in script) != dry_run
+
+    monkeypatch.setattr("sys.argv", [*argv, "--env", "TORCHZIMTOHRLI_STRESS_DEVICE=cpu"])
+    if dry_run:
+        assert modal_cuda.main() == 0
+    else:
+        with pytest.raises(SystemExit) as refusal:
+            modal_cuda.main()
+        assert refusal.value.code == 2
+
+
+def test_worker_packages_match_the_lock():
+    """The GPU worker installs PACKAGES with pip, so uv.lock cannot pin them for it."""
+    with open(REPO_ROOT / "uv.lock", "rb") as stream:
+        locked = {}
+        for package in tomllib.load(stream)["package"]:
+            locked.setdefault(package["name"], set()).add(package["version"])
+
+    def differing(pins):
+        return [pin for pin in pins if {pin.partition("==")[2]} != locked.get(pin.partition("==")[0])]
+
+    assert differing(modal_cuda.PACKAGES) == []
+    # Negative controls: another version, no version and an unlocked package.
+    for bad in ("numpy==2.5.4", "numpy", "not-locked==1.0"):
+        assert differing((bad,)) == [bad]
