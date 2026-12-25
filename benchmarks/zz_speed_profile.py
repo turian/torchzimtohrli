@@ -120,14 +120,6 @@ def staged(reference, estimate, backward):
 
     grad = None
     if backward:
-        cotangent = {id(distances): torch.ones_like(distances)}
-        # Walk the stages in reverse, carrying each leaf's gradient to the output that made it.
-        produced = {}
-        for index, (label, leaves, outputs) in enumerate(nodes):
-            for out in outputs:
-                produced[id(out.detach().data_ptr()) if False else out.data_ptr()] = (index, out)
-        inputs_of = {}
-
         def original(label):
             return next(n for n in nodes if n[0] == label)
 
