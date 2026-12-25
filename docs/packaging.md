@@ -121,6 +121,11 @@ does `uv run --locked --exact`. The metric test modules then skip. A plain
 `uv run --locked` keeps an installed extra (we checked uv 0.13.10), and
 `--no-sync` leaves the environment exactly as we synced it.
 
+CI runs the whole source suite without TorchMetrics on every matrix
+interpreter. We considered keeping only the import and error probe on all but
+one interpreter. We keep the whole suite, because the two source suites now run
+side by side, so dropping one would save little wall time and lose coverage.
+
 We use a separate environment containing only the locked build backend.
 Installing it directly from the lock lets us build offline without a cached
 package index. We compare the original project file and the backend’s
