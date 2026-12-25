@@ -63,8 +63,8 @@ def _expect_walks(expected):
     load = _cuda_fused._kernels
     launches = 0
 
-    def observe(device, *, walk=False):
-        kernels = load(device, walk=walk)
+    def observe(device, *, walk=False, **options):
+        kernels = load(device, walk=walk, **options)
         if not walk:
             return kernels
         kernel, local_grid = kernels
