@@ -14,8 +14,9 @@ on:
 permissions:
   contents: read
 
+# GitHub cancels a waiting run when a newer one joins its group, so each main commit has its own.
 concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}"
+  group: "${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}"
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -140,6 +141,14 @@ jobs:
           status="$(cat "$RUNNER_TEMP/metrics-suite.status")"
           [[ "$status" == 0 ]] || exit "$status"
           make box-test PYTEST_ARGS="-q --durations=15 $RANK_FILE $RANK_OBSERVER $RANK_TEST $SWEEP_TEST"
+      - name: Dry-run the CUDA stress battery on CPU
+        if: matrix.python == '3.13.18'
+        env:
+          TORCHZIMTOHRLI_STRESS_DEVICE: cpu
+          OMP_NUM_THREADS: "2"
+          MKL_NUM_THREADS: "2"
+        run: |
+          uv run --locked --offline --no-sync python -m pytest -q --durations=5 tests/test_cuda_stress.py
       - name: Score inside torch.compile with its default compiler
         if: matrix.python == '3.13.18'
         env:
@@ -179,6 +188,9 @@ jobs:
           uv run --locked --offline --no-sync python -m pytest -q -s \
             tests/test_cpu_witness.py::test_cpu_witness \
             tests/test_coefficient_sensitivity.py::test_one_ulp_cosine_sensitivity
+      - name: Record the saved-for-backward storage of the stereo batch
+        run: |
+          uv run --locked --offline --no-sync python -m pytest -q -s tests/test_memory_budget.py
       - name: Exercise the installed wheel on Torch 2.15 CPU
         if: matrix.python == '3.13.18'
         env:

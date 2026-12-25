@@ -241,3 +241,19 @@ def _check_without(missing, expected):
         assert metric.compute() == 0.5
     assert _check_mapped() == _expected_refusals(missing)
     print("checked", len(observed))
+
+
+@pytest.mark.parametrize("transform", [torch.func.grad, torch.func.jacfwd])
+def test_metric_refuses_a_transform_it_cannot_suspend(monkeypatch, transform):
+    pytest.importorskip("torchmetrics")
+    from torch._functorch import pyfunctorch
+
+    monkeypatch.delattr(pyfunctorch, "temporarily_clear_interpreter_stack")
+
+    def build(x):
+        torchzimtohrli.Zimtohrli()
+        return x.sum()
+
+    with pytest.raises(RuntimeError, match="outside torch.func transforms"):
+        transform(build)(torch.ones(3))
+    assert torchzimtohrli.Zimtohrli().total == 0  # Outside a transform we do not need the helper.
