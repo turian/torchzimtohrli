@@ -455,7 +455,13 @@ preserve `float64` `sum_distance`, `int64` `total` and `float32` cached
 results while honoring device moves. `set_dtype(...)` therefore departs from
 TorchMetrics, where it changes the state dtype. This prevents `float16` overflow past 65,504, `float32`
 under-resolution of small updates on large sums and loss of exact integer counts
-past `2**24`. Waveform inputs still must be dense `torch.float32` tensors. Under
+past `2**24`. Direct
+`.half()`, `.float()`, `.double()` and `.type(...)` calls return at once in
+TorchMetrics and never reach our protection. Direct `.bfloat16()`, parent casts,
+`.to(dtype=...)` and `set_dtype(...)` do. When a cast would change the dtype of
+`sum_distance` and also move it, `non_blocking=True` has no effect on that
+tensor. PyTorch first makes a converted copy, which we discard, and we then
+move the `float64` value with a blocking copy. Waveform inputs still must be dense `torch.float32` tensors. Under
 `torch.amp.autocast`, we pass `.float()` predictions and targets, and the metric
 retains `float64` accumulation, `float32` results and finite gradients.
 
