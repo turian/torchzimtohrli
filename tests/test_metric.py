@@ -4,6 +4,7 @@ import inspect
 import shutil
 import sys
 import warnings
+from functools import partial
 
 import pytest
 import torch
@@ -802,6 +803,52 @@ def test_checkpoint_direct_update_and_dist_sync_on_step_count_once(use_reentrant
     assert torch.equal(synced.total, synced_ref.total) and synced.update_count == 1
     assert torch.equal(synced.sum_distance, synced_ref.sum_distance)
     assert torch.equal(y_s.grad, y_sref.grad)
+
+
+@pytest.mark.parametrize("guarded", [True, False], ids=["guarded", "control-without-guard"])
+def test_reentrant_checkpoint_inside_nonreentrant_checkpoint_counts_once(guarded, monkeypatch):
+    preds, target = pairs()
+    ref_metric = Zimtohrli()
+    y_ref = preds.clone().requires_grad_()
+    ref_metric(y_ref, target).square().backward()
+
+    if not guarded:  # Without the backward-task guard the recomputation counts again.
+        monkeypatch.setattr("torchzimtohrli.metric._in_autograd_backward", lambda: False)
+    metric = Zimtohrli()
+    y = preds.clone().requires_grad_()
+    checkpoint = torch.utils.checkpoint.checkpoint
+    loss = checkpoint(
+        lambda a: checkpoint(lambda b: metric(b, target).square(), a, use_reentrant=True),
+        y,
+        use_reentrant=False,
+    )
+    loss.backward()
+    assert torch.equal(y.grad, y_ref.grad)
+    times = 1 if guarded else 3
+    assert metric.total.item() == times * 3 and metric.update_count == times
+    assert torch.equal(metric.sum_distance, times * ref_metric.sum_distance)
+
+
+@pytest.mark.parametrize("use_reentrant", [True, False], ids=["reentrant", "nonreentrant"])
+def test_checkpoint_in_compiled_caller_counts_once(use_reentrant):
+    preds, target = pairs()
+    ref_metric = Zimtohrli()
+    y_ref = preds.clone().requires_grad_()
+    ref_metric(y_ref, target).square().backward()
+
+    metric = Zimtohrli()
+
+    @torch.compile(backend="eager")
+    def step(x):
+        return torch.utils.checkpoint.checkpoint(
+            lambda a: metric(a, target).square(), x, use_reentrant=use_reentrant
+        )
+
+    y = preds.clone().requires_grad_()
+    step(y).backward()
+    assert torch.equal(y.grad, y_ref.grad)
+    assert metric.total.item() == 3 and metric.update_count == 1
+    assert torch.equal(metric.sum_distance, ref_metric.sum_distance)
 
 
 def test_backward_hook_returns_score_without_accumulating_documented_tradeoff():
@@ -1836,3 +1883,87 @@ def test_forward_differentiates_the_target_alone():
     zimtohrli(preds[2:], direct).mean().backward()
     assert reference.grad.count_nonzero()
     torch.testing.assert_close(reference.grad, direct.grad)
+
+
+@pytest.mark.parametrize("region", ["update", "forward", "synced_forward", "compute",
+                                    "compute_then_divide"])
+def test_selective_checkpoint_around_the_metric_keeps_the_gradient(region):
+    # Selective checkpointing hands saved results to operations by their order. A
+    # recomputation that runs fewer operations than the forward pass gives the
+    # caller's later operations the metric's results. Each policy saves one kind of
+    # operation whose result the scorer does not modify in place.
+    if not hasattr(torch.utils.checkpoint, "CheckpointPolicy"):
+        pytest.skip("this Torch has no selective activation checkpointing")
+    from torch.utils.checkpoint import (CheckpointPolicy, checkpoint,
+                                        create_selective_checkpoint_contexts)
+
+    saved = (torch.ops.aten.div.Tensor if region.startswith("compute")
+             else torch.ops.aten.clone.default)
+    # TorchMetrics then scores twice in forward(), first without the derivative.
+    settings = {} if region != "synced_forward" else {
+        "dist_sync_on_step": True, "distributed_available_fn": lambda: True,
+        "dist_sync_fn": lambda value, group=None: [value]}
+    generator = torch.Generator().manual_seed(0)
+    target = (torch.rand(2, 4096, generator=generator) - 0.5) * 0.5
+    preds = target + (torch.rand(2, 4096, generator=generator) - 0.5) * 0.2
+
+    def policy(context, op, *args, **kwargs):
+        return CheckpointPolicy.MUST_SAVE if op == saved else CheckpointPolicy.PREFER_RECOMPUTE
+
+    def later(x):
+        energy = x.square().sum()
+        return (x.clone() * x).sum() * energy.item() + energy / x.abs().sum() * energy
+
+    def body(metric, x):
+        if region == "update":
+            metric.update(x, target)
+            return later(x)
+        if region.endswith("forward"):
+            return metric(x, target) * later(x)
+        if region == "compute":
+            return metric.compute() * later(x)
+        mean = metric.compute()
+        # A float64 division, like the metric's own, fails silently without the fix.
+        quotient = x.double().square().sum() / x.numel()
+        return quotient.square() * mean
+
+    results = []
+    for checkpointed in (False, True):
+        metric = Zimtohrli(**settings)
+        metric.update(preds[:1], target[:1])
+        x = preds.clone().requires_grad_()
+        if checkpointed:
+            out = checkpoint(
+                lambda a: body(metric, a), x, use_reentrant=False,
+                context_fn=partial(create_selective_checkpoint_contexts, policy))
+        else:
+            out = body(metric, x)
+        out.backward()
+        results.append({
+            "output": out.detach(), "gradient": x.grad, "sum_distance": metric.sum_distance,
+            "total": metric.total, "update_count": torch.tensor(metric.update_count),
+            "compute": metric.compute(),
+        })
+    plain, got = results
+    differ = [name for name in plain if not torch.equal(plain[name], got[name])]
+    assert not differ, differ
+
+
+def test_draft_export_of_an_update_still_returns():
+    # Leaving every dispatch mode, not only selective checkpointing, breaks export.
+    if tuple(map(int, torch.__version__.split(".")[:2])) < (2, 13):
+        pytest.skip("draft_export of an update is only checked from PyTorch 2.13")
+    target = torch.rand(2, 4096, generator=torch.Generator().manual_seed(0)) - 0.5
+
+    class Update(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.metric = Zimtohrli()
+
+        def forward(self, x):
+            self.metric.update(x, target)
+            return x * 2
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        torch.export.draft_export(Update(), (target * 0.5,))

@@ -160,6 +160,12 @@ jobs:
           cat "$log"
           "$SMOKE_PY" -m pytest -q "$ranks" || status=$?
           exit "$status"
+      - name: Check metric checkpoint recomputation on the Torch floor
+        # The metric detects recomputation through a private PyTorch call.
+        if: matrix.torch == '2.4.0'
+        shell: bash
+        run: |
+          "$SMOKE_PY" -m pytest -q -rs tests/test_metric.py -k checkpoint
 
   # The limit docs/api.md states for PyTorch before 2.12. The locked PyTorch does not show it.
   compiled-limit:

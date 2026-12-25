@@ -22,7 +22,7 @@ print(json.dumps(observer.observe_recipe(sys.stdin.buffer.read())))
 
 
 @pytest.mark.skipif(sys.version_info >= (3, 15), reason="torch.compile is not supported on 3.15+")
-def test_observer_reports_the_documented_limit():
+def test_observer_reports_the_gradient_or_the_refusal():
     recipe = {
         "schema": "compiled-jacobian-recipe-v1",
         "reference": [(i * 997) % 8001 - 4000 for i in range(1200)],
@@ -42,7 +42,7 @@ def test_observer_reports_the_documented_limit():
     assert run.returncode == 0, run.stderr.decode()
     observed = json.loads(run.stdout)
     values = {
-        key: [entry["value"] for entry in observed[key]]
+        key: [entry["value"] for entry in observed[key] or ()]
         for key in ("square_before", "compiled", "eager", "square_after", "square_restored")
     }
     square = [1.0, 0.0, 0.0, 3.0]
@@ -50,12 +50,11 @@ def test_observer_reports_the_documented_limit():
     assert values["square_restored"] == square
     assert any(values["eager"])
     version = torch.torch_version.TorchVersion(torch.__version__)
-    if version < "2.6":
-        pytest.skip("we have not measured the limit before PyTorch 2.6")
     if version < "2.12":
-        assert not any(values["compiled"])
-        assert not any(values["square_after"])
+        assert observed["compiled"] is None
+        assert "zero gradient" in observed["refusal"]
     else:
+        assert observed["refusal"] is None
         torch.testing.assert_close(
             torch.tensor(values["compiled"]), torch.tensor(values["eager"])
         )
