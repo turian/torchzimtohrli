@@ -42,7 +42,11 @@ def observe_recipe(raw):
     torch._dynamo.reset()
     unrelated = _compiled(jacrev(square))
     before = unrelated(probe)
-    compiled = _compiled(jacrev(distance))(degraded)
+    refusal = compiled = None
+    try:
+        compiled = _encode(_compiled(jacrev(distance))(degraded))
+    except RuntimeError as error:
+        refusal = str(error)
     after = unrelated(probe)
     torch._dynamo.reset()
     restored = _compiled(jacrev(square))(probe)
@@ -51,13 +55,14 @@ def observe_recipe(raw):
     # Two scores along the eager Jacobian, so that the verifier can form its own slope.
     step = recipe["step"] * eager / eager.norm()
     return {
-        "schema": "compiled-jacobian-observation-v1",
+        "schema": "compiled-jacobian-observation-v2",
         "recipe_sha256": hashlib.sha256(raw).hexdigest(),
         "python": platform.python_version(),
         "torch": str(torch.__version__),
         "torchzimtohrli_version": importlib.metadata.version("torchzimtohrli"),
         "square_before": _encode(before),
-        "compiled": _encode(compiled),
+        "compiled": compiled,
+        "refusal": refusal,
         "eager": _encode(eager),
         "square_after": _encode(after),
         "square_restored": _encode(restored),

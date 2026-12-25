@@ -150,54 +150,43 @@ def stage(commit: str, directory: Path) -> Path:
     return archive
 
 
-def modal_run(args: argparse.Namespace, archive: Path) -> int:
+def modal_image(archive: Path, system_setup: str):
+    """Return the pinned image with the Google build and the staged commit."""
     import modal
 
-    image = (
+    return (
         modal.Image.from_registry(IMAGE)
         .env({"PIP_BREAK_SYSTEM_PACKAGES": "1", "DEBIAN_FRONTEND": "noninteractive"})
-        .run_commands(
-            "set -eu; "
-            "apt-get update && apt-get install -y --no-install-recommends "
-            "g++ python3-dev curl ca-certificates && "
-            "curl -fsSL --proto =https -o /tmp/cuda-keyring.deb "
-            "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb && "
-            "dpkg -i /tmp/cuda-keyring.deb && rm -f /tmp/cuda-keyring.deb && "
-            "apt-get update && apt-get install -y --no-install-recommends cuda-sanitizer-13-0 && "
-            "ln -sf /usr/local/cuda-13.0/bin/compute-sanitizer /usr/local/bin/compute-sanitizer && "
-            "rm -rf /var/lib/apt/lists/*"
-        )
+        .run_commands(system_setup)
         .pip_install(*PACKAGES)
         .run_commands(_BUILD_PYOHRLI_CMD)
         .add_local_file(archive, remote_path="/inputs/source.tar.gz")
     )
-    app = modal.App("torchzimtohrli-cuda-audit")
-    worker_flags = ["--worker", "--pyohrli-dir", PYOHRLI_DIR]
-    if args.skip_cpp:
-        worker_flags.append("--skip-cpp")
 
+
+def modal_exec(image, app_name: str, gpu: str, timeout: int, banner, command: list[str]) -> int:
+    """Install the staged commit in one bounded sandbox, run ``command`` there and terminate it."""
+    import modal
+
+    app = modal.App(app_name)
     with modal.enable_output(), app.run():
         sandbox = modal.Sandbox.create(
             "sleep",
-            str(args.timeout),
+            str(timeout),
             app=app,
             image=image,
-            gpu=args.gpu,
+            gpu=gpu,
             cpu=(4, 4),
             memory=(16384, 16384),
-            timeout=args.timeout,
+            timeout=timeout,
         )
         try:
-            print(
-                f"CUDA_AUDIT_MODAL app={app.app_id} sandbox={sandbox.object_id} "
-                f"modal={modal.__version__} gpu={args.gpu} image={IMAGE} commit={args.commit}",
-                flush=True,
-            )
+            print(banner(f"app={app.app_id} sandbox={sandbox.object_id}"), flush=True)
             script = (
                 "set -eu; exec 2>&1; "
                 "mkdir -p /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
                 "python -m pip install -q --no-deps --no-build-isolation --no-index -e .; "
-                f"exec python -u tools/cuda_audit.py {' '.join(shlex.quote(f) for f in worker_flags)}"
+                f"exec {shlex.join(command)}"
             )
             process = sandbox.exec("sh", "-c", script)
             for line in process.stdout:
@@ -205,6 +194,31 @@ def modal_run(args: argparse.Namespace, archive: Path) -> int:
             return process.wait()
         finally:
             sandbox.terminate()
+
+
+def modal_run(args: argparse.Namespace, archive: Path) -> int:
+    import modal
+
+    image = modal_image(archive, (
+        "set -eu; "
+        "apt-get update && apt-get install -y --no-install-recommends "
+        "g++ python3-dev curl ca-certificates && "
+        "curl -fsSL --proto =https -o /tmp/cuda-keyring.deb "
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb && "
+        "dpkg -i /tmp/cuda-keyring.deb && rm -f /tmp/cuda-keyring.deb && "
+        "apt-get update && apt-get install -y --no-install-recommends cuda-sanitizer-13-0 && "
+        "ln -sf /usr/local/cuda-13.0/bin/compute-sanitizer /usr/local/bin/compute-sanitizer && "
+        "rm -rf /var/lib/apt/lists/*"
+    ))
+    command = ["python", "-u", "tools/cuda_audit.py", "--worker", "--pyohrli-dir", PYOHRLI_DIR]
+    if args.skip_cpp:
+        command.append("--skip-cpp")
+    return modal_exec(
+        image, "torchzimtohrli-cuda-audit", args.gpu, args.timeout,
+        lambda ids: f"CUDA_AUDIT_MODAL {ids} modal={modal.__version__} gpu={args.gpu} "
+                    f"image={IMAGE} commit={args.commit}",
+        command,
+    )
 
 
 def _nvrtc_compile_module(source: str, filename: bytes, names: list[str], extra_flags: list[bytes]):

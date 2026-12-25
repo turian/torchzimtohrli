@@ -35,9 +35,58 @@ def _skip_code_recursively(code) -> None:
         set_strategy(code, strategy_cls(action_cls.SKIP, action_cls.SKIP))
 
 
+# PyTorch compiles the pullback of torch.func.vjp and jacrev on its own when our eager score splits
+# the compiled function. Before 2.12 its captured tensors then lose their history, and the result
+# is zero without an error.
+_LOSES_PULLBACK = torch.torch_version.TorchVersion(torch.__version__) < "2.12"
+
+
+def _refuse_compiled_pullback() -> None:
+    """Raise if torch.compile surrounds an outermost torch.func.vjp or jacrev that reaches us."""
+    from torch._dynamo import eval_frame
+
+    # Inside a forward-mode transform PyTorch does not compile the pullback, as in hessian.
+    # The jacfwd in hessian also runs under vmap, so we skip vmap levels to find it.
+    kinds = [level.key() for level in torch._C._functorch.get_interpreter_stack()]
+    vmap, reverse = torch._C._functorch.TransformType.Vmap, torch._C._functorch.TransformType.Grad
+    if next((kind for kind in kinds if kind != vmap), None) != reverse:
+        return
+    pullback, compiled = False, None
+    frame = sys._getframe(1)
+    while frame.f_code.co_filename != eval_frame.__file__:
+        frame = frame.f_back
+    frame = frame.f_back  # Leave our own torch.compiler.disable, which called us.
+    while frame is not None:
+        # PyTorch renames the functions it splits, to torch_dynamo_resume_in_NAME_at_LINE.
+        name = frame.f_code.co_name.removeprefix("torch_dynamo_resume_in_").split("_at_")[0]
+        if name in ("_vjp_with_argnums", "grad_and_value_impl"):
+            pullback, compiled = name == "_vjp_with_argnums", None  # jacrev calls the first too.
+        elif compiled is None and name in ("_fn", "compile_wrapper"):
+            # The nearest of torch.compile and torch.compiler.disable decides.
+            if frame.f_code.co_filename == eval_frame.__file__:
+                compiled = isinstance(frame.f_locals.get("self"), eval_frame.OptimizeContext)
+        frame = frame.f_back
+    if pullback and compiled:
+        raise RuntimeError(
+            f"PyTorch {torch.__version__} can return a zero gradient, without an error, from a compiled "
+            "torch.func.jacrev or torch.func.vjp that reaches torchzimtohrli. Use PyTorch 2.12 or later, "
+            "use loss.backward() or torch.func.grad, or keep both this call and the function that "
+            "torch.func.vjp returns out of torch.compile. Disabling compilation for torch.func.vjp alone can "
+            "still give zeros, without this error. Call torch._dynamo.reset() before "
+            "any other compiled jacrev or vjp in this process, which can be zero too."
+        )
+
+
 def _compiler_disable(fn):
     """Disable TorchDynamo lazily so importing torchzimtohrli never imports torch._dynamo."""
     disabled = None
+
+    # The check runs in here because PyTorch before 2.7 traces the wrapper below.
+    @wraps(fn)
+    def checked(*args, **kwargs):
+        if _LOSES_PULLBACK and torch._C._functorch.peek_interpreter_stack() is not None:
+            _refuse_compiled_pullback()
+        return fn(*args, **kwargs)
 
     @wraps(fn)
     def wrapper(*args, **kwargs):
@@ -46,9 +95,9 @@ def _compiler_disable(fn):
             target = disabled
             if target is None:
                 try:
-                    target = torch.compiler.disable(fn, reason=_COMPILE_DISABLE_REASON)
+                    target = torch.compiler.disable(checked, reason=_COMPILE_DISABLE_REASON)
                 except TypeError:
-                    target = torch.compiler.disable(fn)
+                    target = torch.compiler.disable(checked)
                 disabled = target
             return target(*args, **kwargs)
         return fn(*args, **kwargs)

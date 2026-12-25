@@ -10,10 +10,10 @@ import pytest
 import torch
 import torch.cuda._utils as cuda_utils
 
-from tools.verification.gpu_loader import binary_format
-from tools.verification.observe_front_end_gradient import _nodes
+from tools.verification.gpu_loader import watched
+from tools.verification.observe_front_end_gradient import _nodes, lane_gradients
 from tools.verification import observe_front_end_gradient
-from tools.verification.observe_gpu_gradient import KERNELS, lane_gradients, launches, watched
+from tools.verification.observe_gpu_gradient import KERNELS, launches
 from torchzimtohrli import _cuda_fused, _filterbank, _resonator
 
 GRADIENT = ["resonate_adjoint", "bank_adjoint"]
@@ -31,7 +31,7 @@ def test_launches_belong_to_the_case_that_completed_them(monkeypatch):
     kernels = {"fir": lambda **launch: None, "bank": fails}
     monkeypatch.setattr(cuda_utils, "_cuda_load_module", lambda binary, names: kernels)
     synchronized = []
-    with watched(binary_format) as (modules, counts):
+    with watched() as (modules, counts):
         loaded = cuda_utils._cuda_load_module(CUBIN, ["fir", "bank"])
 
         def run(times):
@@ -74,10 +74,11 @@ def test_a_fallback_inside_the_hand_written_node_records_no_launch(monkeypatch):
         torch.autograd.grad(outputs, pcm, [x.detach() for x in outputs], create_graph=create_graph)
         return _nodes(outputs)
 
-    with watched(binary_format) as (_, counts):
+    with watched(lambda: {"device": 1}) as (modules, counts):
         nodes, completed = launches([False, True], run, lambda: None, counts)
     # create_graph=True differentiates the recorded operations inside the same node,
     # so the node's name alone would report kernels that never ran.
+    assert modules and all(module["device"] == 1 for module in modules)
     assert all("_FrontendBackward" in names for names in nodes)
     assert completed == [_none() | dict.fromkeys(GRADIENT, 1), _none()]
 
@@ -91,12 +92,12 @@ def test_both_lanes_are_recorded_and_a_wrong_second_lane_shows(monkeypatch):
     }
     backwards = {key: values[::-1] for key, values in case.items()}
     (alone,), (reverse,) = (
-        lane_gradients(vars(observe_front_end_gradient), c, "cpu") for c in (case, backwards)
+        lane_gradients(c, "cpu") for c in (case, backwards)
     )
     monkeypatch.setattr(observe_front_end_gradient, "_takes_pairs", lambda device: True)
 
     def errors():
-        lanes = lane_gradients(vars(observe_front_end_gradient), case, "cpu")
+        lanes = lane_gradients(case, "cpu")
         for lane, expected in zip(lanes, (alone, reverse), strict=True):
             for route in ("plain", "checkpointed"):
                 actual, want = (torch.tensor(x[route]["gradient"]) for x in (lane, expected))
