@@ -514,6 +514,10 @@ def test_public_entries_carry_compiler_disable_marker():
         entries.extend(
             [
                 metric_module.Zimtohrli.forward,
+                metric_module.Zimtohrli.sync,
+                metric_module.Zimtohrli.reset,
+                metric_module.Zimtohrli.merge_state,
+                metric_module.Zimtohrli.unsync,
                 metric_module._run_wrapped_update,
                 metric_module._run_wrapped_compute,
             ]

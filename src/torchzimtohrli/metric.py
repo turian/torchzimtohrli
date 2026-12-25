@@ -105,7 +105,13 @@ def _outside_func_transforms() -> AbstractContextManager[Any]:
     peek = getattr(torch._C._functorch, "peek_interpreter_stack", None)
     if peek is None or peek() is None:
         return nullcontext()
-    from torch._functorch.pyfunctorch import temporarily_clear_interpreter_stack
+    try:
+        from torch._functorch.pyfunctorch import temporarily_clear_interpreter_stack
+    except ImportError as error:
+        raise RuntimeError(
+            f"torchzimtohrli cannot suspend torch.func transforms with PyTorch {torch.__version__}; "
+            "create and synchronize Zimtohrli metrics outside torch.func transforms"
+        ) from error
 
     return temporarily_clear_interpreter_stack()
 
