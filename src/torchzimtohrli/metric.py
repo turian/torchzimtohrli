@@ -5,11 +5,11 @@ from contextlib import AbstractContextManager, nullcontext
 import copy
 from functools import partial, wraps
 import math
+import sys
 from typing import Any
 
 import torch
 from torch import Tensor
-from torch.utils import checkpoint as torch_checkpoint
 from torch.utils._python_dispatch import (
     _disable_current_modes,
     _get_current_dispatch_mode_stack,
@@ -122,15 +122,20 @@ def _outside_selective_checkpoint() -> AbstractContextManager[Any]:
     the forward pass and its recomputation must stay out of its sight. We leave every
     other dispatch mode alone: export needs its own to run its fake tensors.
     """
-    # PyTorch before 2.5 has no selective checkpointing, and asking for the mode stack
-    # there changes warnings.filters.
-    if not hasattr(torch_checkpoint, "create_selective_checkpoint_contexts"):
+    # We do not import it: that loads sympy and changes warnings.filters. If nothing
+    # else has imported it, no checkpoint can be active.
+    torch_checkpoint = sys.modules.get("torch.utils.checkpoint")
+    if torch_checkpoint is None:
         return nullcontext()
     checkpoint_modes = tuple(
         mode
         for name in ("_CachingTorchDispatchMode", "_CachedTorchDispatchMode")
         if (mode := getattr(torch_checkpoint, name, None)) is not None
     )
+    # PyTorch before 2.5 has no selective checkpointing, and asking for the mode stack
+    # there changes warnings.filters.
+    if not checkpoint_modes:
+        return nullcontext()
     if any(isinstance(mode, checkpoint_modes) for mode in _get_current_dispatch_mode_stack()):
         return _disable_current_modes()
     return nullcontext()
