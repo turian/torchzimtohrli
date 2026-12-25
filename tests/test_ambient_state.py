@@ -10,7 +10,6 @@ from contextlib import AbstractContextManager, contextmanager
 import pytest
 import torch
 
-from tools.probe_gradients import clamp_boundary_zero
 from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._resonator import drive
 from torchzimtohrli.functional import zimtohrli
@@ -202,9 +201,6 @@ def test_ambient_setting_leaves_the_score_bitwise_unchanged(name):
     assert _bits(scores) == BASELINE
 
 
-_CLAMP_BOUNDARY_ZERO = clamp_boundary_zero()
-
-
 def test_default_device_catches_a_factory_without_a_device(monkeypatch):
     # Negative control for default-device-meta: drop one explicit device.
     arange = torch.arange
@@ -277,7 +273,8 @@ def test_inference_tensors_and_parameters_score_like_plain_inputs():
         scores = distance_batch(REFERENCE, parameter, reduction="none")
     assert scores.requires_grad and _bits(scores) == BASELINE
     # An inference-mode estimate can still pair with a reference that needs
-    # a gradient. The same object on both sides scores zero with a zero gradient.
+    # a gradient. The same object on both sides scores zero with a zero gradient
+    # up to rounding.
     leaf = REFERENCE.clone().requires_grad_()
     scores = distance_batch(leaf, estimate, reduction="none")
     scores.sum().backward()
@@ -286,10 +283,7 @@ def test_inference_tensors_and_parameters_score_like_plain_inputs():
     zero = distance_batch(same, same)
     zero.sum().backward()
     assert zero.eq(0).all() and torch.isfinite(same.grad).all()
-    if _CLAMP_BOUNDARY_ZERO:
-        assert same.grad.eq(0).all()
-    else:
-        assert same.grad.abs().max() < 1e-6
+    assert same.grad.abs().max() < 1e-6
 
 
 def test_scoring_leaves_process_settings_unchanged():

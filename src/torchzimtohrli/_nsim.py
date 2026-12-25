@@ -411,7 +411,11 @@ def _nsim_impl(
             structure=structure.masked_fill(~valid, 0),
             pre_clamp=pre_clamp,
         )
-    similarity = pre_clamp.clamp(0, 1)
+    # Exact NSIM never exceeds 1 (Cauchy-Schwarz and the AM-GM inequality), so the
+    # clamp only removes binary32 rounding. Keep its value, but differentiate the
+    # unclamped similarity: Torch 2.14 and later give the clamp a zero slope at 1,
+    # which silently erased the whole gradient of a small degradation.
+    similarity = pre_clamp.clamp(0, 1).detach() + (pre_clamp - pre_clamp.detach())
     if not host_checked:
         return _nan_lanes(similarity, invalid_lanes, reference, estimate)
     return similarity
