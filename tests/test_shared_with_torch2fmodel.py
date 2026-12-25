@@ -128,13 +128,16 @@ class _Normalize(ast.NodeTransformer):
 
 
 def _canonical(node):
-    """Like ast.dump, but without the empty fields that differ between Python versions."""
+    """Like ast.dump, but without the empty fields that differ between Python versions.
+
+    Python 3.15 gives every import is_lazy=0. A lazy import sets it, so that one still counts.
+    """
     if isinstance(node, list):
         return "[" + ",".join(map(_canonical, node)) + "]"
     if not isinstance(node, ast.AST):
         return repr(node)
     fields = ",".join(f"{name}={_canonical(value)}" for name, value in ast.iter_fields(node)
-                      if value is not None and value != [])
+                      if value is not None and value != [] and (name, value) != ("is_lazy", 0))
     return f"{type(node).__name__}({fields})"
 
 
