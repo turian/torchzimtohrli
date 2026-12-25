@@ -6,8 +6,6 @@ each case with its reversal in time as the second lane. We return the gradients 
 The verifier supplies the cases and judges the record.
 """
 
-import collections
-import contextlib
 from hashlib import sha256
 import importlib.metadata
 import json
@@ -15,39 +13,10 @@ from pathlib import Path
 import platform
 import runpy
 import sys
-from unittest.mock import patch
 
 import torch
-from torch.utils.checkpoint import checkpoint
 
 KERNELS = ("fir", "resonate", "bank", "resonate_adjoint", "bank_adjoint")
-
-
-@contextlib.contextmanager
-def watched(binary_format):
-    """Record every module that PyTorch loads and count the launches of its kernels."""
-    import torch.cuda._utils as cuda_utils
-
-    modules, counts, load = [], collections.Counter(), cuda_utils._cuda_load_module
-
-    def counted(name, function):
-        def invoke(*args, **kwargs):
-            value = function(*args, **kwargs)
-            counts[name] += 1
-            return value
-
-        return invoke
-
-    def record_load(binary, names):
-        functions = load(binary, names)
-        modules.append({
-            "names": list(names), "sha256": sha256(binary).hexdigest(),
-            "artifact_format": binary_format(binary),
-        })
-        return {name: counted(name, functions[name]) for name in names}
-
-    with patch.object(cuda_utils, "_cuda_load_module", record_load):
-        yield modules, counts
 
 
 def launches(cases, run, synchronize, counts):
@@ -62,24 +31,6 @@ def launches(cases, run, synchronize, counts):
     return results, completed
 
 
-def lane_gradients(front_end, case, device):
-    """Run one case as observe_front_end_gradient.py does, and keep every lane."""
-    waveforms = front_end["_lanes"](case["waveform"], device)
-    cotangents = tuple(front_end["_lanes"](case[key], device) for key in ("drive", "energy"))
-    run = front_end["_front_end"]
-    lanes = [{} for _ in waveforms]
-    for name, route in (
-        ("plain", run), ("checkpointed", lambda x: checkpoint(run, x, use_reentrant=False)),
-    ):
-        leaf = waveforms.clone().requires_grad_()
-        outputs = route(leaf)
-        nodes = front_end["_nodes"](outputs)
-        (gradient,) = torch.autograd.grad(outputs, leaf, cotangents)
-        for lane, values in zip(lanes, gradient.tolist(), strict=True):
-            lane[name] = {"gradient": values, "nodes": nodes}
-    return lanes
-
-
 def observe(wheel, raw):
     from cuda.bindings import driver, nvrtc
 
@@ -92,10 +43,10 @@ def observe(wheel, raw):
     if status != 0 or nv_status != 0:
         raise RuntimeError(f"version queries failed: {status}, {nv_status}")
     device = "cuda:0"
-    with watched(loader["binary_format"]) as (modules, counts):
+    with loader["watched"]() as (modules, counts):
         cases, completed = launches(
             json.loads(raw)["cases"],
-            lambda case: lane_gradients(front_end, case, device),
+            lambda case: front_end["lane_gradients"](case, device),
             lambda: torch.cuda.synchronize(device),
             counts,
         )

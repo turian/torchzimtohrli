@@ -503,11 +503,18 @@ class RunnableExamplesSmoke(unittest.TestCase):
         self.assertFalse(torch.allclose(guide["rms"], channels.mean(-1)))
 
     def test_documented_api_and_metric(self):
-        example, = _python_examples("docs/api.md")
+        example, compiled = _python_examples("docs/api.md")
         api = {}
         exec(example, api)
         self.assertEqual(api["score"].dtype, torch.float32)
         self.assertTrue(torch.isfinite(api["pooled"]).all())
+        # test_compile_and_dtype.py runs the compiler. Here we check that the example runs.
+        torch.manual_seed(0)
+        noisy = (torch.rand(480) - 0.5).requires_grad_()
+        with mock.patch.object(torch, "compile", lambda model: model):
+            exec(compiled, dict(torch=torch, zimtohrli=tz.zimtohrli, model=torch.nn.Identity(),
+                                noisy=noisy, clean=noisy.detach() / 2))
+        self.assertTrue(noisy.grad.isfinite().all() and noisy.grad.any())
         if HAS_TORCHMETRICS:
             _, metric = _python_examples("README.md")
             batch = {}
