@@ -72,7 +72,13 @@ per-channel differences. The output ratio divides Google’s median by
 Torch’s median. A value below one means Google took less time. We reject
 unequal inputs, mismatched timing boundaries, malformed samples and
 inconsistent summaries. We also reject a Google report that carries a field
-that a Google run does not write. The output names the requested `backend` and the
+that a Google run does not write, with one exception. A benchmark driver may
+add an optional `mode` to record its build, although `measure.py` never writes
+it. We accept `host` or `portable` in the Google report and `cuda` in the Torch
+report. We accept a report without it, do not compare it across the pair and
+leave it out of the output. It is the driver's label and does not establish how
+the binary was built.
+The output names the requested `backend` and the
 `resolved_backend` observed in the Torch run. Reports from harnesses that
 did not observe dispatch lack both fields, so both read `UNRECORDED`. A matching report cannot authenticate the binaries
 that generated it. We require the independent release checks separately.

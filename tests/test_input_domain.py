@@ -114,10 +114,15 @@ def test_unsupported_kind_raises_type_error_in_validation(kind, call):
     estimate = _rejected_kinds()[kind]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        # A MaskedTensor fails inside Torch dispatch during sample validation.
-        message = "aminmax" if kind == "masked" else "dense strided tensor|dtype torch.float32"
-        with pytest.raises(TypeError, match=message):
+        # A MaskedTensor fails inside Torch dispatch during sample validation,
+        # with wording that belongs to Torch. We require our validator's frame instead.
+        message = None if kind == "masked" else "dense strided tensor|dtype torch.float32"
+        with pytest.raises(TypeError, match=message) as error:
             CALLS[call](REFERENCE, estimate)
+    # The other kinds may be rejected before `_inputs.py`: a sparse estimate
+    # fails in the functional API's lane preparation.
+    if kind == "masked":
+        assert any(entry.name == "_check_samples" for entry in error.traceback)
 
 
 @pytest.mark.parametrize(
