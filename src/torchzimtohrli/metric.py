@@ -396,7 +396,7 @@ def _run_wrapped_update(
     # both passes. forward() with full_state_update or dist_sync_on_step also makes one
     # that does not, so we choose by the same flag as the early return.
     modes = nullcontext() if metric._enable_grad else _outside_selective_checkpoint()
-    with modes, metric._device_guard(), metric._restore_on_error():
+    with metric._device_guard(), modes, metric._restore_on_error():
         counted(*args, **kwargs)
 
 
