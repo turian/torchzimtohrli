@@ -77,7 +77,7 @@ def test_cpu_selection_ignores_unrelated_and_unselected_files(tmp_path, monkeypa
     other.mkdir()
     extra_inventory, extra_files = stage(other, monkeypatch, 1)
     extras = replay_controls.preflight(extra_inventory, extra_files)
-    # Interleave the two exports so neither a prefix nor a slice selects the pair.
+    # Interleave the two exports so neither a prefix nor a contiguous slice selects the pair.
     first, final = json.loads(inventory.read_bytes())
     before, between = json.loads(extra_inventory.read_bytes())
     inventory.write_text(json.dumps([before, first, between, final]))

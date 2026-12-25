@@ -172,7 +172,7 @@ _INT64_MAX = (1 << 63) - 1
 
 
 def _scalar_float(value: Tensor) -> float:
-    return float(torch.autograd.forward_ad.unpack_dual(value).primal.detach().item())
+    return float(value.detach().item())
 
 
 def _scalar_int(value: Tensor) -> int:

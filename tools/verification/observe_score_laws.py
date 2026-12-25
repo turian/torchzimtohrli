@@ -43,6 +43,10 @@ def _scores(group):
 def observe(raw):
     recipe = json.loads(raw)
     paths, lengths = _alignment.align(_tensor(recipe["reference"]), _tensor(recipe["estimate"]))
+    if len(paths) != 1:
+        raise ValueError("the recipe must supply one alignment lane")
+    # We call the helpers ourselves, so these dtypes describe the helpers. They do
+    # not show that the public scorer calls them.
     with _Operands() as operands:
         exp = _filterbank._exp_f32(_tensor(recipe["exp"]))
         root = _nsim._sqrt(_tensor(recipe["sqrt"]))
