@@ -13,6 +13,7 @@ import io
 import pickle
 import random
 import sys
+import traceback
 
 import pytest
 import torch
@@ -444,6 +445,67 @@ def _trace_points(invoke, metric: Zimtohrli) -> list[tuple[str, str, int, str]]:
     return points
 
 
+def _repeatable_points(invoke, make_metric, context) -> list[tuple[str, str, int, str]]:
+    """Trace until two consecutive runs agree, so every chosen stop is reached."""
+    previous = None
+    for _ in range(5):
+        gc.collect()
+        metric = make_metric()
+        with context():
+            points = _trace_points(invoke, metric)
+        if points == previous:
+            return points
+        previous = points
+    pytest.fail("the traced events did not repeat in five runs")
+
+
+def _interrupt_stops(points) -> list[int]:
+    """Every event in metric.py and grad_mode.py, every 10th elsewhere, and the last three."""
+    return [
+        index
+        for index, (filename, _, _, _) in enumerate(points, 1)
+        if filename in ("metric.py", "grad_mode.py") or index % 10 == 0 or index > len(points) - 3
+    ]
+
+
+def _interrupt_at(invoke, metric: Zimtohrli, stop: int) -> KeyboardInterrupt | None:
+    """Raise KeyboardInterrupt at one trace event and return what the caller catches."""
+    seen = 0
+
+    def interrupt(frame, event, arg):
+        nonlocal seen
+        if event in ("call", "line", "return"):
+            seen += 1
+            if seen == stop:
+                sys.settrace(None)
+                raise KeyboardInterrupt
+        return interrupt
+
+    sys.settrace(interrupt)
+    try:
+        invoke(metric)
+    except KeyboardInterrupt as error:
+        return error
+    finally:
+        sys.settrace(None)
+    return None
+
+
+def _losing_late_interrupts(call):
+    """Swallow an interrupt that arrives as call returns, after its work is done."""
+    def losing(self, *args, **kwargs):
+        count = self.update_count
+        try:
+            return call(self, *args, **kwargs)
+        except KeyboardInterrupt as error:
+            # Python versions differ on whether a frame interrupted as it returns is listed.
+            names = [name for _, _, name, _ in traceback.extract_tb(error.__traceback__)]
+            if self.update_count > count and len([n for n in names if n != "interrupt"]) <= 2:
+                return None
+            raise
+    return losing
+
+
 def _modes() -> tuple[bool, bool]:
     return torch.is_inference_mode_enabled(), torch.is_grad_enabled()
 
@@ -454,8 +516,8 @@ def _modes() -> tuple[bool, bool]:
 )
 def test_interrupt_sweep_preserves_grad_mode_and_state(mode, caller, monkeypatch):
     # Sweeping every trace point inside metric.py and torch's grad_mode.py
-    # (plus a 1-in-10 sample elsewhere) hits TorchMetrics' set_grad_enabled and
-    # no_grad transitions as well as the restore path.
+    # (plus a 1-in-10 sample elsewhere and the last three) hits TorchMetrics'
+    # set_grad_enabled and no_grad transitions as well as the restore path.
     # https://github.com/turian/torchzimtohrli/issues/224
     # An inference-mode caller also reaches every exit from inference mode.
     # The interrupt is caught outside the caller's block, where a guard that the
@@ -503,47 +565,17 @@ def test_interrupt_sweep_preserves_grad_mode_and_state(mode, caller, monkeypatch
         # Warm up any one-time lazy imports or caches before counting trace events.
         with context():
             invoke(make_metric())
-        probe = make_metric()
-        with context():
-            points = _trace_points(invoke, probe)
-        selected = [
-            index
-            for index, (filename, _, _, _) in enumerate(points, 1)
-            if filename in ("metric.py", "grad_mode.py") or index % 10 == 0
-        ]
+        points = _repeatable_points(invoke, make_metric, context)
+        selected = _interrupt_stops(points)
         assert selected
-        missed = 0
         for stop in selected:
             torch.set_grad_enabled(grad_enabled)
             metric = make_metric()
             before = _snapshot(metric)
-            seen = 0
-
-            def interrupt(frame, event, arg):
-                nonlocal seen
-                if event in ("call", "line", "return"):
-                    seen += 1
-                    if seen == stop:
-                        sys.settrace(None)
-                        raise KeyboardInterrupt
-                return interrupt
-
-            kept = None
             with context():
-                sys.settrace(interrupt)
-                try:
-                    invoke(metric)
-                except KeyboardInterrupt as error:
-                    kept = error
-                finally:
-                    sys.settrace(None)
+                kept = _interrupt_at(invoke, metric, stop)
                 inside = _modes()
             where = f"{mode}@{stop} ({points[stop - 1]})"
-            # One-time work can change the event count between runs, so a run can end
-            # before the chosen point. Nothing was interrupted then.
-            if seen < stop:
-                missed += 1
-                continue
             assert kept is not None, f"{where} swallowed KeyboardInterrupt"
             with context():
                 entry = _modes()
@@ -570,9 +602,39 @@ def test_interrupt_sweep_preserves_grad_mode_and_state(mode, caller, monkeypatch
                 before_followup = metric.total.item()
                 metric.update(preds, target)
                 assert metric.total.item() == before_followup + 1
-        assert missed * 10 < len(selected), f"{missed} of {len(selected)} points never ran"
     finally:
         torch.set_grad_enabled(saved_grad)
+
+
+def test_interrupt_sweep_notices_an_interrupt_lost_at_the_very_end(monkeypatch):
+    # Negative control for the sweep above, whatever the number of events.
+    class LosesForward(Zimtohrli):
+        __call__ = _losing_late_interrupts(Zimtohrli.__call__)
+
+    class LosesUpdate(Zimtohrli):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            update = self.update
+            self.update = _losing_late_interrupts(lambda _, *args: update(*args)).__get__(self)
+
+    monkeypatch.setattr(metric_module, "zimtohrli", _fast_stub_score)
+    preds, target = torch.tensor([0.2, -0.3]), torch.tensor([0.0, 0.1])
+    sync = {"dist_sync_on_step": True, "distributed_available_fn": lambda: True,
+            "dist_sync_fn": lambda value, group=None: [value]}
+    for mode, broken, kwargs, invoke in (
+        ("forward", LosesForward, {}, lambda m: m(preds, target)),
+        ("forward_sync", LosesForward, sync, lambda m: m(preds, target)),
+        ("update", LosesUpdate, {}, lambda m: m.update(preds, target)),
+    ):
+        for cls in (broken, Zimtohrli):
+            invoke(cls(**kwargs))
+            points = _repeatable_points(
+                invoke, lambda: cls(**kwargs), contextlib.nullcontext
+            )
+            late = [stop for stop in _interrupt_stops(points) if stop > len(points) - 3]
+            assert len(late) == 3
+            raised = [_interrupt_at(invoke, cls(**kwargs), stop) is not None for stop in late]
+            assert all(raised) == (cls is not broken), (mode, cls.__name__, raised)
 
 
 @pytest.mark.parametrize("use_forward", [True, False], ids=["forward", "update"])
