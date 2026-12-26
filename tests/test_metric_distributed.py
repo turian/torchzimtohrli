@@ -9,6 +9,7 @@ import os
 import pickle
 import sys
 import time
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -487,10 +488,12 @@ def _check_rank_overflow(rank, device):
         (1, 1e308, "sum_distance"),
     ):
         metric.reset()
-        metric.merge_state({
-            "total": torch.tensor(count, dtype=torch.int64),
-            "sum_distance": torch.tensor(value, dtype=torch.float64),
-        })
+        # The bound of 1 per example refuses this merge. Lift it to reach the sync overflow guard.
+        with patch.object(metric_module, "_MAX_SUM_PER_EXAMPLE", math.inf):
+            metric.merge_state({
+                "total": torch.tensor(count, dtype=torch.int64),
+                "sum_distance": torch.tensor(value, dtype=torch.float64),
+            })
         for action in (metric.sync, metric.compute):
             with pytest.raises(OverflowError, match=field):
                 action()

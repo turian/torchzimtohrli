@@ -1,5 +1,6 @@
 """Stateful mean over independently scored waveforms."""
 
+from collections import OrderedDict
 from collections.abc import Callable, KeysView, Mapping
 from contextlib import AbstractContextManager, nullcontext
 import copy
@@ -35,6 +36,7 @@ from ._inputs import (
     _is_functorch_wrapped,
     _outside_functionalize,
 )
+from ._resonator import _transforms_active
 from .functional import (
     _check_backend,
     _check_channel_dim_arg,
@@ -104,7 +106,7 @@ def _keeps_state_unwrapped(method: Callable) -> Callable:
 
 
 def _outside_func_transforms() -> AbstractContextManager[Any]:
-    """Suspend ``torch.func`` transforms while creating tensors from no inputs.
+    """Suspend ``torch.func`` transforms while creating or copying metric state.
 
     TorchMetrics' ``add_state`` copies each default, which a wrapper refuses.
     """
@@ -116,7 +118,7 @@ def _outside_func_transforms() -> AbstractContextManager[Any]:
     except ImportError as error:
         raise RuntimeError(
             f"torchzimtohrli cannot suspend torch.func transforms with PyTorch {torch.__version__}; "
-            "create and synchronize Zimtohrli metrics outside torch.func transforms"
+            "create, copy and synchronize Zimtohrli metrics outside torch.func transforms"
         ) from error
 
     return temporarily_clear_interpreter_stack()
@@ -170,6 +172,10 @@ _INTEGER_STATE_DTYPES = (
     *(dtype for name in ("uint16", "uint32") if (dtype := getattr(torch, name, None)) is not None),
 )
 _INT64_MAX = (1 << 63) - 1
+# The scorer clamps the similarity to [0, 1], so a distance, and the mean or RMS of two, is at
+# most 1. One save in bfloat16 can round a sum up by almost 1 part in 257. The rest of the
+# margin covers the float64 rounding of 2^36 updates or merges.
+_MAX_SUM_PER_EXAMPLE = 1 + 2**-8
 
 
 def _scalar_float(value: Tensor) -> float:
@@ -210,6 +216,11 @@ def _validate_state_pair(sum_distance: Tensor, total: Tensor, *, context: str) -
     if total_val == 0 and sum_val > 0.0:
         raise ValueError(
             f"Inconsistent {context} state: 'sum_distance' ({sum_val}) must be 0 when 'total' is 0"
+        )
+    if sum_val > _MAX_SUM_PER_EXAMPLE * total_val:
+        raise ValueError(
+            f"Inconsistent {context} state: 'sum_distance' ({sum_val}) must be at most 1 per "
+            f"example, but 'total' is {total_val}"
         )
 
 
@@ -297,6 +308,37 @@ class _ScopedDefaults(dict[str, Any]):
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (_ScopedDefaults, (self._scope, dict(self)))
+
+
+class _CopiedOutsideTransforms(dict[str, Any]):
+    """Metric state that ``copy.deepcopy`` copies outside every ``torch.func`` transform.
+
+    Inside ``torch.func.functionalize`` PyTorch copies a tensor to arbitrary values. We wrap the
+    state because ``__deepcopy__`` on the metric would also run for ``torch.compile(metric)``,
+    which forwards it, and would bypass a subclass's own ``__reduce__``.
+    """
+
+    __slots__ = ("_state",)
+
+    def __init__(self, state: dict[str, Any]) -> None:
+        super().__init__(state)
+        self._state = state
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
+        with _outside_func_transforms():
+            # We copy our own items, because a subclass may have edited them in place. We leave the
+            # state alone, because it may be the metric's own __dict__, and take only its type.
+            if id(self._state) in memo:
+                return memo[id(self._state)]
+            empty = copy.copy(self._state)
+            empty.clear()
+            result = memo[id(self._state)] = copy.deepcopy(empty, memo)
+            for key, value in self.items():
+                result[copy.deepcopy(key, memo)] = copy.deepcopy(value, memo)
+            return result
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return OrderedDict, (dict(self),)
 
 
 class _RestoreOnError:
@@ -503,6 +545,20 @@ class Zimtohrli(Metric):
             self._dtype = torch.float64
         # Metrics pickled by 0.9.5 or earlier have plain defaults.
         self._scope_defaults()
+
+    # Compiled code must not trace either copy: before PyTorch 2.12 it can then lose a gradient.
+    @_compiler_disable
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        # clone(), copy.deepcopy() and a parent's copy all take the state from here.
+        reduced = super().__reduce_ex__(protocol)
+        if _transforms_active() and isinstance(reduced, tuple) and len(reduced) > 2 and isinstance(reduced[2], dict):
+            return (*reduced[:2], _CopiedOutsideTransforms(reduced[2]), *reduced[3:])
+        return reduced
+
+    @_compiler_disable
+    def state_dict(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        with _outside_func_transforms():
+            return super().state_dict(*args, **kwargs)
 
     def _copy_state_dict(self) -> dict[str, Any]:
         # A recomputation must copy the current totals, not receive the copies that

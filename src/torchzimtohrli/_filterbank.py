@@ -6,6 +6,7 @@
 """Rotate the combined FIR and resonator drive into overlapping energy frames."""
 
 import math
+from itertools import chain
 from typing import NamedTuple
 
 import torch
@@ -13,7 +14,7 @@ from torch import Tensor
 
 from ._inputs import _compiler_disable, check_recorded
 from ._nsim import _sqrt_f32
-from ._resonator import _plain_reverse
+from ._resonator import _choose_path, _saved_tensors_hooks_active
 
 _BLOCK = 564
 # Samples per group in the adjoint. Whole frames made temporaries large enough
@@ -186,8 +187,9 @@ def _adjoint(
     last = grad[:, -1:] if samples % _BLOCK else torch.zeros_like(grad[:, -1:])
     following = torch.cat((grad[:, 1:], last), dim=1)
     # Cotangents of the decayed first and second accumulators and of the third,
-    # each already multiplied by the decay that carries it one sample back.
-    first = second = third = torch.zeros_like(grad[:, 0]).expand(2, -1, -1)
+    # each already multiplied by the decay that carries it one sample back. The empty
+    # sum keeps a one-sample gradient connected for create_graph=True, as in _initial_state.
+    first = second = third = grad[:, :0].sum(dim=1).expand(2, -1, -1)
     blocks = []
     for base in reversed(range(0, samples, _BLOCK)):
         end, frame = min(base + _BLOCK, samples), base // _BLOCK
@@ -229,15 +231,42 @@ class _FrameEnergy(torch.autograd.Function):
     def backward(ctx, grad):
         drive, *tape = ctx.saved_tensors
         if torch.is_grad_enabled():
-            # create_graph=True: differentiate the recorded operations instead.
+            # create_graph=True: PyTorch differentiates the adjoint's own operations,
+            # so rebuild the tape as a function of the drive. A nested
+            # torch.autograd.grad would find no graph under torch.func.jvp, and
+            # would make a checkpoint recompute its region once more.
             check_recorded(drive.numel() // 2)  # The drive holds both inputs.
-            (result,) = torch.autograd.grad(
-                _run(drive, ctx.coeff, ctx.chunk_size), drive, grad, create_graph=True
-            )
-        else:
-            samples = drive.shape[1]
-            result = _adjoint(grad, tape[:samples], tape[samples:], ctx.coeff)
-        return result, None, None
+            tape = []
+        if not tape:
+            pairs: list[tuple[Tensor, Tensor]] = []
+            _run(drive, ctx.coeff, ctx.chunk_size, pairs)
+            tape = [*chain(*zip(*pairs))]
+        samples = drive.shape[1]
+        return _adjoint(grad, tape[:samples], tape[samples:], ctx.coeff), None, None
+
+
+class _UntapedFrameEnergy(_FrameEnergy):
+    """Save only the drive, and run the recurrence again during backward.
+
+    A checkpoint exists to save memory, so inside one we do not keep the tape.
+    """
+
+    # See _CheckpointedResonate.
+    backward = staticmethod(torch._disable_dynamo(_FrameEnergy.backward))
+
+    @staticmethod
+    def forward(drive, coeff, chunk_size):
+        return _run(drive, coeff, chunk_size)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        drive, ctx.coeff, ctx.chunk_size = inputs
+        ctx.save_for_backward(drive)
+
+    @staticmethod
+    def vmap(info, in_dims, *operands):
+        # PyTorch skips this rule when vmap wraps none of the operands.
+        raise RuntimeError("a mapped drive must use the recorded graph")
 
 
 def frame_energy(drive: Tensor, *, chunk_size: int | None = None) -> Tensor:
@@ -249,7 +278,9 @@ def frame_energy(drive: Tensor, *, chunk_size: int | None = None) -> Tensor:
     if type(chunk_size) is not int or chunk_size < 1:
         raise ValueError("chunk_size must be a positive integer")
     coeff = _coefficients(drive.device)
+    operands = _choose_path(drive)
     # The adjoint holds the coefficients constant.
-    if _plain_reverse(drive) and not any(c.requires_grad for c in coeff):
-        return _FrameEnergy.apply(drive, coeff, chunk_size)
-    return _run(drive, coeff, chunk_size)
+    if operands is None or any(c.requires_grad for c in coeff):
+        return _run(drive, coeff, chunk_size)
+    node = _UntapedFrameEnergy if _saved_tensors_hooks_active() else _FrameEnergy
+    return node.apply(*operands, coeff, chunk_size)

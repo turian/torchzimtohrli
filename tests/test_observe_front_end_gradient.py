@@ -9,6 +9,10 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 
+# PyTorch 2.4 refuses torch.func inside a checkpoint.
+TRANSFORMS_UNDER_HOOKS = torch.__version__ >= "2.5"
+
+
 def test_observer_returns_both_gradients_and_the_hand_derived_nodes():
     path = Path(__file__).resolve().parents[1] / "tools/verification/observe_front_end_gradient.py"
     spec = importlib.util.spec_from_file_location("observe_front_end_gradient", path)
@@ -20,13 +24,19 @@ def test_observer_returns_both_gradients_and_the_hand_derived_nodes():
         "energy": [[0.0] * 128],
     }
     report = mod.observe(json.dumps({"cases": [case]}).encode(), "cpu")
-    ((plain, checkpointed),) = [case.values() for case in report["cases"]]
+    ((plain, checkpointed, own_leaf),) = [case.values() for case in report["cases"]]
     # The first drive sample adds one tap of each filter per input sample.
     taps = zip(mod._resonator._RESONATOR, mod._resonator._LINEAR)
     expected = [a + b for (a, b), _ in zip(taps, range(3))]
     assert plain["gradient"] == pytest.approx(expected, rel=1e-6)
     assert checkpointed["gradient"] == pytest.approx(expected, rel=1e-6)
     assert {"_ResonateBackward", "_FrameEnergyBackward"} <= set(plain["nodes"])
+    through_jvp = [plain["derivative_of_backward"], checkpointed["derivative_of_backward"], own_leaf]
+    if not TRANSFORMS_UNDER_HOOKS:
+        assert through_jvp[1:] == [{"error": "RuntimeError"}] * 2
+        del through_jvp[1:]
+    for derivative in through_jvp:
+        assert derivative["gradient"] == pytest.approx(expected, rel=1e-6)
 
 
 def test_observer_sends_pairs_only_where_the_front_end_needs_them(monkeypatch):
@@ -51,10 +61,12 @@ def test_observer_sends_pairs_only_where_the_front_end_needs_them(monkeypatch):
         leaf = torch.tensor([case["waveform"]], requires_grad=True)
         (gradient,) = torch.autograd.grad(run(leaf), leaf, cotangents)
         alone[name] = gradient[0].tolist()
+    if TRANSFORMS_UNDER_HOOKS:
+        alone["own_leaf"] = alone["plain"]
 
     # On CPU we still send one lane, so the gradients are exactly those of one lane.
     report = mod.observe(raw, "cpu")
-    assert {name: route["gradient"] for name, route in report["cases"][0].items()} == alone
+    assert {name: report["cases"][0][name]["gradient"] for name in alone} == alone
 
     def pairs_only(waveforms):
         # The CUDA front end refuses an odd number of lanes. We do the same on CPU.

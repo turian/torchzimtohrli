@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import pickle
+import sys
+import threading
 
 import pytest
 import torch
@@ -12,6 +14,7 @@ from torchzimtohrli import zimtohrli
 
 pytest.importorskip("torchmetrics")
 
+from torchmetrics import MetricCollection  # noqa: E402
 from torchmetrics.utilities.exceptions import TorchMetricsUserError  # noqa: E402
 
 from torchzimtohrli import metric as metric_module  # noqa: E402
@@ -127,3 +130,184 @@ def test_missing_unwrapper_keeps_the_state_tensor(monkeypatch):
 
     torch.func.grad(body)(torch.tensor(0.0))
     assert seen == [True]
+
+
+def _parent(metric: Zimtohrli) -> torch.nn.ModuleDict:
+    return torch.nn.ModuleDict({"metric": metric})
+
+
+def _loaded(state: dict) -> Zimtohrli:
+    parent = _parent(Zimtohrli())
+    parent.load_state_dict(state)
+    return parent["metric"]
+
+
+# What runs inside the transform, and what then makes its result a metric.
+_COPIES = {
+    "deepcopy": (copy.deepcopy, lambda copied: copied),
+    "clone": (lambda metric: metric.clone(), lambda copied: copied),
+    "state_dict": (lambda metric: metric.state_dict(prefix="metric."), _loaded),
+    "parent-deepcopy": (lambda metric: copy.deepcopy(_parent(metric))["metric"], lambda copied: copied),
+    "parent-state_dict": (lambda metric: _parent(metric).state_dict(), _loaded),
+    "collection-clone": (
+        lambda metric: MetricCollection({"metric": metric}).clone()["metric"], lambda copied: copied),
+}
+
+
+@pytest.mark.parametrize("copies", _COPIES)
+@pytest.mark.parametrize("transform", ["functionalize", "grad", "jvp", "vmap"])
+def test_copies_made_inside_a_transform_hold_the_totals(transform, copies):
+    metric = Zimtohrli()
+    metric.persistent(True)
+    metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
+    make, finish = _COPIES[copies]
+    made = []
+
+    def body(value):
+        made.append(make(metric))
+        return value * 2
+
+    one = torch.ones(())
+    if transform == "functionalize":
+        torch.func.functionalize(body)(one)
+    elif transform == "vmap":
+        torch.func.vmap(body)(one[None])
+    else:
+        _TRANSFORMS[transform](body)
+    copied = finish(made[0])
+    _assert_plain(copied)
+    assert (copied.sum_distance.item(), copied.total.item()) == (1.5, 2)
+    assert [default.item() for default in copied._defaults.values()] == [0, 0]
+    # The copy owns its totals, and works as a metric.
+    copied.merge_state(metric)
+    assert (metric.total.item(), copied.total.item()) == (2, 4)
+    assert copied.compute().item() == 0.75
+
+
+def test_a_shared_metric_is_copied_once():
+    metric = _source()
+    first, second = copy.deepcopy([metric, metric])
+    assert first is second and first is not metric
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 15), reason="torch.compile is not supported on 3.15+")
+@pytest.mark.parametrize("how", ["alone", "parent", "AveragedModel"])
+def test_a_copied_compiled_metric_stays_compiled(how):
+    metric = Zimtohrli()
+    metric.persistent(True)
+    metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
+    compiled = torch.compile(metric, backend="eager")
+    if how == "alone":
+        assert type(copy.deepcopy(compiled)) is type(compiled)
+        return
+    parent = _parent(compiled)
+    copied = copy.deepcopy(parent) if how == "parent" else torch.optim.swa_utils.AveragedModel(parent).module
+    assert type(copied["metric"]) is type(compiled)
+    copied["metric"].reset()
+    copied.load_state_dict(parent.state_dict())
+    assert (copied["metric"].total.item(), copied["metric"].compute().item()) == (2, 0.75)
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 15), reason="torch.compile is not supported on 3.15+")
+@pytest.mark.parametrize("make", [copy.deepcopy, Zimtohrli.state_dict])
+@pytest.mark.parametrize(("transform", "expected"), [(torch.func.vmap, 1.0), (torch.func.jacrev, 2.0)])
+def test_a_copy_in_compiled_code_keeps_the_totals_and_the_gradient(transform, expected, make, request):
+    metric = Zimtohrli()
+    metric.persistent(True)
+    metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
+    made = []
+
+    def body(value):
+        squared = (value * value).sum()
+        made.append(make(metric))
+        return squared
+
+    request.addfinalizer(lambda: torch._dynamo.reset())
+    try:
+        result = torch.compile(lambda value: transform(body)(value), backend="aot_eager")(torch.ones(3))
+    except RuntimeError as error:  # We refuse a pullback that PyTorch before 2.12 would lose.
+        assert "zero gradient" in str(error) and transform is torch.func.jacrev
+        return
+    assert result.tolist() == [expected] * 3
+    total = made[0]["total"] if isinstance(made[0], dict) else made[0].total
+    assert total.item() == 2
+
+
+class _Locked(Zimtohrli):
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+
+    def __reduce__(self):
+        return _Locked, ()
+
+
+class _Tagged(Zimtohrli):
+    def __new__(cls, tag):
+        return super().__new__(cls)
+
+    def __init__(self, tag):
+        super().__init__()
+
+    def __getnewargs__(self):
+        return ("tag",)
+
+
+class _Rebuilt(Zimtohrli):
+    def __getstate__(self):
+        return {key: value for key, value in super().__getstate__().items() if key != "lock"}
+
+    def __setstate__(self, state):
+        super().__setstate__({**state, "lock": threading.Lock()})
+
+
+class _Edited(Zimtohrli):
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+
+    def __reduce_ex__(self, protocol):
+        reduced = super().__reduce_ex__(protocol)
+        del reduced[2]["lock"]
+        reduced[2]["mark"] = 1
+        return reduced
+
+
+@pytest.mark.parametrize("inside", [False, True])
+@pytest.mark.parametrize(
+    ("subclass", "args", "total"), [(_Locked, (), 0), (_Tagged, ("tag",), 2), (_Rebuilt, (), 2), (_Edited, (), 2)]
+)
+def test_a_subclass_decides_how_it_is_copied(subclass, args, total, inside):
+    metric = subclass(*args)
+    metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
+    made = []
+
+    def body(value):
+        made.append(copy.deepcopy(metric))
+        return value
+
+    (torch.func.functionalize(body) if inside else body)(torch.ones(()))
+    assert (type(made[0]), made[0].total.item()) == (subclass, total)
+    assert hasattr(made[0], "lock") == (subclass not in (_Tagged, _Edited))
+    assert hasattr(made[0], "mark") == (subclass is _Edited)
+
+
+def test_copying_a_live_state_leaves_the_metric_alone():
+    class Live(Zimtohrli):
+        def __getstate__(self):
+            return self.__dict__
+
+    metric = Live()
+    metric.own_state = metric.__dict__
+    total = torch.tensor(9)
+
+    def body(value):
+        state = metric.__reduce_ex__(4)[2]
+        metric.total = total
+        metric.added = True
+        copied = copy.deepcopy(state)
+        assert copied["own_state"] is copied
+        return value
+
+    torch.func.functionalize(body)(torch.ones(()))
+    assert (metric.total.item(), hasattr(metric, "added")) == (9, True)

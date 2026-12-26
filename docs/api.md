@@ -196,14 +196,17 @@ Every public scoring entry point (`zimtohrli`, `zimtohrli_details`,
 helpers invoked through `Zimtohrli._wrap_update` and `Zimtohrli._wrap_compute`,
 as well as internal `_api.distance` and `_api.distance_batch`)
 is also decorated with `@torch.compiler.disable`. So are our custom backward
-functions and the metric's `reset`, `merge_state`, `sync` and `unsync`. Under
+functions and the metric's `reset`, `merge_state`, `sync`, `unsync`, `state_dict`
+and copying (`copy.deepcopy` and `clone`). Under
 `torch.compile(..., fullgraph=False)` (the default), outer model and loss
 operations compile around a clean graph break while torchzimtohrli executes
 eagerly with bitwise forward and backward parity, also in a compiled training
 step that calls `backward()`. A compiled model may round its own output
 differently from the eager model, and our score then differs too. With `fullgraph=True`,
 compiled user code that calls a scoring entry point raises
-`torch._dynamo.exc.Unsupported`, naming the disabled boundary. Compiling an
+`torch._dynamo.exc.Unsupported`, naming the disabled boundary. So does code that
+copies a metric or calls `state_dict()` on one, or on a model that holds one, and
+so does strict `torch.export`: do that outside the compiled or exported code. Compiling an
 entry point itself, as in `torch.compile(zimtohrli, fullgraph=True)`, leaves
 nothing to trace: PyTorch 2.13 and later raise `RuntimeError` ("found no
 compiled frames"), 2.7 to 2.12 run it eagerly without an error, and releases
@@ -323,8 +326,9 @@ input carries a forward-mode AD tangent (`torch.func.jvp`, `torch.func.jacfwd`,
 and `torch.inference_mode()`), we additionally limit `B*C*T`.
 Ordinary first-order reverse mode through the [CPU adjoint](filterbank.md#cpu-backward)
 or the [CUDA gradient kernels](filterbank.md#cuda-backward) allows 960,000, ten
-seconds of one stereo pair. Every derivative that PyTorch records operation by
-operation allows 16,384: `torch.func`, forward mode, saved-tensor hooks,
+seconds of one stereo pair. So does a CPU checkpoint that uses the adjoint (see below).
+Every derivative that PyTorch records operation by
+operation allows 16,384: `torch.func`, forward mode, other saved-tensor hooks,
 `create_graph=True`, `backend="torch"` on CUDA, batched cotangents on CUDA, and
 CUDA without the kernels. We refuse these before scoring, except that
 `create_graph=True` and batched cotangents are unknown until backward and raise there.
@@ -347,12 +351,34 @@ channel lanes are independent to the bit, we compute per-example gradients in
 one backward pass through `zimtohrli(preds, target).sum()` (or
 `zimtohrli(preds, target, channel_dim=-2).sum()`).
 
-Inside any saved-tensor hook, including non-reentrant
-`torch.utils.checkpoint.checkpoint` and `torch.autograd.graph.save_on_cpu`, we
-use the graph that PyTorch records. A checkpoint therefore takes the same path
-in its forward pass and its recomputation. These calls do not get the speed or
-memory savings of the [CPU adjoint](filterbank.md#cpu-backward) or the speed of
-the [CUDA gradient kernels](filterbank.md#cuda-backward).
+On PyTorch 2.12 and later, a non-reentrant `torch.utils.checkpoint.checkpoint` on
+CPU uses the [CPU adjoint](filterbank.md#cpu-backward) for checkpointed scores.
+Inside our two filters the checkpoint then saves one tensor per score instead of
+several for every sample. [We explain](filterbank.md#checkpoints) how both of its
+passes stay on the same path.
+
+If a waveform changes between the two passes, for example through a random draw
+with `preserve_rng_state=False` or a parameter update before backward, the
+gradient belongs to the recomputed waveform, as with any PyTorch operation. It
+then does not match the returned score.
+
+These calls use the slower recorded graph:
+
+- selective checkpoints;
+- checkpoints with `determinism_check="none"`, because PyTorch then does not compare what
+  the two passes save;
+- a checkpoint inside another checkpoint, inside `torch.autograd.graph.save_on_cpu`
+  or other saved-tensor hooks, or whose forward pass runs under forward mode or a
+  `torch.func` transform;
+- scores directly under saved-tensor hooks;
+- every checkpoint before PyTorch 2.12;
+- every CUDA checkpoint, which therefore does not use the faster
+  [CUDA gradient kernels](filterbank.md#cuda-backward).
+
+We keep the recorded graph there because PyTorch itself can return a wrong gradient when
+hooks surround a checkpoint and [forward mode runs over its backward
+pass](#mixed-precision-collections-and-distributed-training). A different graph would change which of those cases
+raise an error.
 
 The `B*C*T <= 16,384` cap on recorded derivatives bounds only **primal input elements** for a
 single first-order forward or reverse pass. Dense transforms (`jacrev`,
@@ -417,11 +443,16 @@ batch state (`total == 0`) or with the previous grad mode unrestored.
 `load_state_dict` validates and losslessly promotes any supplied
 `sum_distance` to `torch.float64` (finite and non-negative) and `total` to
 `torch.int64` (non-negative, with `sum_distance == 0` whenever `total == 0`)
-before mutating state. A `torch.Tensor` subclass keeps its type: the loaded
+before mutating state. It also refuses, with `ValueError`, a sum above 1 per
+example. We clamp the similarity to [0, 1], so no distance exceeds 1 and no
+updates or merges reach such a sum. We allow 0.4% above it, because one save
+rounded to `bfloat16` can add almost that much. We also check the metric's own totals when a
+parent loads a checkpoint without them, so a metric already above this limit stops that load. Up to 0.9.7 we accepted any
+finite sum, and `compute()` could then return a mean above 1. A `torch.Tensor` subclass keeps its type: the loaded
 state is a promoted copy of that subclass, with `assign=False` as with
 `assign=True`. We leave it in place because removing the type would break
 subclasses that hold their data outside the base tensor. It rejects invalid dtypes, layouts, shapes, values,
-inconsistent zero-count sums, or cross-`meta` transfers (`assign=False`)
+inconsistent zero-count sums, sums above 1 per example, or cross-`meta` transfers (`assign=False`)
 atomically, leaving prior state and `_computed` untouched. Direct
 `metric.load_state_dict(..., strict=True)` calls also roll back atomically on
 unexpected or missing keys, preserving prior totals and cached results. When
@@ -464,8 +495,18 @@ differentiable forward call. We never backpropagate through earlier batches,
 and we keep persistent metric state detached from reverse-mode graphs,
 forward-mode tangents and `torch.inference_mode()`.
 
+`copy.deepcopy(metric)`, `metric.clone()` and `metric.state_dict()` also give the
+right totals inside a `torch.func` transform, alone or through a parent module or
+`MetricCollection`. Up to 0.9.7, such a copy made inside `torch.func.functionalize`
+held arbitrary totals, usually without an error, because PyTorch's own tensor copy
+does there. Indexing a `MetricCollection` that groups equal metrics, or calling its `items()` or
+`values()`,
+[copies their totals in TorchMetrics](https://github.com/Lightning-AI/torchmetrics/blob/v1.9.0/src/torchmetrics/collections.py#L338-L356),
+which we cannot correct, so do that outside the transform. Unpickle a metric outside it too:
+inside, its totals are right but remain tied to the transform.
+
 `merge_state` applies the same scalar, layout, finiteness, non-negativity,
-and `total == 0 => sum_distance == 0` state contract as `load_state_dict`
+1-per-example and `total == 0 => sum_distance == 0` state contract as `load_state_dict`
 while requiring canonical `torch.float64` `sum_distance` and `torch.int64`
 `total` tensors. It copies incoming scalar totals onto the receiving metric's
 device without mutating the source metric or dictionary, rejects non-tensor
@@ -618,11 +659,15 @@ region calls our scores. Two known triggers are a checkpoint nested inside
 another, and a gradient penalty inside the region that differentiates at a
 detached point. Other regions may trigger it too. Upgrading does not avoid this:
 we reproduced wrong values from 2.5 to 2.16. Neither `determinism_check` nor
-`set_checkpoint_early_stop(False)` guards against every case. Plain backward gave
+`set_checkpoint_early_stop(False)` guards against every case. Our [CPU checkpoints](filterbank.md#checkpoints) do not
+change this: both examples return the same wrong values with the adjoint as with the recorded
+graph. We raise a `CheckpointError` where we see that the two passes of such a checkpoint
+differentiate a score differently and backward still needs its tensors. Plain backward gave
 the right gradient in every case we tried. So did
 `torch.autograd.forward_ad.dual_level` around the backward pass, with the
-gradient taken by `torch.autograd.grad`; do not use `.backward()` there. We add
-no error of our own, because a score cannot tell whether forward mode will
+gradient taken by `torch.autograd.grad`; do not use `.backward()` there. One case can still be
+silently wrong: the region reads a tensor that gained its tangent after the forward pass. We cannot
+refuse every such call, because a score cannot tell whether forward mode will
 follow, and an affected checkpoint need not call torchzimtohrli.
 [`tests/test_runtime_compat.py`](../tests/test_runtime_compat.py) pins one
 example of each trigger.
