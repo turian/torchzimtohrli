@@ -185,6 +185,14 @@ We differentiate the public score 16 times. For each call we return a digest of 
 gradients, the kernels that finished, and the most often that the call's own alignment
 path visits one frame on each side. The verifier decides whether the bits repeat.
 
+We use `observe_transformed_gradient.py` in the same way, with the same pair, to record what scores of plain
+tensors give inside `torch.func` transforms, and whether an inner transform keeps the
+gradient of the score outside it.
+
+```console
+python -I observe_transformed_gradient.py "$WHEEL" < decay.f32 > transform.json
+```
+
 ## Observe the memory that the CUDA adjoint hands its kernels
 
 We use `observe_negated_cotangent.py` with `verify_wheel.py` to check

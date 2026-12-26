@@ -342,6 +342,61 @@ def test_other_uses_match_and_take_the_expected_path(adjoints, transform, kernel
         assert _error(a, e) < RELATIVE
 
 
+def _constant_pair():
+    # The shortest clip whose score without gradients uses the kernels.
+    return [x[:1, :4096] for x in _pair(4096)]
+
+
+_ONE = torch.ones(())
+_TRANSFORMS = {
+    "grad": lambda f, x: torch.func.grad(f)(x),
+    "vjp": lambda f, x: torch.func.vjp(f, x)[1](_ONE.to(x))[0],
+    "jvp": lambda f, x: torch.func.jvp(f, (x,), (_ONE.to(x),))[1],
+    "jacrev": lambda f, x: torch.func.jacrev(f)(x),
+    "jacfwd": lambda f, x: torch.func.jacfwd(f)(x),
+    "hessian": lambda f, x: torch.func.hessian(lambda y: f(y) * y / 2)(x),
+    "vmap": lambda f, x: torch.func.vmap(f)(x[None])[0],
+}
+
+
+@pytest.mark.parametrize("transform", _TRANSFORMS)
+def test_scores_of_plain_tensors_work_inside_transforms(transform):
+    # These transforms wrap our intermediate tensors, which then have no memory for a kernel.
+    preds, target = _constant_pair()
+    expected = zimtohrli(preds, target)[0]
+    assert expected > 0
+    actual = _TRANSFORMS[transform](lambda y: y * zimtohrli(preds, target)[0], _ONE.cuda())
+    assert torch.equal(actual, expected)
+
+
+def test_an_inner_transform_keeps_the_outer_gradient():
+    # The inner transform hides that the score depends on x, so a kernel would drop its gradient.
+    preds, target = _constant_pair()
+    expected = _score(preds, target, backend="torch")[1]
+    assert expected.any()
+
+    def inner(x):
+        return torch.func.grad(lambda y: y * zimtohrli(x, target)[0])(_ONE.cuda())
+
+    leaf = preds.clone().requires_grad_()
+    for actual in (torch.func.grad(inner)(preds), torch.autograd.grad(inner(leaf), leaf)[0]):
+        assert _error(actual, expected) < RELATIVE
+
+
+def test_explicit_kernels_are_refused_inside_a_transform():
+    preds, target = _constant_pair()
+    with pytest.raises(RuntimeError, match="torch.func transforms; use backend='auto'"):
+        torch.func.grad(lambda y: y * zimtohrli(preds, target, backend="cuda_fused")[0])(_ONE.cuda())
+
+
+def test_similarity_of_no_lanes_has_an_empty_gradient():
+    features = torch.zeros(0, 9, 128, device="cuda", requires_grad=True)
+    paths = torch.zeros(0, 9, 2, dtype=torch.long, device="cuda")
+    score = _nsim.nsim(features, features, paths, paths[:, 0, 0], fused=True)
+    (gradient,) = torch.autograd.grad(score.sum(), features)
+    assert gradient.shape == features.shape
+
+
 def test_gradients_run_on_the_callers_stream():
     # Delayed copies feed the inputs. Work on another stream would read zeros.
     source, target = _pair(SHORT)

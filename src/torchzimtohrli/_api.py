@@ -11,6 +11,7 @@ from ._inputs import (
     _autocast_disabled,
     _compiler_disable,
     _cuda_device_guard,
+    _is_functorch_wrapped,
     _needs_grad,
     check_recorded,
     prepare_pair,
@@ -49,6 +50,11 @@ _MIN_GRADIENT_SAMPLES = 256
 def _forward_backend(pcm: Tensor, chunk_size: int | None) -> str:
     """Avoid compilation for small calls and for derivatives the kernels cannot track."""
     if not pcm.is_cuda or chunk_size is not None:
+        return "torch"
+    # torch.func.grad and jvp wrap every tensor made inside them, also from plain
+    # inputs. A wrapper has no memory for a kernel to read, and it can hide a
+    # gradient that an outer transform or ordinary autograd still needs.
+    if _is_functorch_wrapped(pcm):
         return "torch"
     from ._cuda_fused import (
         _SILENT_REASONS,

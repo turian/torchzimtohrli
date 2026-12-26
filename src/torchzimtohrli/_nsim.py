@@ -188,8 +188,11 @@ class _TakeFrames(torch.autograd.Function):
         lanes, steps, bins = grad.shape
         with _cuda_device_guard(index.device):
             output = grad.new_zeros((lanes, ctx.frames, bins))
-            if torch.is_grad_enabled() or _transforms_active() or not _plain_cotangent(grad):
-                # A kernel cannot follow these, so keep PyTorch's operation.
+            if (
+                torch.is_grad_enabled() or _transforms_active() or not _plain_cotangent(grad)
+                or not grad.numel()
+            ):
+                # A kernel cannot follow these or launch on zero lanes, so keep PyTorch's operation.
                 return output.scatter_add(1, index.expand(-1, -1, bins), grad), None
             _, repeat_sum = _kernels(index.device, nsim=True)
             lines = lanes * bins
