@@ -71,7 +71,7 @@ FINGERPRINTS = {
     "metric.py:TwoFModel.unsync": "9b562559257c372060596ec4152f220db09a9357b800d3a7fd67e51b3a93f8a1",
     "metric.py:TwoFModel.merge_state": "edee5471765354bb7b6d19ddc84a0e33402a9f181049484087e379e9bd2fa1e9",
     "metric.py:TwoFModel.load_state_dict": "21830f54c98579e5c03a9dd4188f2fc219362141070c9c1cc8c7814896dc6ef0",
-    "metric.py:_CopiedOutsideTransforms": "5d8b4e9b18e1979aae6122eeb3d878d210e7b571e9a8e71d70dfeeb707ab8578",
+    "metric.py:_CopiedOutsideTransforms": "de260ed7a274a350d6352b0ff0cefb1cc6c32472f4414ba13f40d9c765940cba",
     "metric.py:TwoFModel.__reduce_ex__": "240da77bb9a3e58e7e44a781d35fd5bcd1ec0420fbfaf46e007d6531f7b4a93a",
     "metric.py:TwoFModel.state_dict": "1607243ab0ee13f5c4493b4ecde8a0754f3a334e7e18730a7ab7d68a3264a28c",
     "reducers.py:_exit_inference": "7906a3a8efeece2ee8aa832fd1fb6b77048af8b85e89c50bdd194732beb2720d",

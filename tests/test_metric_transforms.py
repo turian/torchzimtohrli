@@ -290,3 +290,24 @@ def test_a_subclass_decides_how_it_is_copied(subclass, args, total, inside):
     assert (type(made[0]), made[0].total.item()) == (subclass, total)
     assert hasattr(made[0], "lock") == (subclass not in (_Tagged, _Edited))
     assert hasattr(made[0], "mark") == (subclass is _Edited)
+
+
+def test_copying_a_live_state_leaves_the_metric_alone():
+    class Live(Zimtohrli):
+        def __getstate__(self):
+            return self.__dict__
+
+    metric = Live()
+    metric.own_state = metric.__dict__
+    total = torch.tensor(9)
+
+    def body(value):
+        state = metric.__reduce_ex__(4)[2]
+        metric.total = total
+        metric.added = True
+        copied = copy.deepcopy(state)
+        assert copied["own_state"] is copied
+        return value
+
+    torch.func.functionalize(body)(torch.ones(()))
+    assert (metric.total.item(), hasattr(metric, "added")) == (9, True)
