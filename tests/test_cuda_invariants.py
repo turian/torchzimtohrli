@@ -262,7 +262,7 @@ def test_nvrtc_all_supported_archs_compile_frontend_and_walk():
     programs = (
         (frontend_source, b"frontend.cu", ("fir", "resonate", "bank")),
         (_alignment._WALK_SOURCE + _alignment._GRID_SOURCE, b"walk.cu", ("walk", "local_grid")),
-        (_nsim._SUM_SOURCE, b"nsim.cu", ("trailing_sum",)),
+        (_nsim._SUM_SOURCE + _nsim._REPEAT_SOURCE, b"nsim.cu", ("trailing_sum", "repeat_sum")),
     )
     can_cubin = _has_cubin_api(nvrtc)
 

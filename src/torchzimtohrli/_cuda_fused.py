@@ -628,10 +628,10 @@ def _compile_kernels(
             nvrtc, (major, minor), driver_ver, nvrtc_ver, use_cubin=use_cubin,
         )
         if nsim:
-            from ._nsim import _SUM_SOURCE
+            from ._nsim import _REPEAT_SOURCE, _SUM_SOURCE
 
-            source, filename = _SUM_SOURCE, b"nsim.cu"
-            names = ["trailing_sum"]
+            source, filename = _SUM_SOURCE + _REPEAT_SOURCE, b"nsim.cu"
+            names = ["trailing_sum", "repeat_sum"]
         elif walk:
             from ._alignment import _GRID_SOURCE, _WALK_SOURCE
 
