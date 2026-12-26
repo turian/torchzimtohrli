@@ -196,7 +196,7 @@ separately from the training limits below.
   `dist_sync_on_step=True`, step means are also wrong after one rank rejects a
   batch and carries on. Before PyTorch 2.12, a compiled Jacobian can be zero. We list
   [each case and its status](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md).
-  0.9.6 corrects or refuses them, apart from two gaps that the list names.
+  0.9.6 corrects or refuses them, apart from the gaps that the list names.
 - **Rounding can change the alignment.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
   an earlier CPU build returned 0.00958 where Google returned 0.01363.
   Our regression checks Google’s scores and paths in both argument orders.
