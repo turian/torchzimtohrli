@@ -11,12 +11,17 @@ for the tested CPU, CUDA and multi-GPU configurations.
 
 **0.9.6 corrects or refuses calls for which 0.9.5 could return a wrong result
 without an error.** Names, argument order and defaults stay the same. We list
-[every known case](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md#what-did-095-get-wrong).
-Three changes can affect existing code.
+[the known cases](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md#what-did-095-get-wrong).
+These changes can affect existing code.
 
 - `torch.jit.trace` of the scorer now raises an error.
 - Before PyTorch 2.12, so does `torch.compile` around `torch.func.jacrev` or
   `torch.func.vjp` of the score.
+- After a manual `sync()`, `compute()` no longer ends the sync. Call `unsync()`
+  before `update()`, `forward()`, `merge_state()` or `load_state_dict()`, which
+  now raise an error while the metric is synced.
+- With `dist_sync_on_step=True`, once one rank rejects a batch and carries on,
+  later steps and `compute()` raise an error on every rank.
 - 0.9.5 and earlier cannot unpickle a metric that 0.9.6 pickled. State
   dictionaries still load.
 
