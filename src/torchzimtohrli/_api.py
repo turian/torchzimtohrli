@@ -13,6 +13,7 @@ from ._inputs import (
     _cuda_device_guard,
     _is_functorch_wrapped,
     _needs_grad,
+    _outside_functionalize,
     check_recorded,
     prepare_pair,
 )
@@ -78,6 +79,9 @@ def _forward_backend(pcm: Tensor, chunk_size: int | None) -> str:
             raise RuntimeError(reason or _UNAVAILABLE)
         if reason is not None and reason not in _SILENT_REASONS:
             _warn_fallback_once(pcm.device, reason)
+        return "torch"
+    # A tensor subclass can keep its data in other tensors and have no address itself.
+    if not pcm.data_ptr():
         return "torch"
     return "cuda_fused"
 
@@ -223,6 +227,7 @@ def _distance(
 
 
 @_compiler_disable
+@_outside_functionalize
 def distance(
     reference: Tensor,
     estimate: Tensor,
@@ -246,6 +251,7 @@ def distance(
 
 
 @_compiler_disable
+@_outside_functionalize
 def distance_batch(
     reference: Tensor,
     estimate: Tensor,

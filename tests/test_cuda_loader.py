@@ -567,7 +567,7 @@ def test_kernels_compile_sass_cubin_even_with_older_minor_driver(
 
     assert fused.available.__wrapped__(device)
     kernels = fused._kernels.__wrapped__(device, walk=walk)
-    assert kernels == tuple(f"kernel:{name}" for name in expected_names)
+    assert [k.__wrapped__ for k in kernels] == [f"kernel:{name}" for name in expected_names]
     assert calls == [
         ("create", expected_file),
         ("compile", [b"--gpu-architecture=sm_90", b"--fmad=false"]),
@@ -1475,7 +1475,7 @@ def test_nvrtc_oom_and_event_record_error_propagate_without_warning_or_cache_poi
             "torch.cuda._utils",
             SimpleNamespace(_cuda_load_module=lambda binary, names: {n: f"k:{n}" for n in names}),
         )
-        assert fused._kernels(target, walk=False) == ("k:fir", "k:resonate", "k:bank")
+        assert [k.__wrapped__ for k in fused._kernels(target, walk=False)] == ["k:fir", "k:resonate", "k:bank"]
 
         # 4. torch.cuda.Event().record() error is outside the compile/load catch and propagates
         # as plain RuntimeError (NOT _KernelLoadError) without poisoning _load_failure_cache.
@@ -1603,7 +1603,7 @@ def test_concurrent_failed_loads_deduplicate_under_lock_never_escape_auto_fallba
         fused.available.cache_clear()
         assert target not in fused._load_failure_cache
         assert fused.available(target) is True
-        assert fused._kernels(target, walk=False) == ("k:fir", "k:resonate", "k:bank")
+        assert [k.__wrapped__ for k in fused._kernels(target, walk=False)] == ["k:fir", "k:resonate", "k:bank"]
 
         # Record a failure again and verify _kernels.cache_clear() also restores availability.
         fused._record_load_failure(target, "synthetic cached failure")

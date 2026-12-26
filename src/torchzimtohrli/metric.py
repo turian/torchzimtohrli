@@ -34,6 +34,7 @@ from ._inputs import (
     _cuda_device_guard,
     _get_unwrapped,
     _is_functorch_wrapped,
+    _outside_functionalize,
 )
 from ._resonator import _transforms_active
 from .functional import (
@@ -593,12 +594,16 @@ class Zimtohrli(Metric):
             )
 
     @_compiler_disable
-    @_keeps_state_unwrapped
     def forward(self, preds: Tensor, target: Tensor) -> Tensor:
         """Reject invalid inputs before TorchMetrics resets the running totals."""
         # Count before any check can reject the batch, outside what an error restores.
         if self.dist_sync_on_step and _distributed_available(self):
             self._forward_calls += 1
+        return self._forward_counted(preds, target)
+
+    @_outside_functionalize
+    @_keeps_state_unwrapped
+    def _forward_counted(self, preds: Tensor, target: Tensor) -> Tensor:
         self._check_metric_device(preds, target)
         # TorchMetrics enables gradients for the batch even under no_grad().
         # A reshape that copies under inference mode loses requires_grad.
@@ -1006,6 +1011,7 @@ class Zimtohrli(Metric):
                     new_total = (self.total.detach() + count).clone()
                 self.sum_distance, self.total = new_sum, new_total
 
+    @_outside_functionalize
     def compute(self) -> Tensor:
         """Return the global mean as float32, or NaN when no waveforms have been observed."""
         with self._device_guard(), _autocast_disabled(self.sum_distance.device):

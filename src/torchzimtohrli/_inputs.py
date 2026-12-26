@@ -20,6 +20,7 @@ _MAX_RECORDED_LANE_SAMPLES = 16_384
 _is_functorch_wrapped = getattr(torch._C._functorch, "is_functorch_wrapped_tensor", lambda _: False)
 _is_batched = getattr(torch._C._functorch, "is_batchedtensor", lambda _: False)
 _get_unwrapped = getattr(torch._C._functorch, "get_unwrapped", lambda _: None)
+_transform_levels = getattr(torch._C._functorch, "get_interpreter_stack", lambda: None)
 
 
 _COMPILE_DISABLE_REASON = (
@@ -115,6 +116,40 @@ def _compiler_disable(fn):
     return wrapper
 
 
+def _outside_functionalize(fn):
+    """Give plain tensors inside torch.func.functionalize the same result as outside it.
+
+    There, PyTorch wraps each tensor made from Python numbers, such as our filter
+    taps. A kernel would read a wrapper as a null pointer, and PyTorch's own
+    operations fail later. We change no input, so nothing needs functionalizing,
+    and no transform follows a plain tensor. We refuse wrapped ones.
+    """
+
+    @wraps(fn)
+    def outside(*args, **kwargs):
+        levels = _transform_levels()
+        if not levels or all(level.key().name != "Functionalize" for level in levels):
+            return fn(*args, **kwargs)
+        values = (*args, *kwargs.values())
+        # Once we suspend the transforms, any operation on a mapped tensor fails inside PyTorch.
+        # A backward pass supports mapped cotangents, so only the error below fits it.
+        if fn.__name__ != "backward":
+            _check_vmap(*values)
+        for value in values:
+            if isinstance(value, Tensor) and _is_functorch_wrapped(value):
+                raise RuntimeError(
+                    "torchzimtohrli cannot use a tensor that torch.func.functionalize, or a transform "
+                    "with it, wraps; score, and call backward, outside functionalize, or use the original "
+                    "waveforms inside it instead of passing them as its arguments"
+                )
+        from torch._functorch.pyfunctorch import temporarily_clear_interpreter_stack
+
+        with temporarily_clear_interpreter_stack():
+            return fn(*args, **kwargs)
+
+    return outside
+
+
 def _cuda_device_guard(device: torch.device) -> AbstractContextManager[None]:
     """Activate CUDA device context when targeting CUDA and CUDA is available."""
     if device.type == "cuda" and torch.cuda.is_available():
@@ -176,10 +211,8 @@ def _is_vmap_tensor(signal: Tensor) -> bool:
     return False
 
 
-def _check_vmap(reference: object, estimate: object) -> None:
-    if (isinstance(reference, Tensor) and _is_vmap_tensor(reference)) or (
-        isinstance(estimate, Tensor) and _is_vmap_tensor(estimate)
-    ):
+def _check_vmap(*values: object) -> None:
+    if any(isinstance(value, Tensor) and _is_vmap_tensor(value) for value in values):
         raise ValueError(
             "torch.func.vmap is not supported because zimtohrli uses data-dependent "
             "validation and alignment routes; pass batched tensors directly to "

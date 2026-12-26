@@ -118,11 +118,25 @@ against 23 ms outside, so compute a constant score before the transform. Up to
 storage" from 4,096 samples. `torch.func.vmap` alone wraps no plain tensors, so
 constant scores inside it still use the kernels.
 
+Inside `torch.func.functionalize`, alone or combined with these transforms, `zimtohrli`,
+`zimtohrli_details`, `distance`, `distance_batch` and the metric give plain waveforms the same
+score and gradient as outside it, on CPU and CUDA and at the same speed. Waveforms that a
+transform wraps there, for example because the functionalized function takes them as arguments,
+raise `RuntimeError` before we score, and waveforms that `vmap` maps raise its usual `ValueError`.
+A backward pass inside it raises `RuntimeError` where we use the gradient kernels, on CUDA from
+256 samples, and works elsewhere, including with `backend="torch"`. Up to 0.9.7,
+CUDA scores of plain tensors from 4,096 samples
+[ended all CUDA work in the process](https://github.com/turian/torchzimtohrli/issues/571),
+and most other calls raised an unrelated PyTorch error.
+
+A tensor subclass that keeps its data in other tensors has no address for a kernel. `"auto"` then uses
+ordinary PyTorch, and `"cuda_fused"` raises before any kernel starts. Every kernel launch makes this check.
+
 For a controlled comparison, `zimtohrli`, `zimtohrli_details`, and `Zimtohrli` accept
 keyword-only `backend="auto"`, `backend="torch"` or `backend="cuda_fused"`.
 `Zimtohrli(..., backend=...)` validates the choice eagerly. `"cuda_fused"`
 requires CUDA. It rejects active gradient tracking and calls inside those six
-transforms. We use the CUDA bindings shipped with the tested
+transforms, unless `functionalize` is also active and the waveforms are plain. We use the CUDA bindings shipped with the tested
 Linux `x86_64` PyTorch 2.14.1+cu130 environment and its private module loader.
 We compile the three front-end kernels together and the
 [alignment walk](alignment.md) separately, each on first use per device.
