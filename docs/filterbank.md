@@ -168,6 +168,12 @@ require each to break that bound. The narrowest one, an unnormalized phase at
 the start of a frame, gives 3.3e-5. We first asked planted mistakes to reach
 1e-4 and lowered that to 1e-5 after seeing this result.
 
+**Identical calls can give slightly different CUDA gradients.** PyTorch may add
+in a different order each time. On L40S and A10 we ran a 16,384-sample gradient
+eight times. Up to 18% of its values changed between runs, by at most 5e-7 of
+the largest gradient. Scores had the same bits every time. With
+`torch.use_deterministic_algorithms(True)` every run gave the same bits.
+
 Checkpoints, `save_on_cpu`, `torch.func` transforms, forward mode, batched
 cotangents and `create_graph=True` still differentiate the recorded operations.
 As on CPU, the outer pass of a Hessian product crosses the adjoint once.

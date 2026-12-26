@@ -583,7 +583,9 @@ def test_a_real_kernel_failure_falls_back_to_the_cpu_result(monkeypatch, fault):
         raise RuntimeError("binding fault")
 
     def corrupt(binary, names):
-        return load(binary[:64] + bytes(len(binary) - 64), names)
+        # Without the ELF signature every driver returns an error. With a good header and an
+        # empty body, driver 620.70.10 ends the process on B200 and RTX PRO 6000.
+        return load(bytes(4) + binary[4:], names)
 
     monkeypatch.delenv(_cuda_fused._STRICT_ENV, raising=False)
     try:
