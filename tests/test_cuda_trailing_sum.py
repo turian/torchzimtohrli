@@ -156,7 +156,13 @@ def test_public_scores_match_the_loop(monkeypatch, case):
 @cuda
 @pytest.mark.parametrize("batch,samples", [(1, 16_384), (16, 1024)])
 def test_public_gradients_match_the_loop(monkeypatch, batch, samples):
-    _score_both(monkeypatch, *_noise(batch, samples), gradient=True)
+    # CUDA backward may add in any order by default, so even the loop can differ from itself.
+    before = torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        _score_both(monkeypatch, *_noise(batch, samples), gradient=True)
+    finally:
+        torch.use_deterministic_algorithms(before[0], warn_only=before[1])
 
 
 @cuda
