@@ -19,7 +19,8 @@
 - **DO: Keep Python observers for paired verification in the Torch repository, outside the package.**
   Pin the observer independently of the installed wheel. Give it inputs only.
   Keep independent expectations, tolerances, mutations and verdicts in the verifier.
-- **DO: Treat torchzimtohrli and torch2fmodel as sibling repositories with shared tooling.** File each issue about shared tooling (CI, packaging, release, dependencies, security or test harnesses) in both repositories, linked to each other, and port the fix to both. Keep an issue about one model alone, such as its scorer, numerics, proofs, model-specific checks or publication, in that model's repository.
+- **DO: Treat torchzimtohrli and torch2fmodel as sibling repositories with shared tooling.** File each issue about shared tooling (CI, packaging, release, dependencies, security or test harnesses) in both repositories, linked to each other, and port the fix to both. Keep an issue about one model alone, such as its proofs or publication, in that model's repository.
+- **DO: Try every bug on the sibling package.** When we find or fix a bug in one package or its verifier, run its failing example against the sibling, and add the check to both verifiers when it applies. Otherwise record `Sibling probe: not applicable, because …` in the pull request.
 - **DO: Match release versions within each pair.** Use the same release version for the PyTorch package and its companion verifier.
 - **DO: Name the standard that makes a public feature correct, and ship the feature only when it meets that standard.**
   - **Scores** follow a pinned reference implementation, or a published definition with reference outputs we can check. Our own reading of a paper, even with passing tests, is research and stays out of the package, including under `experimental`.
@@ -47,7 +48,7 @@
 - **DO: Use native PyTorch and run project Python with uv (`uv run --locked`).**
   Keep `uv.lock` in sync with `pyproject.toml`. Use `uv lock` for local resolution once
   the project is configured.
-- **DO: Keep local checks small.** Use GitHub-hosted Actions for CI and approved build boxes
+- **DO: Run checks on devboxes, not the laptop.** Use GitHub-hosted Actions for CI and devboxes
   for heavy work. Check [the Makefile](Makefile) for available entry points.
 
 ## Writing and review
