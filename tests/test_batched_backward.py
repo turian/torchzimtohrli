@@ -39,11 +39,9 @@ def test_partial_group_matches_one_mean_through_shared_graph(batch):
 
 
 def test_default_group_limit_keeps_the_last_whole_stereo_pair():
-    # 31 pairs fit. The 32nd pair needs another scorer call.
+    # 31 pairs fit in one group. The 32nd pair needs another scorer call.
     preds, target = batch_data(32, 257)
     preds.requires_grad_()
-    with pytest.raises(ValueError, match="autograd"):
-        zimtohrli(preds, target)
     scores = backward_batch(preds, target)
     last = preds[-1].detach().requires_grad_()
     expected = zimtohrli(last, target[-1])

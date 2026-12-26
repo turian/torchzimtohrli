@@ -1,17 +1,18 @@
-"""The gradient above the B*C*T ceiling: refused in public, and correct underneath.
+"""Gradients of long clips: correct through the adjoints, refused elsewhere.
 
-Tracks https://github.com/turian/torchzimtohrli/issues/8. The public scorer
-refuses gradients above 16,384 primal samples. We lift the ceiling inside one
-test to check the backward pass that a longer limit would expose.
+Tracks https://github.com/turian/torchzimtohrli/issues/8. The hand-derived
+adjoints accept 960,000 primal samples. Derivatives that PyTorch records
+operation by operation stop at 16,384.
 """
 
 import pytest
 import torch
 import torch.utils.checkpoint
 
-from torchzimtohrli import _filterbank, _inputs, _perceptual, _resonator, zimtohrli
+from torchzimtohrli import _filterbank, _perceptual, _resonator, zimtohrli
 from torchzimtohrli._api import _diagnose, distance, distance_batch
 from torchzimtohrli._nsim import nsim
+from tools.probe_gradients import seeded_signs, waveform_pair
 
 RATE = 48_000
 
@@ -59,7 +60,7 @@ def replay64(reference, estimate, paths, lengths):
 def check_long_gradient(samples, lanes):
     """Compare the public float32 gradient with binary64 finite differences.
 
-    The caller has lifted the ceiling. Return the slopes and the gradient.
+    Return the slopes and the gradient.
     """
     reference, estimate = signals(samples, lanes)
     with torch.no_grad():
@@ -85,9 +86,8 @@ def check_long_gradient(samples, lanes):
     return rows, x.grad
 
 
-def test_backward_above_the_ceiling_matches_binary64_differences(monkeypatch):
+def test_one_second_backward_matches_binary64_differences():
     # One second, mono. About three times the longest length the tests reach otherwise.
-    monkeypatch.setattr(_inputs, "_MAX_GRAD_LANE_SAMPLES", RATE)
     rows, gradient = check_long_gradient(RATE, 1)
     assert torch.isfinite(gradient).all()
     # Every tenth of the clip receives a gradient.
@@ -105,9 +105,34 @@ def test_backward_above_the_ceiling_matches_binary64_differences(monkeypatch):
     assert projected != pytest.approx(wrong, rel=2e-3)
 
 
-@pytest.mark.parametrize("samples", [RATE, 10 * RATE])
-@pytest.mark.parametrize("shape", [(), (2,), (4, 2)], ids=["mono", "stereo", "batch"])
-def test_clips_of_one_to_ten_seconds_are_refused_not_silently_scored(samples, shape):
+def test_unresolved_float32_probes_agree_in_binary64():
+    # tools/probe_gradients.py cannot resolve these two directions from float32 scores.
+    reference, estimate = waveform_pair(1137)
+    x = estimate.clone().requires_grad_()
+    zimtohrli(x, reference).backward()
+    with torch.no_grad():
+        trace = _diagnose(reference[None, None], estimate[None, None])
+    signs = torch.tensor(seeded_signs(1137), dtype=torch.float64)
+    for direction in (signs, estimate.double() / estimate.abs().amax()):
+        step = 1e-6
+        with torch.no_grad():
+            (up, up_winners), (down, down_winners) = (
+                replay64(reference[None].double(), (estimate + sign * step * direction)[None],
+                         trace.paths, trace.lengths)
+                for sign in (1, -1)
+            )
+        assert torch.equal(up_winners, down_winners)
+        measured = float((up - down).sum()) / (2 * step)
+        projected = float(x.grad.double() @ direction)
+        assert measured == pytest.approx(projected, rel=1e-4)
+        # Negative control: drop the gradient of the second half.
+        assert measured != pytest.approx(float(x.grad[:568].double() @ direction[:568]), rel=1e-2)
+
+
+@pytest.mark.parametrize(
+    "shape,samples", [((), 960_001), ((2,), 480_001), ((4, 2), 120_001)], ids=["mono", "stereo", "batch"]
+)
+def test_clips_above_the_ceiling_are_refused_not_silently_scored(shape, samples):
     zero = torch.zeros(())
     target = zero.expand(*shape, samples)
     preds = target.clone().requires_grad_()
@@ -118,17 +143,40 @@ def test_clips_of_one_to_ten_seconds_are_refused_not_silently_scored(samples, sh
     else:
         calls.append(lambda: distance(target, preds))
     for call in calls:
-        with pytest.raises(ValueError, match=r"autograd requires B\*C\*T <= 16384"):
+        with pytest.raises(ValueError, match=r"autograd requires B\*C\*T <= 960000|at most 816000 samples"):
             call()
 
 
-def test_reentrant_checkpoint_refuses_a_long_clip_in_backward():
-    # The reentrant forward runs without gradients, so the ceiling passes there.
-    reference, estimate = signals(RATE, 1)
-    x = estimate.clone().requires_grad_()
-    score = torch.utils.checkpoint.checkpoint(
-        lambda e: zimtohrli(e, reference), x, use_reentrant=True
-    )
-    with pytest.raises(ValueError, match="autograd requires"):
-        score.sum().backward()
-    assert x.grad is None
+def test_long_recorded_derivatives_are_refused():
+    # Zeros keep the only scored call cheap; each refusal comes before recording.
+    samples = 16_385
+    target, tangent = torch.zeros(samples), torch.ones(samples)
+    preds = target.clone().requires_grad_()
+    score = lambda e: zimtohrli(e, target)  # noqa: E731
+    calls = {
+        "checkpoint": lambda: torch.utils.checkpoint.checkpoint(score, preds, use_reentrant=False),
+        "torch.func": lambda: torch.func.grad(score)(target),
+        "forward mode": lambda: torch.func.jvp(score, (target,), (tangent,)),
+        # The forward pass cannot know about create_graph, so backward refuses.
+        "create_graph": lambda: torch.autograd.grad(score(preds), preds, create_graph=True),
+    }
+    for call in calls.values():
+        with pytest.raises(ValueError, match=r"autograd requires B\*C\*T <= 16384 when PyTorch"):
+            call()
+    assert preds.grad is None
+
+
+def test_reentrant_checkpoint_matches_the_ordinary_long_gradient():
+    # Its backward replays the clip without hooks, so the adjoints serve it.
+    reference, estimate = signals(16_385, 1)
+    gradients = []
+    for score in (
+        lambda x: zimtohrli(x, reference),
+        lambda x: torch.utils.checkpoint.checkpoint(
+            lambda e: zimtohrli(e, reference), x, use_reentrant=True
+        ),
+    ):
+        x = estimate.clone().requires_grad_()
+        score(x).sum().backward()
+        gradients.append(x.grad)
+    assert gradients[0].any() and torch.equal(*gradients)

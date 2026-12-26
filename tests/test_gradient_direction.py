@@ -3,7 +3,7 @@
 The direction, route, tail and clamp cases are mono 4,096-sample clips at
 48 kHz (eight frames); the short-input cases use 1 to 565 samples, and the
 long-clip cases 16,384 samples (thirty frames). Every case
-is inside the 16,384-sample autograd limit. We compare the gradient with the
+has at most 16,384 samples. We compare the gradient with the
 distance itself, never with a second gradient implementation.
 """
 
@@ -128,7 +128,7 @@ def _descent_cache() -> dict[
 ]:
     # Batch through distance_batch (single-pair distance is exercised by
     # _clipped_tone and the short-input tests). Four 4,096-sample clips reach
-    # the 16,384 B*C*T autograd limit; a fifth case would need a second batch.
+    # 16,384 samples in all; a fifth case would need a second batch.
     references = torch.stack([make() for _, make, _, _ in _DESCENT_SPECS])
     estimates = torch.stack(
         [degrade(references[i], family) for i, (_, _, family, _) in enumerate(_DESCENT_SPECS)]

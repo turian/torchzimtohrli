@@ -80,7 +80,7 @@ def measure(batch, samples, training, device="cuda", backend="auto"):
     group = min(batch, 16_384 // (2 * samples)) if training else batch
     if training:
         # Check the actual public refusal before attempting any long graph.
-        long = torch.zeros(1).expand(batch, 2, 384_000)
+        long = torch.zeros(1).expand(batch, 2, 480_000 // batch + 1)
         try:
             zimtohrli(long.requires_grad_(), long.detach())
         except ValueError as exc:

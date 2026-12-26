@@ -1,8 +1,8 @@
 """Differentiable short-window waveform optimization recipe using torchzimtohrli.
 
 Demonstrates experimental, alignment-conditioned local waveform gradients
-through ``zimtohrli(preds, target, fs=48_000)`` within the 16,384-sample
-autograd budget. Lower dissimilarity indicates closer perceptual match.
+through ``zimtohrli(preds, target, fs=48_000)`` on short
+windows. Lower dissimilarity indicates closer perceptual match.
 
 The default ``samples=512`` (10.67 ms at 48 kHz) emits only
 ``ceil(512 / 564) = 1`` frame, so it exercises autograd execution with zero
@@ -25,8 +25,8 @@ def run_training_demo(steps: int = 6, samples: int = 512) -> dict[str, float]:
     """Optimize a residual-interference suppression weight on a short 48 kHz tone.
 
     Note: ``samples=512`` fits in one 564-sample frame (0 DTW decisions) to keep
-    the offline smoke recipe fast; pass ``samples >= 1129`` (within
-    ``B * C * T <= 16_384``) to exercise multi-frame temporal DTW alignment.
+    the offline smoke recipe fast; pass ``samples >= 1129`` to exercise multi-frame
+    temporal DTW alignment.
     """
     t = torch.arange(samples, dtype=torch.float32) / FS
     target = 0.4 * torch.sin(2.0 * torch.pi * 440.0 * t)

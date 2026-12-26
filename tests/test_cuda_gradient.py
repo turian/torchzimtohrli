@@ -62,7 +62,7 @@ def _error(actual, expected):
 
 @pytest.mark.parametrize("samples", [256, 563, 564, 565, 1128, 1700, 4512, 4513])
 def test_scores_and_gradients_match_the_recorded_graph(adjoints, record_property, samples):
-    # Autograd accepts at most 16,384 samples in one call.
+    # The recorded graph accepts at most 16,384 samples in one call.
     pair = [x[: 16_384 // samples] for x in _pair(samples)]
     actual = _score(*pair)
     assert len(adjoints) == 1
@@ -124,6 +124,19 @@ def test_a_lane_does_not_depend_on_its_batch(adjoints):
     _, together, _ = _score(preds, target)
     alone = torch.cat([_score(p[None], t[None])[1] for p, t in zip(preds, target, strict=True)])
     assert len(adjoints) == 6 and torch.equal(together, alone)
+
+
+@pytest.mark.parametrize("options", [{"create_graph": True}, {"is_grads_batched": True}], ids=str)
+def test_long_recorded_backward_is_refused(adjoints, options):
+    # Only the backward knows about these, and recording a long clip takes minutes.
+    preds = torch.zeros(16_385, device="cuda", requires_grad=True)
+    score = zimtohrli(preds, torch.zeros(16_385, device="cuda"))
+    seeds = torch.ones(2, device="cuda") if "is_grads_batched" in options else None
+    with pytest.raises(ValueError, match=r"autograd requires B\*C\*T <= 16384 when PyTorch"):
+        torch.autograd.grad(score, preds, seeds, retain_graph=True, **options)
+    assert not adjoints
+    (gradient,) = torch.autograd.grad(score, preds)
+    assert len(adjoints) == 1 and torch.isfinite(gradient).all()
 
 
 def _decaying_noise():
