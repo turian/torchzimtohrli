@@ -61,7 +61,7 @@ def _error(actual, expected):
 
 @pytest.mark.parametrize("samples", [256, 563, 564, 565, 1128, 1700, 4512, 4513])
 def test_scores_and_gradients_match_the_recorded_graph(adjoints, record_property, samples):
-    # Autograd accepts at most 16,384 samples in one call.
+    # The recorded graph accepts at most 16,384 samples in one call.
     pair = [x[: 16_384 // samples] for x in _pair(samples)]
     actual = _score(*pair)
     assert len(adjoints) == 1

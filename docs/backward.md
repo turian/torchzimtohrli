@@ -59,6 +59,13 @@ below its resolution floor of 0.001962. The long sign sweep had a larger
 slope, but its one-sided residual was −0.003235 against a budget of
 0.002838. Both updates lowered the distance.
 
+Float32 scores are too coarse to settle these two cases. In
+[binary64, on the same fixed path](../tests/test_long_backward.py), the
+differences agree with the float32 gradient within 1e-5 relative error for the
+signs and 2.2e-5 for the gain, on CPU and an L4, for steps of 1e-5 to 1e-7.
+A reversed gradient misses by a factor of two. The float32 probe still reports
+both cases as unresolved, and we keep its thresholds.
+
 For all four cases we use the same provisional
 thresholds of [directional-f32-v4](https://github.com/turian/verifyzimtohrli/blob/4994d313ff6d429084f18da81a1faacc13fe9c1f/docs/gradient.md).
 For each step from 2⁻⁸ through 2⁻¹¹ we compare the distance slope with the

@@ -266,7 +266,7 @@ def test_rejected_gradient_budget_preserves_state_even_inside_no_grad():
     preds, target = pairs()
     metric = Zimtohrli()
     metric.update(preds, target)
-    long = torch.zeros(16_385, requires_grad=True)
+    long = torch.zeros(2, 480_001, requires_grad=True)
     with torch.no_grad(), pytest.raises(ValueError, match="autograd requires"):
         metric(long, long)
     assert metric.update_count == 1 and metric.total.item() == 3
@@ -425,14 +425,15 @@ def test_sync_callback_failure_restores_local_history_and_next_gradient(on_step)
 
 def test_inference_gradient_budget_precedes_flattening():
     metric = Zimtohrli()
-    expanded = torch.zeros(2, 257).expand(32, -1, -1).requires_grad_()
+    expanded = torch.zeros(2, 15_001).expand(32, -1, -1).requires_grad_()
     dense = expanded.contiguous()
     with torch.inference_mode():
         for preds in (dense, expanded):
             with pytest.raises(ValueError, match="autograd requires"):
                 metric(preds, dense.detach())
         assert metric.total.item() == 0
-        assert metric(expanded.detach(), dense.detach()).item() == 0
+        short = expanded.detach()[..., :257]
+        assert metric(short, dense.detach()[..., :257]).item() == 0
 
 
 @pytest.mark.parametrize("operation", ["load", "merge"])

@@ -281,9 +281,11 @@ def test_automatic_dispatch_records_the_backend_that_ran(samples, mode, expected
 
 @fused_only
 def test_gradient_limit_and_tangents_never_reach_the_fused_kernels():
-    preds = torch.zeros(16385, device="cuda", requires_grad=True)
-    with pytest.raises(ValueError, match="autograd requires"):
-        zimtohrli(preds, torch.zeros(16385, device="cuda"))
+    # Ordinary reverse mode may use the kernels up to 960,000 samples, the recorded graph up to 16,384.
+    for shape, options in (((2, 480_001), {}), ((16_385,), {"backend": "torch"})):
+        preds = torch.zeros(shape, device="cuda", requires_grad=True)
+        with pytest.raises(ValueError, match="autograd requires"):
+            zimtohrli(preds, torch.zeros(shape, device="cuda"), **options)
     from torchzimtohrli._api import _forward_backend
 
     pcm = torch.zeros(2, N, device="cuda")
@@ -635,7 +637,7 @@ def test_a_real_kernel_failure_falls_back_to_the_cpu_result(monkeypatch, fault):
 
 def _call(backend, grad=False):
     names, reference, estimate = _stack()
-    if grad or backend == "torch":  # Autograd accepts at most 16,384 samples.
+    if grad or backend == "torch":  # The recorded graph accepts at most 16,384 samples.
         reference, estimate = reference[6:9], estimate[6:9]
     if backend == "torch":  # Eager calls are slow on CUDA: use 1,137 samples.
         reference, estimate = reference[..., :1137], estimate[..., :1137]

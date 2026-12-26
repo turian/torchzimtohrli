@@ -11,7 +11,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-from ._inputs import _compiler_disable
+from ._inputs import _compiler_disable, check_recorded
 from ._nsim import _sqrt_f32
 from ._resonator import _plain_reverse
 
@@ -230,6 +230,7 @@ class _FrameEnergy(torch.autograd.Function):
         drive, *tape = ctx.saved_tensors
         if torch.is_grad_enabled():
             # create_graph=True: differentiate the recorded operations instead.
+            check_recorded(drive.numel() // 2)  # The drive holds both inputs.
             (result,) = torch.autograd.grad(
                 _run(drive, ctx.coeff, ctx.chunk_size), drive, grad, create_graph=True
             )

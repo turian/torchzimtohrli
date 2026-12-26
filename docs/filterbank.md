@@ -195,8 +195,7 @@ inputs. A gradient that is the first call in a process also spends about
 **Wide batches need more memory.** The kernels hold one frame of state per
 lane, about 1.1 MiB. A mono clip uses two lanes, one for each input, so 64 clips
 take 143 MiB where the recorded graph took 34.
-The 16,384-sample autograd cap keeps this bounded: at the 256-sample minimum it
-allows at most 64 mono clips.
+The limit of 64 channel pairs per call keeps this bounded.
 
 The kernels follow the inputs' device. On two L4s we
 [compared gradients](../tests/test_cuda_multigpu.py) with the recorded graph for

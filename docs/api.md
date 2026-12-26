@@ -298,7 +298,14 @@ retain eight seconds for throughput measurements. When gradients are enabled and
 either input requires a reverse-mode gradient (`requires_grad`), or when either
 input carries a forward-mode AD tangent (`torch.func.jvp`, `torch.func.jacfwd`,
 `torch.autograd.forward_ad`) in any grad mode (including under `torch.no_grad()`
-and `torch.inference_mode()`), we additionally require `B*C*T <= 16,384`.
+and `torch.inference_mode()`), we additionally limit `B*C*T`.
+Ordinary first-order reverse mode through the [CPU adjoint](filterbank.md#cpu-backward)
+or the [CUDA gradient kernels](filterbank.md#cuda-backward) allows 960,000, ten
+seconds of one stereo pair. Every derivative that PyTorch records operation by
+operation allows 16,384: `torch.func`, forward mode, saved-tensor hooks,
+`create_graph=True`, `backend="torch"` on CUDA, batched cotangents on CUDA, and
+CUDA without the kernels. We refuse these before scoring, except that
+`create_graph=True` and batched cotangents are unknown until backward and raise there.
 For reverse-mode evaluation we can use `torch.no_grad()` or
 `torch.inference_mode()` with the functional API. Forward-mode tangents must be
 detached or unwrapped before scoring longer inputs. The metric call
@@ -325,7 +332,7 @@ in its forward pass and its recomputation. These calls do not get the speed or
 memory savings of the [CPU adjoint](filterbank.md#cpu-backward) or the speed of
 the [CUDA gradient kernels](filterbank.md#cuda-backward).
 
-The `B*C*T <= 16,384` autograd cap bounds only **primal input elements** for a
+The `B*C*T <= 16,384` cap on recorded derivatives bounds only **primal input elements** for a
 single first-order forward or reverse pass. Dense transforms (`jacrev`,
 `jacfwd`, `hessian`) can cost much more. For `N = B*C*T` primal variables,
 `torch.func.jacfwd` uses `vmap` over the basis tangents, holding all `N`
@@ -357,8 +364,9 @@ and use `F` allocated frames per waveform.
   occupies about 42.5 MiB at the forward limits.
 - Reverse mode can save operands for every sample even with chunked
   evaluation. A single saved float32 field across both inputs and all
-  128 bands would use `2*L*T*128*4` bytes, or 16 MiB at the gradient
-  limit. The graph can retain multiple fields and operation metadata.
+  128 bands would use `2*L*T*128*4` bytes, or 16 MiB at 16,384 samples.
+  The recorded graph retains multiple fields and operation metadata. See the
+  [measured memory](streaming.md#backward-on-long-clips).
 
 These figures exclude additional temporaries, allocator overhead and other
 processes. Peak memory, throughput and device-specific numerical agreement

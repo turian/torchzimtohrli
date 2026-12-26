@@ -113,8 +113,8 @@ questions. We report `step_counts` and treat empty windows as missing.
 > **[Training remains experimental](#what-changes-for-training).** Alignment
 > can skip a changed tail entirely. Both skipped samples and exactly
 > silent estimates can give zero gradients. A local step can also change the path
-> and increase dissimilarity. We limit gradient calls to 16,384 samples per
-> input across all channels and pairs, and avoid this score as the sole loss.
+> and increase dissimilarity. We limit ordinary gradient calls to 960,000
+> samples per input across all channels and pairs, and avoid this score as the sole loss.
 
 ## Background
 
@@ -206,10 +206,11 @@ separately from the training limits below.
   an earlier CPU build returned 0.00958 where Google returned 0.01363.
   Our regression checks Google’s scores and paths in both argument orders.
   See [how often rounding could change a path and how far the score moves](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md).
-- **Backpropagation is experimental, short-window, and can produce misleading gradients.**
-  With gradients enabled, we accept
-  [at most 16,384 primal samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits),
-  or 8,192 samples per channel for one stereo pair. Stereo batches of 16 or 32
+- **Backpropagation is experimental and can produce misleading gradients.**
+  In ordinary reverse mode we accept
+  [at most 960,000 primal samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits),
+  or ten seconds of one stereo pair. Checkpoints, `torch.func`, forward mode and
+  `create_graph=True` stop at 16,384. Windows of up to 564 samples
   emit only a single frame with zero DTW decisions (see the
   [emitted-frames table](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows)).
   Three active gradient pathologies—upward jumps on route flips, dead gradients
@@ -217,7 +218,8 @@ separately from the training limits below.
   torchzimtohrli unsuitable as a standalone training loss. See
   [training gradient hazards](#training-gradient-hazards-do-not-optimize-standalone).
   [Two 1,137-sample gradient checks](https://github.com/turian/torchzimtohrli/issues/8#issuecomment-7730292674)
-  remain unresolved on CPU and an L4.
+  remain unresolved in float32 on CPU and an L4. Binary64 differences on the same
+  alignment path [agree with both gradients](https://github.com/turian/torchzimtohrli/blob/main/docs/backward.md).
 - **Google’s CPU scorer can be faster.** For [one generated eight-second stereo pair](https://github.com/turian/torchzimtohrli/issues/11#issuecomment-7734305783),
   a single Google CPU worker was 3.8× faster at batch size 1 (0.254 s vs.
   0.967 s on our L4). Four CPU workers also beat the L4 at 14 and 16 pairs.
@@ -337,8 +339,9 @@ The development limits below apply per call and count channels across the batch.
 | Up to 384,000 (8 s) | 64 | 32 |
 | 384,001–816,000 (up to 17 s) | 28 | 14 |
 
-For gradients we also require at most 16,384 samples per input tensor
-across all pairs and channels. One stereo pair allows 8,192 per channel.
+For ordinary gradients we also require at most 960,000 samples per input tensor
+across all pairs and channels. One stereo pair allows 480,000 per channel.
+Derivatives that PyTorch records operation by operation stop at 16,384 in all.
 For evaluation we detach both inputs before calling the metric.
 See [validation and memory limits](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
 
@@ -407,7 +410,7 @@ We group shorter pairs by their actual sample count or score them separately.
 We never append silence to reach eight seconds, for the padding reasons above.
 For excerpts of longer recordings we choose the same start
 sample on both sides. We report excerpt scores separately from whole
-recordings. The current gradient limit is much shorter.
+recordings. The gradient limit for one stereo pair is ten seconds.
 
 ## How fast is scoring?
 
@@ -492,7 +495,7 @@ throughput `RTF = B × D / wall_s` and reported GPU memory, all `MEASURED` in
 - **Operational caps (`OBSERVED`):** `check_extent` rejects `B = 32 × 10 s` and
   `B = 64 × 10 s` (more than `384,000` samples/ch above `28` channel pairs) and
   rejects `24` real stereo clips exceeding `17.0 s` (`816,000` samples/ch) in
-  `ODAQ-Collection`. Forward+backward autograd on L4 CUDA at the maximum allowed
+  `ODAQ-Collection`. Forward+backward autograd on L4 CUDA at the maximum then allowed,
   `B = 1, T = 16,384` (`0.341 s`) takes `12,560 ms` (`0.027x` RTF, `49.7 MiB`
   GPU memory) because autograd fell back to un-fused PyTorch in that run. With
   the [gradient kernels](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md)
@@ -510,10 +513,10 @@ from 256 samples. Other derivatives use the original differentiable
 operations so PyTorch can retain the required intermediates.
 
 For training we can [backpropagate through short windows](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows).
-We cannot yet differentiate one eight-second stereo pair. Under the
-`B * C * T <= 16,384` primal-sample autograd cap, stereo batches of 32
-(`T = 256`) or 16 (`T = 512`) emit only 1 frame (zero DTW alignment decisions),
-and batch 8 (`T = 1,024`) emits 2 frames with no axial warping choice. See the
+We can also differentiate one stereo pair of up to ten seconds, under the
+`B * C * T <= 960,000` primal-sample cap. Windows of `T <= 564` samples
+emit only 1 frame (zero DTW alignment decisions),
+and `T = 1,024` emits 2 frames with no axial warping choice. See the
 [emitted-frames table](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows)
 and the [higher-order transform memory caveat](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
 

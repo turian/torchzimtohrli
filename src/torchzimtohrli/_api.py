@@ -7,10 +7,17 @@ from torch import Tensor
 
 from ._alignment import align
 from ._filterbank import frame_energy
-from ._inputs import _autocast_disabled, _compiler_disable, _cuda_device_guard, prepare_pair
+from ._inputs import (
+    _autocast_disabled,
+    _compiler_disable,
+    _cuda_device_guard,
+    _needs_grad,
+    check_recorded,
+    prepare_pair,
+)
 from ._nsim import nsim, reduce_channels
 from ._perceptual import perceptual, scale_pair
-from ._resonator import drive
+from ._resonator import _plain_reverse, drive
 
 
 @dataclass(frozen=True)
@@ -113,6 +120,8 @@ def _score(
             else:
                 del combined
         if backend == "torch":
+            if _needs_grad(combined) and not _plain_reverse(combined):
+                check_recorded(reference.numel())
             signal = drive(combined, chunk_size=chunk_size)
             del combined
             energy = frame_energy(signal, chunk_size=chunk_size)

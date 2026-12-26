@@ -19,7 +19,7 @@ import torch
 
 from torchzimtohrli import _filterbank, _resonator
 from torchzimtohrli._api import distance_batch
-from torchzimtohrli._inputs import _MAX_GRAD_LANE_SAMPLES
+from torchzimtohrli._inputs import _MAX_RECORDED_LANE_SAMPLES
 from torchzimtohrli._perceptual import spectrogram_steps
 
 RATE = 48_000
@@ -32,7 +32,7 @@ MIB = float(2**20)
 # Upper bound on deduplicated live saved-for-backward tensor storage per
 # channel-second (excluding caller input storages), derived directly from this
 # test's own measurement at base commit c5b7bd9 on the [2, 2, 4_096] stereo
-# batch fixture (B*C*T = 16,384 = _MAX_GRAD_LANE_SAMPLES, 128/375 = 0.341333
+# batch fixture (B*C*T = 16,384 = _MAX_RECORDED_LANE_SAMPLES, 128/375 = 0.341333
 # channel-seconds, 8 spectrogram frames) under the weakref live-storage counting
 # rule (Torch 2.14.1, Linux x86-64 CPU):
 # - live path (reference fixed, estimate.requires_grad=True):
@@ -55,7 +55,7 @@ MAX_SAVED_MIB_PER_CHANNEL_SECOND = 125.0
 
 def _stereo_batch_fixture() -> tuple[torch.Tensor, torch.Tensor]:
     """Build a deterministic [2, 2, 4_096] stereo pair with interior distances."""
-    assert BATCH_SIZE * CHANNELS * SAMPLES <= _MAX_GRAD_LANE_SAMPLES
+    assert BATCH_SIZE * CHANNELS * SAMPLES <= _MAX_RECORDED_LANE_SAMPLES
     g = torch.Generator().manual_seed(251)
     t = torch.arange(SAMPLES, dtype=torch.float32) / RATE
     freqs = torch.tensor(

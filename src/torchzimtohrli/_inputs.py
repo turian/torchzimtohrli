@@ -9,7 +9,11 @@ from torch import Tensor
 
 # Development limits for the eager recurrence. See docs/api.md for the estimates.
 _MAX_LANES = 64
-_MAX_GRAD_LANE_SAMPLES = 16_384
+# Ten seconds of one stereo pair. Only the hand-derived adjoints may use
+# this limit. On CPU they retain about 4 KiB per sample, so a call takes about 3.5 GiB.
+_MAX_GRAD_LANE_SAMPLES = 960_000
+# Derivatives that PyTorch records operation by operation.
+_MAX_RECORDED_LANE_SAMPLES = 16_384
 
 # Private PyTorch helpers. If a release drops one, ordinary scoring must still run.
 # The data-dependent checks on every input then make PyTorch itself refuse vmap.
@@ -189,6 +193,25 @@ def _needs_grad(signal: Tensor) -> bool:
     )
 
 
+def _records_operations(*signals: Tensor) -> bool:
+    """Whether hooks, transforms or tangents rule out the hand-derived adjoints."""
+    from ._resonator import _saved_tensors_hooks_active, _transforms_active
+
+    return _saved_tensors_hooks_active() or _transforms_active() or any(
+        torch.autograd.forward_ad.unpack_dual(signal).tangent is not None for signal in signals
+    )
+
+
+def check_recorded(lane_samples: int) -> None:
+    """Refuse a long derivative before PyTorch records every operation of it."""
+    if lane_samples > _MAX_RECORDED_LANE_SAMPLES:
+        raise ValueError(
+            f"autograd requires B*C*T <= {_MAX_RECORDED_LANE_SAMPLES} when PyTorch records every "
+            "operation: create_graph=True, torch.func, forward mode, saved-tensor hooks "
+            "(checkpoint, save_on_cpu), backend='torch' on CUDA or unavailable CUDA kernels"
+        )
+
+
 def _check_pair(reference: Tensor, estimate: Tensor) -> tuple[int, int]:
     """Validate vmap, dtype, device, extent, grad budget and sample bounds without reshaping."""
     # A trace keeps tensor operations only. It would check the example audio
@@ -219,11 +242,12 @@ def _check_pair(reference: Tensor, estimate: Tensor) -> tuple[int, int]:
     samples = reference.shape[-1]
     lanes = reference.numel() // samples
     check_extent(lanes, samples)
-    if (
-        (_needs_grad(reference) or _needs_grad(estimate))
-        and reference.numel() > _MAX_GRAD_LANE_SAMPLES
-    ):
-        raise ValueError(f"autograd requires B*C*T <= {_MAX_GRAD_LANE_SAMPLES}")
+    if _needs_grad(reference) or _needs_grad(estimate):
+        if reference.numel() > _MAX_GRAD_LANE_SAMPLES:
+            raise ValueError(f"autograd requires B*C*T <= {_MAX_GRAD_LANE_SAMPLES}")
+        # Refuse here what the inputs already show. _score checks the backend that it selects.
+        if _records_operations(reference, estimate):
+            check_recorded(reference.numel())
 
     with _cuda_device_guard(reference.device):
         if reference.device.type == "cuda" and torch.cuda.is_available():
