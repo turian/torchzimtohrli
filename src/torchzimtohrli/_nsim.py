@@ -41,6 +41,23 @@ extern "C" __global__ void trailing_sum(
 }
 """
 
+# The transpose of gathering frames along a path. One thread owns each band of a
+# lane and adds its steps in path order. PyTorch's scatter_add_ uses atomic
+# additions, so a frame that a path visits three times could sum in any order.
+_REPEAT_SOURCE = r"""
+extern "C" __global__ void repeat_sum(
+    const float* grad, const long long* index, float* output,
+    int lines, int steps, int frames, int bins
+) {
+    int line = blockIdx.x * blockDim.x + threadIdx.x;
+    if (line >= lines) return;
+    long long lane = line / bins, bin = line % bins;
+    float* out = output + lane * frames * bins + bin;
+    for (int t = 0; t < steps; ++t)
+        out[index[lane * steps + t] * bins] += grad[(lane * steps + t) * bins + bin];
+}
+"""
+
 
 def _is_mapped(tensor: Tensor) -> bool:
     # _is_vmap_tensor also finds a batch under an outer grad. _is_batched still
@@ -79,7 +96,7 @@ def _loop_trailing_sum(values: Tensor, width: int, dim: int) -> Tensor:
 def _kernel_trailing_sum(values: Tensor, width: int, dim: int) -> Tensor:
     from ._cuda_fused import _kernels
 
-    (trailing_sum,) = _kernels(values.device, nsim=True)
+    trailing_sum, _ = _kernels(values.device, nsim=True)
     # A kernel reads memory and misses a lazy negation mark.
     values = values.resolve_neg().contiguous()
     output = torch.empty_like(values)
@@ -150,6 +167,48 @@ def _trailing_sum(values: Tensor, width: int, dim: int, *, fused: bool = False) 
     if width == 0:
         return values * 0
     return _TrailingSum.apply(values, width, dim, fused)
+
+
+class _TakeFrames(torch.autograd.Function):
+    """Gather [lanes, frames, bins] at [lanes, steps, 1] with a repeatable CUDA backward."""
+
+    @staticmethod
+    def forward(ctx, values: Tensor, index: Tensor) -> Tensor:
+        ctx.save_for_backward(index)
+        ctx.frames = values.size(1)
+        return values.gather(1, index.expand(-1, -1, values.size(2)))
+
+    @staticmethod
+    @_compiler_disable
+    def backward(ctx, grad: Tensor) -> tuple[Tensor, None]:
+        from ._cuda_fused import _kernels, _plain_cotangent
+        from ._resonator import _transforms_active
+
+        (index,) = ctx.saved_tensors
+        lanes, steps, bins = grad.shape
+        with _cuda_device_guard(index.device):
+            output = grad.new_zeros((lanes, ctx.frames, bins))
+            if torch.is_grad_enabled() or _transforms_active() or not _plain_cotangent(grad):
+                # A kernel cannot follow these, so keep PyTorch's operation.
+                return output.scatter_add(1, index.expand(-1, -1, bins), grad), None
+            _, repeat_sum = _kernels(index.device, nsim=True)
+            lines = lanes * bins
+            repeat_sum(
+                grid=((lines + 255) // 256, 1, 1), block=(256, 1, 1),
+                # A kernel reads memory and misses a lazy negation mark.
+                args=[grad.resolve_neg().contiguous(), index.contiguous(), output,
+                      lines, steps, ctx.frames, bins],
+            )
+            return output, None
+
+
+def _take_frames(values: Tensor, index: Tensor, *, fused: bool) -> Tensor:
+    if fused and values.is_cuda and values.dtype == torch.float32:
+        from ._cuda_fused import reverse_only
+
+        if reverse_only(values):
+            return _TakeFrames.apply(values, index)
+    return values.gather(1, index.expand(-1, -1, values.size(2)))
 
 
 def _sqrt_f32(values: Tensor) -> Tensor:
@@ -327,7 +386,8 @@ def nsim(
     out-of-bounds lanes are masked before ``gather`` and yield ``NaN``, with
     ``NaN`` derivatives of every order with respect to ``reference`` and ``estimate``.
 
-    ``fused=True`` takes the window sums in one CUDA kernel each, with the same bits.
+    ``fused=True`` takes the window sums in one CUDA kernel each, with the same bits,
+    and adds the gradients of repeated frames in path order, so that they repeat.
     CPU, binary64 and mapped tensors keep the recorded operations.
     """
     lanes, frames_a, frames_b, steps, bins = _validate_nsim_metadata(
@@ -421,8 +481,8 @@ def _nsim_impl(
     valid = valid_mask[..., None]
     safe_a = paths[..., :1].masked_fill(~valid | bad_a[..., None], 0)
     safe_b = paths[..., 1:].masked_fill(~valid | bad_b[..., None], 0)
-    a = reference.gather(1, safe_a.expand(-1, -1, bins)).masked_fill(~valid, 0)
-    b = estimate.gather(1, safe_b.expand(-1, -1, bins)).masked_fill(~valid, 0)
+    a = _take_frames(reference, safe_a, fused=fused).masked_fill(~valid, 0)
+    b = _take_frames(estimate, safe_b, fused=fused).masked_fill(~valid, 0)
 
     # Only the leading boundary is incomplete. The denominator is the
     # complete window size after capping to the lane's unpadded dimensions.
