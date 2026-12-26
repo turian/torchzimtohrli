@@ -109,10 +109,20 @@ chunking, inside saved-tensor hooks and transforms, and for forward-mode
 derivatives.
 We never move a waveform to the CPU to select an implementation.
 
+Inside six transforms, `torch.func.grad`, `vjp`, `jvp`, `jacrev`, `jacfwd` and `hessian`, ordinary
+PyTorch also scores plain tensors that do not depend on the differentiated
+variable. These transforms wrap every tensor created inside them, and a wrapper has
+no memory for a kernel to read. On a T4 such a score of 48,000 samples took 12 s,
+against 23 ms outside, so compute a constant score before the transform. Up to
+0.9.7 these calls raised "Cannot access data pointer of Tensor that doesn't have
+storage" from 4,096 samples. `torch.func.vmap` alone wraps no plain tensors, so
+constant scores inside it still use the kernels.
+
 For a controlled comparison, `zimtohrli`, `zimtohrli_details`, and `Zimtohrli` accept
 keyword-only `backend="auto"`, `backend="torch"` or `backend="cuda_fused"`.
 `Zimtohrli(..., backend=...)` validates the choice eagerly. `"cuda_fused"`
-requires CUDA and rejects active gradient tracking. We use the CUDA bindings shipped with the tested
+requires CUDA. It rejects active gradient tracking and calls inside those six
+transforms. We use the CUDA bindings shipped with the tested
 Linux `x86_64` PyTorch 2.14.1+cu130 environment and its private module loader.
 We compile the three front-end kernels together and the
 [alignment walk](alignment.md) separately, each on first use per device.
