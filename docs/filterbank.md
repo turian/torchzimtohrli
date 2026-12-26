@@ -179,7 +179,8 @@ decaying-noise pair of 16,384 samples, 10% to 20% of values changed, by at most
 With it, 16 calls gave the same bits on T4, A10, A100, L40S and L4, for 0.3 to
 0.7 ms more per call and no more peak memory. A [test](../tests/test_cuda_gradient.py)
 fails with PyTorch's operation. The cases that keep the recorded operations,
-listed next, and `backend="torch"` still use `gather`. For those, set
+listed next, `backend="torch"` and CUDA installs without our kernels still use
+`gather`. For those, set
 `torch.use_deterministic_algorithms(True)`.
 
 Checkpoints, `save_on_cpu`, `torch.func` transforms, forward mode, batched

@@ -7,9 +7,9 @@ tracks scope and dependencies. Each linked work item holds its acceptance
 criteria and current results.
 
 We [migrate reference-first calls](../COMPATIBILITY.md#upgrading-from-093-to-094)
-before upgrading to [the published 0.9.5 files](https://pypi.org/project/torchzimtohrli/0.9.5/#files).
-The [release notes](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5)
-identify the archives and the [paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.5).
+before upgrading to [the published 0.9.6 files](https://pypi.org/project/torchzimtohrli/0.9.6/#files).
+The [release notes](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.6)
+identify the archives and the [paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.6).
 We propose to keep the [public scoring API](../README.md#what-we-plan-to-keep-stable-in-1x)
 in 1.x. [Training](../README.md#what-changes-for-training) remains experimental.
 Alignment can leave part of the prediction unexamined, and clipping can
@@ -19,7 +19,7 @@ suppress gradients.
 
 | Question | Work items |
 | --- | --- |
-| Which Python, Torch, CPU and GPU configurations did we test? | [0.9.5 support matrix and 1.0 checks](support-matrix.md) |
+| Which Python, Torch, CPU and GPU configurations did we test? | [0.9.6 support matrix and 1.0 checks](support-matrix.md) |
 | What do the caller and the reference agree on? | [Tensor contract](https://github.com/turian/torchzimtohrli/issues/2) and [Profile comparison](https://github.com/turian/verifyzimtohrli/issues/15) |
 | Where does the baseline spend its time? | [Native baselines](https://github.com/turian/torchzimtohrli/issues/15), [Filterbank prototype](https://github.com/turian/torchzimtohrli/issues/16) and [Alignment prototype](https://github.com/turian/torchzimtohrli/issues/17) |
 | How do samples become perceptual frames? | [Input validation](https://github.com/turian/torchzimtohrli/issues/18), [Rotators](https://github.com/turian/torchzimtohrli/issues/3), [Resonator](https://github.com/turian/torchzimtohrli/issues/19) and [Perceptual mapping](https://github.com/turian/torchzimtohrli/issues/4) |

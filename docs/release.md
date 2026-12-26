@@ -2,8 +2,8 @@
 
 ## Scope
 
-[0.9.5](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5) is published, along with its
-[paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.5). We follow this guide for the next release.
+[0.9.6](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.6) is published, along with its
+[paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.6). We follow this guide for the next release.
 CI discards its archives. Public release needs a retained wheel and sdist, independent [artifact qualification](https://github.com/turian/verifyzimtohrli/issues/9) and owner approval on [the release tracking issue](https://github.com/turian/torchzimtohrli/issues/12).
 
 ## Which CUDA kernels do we ship?
@@ -26,7 +26,10 @@ We bump the version in three steps so the installed-tie cross-check stays green.
    `lakefile.toml` and `CITATION.cff`. `src/bin/tie.rs`, `src/bin/candidate.rs`
    and `scripts/check_permissions.rs` accept the crate version on their own.
    In each we add the outgoing version as a literal, because the bump
-   otherwise drops support for it. We update the version cases in
+   otherwise drops support for it. We also add it to the two `matches!` in
+   `candidate.rs` and to `VERSIONS` in `scripts/gpu_sweep/capabilities.rs`, or we
+   would stop opening its published archives. We add its digests to `PUBLISHED`
+   in `check_permissions.rs` and extend the download loop in `candidate.yml`. We update the version cases in
    `tests/tie.rs`, `tests/candidate.rs` and `tests/permissions.rs`.
 2. **torchzimtohrli second.** We pin the merged verifyzimtohrli commit in
    [the CI workflow](../.github/workflows/ci.yml) and bump these places in the
@@ -188,13 +191,13 @@ for the Lake and Cargo consumer checks. Only the Torch package goes to PyPI.
 ## Publish and verify
 
 We keep `make deploy` blocked. The [manual workflow](../.github/workflows/publish.yml)
-can publish **only 0.9.6** from `refs/tags/v0.9.6`, paired with the
+can publish **only 0.9.7** from `refs/tags/v0.9.7`, paired with the
 [staging workflow](../.github/workflows/stage.yml) for approved release assets.
 Before dispatch we need a frozen pair, the independent
 [artifact qualification pass](https://github.com/turian/verifyzimtohrli/issues/9),
 [release authorization](https://github.com/turian/torchzimtohrli/issues/12),
 the GitHub `pypi` environment deployment-branch policy rotated
-from `tag: v0.9.5` to `tag: v0.9.6`, and the
+from `tag: v0.9.6` to `tag: v0.9.7`, and the
 [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 for `turian/torchzimtohrli`, workflow `publish.yml`, environment `pypi`.
 
