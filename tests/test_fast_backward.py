@@ -29,6 +29,11 @@ BLOCK = _filterbank._BLOCK
 # them. TorchVersion orders pre-releases before the release. We do not read the
 # package's own setting here.
 HAS_NESTING_FIX = torch.__version__ >= "2.12"
+transforms_under_hooks = pytest.mark.skipif(
+    torch.__version__ < "2.5", reason="PyTorch 2.4 refuses torch.func inside a checkpoint")
+selective_checkpoints = pytest.mark.skipif(
+    not hasattr(checkpointing, "create_selective_checkpoint_contexts"),
+    reason="PyTorch 2.4 has no selective checkpoints")
 
 
 def _recorded(patch):
@@ -171,6 +176,20 @@ def test_hessian_product_matches_within_rounding(monkeypatch, record_property, s
     assert error(_hessian_product(a, x, v)[1]) > 1e-5
 
 
+@pytest.mark.parametrize("samples", [1, 2])
+@pytest.mark.parametrize("wrap", [lambda f, e: f(e), lambda f, e: checkpoint(f, e, use_reentrant=False)],
+                         ids=["plain", "checkpoint"])
+def test_second_derivatives_of_the_shortest_clips_stay_connected(samples, wrap):
+    # One sample never reaches the output, so its gradient is zero, not absent.
+    # Without the connection, torch.autograd.grad raises here.
+    reference, estimate = _random_pair((1, 1, samples))
+    a, e = reference.requires_grad_(), estimate.requires_grad_()
+    out = wrap(lambda e: distance_batch(a, e).sum(), e)
+    first, = torch.autograd.grad(out, e, create_graph=True)
+    second = torch.autograd.grad(first.square().sum(), (a, e))
+    assert all(bool(s.any()) == (samples > 1) for s in second)
+
+
 def _batched_rows(reference, estimate, v):
     e = estimate.clone().requires_grad_()
     d = distance(reference, e)
@@ -300,6 +319,7 @@ def _region_gradients(monkeypatch, region, shape, pullback, early_stop=True):
         return pullback(out, wrt, seeds), torch.stack(rows)
 
 
+@transforms_under_hooks
 @pytest.mark.parametrize("early_stop", [True, False])
 @pytest.mark.parametrize("shape", [(1, 1, 2), (1, 1, 300), (2, 2, BLOCK + 1)])
 @pytest.mark.parametrize("region", REGIONS)
@@ -309,6 +329,7 @@ def test_checkpointed_regions_match_inside_vmap(monkeypatch, region, shape, earl
         assert expected.any() and torch.equal(actual, expected), pullback.__name__
 
 
+@transforms_under_hooks
 @pytest.mark.parametrize("pullback", [_by_vmap, _by_jacfwd])
 def test_a_checkpoint_that_sees_two_paths_gives_a_wrong_gradient(monkeypatch, pullback):
     call = lambda: _region_gradients(monkeypatch, "scalar weight after", (1, 1, 300), pullback)
@@ -333,13 +354,17 @@ def _penalty_gradients(pullback):
     return pullback(out, e, seeds), rows
 
 
+@transforms_under_hooks
 def test_gradient_penalty_in_a_checkpoint_needs_one_path(monkeypatch):
     # A recomputation inside vmap must choose the adjoint, as the forward did.
     for pullback in (_by_vmap, _by_nested_vmap, _by_batch):
         actual, expected = _penalty_gradients(pullback)
         assert (actual - expected).norm() < 1e-5 * expected.norm() and expected.any()
-    _plant(monkeypatch, _resonator, "_plain_reverse",
-           "    elif _transforms_active():", "    if _transforms_active():")
+    if not HAS_NESTING_FIX:
+        return  # These versions keep the recorded graph, whatever the transforms.
+    _plant(monkeypatch, _resonator, "_context_allows_adjoint",
+           "return _checkpoint_uses_adjoint()",
+           "return _checkpoint_uses_adjoint() and not _transforms_active()")
     try:
         actual, expected = _penalty_gradients(_by_vmap)
     except (RuntimeError, AssertionError):
@@ -525,6 +550,7 @@ def _keep(region, *args, saved=None):
 
 
 # PyTorch refuses a gradient penalty when the policy saves mul or stack.
+@selective_checkpoints
 @pytest.mark.parametrize("op,penalty", [
     ("mul", False), ("stack", False), ("clone", False), ("clone", True)])
 def test_selective_checkpoints_keep_the_recorded_graph(monkeypatch, op, penalty):
@@ -548,6 +574,7 @@ def test_selective_checkpoints_keep_the_recorded_graph(monkeypatch, op, penalty)
     assert all(torch.equal(a, b) and b.any() for a, b in zip(actual, expected, strict=True))
 
 
+@selective_checkpoints
 @pytest.mark.parametrize("remembers", [True, False])
 def test_a_checkpoint_inside_a_selective_one_remembers_its_path(monkeypatch, remembers):
     if not remembers:
@@ -633,7 +660,7 @@ def _error(actual, expected):
     return float((actual - expected).norm() / expected.norm())
 
 
-@pytest.mark.parametrize("context_fn", [None, "selective"])
+@pytest.mark.parametrize("context_fn", [None, pytest.param("selective", marks=selective_checkpoints)])
 def test_both_passes_of_a_cuda_checkpoint_would_record(context_fn):
     # The kernels' check does not read the device, so we can run it without a GPU.
     # Meta tensors stand for any device other than the CPU.
@@ -675,6 +702,7 @@ def test_a_checkpoint_records_no_tape():
     assert "_UntapedFrameEnergyBackward" in nodes and "_FrameEnergyBackward" not in nodes
 
 
+@transforms_under_hooks
 @pytest.mark.parametrize("samples", [1, 2, 5, 17, 40])
 @pytest.mark.parametrize("batch,channels", [(1, 1), (2, 2)])
 def test_short_checkpointed_scores_match_inside_vmap(monkeypatch, batch, channels, samples):
@@ -719,8 +747,7 @@ def test_forward_and_recomputation_take_the_same_path(monkeypatch, nesting, earl
         choices.append(plain(*tensors))
         return choices[-1]
 
-    for module in (_filterbank, _resonator):
-        monkeypatch.setattr(module, "_plain_reverse", observed)
+    monkeypatch.setattr(_resonator, "_plain_reverse", observed)
     e = x.clone().requires_grad_()
     with set_checkpoint_early_stop(early_stop):
         d = NESTINGS[nesting](lambda e: distance(a, e), e)
@@ -735,6 +762,8 @@ def test_forward_and_recomputation_take_the_same_path(monkeypatch, nesting, earl
         # Only a checkpoint that stands alone uses the adjoint.
         hidden = HAS_NESTING_FIX and nesting == "one checkpoint"
         assert seen and set(choices) == {hidden}
+        if torch.__version__ < "2.5":
+            return  # PyTorch 2.4 refuses torch.func inside a checkpoint.
         # A recomputation inside vmap must choose it too.
         d = NESTINGS["one checkpoint"](lambda e: distance(a, e), e)
         before = len(choices)
@@ -825,7 +854,8 @@ def test_overlapping_backward_passes_each_read_their_own_recomputation(monkeypat
             return score * w
 
         out.append(checkpoint(region, e, w, use_reentrant=False))
-        outer = torch.autograd.grad(out[0], e)[0]
+        # The inner pass runs through the same graph, so the outer one must keep it.
+        outer = torch.autograd.grad(out[0], e, retain_graph=True)[0]
         assert len(passes) == 3
         return torch.stack([outer, inner[0]])
 
@@ -834,17 +864,63 @@ def test_overlapping_backward_passes_each_read_their_own_recomputation(monkeypat
     assert torch.equal(actual, expected)
 
 
-def test_jacfwd_over_a_backward_that_records_its_graph(monkeypatch):
+def _jvp_then_reverse(row, e):
+    tangent = torch.func.jvp(row, (torch.tensor(1.0),), (torch.tensor(1.0),))[1]
+    return torch.autograd.grad(tangent.square().sum(), e)[0]
+
+
+OVER_CREATE_GRAPH = {
+    "jacfwd": lambda row, e: torch.func.jacfwd(row)(torch.tensor(1.0)),
+    "jvp": lambda row, e: torch.func.jvp(row, (torch.tensor(1.0),), (torch.tensor(1.0),))[1],
+    "vmap": lambda row, e: torch.func.vmap(row)(torch.tensor([1.0, -2.0])),
+    "jvp, then reverse": _jvp_then_reverse,
+}
+
+
+@pytest.mark.parametrize("early_stop", [True, False])
+@pytest.mark.parametrize("wrap", [_checkpoint, lambda f, e: f(e)], ids=["checkpoint", "plain"])
+@pytest.mark.parametrize("transform", OVER_CREATE_GRAPH)
+def test_transforms_over_a_backward_that_records_its_graph(monkeypatch, transform, wrap, early_stop):
+    # Under torch.func.jvp the operands that a node saved are constants, so the
+    # node must not ask for the graph of a replay.
     reference, estimate = _random_pair((1, 1, 300))
 
     def call():
         e = estimate.clone().requires_grad_()
-        out = _checkpoint(lambda e: distance_batch(reference, e).sum(), e)
+        with set_checkpoint_early_stop(early_stop):
+            out = wrap(lambda e: distance_batch(reference, e).sum(), e)
         row = lambda c: torch.autograd.grad(out, e, c, create_graph=True)[0]
-        return torch.func.jacfwd(row)(torch.tensor(1.0))
+        return OVER_CREATE_GRAPH[transform](row, e).detach()
 
+    if not HAS_NESTING_FIX and wrap is _checkpoint:
+        pytest.skip("these versions keep the recorded graph")
     actual, expected = _outcomes(monkeypatch, call)
-    assert expected.any() and torch.allclose(actual, expected, rtol=1e-5, atol=0)
+    assert expected.any() and torch.allclose(actual, expected, rtol=1e-5, atol=1e-8)
+
+
+def test_only_wrappers_without_a_derivative_are_removed():
+    # PyTorch refuses torch.func.grad inside a checkpoint today. Without its wrapper
+    # the score would be a constant there, and the gradient silently zero.
+    seen = []
+
+    def look(x):
+        seen.append(_resonator._without_wrappers(x) is x)
+        return x.sum()
+
+    x = torch.ones(3)
+    torch.func.grad(look)(x)
+    torch.func.jvp(look, (x,), (x,))
+    torch.func.vmap(look)(x[None])
+    assert seen == [True, True, True]
+
+    def constant(c):
+        # The transform wraps this, but it depends on nothing that is transformed.
+        value = x.sin()
+        assert _resonator._is_functorch_wrapped(value)
+        assert not _resonator._is_functorch_wrapped(_resonator._without_wrappers(value))
+        return c
+
+    torch.func.jvp(constant, (x[0],), (x[0],))
 
 
 @pytest.mark.parametrize("size", [1e-3, 0.3])
@@ -858,10 +934,14 @@ def test_a_gradient_penalty_over_a_changed_estimate_matches(monkeypatch, size):
             passes.append(None)
             return _penalty(reference, e * (1 - size * (len(passes) - 1)))
 
-        return torch.autograd.grad(_checkpoint(region, e), e)[0]
+        gradient, = torch.autograd.grad(_checkpoint(region, e), e)
+        return gradient, len(passes)
 
-    actual, expected = _outcomes(monkeypatch, call)
-    assert expected.any() and torch.allclose(actual, expected, rtol=1e-4, atol=0)
+    # Every pass changes the estimate, so an extra recomputation would mix two of them.
+    (actual, passes), (expected, recorded_passes) = _outcomes(monkeypatch, call)
+    assert passes == recorded_passes == 3
+    # Second derivatives sum in another order, so compare as for the Hessian product.
+    assert expected.any() and _error(actual, expected) < 1e-5
 
 
 def _inner_jvp(score, e):
@@ -921,6 +1001,9 @@ PULLBACKS = {
     "jacfwd": _rows(lambda row: torch.func.jacfwd(row)(torch.tensor(1.0))),
     "second order": _second_order,
     "jacfwd of second order": _jacfwd_second_order,
+    "jvp of create_graph": lambda out, inputs: torch.func.jvp(
+        lambda c: torch.autograd.grad(out, inputs, c, create_graph=True),
+        (torch.tensor(1.0),), (torch.tensor(1.0),))[1],
 }
 
 

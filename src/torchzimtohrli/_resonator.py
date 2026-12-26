@@ -223,30 +223,34 @@ def _only_reverse(*tensors: Tensor) -> bool:
     )
 
 
-def _plain_reverse(*tensors: Tensor) -> bool:
-    """Whether only CPU reverse mode can differentiate this call.
+def _context_allows_adjoint() -> bool:
+    """Whether the hooks and transforms around this call leave room for our adjoints.
 
-    Forward-mode duals and torch.func transforms keep the recorded operations.
     Outside a checkpoint, an active transform matters even when it wraps none of
-    these tensors. Inside one, only the tensors matter: the recomputation can
+    the operands. Inside one, only the operands matter: the recomputation can
     run under a transform that the forward pass did not see, and both passes
     must save the same tensors.
     """
     if _saved_tensors_hooks_active():
-        if not _checkpoint_uses_adjoint():
-            return False
-    elif _transforms_active():
-        return False
-    return _only_reverse(*tensors)
+        return _checkpoint_uses_adjoint()
+    return not _transforms_active()
+
+
+def _plain_reverse(*tensors: Tensor) -> bool:
+    """Whether only CPU reverse mode can differentiate this call.
+
+    Forward-mode duals and torch.func transforms keep the recorded operations.
+    """
+    return _context_allows_adjoint() and _only_reverse(*tensors)
 
 
 def _without_wrappers(tensor: Tensor) -> Tensor:
-    """Remove transform wrappers that carry no tangent and no mapped dimension."""
+    """Remove transform wrappers with no tangent, no mapped dimension and no gradient."""
     value = tensor
     while torch.autograd.forward_ad.unpack_dual(value).tangent is None:
         if not _is_functorch_wrapped(value):
             return value
-        if _is_batched(value):
+        if _is_batched(value) or value.requires_grad:
             break
         value = _unwrap(value)
     return tensor
@@ -255,8 +259,8 @@ def _without_wrappers(tensor: Tensor) -> Tensor:
 def _adjoint_operands(*tensors: Tensor) -> tuple[Tensor, ...] | None:
     """The operands to give an adjoint, or None to record the operations.
 
-    A checkpoint matches saved tensors by position. Each adjoint saves only its
-    operands, where the checkpoint sees them, so both passes must choose alike.
+    A checkpoint matches saved tensors by position. Our adjoints save fewer than
+    the recorded operations, so both passes must choose alike.
     torch.func.jvp over the backward pass wraps the recomputed operands without
     giving them a tangent, so we remove those wrappers. An operand with a
     tangent, for example from jvp inside the region, has it in both passes.
@@ -282,8 +286,8 @@ def _replay_stacked(excitation: Tensor, x: Tensor, y: Tensor) -> tuple[Tensor, T
 class _Resonate(torch.autograd.Function):
     """Run _replay as one graph node with a hand-derived adjoint.
 
-    The recurrence is linear, so its adjoint reads no intermediate state. We
-    save the inputs only to rebuild the graph for create_graph=True.
+    The recurrence is linear, so its adjoint reads and saves no tensor. With
+    create_graph=True, PyTorch differentiates the adjoint's own operations.
     """
 
     @staticmethod
@@ -292,7 +296,7 @@ class _Resonate(torch.autograd.Function):
 
     @staticmethod
     def setup_context(ctx, inputs, outputs):
-        ctx.save_for_backward(*inputs)
+        pass
 
     @staticmethod
     def vmap(info, in_dims, *operands):
@@ -302,14 +306,6 @@ class _Resonate(torch.autograd.Function):
     @staticmethod
     @_compiler_disable
     def backward(ctx, grad_x, grad_y):
-        if torch.is_grad_enabled():
-            # create_graph=True: differentiate the recorded operations instead.
-            inputs = ctx.saved_tensors
-            wanted = [t for t, need in zip(inputs, ctx.needs_input_grad) if need]
-            grads = iter(torch.autograd.grad(
-                _replay_stacked(*inputs), wanted, (grad_x, grad_y), create_graph=True
-            ))
-            return tuple(next(grads) if need else None for need in ctx.needs_input_grad)
         # Accumulate in autograd's order so that rounding agrees as well.
         rows_x, rows_y = grad_x.unbind(dim=1), grad_y.unbind(dim=1)
         carry_x = carry_y = torch.zeros_like(rows_x[0])
@@ -324,7 +320,7 @@ class _Resonate(torch.autograd.Function):
 
 
 class _CheckpointedResonate(_Resonate):
-    """Keep torch.compile from tracing the loop that create_graph=True records.
+    """Keep torch.compile from tracing the adjoint's loop with create_graph=True.
 
     Tracing it took up to 77 seconds. This wrapper loads the compiler, which a
     checkpoint has already done, so ordinary calls do not use it.

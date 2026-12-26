@@ -187,8 +187,9 @@ def _adjoint(
     last = grad[:, -1:] if samples % _BLOCK else torch.zeros_like(grad[:, -1:])
     following = torch.cat((grad[:, 1:], last), dim=1)
     # Cotangents of the decayed first and second accumulators and of the third,
-    # each already multiplied by the decay that carries it one sample back.
-    first = second = third = torch.zeros_like(grad[:, 0]).expand(2, -1, -1)
+    # each already multiplied by the decay that carries it one sample back. The empty
+    # sum keeps a one-sample gradient connected for create_graph=True, as in _initial_state.
+    first = second = third = grad[:, :0].sum(dim=1).expand(2, -1, -1)
     blocks = []
     for base in reversed(range(0, samples, _BLOCK)):
         end, frame = min(base + _BLOCK, samples), base // _BLOCK
@@ -230,19 +231,18 @@ class _FrameEnergy(torch.autograd.Function):
     def backward(ctx, grad):
         drive, *tape = ctx.saved_tensors
         if torch.is_grad_enabled():
-            # create_graph=True: differentiate the recorded operations instead.
+            # create_graph=True: PyTorch differentiates the adjoint's own operations,
+            # so rebuild the tape as a function of the drive. A nested
+            # torch.autograd.grad would find no graph under torch.func.jvp, and
+            # would make a checkpoint recompute its region once more.
             check_recorded(drive.numel() // 2)  # The drive holds both inputs.
-            (result,) = torch.autograd.grad(
-                _run(drive, ctx.coeff, ctx.chunk_size), drive, grad, create_graph=True
-            )
-        else:
-            if not tape:
-                pairs: list[tuple[Tensor, Tensor]] = []
-                _run(drive, ctx.coeff, ctx.chunk_size, pairs)
-                tape = [*chain(*zip(*pairs))]
-            samples = drive.shape[1]
-            result = _adjoint(grad, tape[:samples], tape[samples:], ctx.coeff)
-        return result, None, None
+            tape = []
+        if not tape:
+            pairs: list[tuple[Tensor, Tensor]] = []
+            _run(drive, ctx.coeff, ctx.chunk_size, pairs)
+            tape = [*chain(*zip(*pairs))]
+        samples = drive.shape[1]
+        return _adjoint(grad, tape[:samples], tape[samples:], ctx.coeff), None, None
 
 
 class _UntapedFrameEnergy(_FrameEnergy):

@@ -24,7 +24,7 @@ from tools.probe_gradients import (
     verdict,
     waveform_pair,
 )
-from torchzimtohrli import _filterbank, _perceptual
+from torchzimtohrli import _filterbank, _perceptual, _resonator
 from torchzimtohrli._api import distance_batch
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli._filterbank import _coefficients, _flush, _initial_state, _process
@@ -507,7 +507,7 @@ def test_waveform_impulse_reaches_the_last_frame_through_the_chunk_carry(monkeyp
         with monkeypatch.context() as patch:
             patch.setattr(_filterbank, "_process", process)
             # A detach is visible only to the recorded graph.
-            patch.setattr(_filterbank, "_plain_reverse", lambda *tensors: False)
+            patch.setattr(_resonator, "_plain_reverse", lambda *tensors: False)
             return readout()
 
     detached, lost = with_fault(reset=False)

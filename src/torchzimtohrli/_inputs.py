@@ -195,9 +195,9 @@ def _needs_grad(signal: Tensor) -> bool:
 
 def _records_operations(*signals: Tensor) -> bool:
     """Whether hooks, transforms or tangents rule out the hand-derived adjoints."""
-    from ._resonator import _saved_tensors_hooks_active, _transforms_active
+    from ._resonator import _context_allows_adjoint
 
-    return _saved_tensors_hooks_active() or _transforms_active() or any(
+    return not _context_allows_adjoint() or any(
         torch.autograd.forward_ad.unpack_dual(signal).tangent is not None for signal in signals
     )
 
@@ -208,7 +208,7 @@ def check_recorded(lane_samples: int) -> None:
         raise ValueError(
             f"autograd requires B*C*T <= {_MAX_RECORDED_LANE_SAMPLES} when PyTorch records every "
             "operation: create_graph=True, batched cotangents, torch.func, forward mode, saved-tensor hooks "
-            "(checkpoint, save_on_cpu), backend='torch' on CUDA or unavailable CUDA kernels"
+            "(save_on_cpu, some checkpoints), backend='torch' on CUDA or unavailable CUDA kernels"
         )
 
 

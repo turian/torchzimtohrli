@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from tools.probe_gradients import replay_settings, waveform_pair
-from torchzimtohrli import _api, _filterbank
+from torchzimtohrli import _api, _filterbank, _resonator
 from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._alignment import align
 from torchzimtohrli._api import _diagnose
@@ -231,7 +231,7 @@ def test_stereo_batch_gradient_crosses_frame_cut(replay_device, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(_filterbank, "_process", detach_last_overlap)
         # A detach is visible only to the recorded graph.
-        patch.setattr(_filterbank, "_plain_reverse", lambda *tensors: False)
+        patch.setattr(_resonator, "_plain_reverse", lambda *tensors: False)
         broken = replay(564)
     restored = replay(564)
     torch.testing.assert_close(restored, unsplit)

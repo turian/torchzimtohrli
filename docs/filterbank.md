@@ -109,14 +109,15 @@ Recording every small tensor operation dominated the cost of a CPU gradient.
 For ordinary reverse mode on CPU we now record each filter as one graph node.
 The forward operations are unchanged. We keep only the injected phase and the
 third accumulator at each sample, then run the transposed recurrence backward
-in time. The resonator is linear, so its adjoint reads no saved state. We save
-its inputs only to rebuild the graph for `create_graph=True`. We accumulate in
+in time. The resonator is linear, so its adjoint reads and saves nothing. We accumulate in
 autograd's order, and on our signals the first derivatives agree
 [bit for bit](../tests/test_fast_backward.py) with the recorded graph. The
 tests plant a dropped carry, a lost overlap, a missing decay and reversed
 operands in the adjoint, and reject each one.
 
-With `create_graph=True`, forward-mode tangents, `torch.func` transforms or eager
+With `create_graph=True` PyTorch differentiates the adjoint's own operations, so
+second derivatives, and `torch.func.jvp` or `torch.func.grad` over such a backward
+pass, work as well. For forward-mode tangents, `torch.func` transforms or eager
 CUDA calls we differentiate the original operations. Some
 [checkpoints](#checkpoints) and all other saved-tensor hooks do the same.
 We also use the recorded graph for every call if PyTorch drops either private
@@ -155,14 +156,17 @@ forward loop is now the largest cost for long lanes.
 A non-reentrant checkpoint matches saved tensors by position. If its forward and
 its recomputation save different tensors, it can return a wrong gradient silently,
 even for work after the score. Inside a CPU checkpoint, with PyTorch 2.12 or
-later, each adjoint saves only its operands, where the checkpoint sees them: the
-resonator its excitation and carries, and the front end its drive. We run the
+later, the filterbank adjoint saves only its drive, where the checkpoint sees it, and
+the resonator saves nothing. We run the
 filterbank again during backward, so the checkpoint records no per-sample tape.
 
 PyTorch does the matching. A score without gradients saves nothing, and each
 backward pass reads its own recomputation. If a waveform changes between the two
 passes, through a rounding difference, a random draw or a changed parameter, the
-adjoints read the recomputed tensors, as the recorded graph does.
+adjoints read the recomputed tensors, as the recorded graph does. With
+`create_graph=True` they do not call `torch.autograd.grad` themselves. That would start a
+second backward pass, for which the checkpoint recomputes its region again, and a region
+that draws random numbers would then mix two draws in one gradient.
 
 Both passes must choose between the adjoint and the recorded graph alike:
 
@@ -174,7 +178,7 @@ Both passes must choose between the adjoint and the recorded graph alike:
 - Within such a checkpoint, only the operands decide. A score under `jvp` or
   `dual_level` inside the region has a tangent in both passes and is recorded in
   both. `torch.func.jvp` or `jacfwd` over the backward pass wraps the recomputed
-  operands without giving them a tangent, so we remove the wrappers. `vmap` over
+  operands without giving them a tangent or a gradient, so we remove the wrappers. `vmap` over
   the backward pass maps none of them.
 
 [Tests](../tests/test_fast_backward.py) compare checkpointed calls with the same
@@ -186,24 +190,34 @@ tensors, in PyTorch alone too, and saving other tensors than the recorded graph
 turned one such error into a wrong gradient. We therefore keep the recorded graph
 in every checkpoint on those versions. PyTorch 2.12 did not fix all such errors;
 see [the limits we document](api.md) for nested checkpoints and gradient
-penalties under forward mode. In the 960 nested cases we compared on each of
-2.12.0, 2.14.1 and 2.16.0, we raised, answered correctly or answered wrongly
-exactly where the recorded graph did. We have not shown this for every nesting.
+penalties under forward mode.
 
-We timed forward plus backward inside one non-reentrant checkpoint, on one thread
-with PyTorch 2.14.1 on an AMD Ryzen 9 7950X3D shared with other jobs. We report
-the median of five calls in one process, and the growth in peak resident memory
-on the first call, after a warm-up on a tiny input:
+We compared 39,374 random programs with 0.9.7 on five PyTorch versions from 2.12.0 to
+2.16.0, and 23,423 of them used the adjoints. They mixed scores, penalties, nesting, hooks,
+transforms and random draws. Beyond rounding we found none that 0.9.7 gets right and this
+code does not. The other differences we saw ran forward mode over a gradient penalty at a
+detached point, with `determinism_check="none"`, which 0.9.7 gets wrong too. This is a
+search, not a proof.
+
+We timed forward plus backward inside one non-reentrant checkpoint on one core of a shared
+Modal machine, with one thread and PyTorch 2.14.1. We report the median of ten fresh
+processes, alternating between 0.9.7 (recorded) and this code (adjoint), and the growth in
+peak resident memory after a warm-up on eight samples. All gradients had the same bits:
 
 | Batch, channels, samples | Recorded ms | Adjoint ms | Ratio | Recorded MiB | Adjoint MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1, 1, 16,384 | 3,982 | 1,284 | 3.10 | 604 | 71 |
-| 1, 2, 8,192 | 2,045 | 753 | 2.72 | 337 | 59 |
-| 2, 2, 4,096 | 1,100 | 373 | 2.95 | 236 | 57 |
-| 4, 2, 2,048 | 576 | 214 | 2.69 | 267 | 57 |
-| 8, 2, 1,024 | 257 | 135 | 1.90 | 269 | 59 |
-| 16, 1, 1,024 | 252 | 121 | 2.08 | 269 | 59 |
-| 32, 1, 512 | 194 | 91 | 2.13 | 261 | 62 |
+| 1, 1, 16,384 | 10,940 | 3,161 | 3.46 | 620 | 70 |
+| 1, 2, 8,192 | 5,593 | 1,878 | 2.98 | 345 | 58 |
+| 2, 2, 4,096 | 2,998 | 1,048 | 2.86 | 243 | 56 |
+| 4, 2, 2,048 | 1,858 | 574 | 3.24 | 272 | 56 |
+| 8, 2, 1,024 | 1,188 | 405 | 2.93 | 202 | 57 |
+| 16, 1, 1,024 | 1,273 | 419 | 3.04 | 203 | 57 |
+| 32, 1, 512 | 962 | 326 | 2.95 | 261 | 60 |
+
+Second derivatives gained as well, because the adjoint's own operations record a smaller
+graph than a replay of the filters. The gradient of a gradient's squared norm at 16,384
+samples fell from 27.8 s to 11.3 s inside a checkpoint and from 21.3 s to 8.7 s outside
+one (medians of six), with about half the memory growth.
 
 Reentrant checkpoints already used the adjoint, and their times did not change.
 

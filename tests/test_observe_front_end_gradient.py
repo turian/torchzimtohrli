@@ -27,6 +27,8 @@ def test_observer_returns_both_gradients_and_the_hand_derived_nodes():
     assert plain["gradient"] == pytest.approx(expected, rel=1e-6)
     assert checkpointed["gradient"] == pytest.approx(expected, rel=1e-6)
     assert {"_ResonateBackward", "_FrameEnergyBackward"} <= set(plain["nodes"])
+    for route in (plain, checkpointed):
+        assert route["derivative_of_backward"]["gradient"] == pytest.approx(expected, rel=1e-6)
 
 
 def test_observer_sends_pairs_only_where_the_front_end_needs_them(monkeypatch):

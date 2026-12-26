@@ -4,9 +4,13 @@ The front end maps a waveform to its filter drive and its frame energies. For ea
 case we return the gradient of the two weighted sums, computed by ordinary reverse
 mode and again under a non-reentrant checkpoint, and the names of the graph nodes.
 
-That checkpoint stands alone: no other hook surrounds it. On main it uses PyTorch's
-recorded graph. The checkpoint-adjoint branch, which is not on main yet, gives such a
-checkpoint the hand-written backward pass. The node names show which one ran.
+That checkpoint stands alone: no other hook surrounds it. Up to 0.9.7 it uses PyTorch's
+recorded graph. Later versions give it the hand-written backward pass on CPU with
+PyTorch 2.12 or later. The node names show which one ran.
+
+On CPU we also scale the cotangents by c, take the gradient with create_graph=True and
+return its torch.func.jvp in c, or the name of the error. The gradient is linear in c,
+so a right derivative equals the gradient itself.
 
 The CUDA front end takes lanes in pairs. On CUDA we send each case as the first of
 two lanes and report only that lane. On CPU we send the case alone.
@@ -60,15 +64,18 @@ def _lanes(values, device):
     return torch.stack((lane, lane.flip(0))) if _takes_pairs(device) else lane[None]
 
 
+ROUTES = {
+    "plain": lambda x: _front_end(x),
+    "checkpointed": lambda x: checkpoint(_front_end, x, use_reentrant=False),
+}
+
+
 def lane_gradients(case, device):
     """Run one case both ways and keep every lane."""
     waveforms = _lanes(case["waveform"], device)
     cotangents = (_lanes(case["drive"], device), _lanes(case["energy"], device))
     lanes = [{} for _ in waveforms]
-    for name, run in (
-        ("plain", _front_end),
-        ("checkpointed", lambda x: checkpoint(_front_end, x, use_reentrant=False)),
-    ):
+    for name, run in ROUTES.items():
         leaf = waveforms.clone().requires_grad_()
         outputs = run(leaf)
         nodes = _nodes(outputs)
@@ -78,8 +85,27 @@ def lane_gradients(case, device):
     return lanes
 
 
+def _derivative_of_backward(run, case):
+    leaf = _lanes(case["waveform"], "cpu").requires_grad_()
+    outputs = run(leaf)
+    cotangents = (_lanes(case["drive"], "cpu"), _lanes(case["energy"], "cpu"))
+
+    def pull_back(c):
+        return torch.autograd.grad(outputs, leaf, [c * t for t in cotangents], create_graph=True)[0]
+
+    one = torch.tensor(1.0)
+    try:
+        return {"gradient": torch.func.jvp(pull_back, (one,), (one,))[1][0].tolist()}
+    except RuntimeError as error:
+        return {"error": type(error).__name__}
+
+
 def _case(case, device):
-    return lane_gradients(case, device)[0]
+    observed = lane_gradients(case, device)[0]
+    if device == "cpu":
+        for name, run in ROUTES.items():
+            observed[name]["derivative_of_backward"] = _derivative_of_backward(run, case)
+    return observed
 
 
 def observe(raw, device):

@@ -152,8 +152,10 @@ in time and report the gradient of the case's lane.
 We differentiate the weighted sum once in ordinary reverse mode and once under a
 non-reentrant checkpoint, and list the graph nodes of each run. An optional argument
 such as `cuda:0` selects a GPU. The checkpoint stands alone, with no other hook around
-it. The node names show whether it used the recorded graph, as on `main`, or the
-hand-written pass from the `checkpoint-adjoint` branch, which is not on `main` yet. The verifier derives the expected gradient itself.
+it. The node names show whether it used the recorded graph, as up to 0.9.7, or the
+hand-written pass. On CPU we also return the `torch.func.jvp` of each gradient in a factor
+on its weights, with `create_graph=True`, or the name of the error. The verifier derives
+the expected gradient itself.
 
 ## Observe the CUDA gradient kernels
 
