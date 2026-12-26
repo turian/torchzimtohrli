@@ -1,6 +1,7 @@
 """TorchMetrics Audio conventions exercised through the installed package."""
 
 import inspect
+import math
 import shutil
 import sys
 import warnings
@@ -938,7 +939,7 @@ class _UncheckedStateDictMetric(Zimtohrli):
 
 class TestMetricStateDictDtypeHardening:
     def test_load_state_dict_promotes_witnesses_and_merges(self):
-        # Witness 1: float16(65500.0) / int32(655) across assign and parent-module wrapping.
+        # Witness 1: float16(65500.0) / int32(65500) across assign and parent-module wrapping.
         pair_pred, pair_ref, pair_dist = _quiet_pair_and_distance()
         assert 0.0 < pair_dist < 1.0
 
@@ -957,7 +958,7 @@ class TestMetricStateDictDtypeHardening:
 
                 src_sum = torch.tensor(65500.0, dtype=torch.float16)
                 expected_loaded = src_sum.double().item()  # 65504.0 in IEEE-754 float16
-                src_total = torch.tensor(655, dtype=torch.int32)
+                src_total = torch.tensor(65500, dtype=torch.int32)
                 if wrap:
                     holder = torch.nn.ModuleDict({"metric": metric})
                     state = {"metric.sum_distance": src_sum, "metric.total": src_total}
@@ -972,24 +973,24 @@ class TestMetricStateDictDtypeHardening:
                 assert metric.total.dtype == torch.int64
                 assert metric.dtype == torch.float64
                 assert metric.sum_distance.item() == expected_loaded
-                assert metric.total.item() == 655
+                assert metric.total.item() == 65500
                 assert metric._computed is None
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", UserWarning)
                     torch.testing.assert_close(
                         metric.compute(),
-                        torch.tensor(expected_loaded / 655, dtype=torch.float32),
+                        torch.tensor(expected_loaded / 65500, dtype=torch.float32),
                     )
 
                 # Mutating source tensors after load must not alias metric state.
                 src_sum.fill_(0.0)
                 src_total.fill_(0)
                 assert metric.sum_distance.item() == expected_loaded
-                assert metric.total.item() == 655
+                assert metric.total.item() == 65500
 
                 # Subsequent update accumulates cleanly in float64 without overflow or collapse.
                 expected_sum = expected_loaded
-                expected_total = 655
+                expected_total = 65500
                 if assign == wrap:
                     metric.update(pair_pred, pair_ref)
                     expected_sum += pair_dist
@@ -1007,12 +1008,12 @@ class TestMetricStateDictDtypeHardening:
                 assert receiver.sum_distance.item() == pytest.approx(expected_sum, rel=1e-12, abs=0.0)
                 assert receiver.total.item() == expected_total
 
-        # Witness 2: float16(2048.0) / int32(1000) + update(pred, ref) must not round away.
+        # Witness 2: float16(2048.0) / int32(2048) + update(pred, ref) must not round away.
         m_tone = Zimtohrli()
         m_tone.persistent(True)
         m_tone.load_state_dict({
             "sum_distance": torch.tensor(2048.0, dtype=torch.float16),
-            "total": torch.tensor(1000, dtype=torch.int32),
+            "total": torch.tensor(2048, dtype=torch.int32),
         })
         assert m_tone.sum_distance.dtype == torch.float64
         assert m_tone.total.dtype == torch.int64
@@ -1021,7 +1022,7 @@ class TestMetricStateDictDtypeHardening:
         assert delta > 0.0
         assert delta == pytest.approx(pair_dist, rel=1e-9, abs=0.0)
         assert m_tone.total.dtype == torch.int64
-        assert m_tone.total.item() == 1001
+        assert m_tone.total.item() == 2049
 
     def test_planted_mistake_negative_control_downgrades_collapses_and_corrupts_merge(self):
         # Negative control: pre-fix _load_from_state_dict silently downgrades sum_distance/total,
@@ -1185,7 +1186,7 @@ class TestMetricStateDictDtypeHardening:
         src_half = torch.tensor(65500.0, dtype=torch.float16)
         meta_m.load_state_dict({
             "sum_distance": src_half,
-            "total": torch.tensor(655, dtype=torch.int32),
+            "total": torch.tensor(65500, dtype=torch.int32),
         }, assign=True)
         assert meta_m.device == torch.device("cpu")
         assert meta_m.sum_distance.device == torch.device("cpu")
@@ -1617,6 +1618,10 @@ class TestMetricStateContractHardening:
         assert torch.equal(doubler.total, before_doubled_total)
         assert doubler._computed is before_doubled_computed
 
+        # The bound of 1 per example keeps checkpoints and merges far from float64 overflow.
+        # We lift it to keep testing the overflow guard behind it.
+        monkeypatch.setattr("torchzimtohrli.metric._MAX_SUM_PER_EXAMPLE", math.inf)
+
         # 3. float64 sum_distance overflow rejected atomically in merge_state(), update(), and forward().
         fmax_metric = Zimtohrli()
         fmax_metric.persistent(True)
@@ -1654,7 +1659,6 @@ class TestMetricStateContractHardening:
         assert torch.equal(fmax_metric.sum_distance, before_fmax_sum)
         assert torch.equal(fmax_metric.total, before_fmax_total)
         assert fmax_metric._computed is before_fmax_computed
-        monkeypatch.undo()
 
         # 4. Planted-mistake negative control: unguarded Metric._reduce_states wraps int64 negative
         # and overflows float64 to +inf.
@@ -1867,6 +1871,62 @@ def test_nested_state_is_named_in_the_error():
         metric.load_state_dict(state)
     with pytest.raises(TypeError, match="got a nested tensor"):
         metric.merge_state(state)
+
+
+def test_state_above_1_per_example_is_refused():
+    # No distance exceeds 1, so no sequence of updates and merges reaches these sums.
+    metric = Zimtohrli()
+    metric.persistent(True)
+    metric.update(*pairs())
+    before = metric.sum_distance.item(), metric.compute()
+    for dtype, value, total in ((torch.float64, 500.0, 1), (torch.float64, 2.008, 2), (torch.float32, 1.01, 1),
+                                (torch.float64, 1.0e308, 2)):
+        state = {"sum_distance": torch.tensor(value, dtype=dtype), "total": torch.tensor(total)}
+        for load in (metric.load_state_dict, lambda s: torch.nn.ModuleList([metric]).load_state_dict(
+                {f"0.{key}": tensor for key, tensor in s.items()})):
+            with pytest.raises(ValueError, match="at most 1 per example"):
+                load(state)
+        with pytest.raises(ValueError, match="at most 1 per example"):
+            metric.merge_state({**state, "sum_distance": state["sum_distance"].double()})
+        assert (metric.sum_distance.item(), metric.total.item()) == (before[0], 3)
+        assert metric._computed is before[1]
+
+
+def _survives_a_checkpoint_and_a_merge(metric):
+    metric.persistent(True)
+    restored, merged = Zimtohrli(), Zimtohrli()
+    restored.load_state_dict(metric.state_dict())
+    merged.merge_state(metric)
+    for other in (restored, merged):
+        assert (other.sum_distance.item(), other.total.item()) == (metric.sum_distance.item(), metric.total.item())
+
+
+@pytest.mark.parametrize(("dtype", "total"), [(torch.float16, 65500), (torch.bfloat16, 259), (torch.float32, 2**25 + 3)])
+def test_the_largest_sum_survives_a_save_in_a_narrow_dtype(dtype, total):
+    # Each of these dtypes rounds this total up, so the saved sum is above 1 per example.
+    saved = torch.tensor(float(total), dtype=torch.float64).to(dtype)
+    assert saved.item() > total
+    metric = Zimtohrli()
+    metric.load_state_dict({"sum_distance": saved, "total": torch.tensor(total)})
+    _survives_a_checkpoint_and_a_merge(metric)
+
+
+def test_the_largest_sum_of_a_very_long_run_is_accepted(monkeypatch):
+    monkeypatch.setattr("torchzimtohrli.metric.zimtohrli", lambda preds, *args, **kwargs: torch.ones(len(preds)))
+    batch = torch.zeros(3, 1)
+    metric = Zimtohrli()
+    metric.update(batch, batch)
+    for _ in range(53):
+        metric.merge_state(metric)
+    _survives_a_checkpoint_and_a_merge(metric)
+    # Past 2**53 examples float64 cannot count threes, so rounding lifts the sum above the count.
+    for _ in range(200):
+        metric.update(batch, batch)
+    assert metric.sum_distance.item() > metric.total.item()
+    _survives_a_checkpoint_and_a_merge(metric)
+    # Ranks add their sums, which rounds once more for each rank.
+    metric.sync(dist_sync_fn=lambda value, group=None: [value] * 3, distributed_available=lambda: True)
+    _survives_a_checkpoint_and_a_merge(metric)
 
 
 def test_parent_load_is_atomic_per_metric_only():

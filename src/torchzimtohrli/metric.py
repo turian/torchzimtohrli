@@ -103,7 +103,7 @@ def _keeps_state_unwrapped(method: Callable) -> Callable:
 
 
 def _outside_func_transforms() -> AbstractContextManager[Any]:
-    """Suspend ``torch.func`` transforms while creating tensors from no inputs.
+    """Suspend ``torch.func`` transforms while creating or copying metric state.
 
     TorchMetrics' ``add_state`` copies each default, which a wrapper refuses.
     """
@@ -115,7 +115,7 @@ def _outside_func_transforms() -> AbstractContextManager[Any]:
     except ImportError as error:
         raise RuntimeError(
             f"torchzimtohrli cannot suspend torch.func transforms with PyTorch {torch.__version__}; "
-            "create and synchronize Zimtohrli metrics outside torch.func transforms"
+            "create, copy and synchronize Zimtohrli metrics outside torch.func transforms"
         ) from error
 
     return temporarily_clear_interpreter_stack()
@@ -169,6 +169,10 @@ _INTEGER_STATE_DTYPES = (
     *(dtype for name in ("uint16", "uint32") if (dtype := getattr(torch, name, None)) is not None),
 )
 _INT64_MAX = (1 << 63) - 1
+# The scorer clamps the similarity to [0, 1], so a distance, and the mean or RMS of two, is at
+# most 1. A bfloat16 checkpoint can round a sum up by just under 2^-8. The rest of the margin
+# exceeds the float64 rounding of 2^38 updates or merges.
+_MAX_SUM_PER_EXAMPLE = 1 + 2**-8
 
 
 def _scalar_float(value: Tensor) -> float:
@@ -209,6 +213,11 @@ def _validate_state_pair(sum_distance: Tensor, total: Tensor, *, context: str) -
     if total_val == 0 and sum_val > 0.0:
         raise ValueError(
             f"Inconsistent {context} state: 'sum_distance' ({sum_val}) must be 0 when 'total' is 0"
+        )
+    if sum_val > _MAX_SUM_PER_EXAMPLE * total_val:
+        raise ValueError(
+            f"Inconsistent {context} state: 'sum_distance' ({sum_val}) must be at most 1 per "
+            f"example, but 'total' is {total_val}"
         )
 
 
@@ -502,6 +511,20 @@ class Zimtohrli(Metric):
             self._dtype = torch.float64
         # Metrics pickled by 0.9.5 or earlier have plain defaults.
         self._scope_defaults()
+
+    # PyTorch copies a tensor to arbitrary values inside torch.func.functionalize, so we
+    # make both copies outside every transform. Without __deepcopy__, copy.deepcopy()
+    # would take the same steps inside it. clone() and a parent's copy come here too.
+    def __deepcopy__(self, memo: dict[int, Any]) -> "Zimtohrli":
+        with _outside_func_transforms():
+            copied = type(self).__new__(type(self))
+            memo[id(self)] = copied
+            copied.__setstate__(copy.deepcopy(self.__getstate__(), memo))
+            return copied
+
+    def state_dict(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        with _outside_func_transforms():
+            return super().state_dict(*args, **kwargs)
 
     def _copy_state_dict(self) -> dict[str, Any]:
         # A recomputation must copy the current totals, not receive the copies that

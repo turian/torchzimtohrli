@@ -12,6 +12,7 @@ from torchzimtohrli import zimtohrli
 
 pytest.importorskip("torchmetrics")
 
+from torchmetrics import MetricCollection  # noqa: E402
 from torchmetrics.utilities.exceptions import TorchMetricsUserError  # noqa: E402
 
 from torchzimtohrli import metric as metric_module  # noqa: E402
@@ -127,3 +128,61 @@ def test_missing_unwrapper_keeps_the_state_tensor(monkeypatch):
 
     torch.func.grad(body)(torch.tensor(0.0))
     assert seen == [True]
+
+
+def _parent(metric: Zimtohrli) -> torch.nn.ModuleDict:
+    return torch.nn.ModuleDict({"metric": metric})
+
+
+def _loaded(state: dict) -> Zimtohrli:
+    parent = _parent(Zimtohrli())
+    parent.load_state_dict(state)
+    return parent["metric"]
+
+
+# What runs inside the transform, and what then makes its result a metric.
+_COPIES = {
+    "deepcopy": (copy.deepcopy, lambda copied: copied),
+    "clone": (lambda metric: metric.clone(), lambda copied: copied),
+    "state_dict": (lambda metric: metric.state_dict(prefix="metric."), _loaded),
+    "parent-deepcopy": (lambda metric: copy.deepcopy(_parent(metric))["metric"], lambda copied: copied),
+    "parent-state_dict": (lambda metric: _parent(metric).state_dict(), _loaded),
+    "collection-clone": (
+        lambda metric: MetricCollection({"metric": metric}).clone()["metric"], lambda copied: copied),
+}
+
+
+@pytest.mark.parametrize("copies", _COPIES)
+@pytest.mark.parametrize("transform", ["functionalize", "grad", "jvp", "vmap"])
+def test_copies_made_inside_a_transform_hold_the_totals(transform, copies):
+    metric = Zimtohrli()
+    metric.persistent(True)
+    metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
+    make, finish = _COPIES[copies]
+    made = []
+
+    def body(value):
+        made.append(make(metric))
+        return value * 2
+
+    one = torch.ones(())
+    if transform == "functionalize":
+        torch.func.functionalize(body)(one)
+    elif transform == "vmap":
+        torch.func.vmap(body)(one[None])
+    else:
+        _TRANSFORMS[transform](body)
+    copied = finish(made[0])
+    _assert_plain(copied)
+    assert (copied.sum_distance.item(), copied.total.item()) == (1.5, 2)
+    assert [default.item() for default in copied._defaults.values()] == [0, 0]
+    # The copy owns its totals, and works as a metric.
+    copied.merge_state(metric)
+    assert (metric.total.item(), copied.total.item()) == (2, 4)
+    assert copied.compute().item() == 0.75
+
+
+def test_a_shared_metric_is_copied_once():
+    metric = _source()
+    first, second = copy.deepcopy([metric, metric])
+    assert first is second and first is not metric
