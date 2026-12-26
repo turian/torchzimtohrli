@@ -10,7 +10,7 @@ from pathlib import Path
 from .release import WHEEL, check_installed_ties
 
 # The workflow checks out and builds the checker at this verifyzimtohrli commit.
-VERIFIER_REVISION = "842dea6167bb515389e0097c80cfc9a0f60a72a6"
+VERIFIER_REVISION = "a72a6c6ee365ab431c2bb6b525c54851aca3db7b"
 
 
 def check_verifier(checker):

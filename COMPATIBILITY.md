@@ -106,7 +106,7 @@ Without the `metrics` extra, `from torchzimtohrli import *`,
 raise `ModuleNotFoundError`, because `Zimtohrli` stays in `__all__`. We import
 the functional names explicitly in Torch-only installations.
 
-### Alignment results after 0.9.5
+### Alignment results from 0.9.6
 
 `zimtohrli_details(..., return_alignment=True)` returns result types named
 `ZimtohrliAlignment` and `AlignmentWindows`. We do not yet call these types or

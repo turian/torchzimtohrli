@@ -7,6 +7,24 @@ See the [0.9.5 hardware and dependency matrix](https://github.com/turian/torchzi
 for the tested CPU, CUDA and multi-GPU configurations.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
+## Upgrading from 0.9.5
+
+**0.9.6 corrects or refuses calls for which 0.9.5 could return a wrong result
+without an error.** Names, argument order and defaults stay the same. We list
+[the known cases](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md#what-did-095-get-wrong).
+These changes can affect existing code.
+
+- `torch.jit.trace` of the scorer now raises an error.
+- Before PyTorch 2.12, so does `torch.compile` around `torch.func.jacrev` or
+  `torch.func.vjp` of the score.
+- After a manual `sync()`, `compute()` no longer ends the sync. Call `unsync()`
+  before `update()`, `forward()`, `merge_state()` or `load_state_dict()`, which
+  now raise an error while the metric is synced.
+- With `dist_sync_on_step=True`, once one rank rejects a batch and carries on,
+  later steps and `compute()` raise an error on every rank.
+- 0.9.5 and earlier cannot unpickle a metric that 0.9.6 pickled. State
+  dictionaries still load.
+
 ## Upgrading from 0.9.4
 
 [0.9.5](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5) keeps
@@ -85,7 +103,7 @@ Internal modules can change in any release.
 
 **During inference, a valid score can leave the end of a recording unvisited.**
 Even equal-length inputs can have [empty time windows](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md#does-every-time-window-have-an-aligned-step).
-Releases after 0.9.5 accept `return_alignment=True` in
+From 0.9.6, we accept `return_alignment=True` in
 `zimtohrli_details` and return `(details, alignment)` in one call.
 This option is not yet part of the interface we plan to keep stable in 1.x.
 We use `alignment.windows(16, clock="reference")` for reference-time
@@ -183,7 +201,7 @@ separately from the training limits below.
   `dist_sync_on_step=True`, step means are also wrong after one rank rejects a
   batch and carries on. Before PyTorch 2.12, a compiled Jacobian can be zero. We list
   [each case and its status](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md).
-  No published release has any of the fixes.
+  0.9.6 corrects or refuses them, apart from the gaps that the list names.
 - **Rounding can change the alignment.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
   an earlier CPU build returned 0.00958 where Google returned 0.01363.
   Our regression checks Google’s scores and paths in both argument orders.
@@ -673,8 +691,8 @@ from the clean checkout used in the study.
 @software{turian_torchzimtohrli,
   author = {Turian, Joseph},
   title = {{torchzimtohrli}},
-  version = {0.9.5},
-  year = {2026},
+  version = {0.9.6},
+  note = {Development snapshot},
   url = {https://github.com/turian/torchzimtohrli}
 }
 ```
