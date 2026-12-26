@@ -408,7 +408,8 @@ batch state (`total == 0`) or with the previous grad mode unrestored.
 before mutating state. It also refuses, with `ValueError`, a sum above 1 per
 example. We clamp the similarity to [0, 1], so no distance exceeds 1 and no
 updates or merges reach such a sum. We allow 0.4% above it, because one save
-rounded to `bfloat16` can add almost that much. Up to 0.9.7 we accepted any
+rounded to `bfloat16` can add almost that much. We also check the metric's own totals when a
+parent loads a checkpoint without them, so a metric already above this limit stops that load. Up to 0.9.7 we accepted any
 finite sum, and `compute()` could then return a mean above 1. A `torch.Tensor` subclass keeps its type: the loaded
 state is a promoted copy of that subclass, with `assign=False` as with
 `assign=True`. We leave it in place because removing the type would break
@@ -460,7 +461,8 @@ forward-mode tangents and `torch.inference_mode()`.
 right totals inside a `torch.func` transform, alone or through a parent module or
 `MetricCollection`. Up to 0.9.7, such a copy made inside `torch.func.functionalize`
 held arbitrary totals, usually without an error, because PyTorch's own tensor copy
-does there. Indexing or iterating over a `MetricCollection` that groups equal metrics
+does there. Indexing a `MetricCollection` that groups equal metrics, or calling its `items()` or
+`values()`,
 [copies their totals in TorchMetrics](https://github.com/Lightning-AI/torchmetrics/blob/v1.9.0/src/torchmetrics/collections.py#L338-L356),
 which we cannot correct, so do that outside the transform. Unpickle a metric outside it too:
 inside, its totals are right but remain tied to the transform.

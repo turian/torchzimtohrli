@@ -1,5 +1,6 @@
 """Stateful mean over independently scored waveforms."""
 
+from collections import OrderedDict
 from collections.abc import Callable, KeysView, Mapping
 from contextlib import AbstractContextManager, nullcontext
 import copy
@@ -34,6 +35,7 @@ from ._inputs import (
     _get_unwrapped,
     _is_functorch_wrapped,
 )
+from ._resonator import _transforms_active
 from .functional import (
     _check_backend,
     _check_channel_dim_arg,
@@ -170,8 +172,8 @@ _INTEGER_STATE_DTYPES = (
 )
 _INT64_MAX = (1 << 63) - 1
 # The scorer clamps the similarity to [0, 1], so a distance, and the mean or RMS of two, is at
-# most 1. A bfloat16 checkpoint can round a sum up by just under 2^-8. The rest of the margin
-# exceeds the float64 rounding of 2^38 updates or merges.
+# most 1. One save in bfloat16 can round a sum up by almost 1 part in 257. The rest of the
+# margin covers the float64 rounding of 2^36 updates or merges.
 _MAX_SUM_PER_EXAMPLE = 1 + 2**-8
 
 
@@ -305,6 +307,28 @@ class _ScopedDefaults(dict[str, Any]):
 
     def __reduce__(self) -> tuple[Any, ...]:
         return (_ScopedDefaults, (self._scope, dict(self)))
+
+
+class _CopiedOutsideTransforms(dict[str, Any]):
+    """Metric state that ``copy.deepcopy`` copies outside every ``torch.func`` transform.
+
+    Inside ``torch.func.functionalize`` PyTorch copies a tensor to arbitrary values. We wrap the
+    state because ``__deepcopy__`` on the metric would also run for ``torch.compile(metric)``,
+    which forwards it, and would bypass a subclass's own ``__reduce__``.
+    """
+
+    __slots__ = ("_state",)
+
+    def __init__(self, state: dict[str, Any]) -> None:
+        super().__init__(state)
+        self._state = state
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
+        with _outside_func_transforms():
+            return copy.deepcopy(self._state, memo)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return OrderedDict, (dict(self),)
 
 
 class _RestoreOnError:
@@ -512,15 +536,12 @@ class Zimtohrli(Metric):
         # Metrics pickled by 0.9.5 or earlier have plain defaults.
         self._scope_defaults()
 
-    # PyTorch copies a tensor to arbitrary values inside torch.func.functionalize, so we
-    # make both copies outside every transform. Without __deepcopy__, copy.deepcopy()
-    # would take the same steps inside it. clone() and a parent's copy come here too.
-    def __deepcopy__(self, memo: dict[int, Any]) -> "Zimtohrli":
-        with _outside_func_transforms():
-            copied = type(self).__new__(type(self))
-            memo[id(self)] = copied
-            copied.__setstate__(copy.deepcopy(self.__getstate__(), memo))
-            return copied
+    def __reduce_ex__(self, protocol: Any) -> Any:
+        # clone(), copy.deepcopy() and a parent's copy all take the state from here.
+        reduced = super().__reduce_ex__(protocol)
+        if _transforms_active() and isinstance(reduced, tuple) and len(reduced) > 2 and isinstance(reduced[2], dict):
+            return (*reduced[:2], _CopiedOutsideTransforms(reduced[2]), *reduced[3:])
+        return reduced
 
     def state_dict(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         with _outside_func_transforms():

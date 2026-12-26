@@ -78,7 +78,7 @@ These gaps remain in 0.9.6 and later:
 - `copy.deepcopy(metric)`, `metric.clone()` and `metric.state_dict()` inside
   `torch.func.functionalize` [hold arbitrary totals](https://github.com/turian/torchzimtohrli/issues/575),
   usually without an error. Copy the metric outside it.
-- `load_state_dict()` and `merge_state()` [accept a damaged state](https://github.com/turian/torchzimtohrli/issues/575)
+- `load_state_dict()` and `merge_state()` [accept a damaged state](https://github.com/turian/torchzimtohrli/issues/576)
   whose sum is above 1 per example, so the mean can exceed 1.
 
 We list the known differences from Google [below](#how-do-scores-differ-from-google).

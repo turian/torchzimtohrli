@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import pickle
+import sys
+import threading
 
 import pytest
 import torch
@@ -186,3 +188,65 @@ def test_a_shared_metric_is_copied_once():
     metric = _source()
     first, second = copy.deepcopy([metric, metric])
     assert first is second and first is not metric
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 15), reason="torch.compile is not supported on 3.15+")
+@pytest.mark.parametrize("how", ["alone", "parent", "AveragedModel"])
+def test_a_copied_compiled_metric_stays_compiled(how):
+    metric = Zimtohrli()
+    metric.persistent(True)
+    metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
+    compiled = torch.compile(metric, backend="eager")
+    if how == "alone":
+        assert type(copy.deepcopy(compiled)) is type(compiled)
+        return
+    parent = _parent(compiled)
+    copied = copy.deepcopy(parent) if how == "parent" else torch.optim.swa_utils.AveragedModel(parent).module
+    assert type(copied["metric"]) is type(compiled)
+    copied["metric"].reset()
+    copied.load_state_dict(parent.state_dict())
+    assert (copied["metric"].total.item(), copied["metric"].compute().item()) == (2, 0.75)
+
+
+class _Locked(Zimtohrli):
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+
+    def __reduce__(self):
+        return _Locked, ()
+
+
+class _Tagged(Zimtohrli):
+    def __new__(cls, tag):
+        return super().__new__(cls)
+
+    def __init__(self, tag):
+        super().__init__()
+
+    def __getnewargs__(self):
+        return ("tag",)
+
+
+class _Rebuilt(Zimtohrli):
+    def __getstate__(self):
+        return {key: value for key, value in super().__getstate__().items() if key != "lock"}
+
+    def __setstate__(self, state):
+        super().__setstate__({**state, "lock": threading.Lock()})
+
+
+@pytest.mark.parametrize("inside", [False, True])
+@pytest.mark.parametrize(("subclass", "args", "total"), [(_Locked, (), 0), (_Tagged, ("tag",), 2), (_Rebuilt, (), 2)])
+def test_a_subclass_decides_how_it_is_copied(subclass, args, total, inside):
+    metric = subclass(*args)
+    metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
+    made = []
+
+    def body(value):
+        made.append(copy.deepcopy(metric))
+        return value
+
+    (torch.func.functionalize(body) if inside else body)(torch.ones(()))
+    assert (type(made[0]), made[0].total.item()) == (subclass, total)
+    assert hasattr(made[0], "lock") == (subclass is not _Tagged)
