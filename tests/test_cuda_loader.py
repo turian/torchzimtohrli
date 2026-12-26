@@ -1858,6 +1858,8 @@ def test_missing_pathfinder_is_named_on_request_and_silent_in_auto(monkeypatch, 
             is_contiguous=lambda: True,
         )
         monkeypatch.setattr(fused, "needs_grad", lambda pcm: False)
+        for module in (fused, _api):
+            monkeypatch.setattr(module, "_is_functorch_wrapped", lambda pcm: False)
         monkeypatch.setattr(fused, "available", lambda device: False)
         monkeypatch.setattr(fused, "_unavailable_reason", lambda device: reason)
         with pytest.raises(RuntimeError, match="could not import cuda.pathfinder") as raised:

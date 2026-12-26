@@ -17,7 +17,9 @@ import torch
 from torch import Tensor
 
 from . import _filterbank, _resonator
-from ._inputs import _compiler_disable, _needs_grad, check_extent, check_recorded
+from ._inputs import (
+    _compiler_disable, _is_functorch_wrapped, _needs_grad, check_extent, check_recorded,
+)
 
 # One thread per output sample. Preserve the four groups of eight products,
 # including the right-hand zero padding within each individual waveform.
@@ -786,6 +788,11 @@ def frontend(pcm: Tensor) -> tuple[Tensor, Tensor]:
         raise ValueError("cuda_fused requires CUDA waveforms")
     if needs_grad(pcm):
         raise RuntimeError("cuda_fused cannot track gradients or forward-mode tangents")
+    if _is_functorch_wrapped(pcm):
+        raise RuntimeError(
+            "cuda_fused cannot run inside torch.func transforms; use backend='auto' or 'torch', "
+            "or compute a constant score before the transform"
+        )
     if pcm.ndim != 2 or pcm.dtype != torch.float32 or not pcm.is_contiguous():
         raise ValueError("cuda_fused requires contiguous float32 lanes")
     lanes, samples = pcm.shape
