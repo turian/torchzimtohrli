@@ -3,9 +3,24 @@
 **torchzimtohrli implements the Zimtohrli full-reference psychoacoustic dissimilarity score in native PyTorch.**
 For inputs shaped `[..., time]`, `zimtohrli(preds, target)` returns one lower-is-closer `float32` score per waveform pair, shaped `[...]` on the input device.
 It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training).
-See the [0.9.5 hardware and dependency matrix](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md)
+See the [0.9.6 hardware and dependency matrix](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md)
 for the tested CPU, CUDA and multi-GPU configurations.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
+
+## Upgrading from 0.9.6
+
+Scores, names, argument order and defaults do not change.
+
+- **Longer gradients.** Ordinary gradients accept up to 960,000 samples per input
+  tensor, counted over batch, channels and time. That is ten seconds of one stereo
+  pair. 0.9.6 stopped at 16,384. On CPU such a call can take
+  [about 3.5 GiB of memory](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-long-clips).
+- **Some derivatives keep the limit of 16,384** and raise a `ValueError` that says
+  why: non-reentrant checkpoints, `torch.func`, forward mode, `create_graph=True`
+  and [a few CUDA cases](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
+- **Repeatable CUDA gradients.** Identical default calls now return the same bits.
+  In 0.9.6 [they could differ](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md#cuda-backward)
+  by about 5 × 10⁻⁷ of the largest gradient.
 
 ## Upgrading from 0.9.5
 
@@ -84,7 +99,7 @@ maps the 0.9.3 call forms to their 0.9.4 replacements.
 
 ## What we plan to keep stable in 1.x
 
-We propose to keep the [published 0.9.5 API](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5)
+We propose to keep the [published 0.9.6 API](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.6)
 for scoring. The [compatibility policy](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md)
 starts at 1.0.0. It covers documented top-level calls and result fields.
 Internal modules can change in any release.
@@ -185,23 +200,23 @@ and executable tests to find discrepancies between the paper,
 Google’s reference code, and downstream practitioner assumptions (such as
 whether the dissimilarity score satisfies mathematical metric axioms).
 
-For [the published 0.9.5 files](https://pypi.org/project/torchzimtohrli/0.9.5/#files),
-we compared [210 ODAQ trials against Google’s reference](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-7903882779).
+For [the published 0.9.6 files](https://pypi.org/project/torchzimtohrli/0.9.6/#files),
+we compared [210 ODAQ trials against Google’s reference](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-8083806603).
 The largest absolute differences on CPU and CUDA were 2⁻²⁴ per channel and
-3.09 × 10⁻⁸ for stereo RMS. We [reinstalled the PyPI wheel](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-7904095780)
-and checked tensors, stereo WAV input and the optional metric. We report
-[the paired verification results](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.5)
+3.09 × 10⁻⁸ for stereo RMS. We [reinstalled both files from PyPI](https://github.com/turian/torch2fmodel/issues/635#issuecomment-8085008768)
+and ran the tensor and WAV examples. We report
+[the paired verification results](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.6)
 separately from the training limits below.
 
 ### Known limitations of torchzimtohrli
 
-- **0.9.5 can return a wrong result without an error in some known cases.** They
+- **0.9.5 and earlier can return a wrong result without an error in some known cases.** They
   involve quiet impulses on CPU, manual metric syncs, mixed metric collections,
   one kind of second derivative and `torch.jit.trace`. With
   `dist_sync_on_step=True`, step means are also wrong after one rank rejects a
   batch and carries on. Before PyTorch 2.12, a compiled Jacobian can be zero. We list
   [each case and its status](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md).
-  0.9.6 corrects or refuses them, apart from the gaps that the list names.
+  0.9.6 and later correct or refuse them, apart from the gaps that the list names.
 - **Rounding can change the alignment.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
   an earlier CPU build returned 0.00958 where Google returned 0.01363.
   Our regression checks Google’s scores and paths in both argument orders.
@@ -694,7 +709,7 @@ from the clean checkout used in the study.
 @software{turian_torchzimtohrli,
   author = {Turian, Joseph},
   title = {{torchzimtohrli}},
-  version = {0.9.6},
+  version = {0.9.7},
   note = {Development snapshot},
   url = {https://github.com/turian/torchzimtohrli}
 }

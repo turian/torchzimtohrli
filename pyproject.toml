@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "torchzimtohrli"
-version = "0.9.6"
+version = "0.9.7"
 description = "Zimtohrli perceptual audio dissimilarity scoring in PyTorch with optional TorchMetrics"
 authors = [{name = "Joseph Turian"}]
 maintainers = [{name = "Joseph Turian"}]
