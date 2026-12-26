@@ -622,6 +622,7 @@ def _checked_launch(kernel):
 
     @wraps(kernel, assigned=())
     def launch(*, args, **grid):
+        # An empty tensor has no memory either, but no call site passes one.
         for value in args:
             if isinstance(value, Tensor) and not _has_memory(value):
                 raise RuntimeError(

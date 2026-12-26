@@ -122,7 +122,9 @@ Inside `torch.func.functionalize`, alone or combined with these transforms, `zim
 `zimtohrli_details`, `distance`, `distance_batch` and the metric give plain waveforms the same
 score and gradient as outside it, on CPU and CUDA and at the same speed. Waveforms that a
 transform wraps there, for example because the functionalized function takes them as arguments,
-raise `RuntimeError` before we score. So does a backward pass inside it on CUDA. Up to 0.9.7,
+raise `RuntimeError` before we score, and waveforms that `vmap` maps raise its usual `ValueError`.
+A backward pass inside it raises `RuntimeError` where we use the gradient kernels, on CUDA from
+256 samples, and works elsewhere, including with `backend="torch"`. Up to 0.9.7,
 CUDA scores of plain tensors from 4,096 samples
 [ended all CUDA work in the process](https://github.com/turian/torchzimtohrli/issues/571),
 and most other calls raised an unrelated PyTorch error.

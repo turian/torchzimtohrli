@@ -4,6 +4,7 @@ A kernel that reads a null pointer ends all CUDA work in its process, so each CU
 runs in a fresh one.
 """
 
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -15,6 +16,7 @@ from torch.func import functionalize, grad, jvp, vjp, vmap
 
 from torchzimtohrli import _cuda_fused, zimtohrli, zimtohrli_details
 from torchzimtohrli._api import distance, distance_batch
+from torchzimtohrli._inputs import _is_functorch_wrapped
 
 ROOT = Path(__file__).resolve().parents[1]
 REFUSAL = "torchzimtohrli cannot use a tensor that torch.func.functionalize"
@@ -84,14 +86,19 @@ def check_backward(device, samples):
         loss = transform(lambda y: y * zimtohrli(leaf, target))(one)
         assert torch.equal(torch.autograd.grad(loss, leaf)[0], expected)
     # PyTorch wraps the cotangent here. The CPU adjoint uses its operations, and a kernel cannot.
-    leaf = preds.clone().requires_grad_()
-    score = zimtohrli(leaf, target)
-    try:
-        actual = functionalize(lambda y: torch.autograd.grad(score, leaf, y)[0])(one)
-    except RuntimeError as error:
-        assert device == "cuda" and REFUSAL in str(error), error
-    else:
-        assert torch.equal(actual, expected)
+    for length, backend in ((samples, "auto"), (samples, "torch"), (255, "auto")):
+        leaf, reference = preds[:length].clone().requires_grad_(), target[:length]
+        score = zimtohrli(leaf, reference, backend=backend)
+
+        def backward(y):
+            return torch.autograd.grad(score, leaf, y, retain_graph=True)[0]
+
+        if (device, length, backend) == ("cuda", samples, "auto"):
+            for call in (lambda: functionalize(backward)(one), lambda: functionalize(vmap(backward))(one[None])):
+                with pytest.raises(RuntimeError, match=REFUSAL):
+                    call()
+        else:
+            assert torch.equal(functionalize(backward)(one), backward(one))
 
 
 def check_metric(device, samples):
@@ -105,16 +112,28 @@ def check_metric(device, samples):
     )
     for call in calls:
         functionalize(lambda y: (call(), y * 2)[1])(one)
-    values = {"sum": metric.sum_distance, "total": metric.total, "forward": seen[0], "compute": seen[1]}
-    assert [name for name, value in values.items() if torch._is_functional_tensor(value)] == []
-    assert metric.total.item() == 2
+    # Here PyTorch wraps every tensor that TorchMetrics makes while the transforms are active.
+    grad(functionalize(lambda y: (seen.append(metric(preds, target)), y * 2)[1]))(one)
+    values = {"sum": metric.sum_distance, "total": metric.total, "forward": seen[0], "compute": seen[1],
+              "forward in grad": seen[2]}
+    assert [name for name, value in values.items() if _is_functorch_wrapped(value)] == []
+    assert metric.total.item() == 3
     assert all(torch.equal(value, expected) for value in (metric.compute(), *seen))
 
     # A refused batch leaves the totals alone.
     for call in (metric.update, metric.forward):
         with pytest.raises(RuntimeError, match=REFUSAL):
             functionalize(lambda p: call(p, target))(preds)
-        assert metric.total.item() == 2 and torch.equal(metric.compute(), expected)
+        assert metric.total.item() == 3 and torch.equal(metric.compute(), expected)
+
+    # A rank counts a refused batch, so that the next synchronization finds the ranks out of step.
+    metric = Zimtohrli(dist_sync_on_step=True, distributed_available_fn=lambda: True).to(device)
+    with pytest.raises(RuntimeError, match=REFUSAL):
+        functionalize(lambda p: metric(p, target))(preds)
+    assert metric._forward_calls == 1
+    with pytest.raises(ValueError, match="vmap is not supported"):
+        functionalize(vmap(lambda p: metric(p, target)))(preds[None])
+    assert metric._forward_calls == 2
 
 
 def check_wrapped_waveforms(device, samples):
@@ -128,8 +147,29 @@ def check_wrapped_waveforms(device, samples):
     ):
         with pytest.raises(RuntimeError, match=REFUSAL):
             call()
+
+
+def check_mapped_waveforms(device, samples):
+    preds, target, one = _pair(device, samples)
+    # The channel axis moves before we validate the waveforms.
+    preds, target = preds.expand(2, 2, samples), target.expand(2, samples)
+    calls = [lambda p: zimtohrli(p, target, channel_dim=-2), lambda p: zimtohrli(p[0], target[0]),
+             lambda p: zimtohrli_details(reference=target, degraded=p, channel_dim=-2).distance]
+    if importlib.util.find_spec("torchmetrics"):
+        from torchzimtohrli import Zimtohrli
+
+        metric = Zimtohrli(channel_dim=-2).to(device)
+        calls += [lambda p: metric(p, target), lambda p: (metric.update(p, target), p.sum())[1]]
+    for call in calls:
+        for run in (
+            lambda: functionalize(vmap(call))(preds), lambda: vmap(functionalize(call))(preds),
+            lambda: functionalize(lambda y: y * vmap(call)(preds))(one),
+        ):
+            with pytest.raises(ValueError, match="vmap is not supported"):
+                run()
+    # An argument of the functionalized function is wrapped, but the mapped waveform decides.
     with pytest.raises(ValueError, match="vmap is not supported"):
-        functionalize(vmap(lambda p: zimtohrli(p, target)))(preds[None])
+        functionalize(lambda p: vmap(lambda t: zimtohrli(p, t))(target))(preds[0, 0])
 
 
 def check_explicit_kernels(device, samples):

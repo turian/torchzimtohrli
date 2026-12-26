@@ -594,13 +594,16 @@ class Zimtohrli(Metric):
             )
 
     @_compiler_disable
-    @_outside_functionalize
-    @_keeps_state_unwrapped
     def forward(self, preds: Tensor, target: Tensor) -> Tensor:
         """Reject invalid inputs before TorchMetrics resets the running totals."""
         # Count before any check can reject the batch, outside what an error restores.
         if self.dist_sync_on_step and _distributed_available(self):
             self._forward_calls += 1
+        return self._forward_counted(preds, target)
+
+    @_outside_functionalize
+    @_keeps_state_unwrapped
+    def _forward_counted(self, preds: Tensor, target: Tensor) -> Tensor:
         self._check_metric_device(preds, target)
         # TorchMetrics enables gradients for the batch even under no_grad().
         # A reshape that copies under inference mode loses requires_grad.
@@ -974,7 +977,6 @@ class Zimtohrli(Metric):
 
         return checked
 
-    @_outside_functionalize
     def update(self, preds: Tensor, target: Tensor) -> None:
         """Accumulate a sum and count without retaining the individual results."""
         self._check_metric_device(preds, target)

@@ -130,9 +130,13 @@ def _outside_functionalize(fn):
         levels = _transform_levels()
         if not levels or all(level.key().name != "Functionalize" for level in levels):
             return fn(*args, **kwargs)
-        for value in (*args, *kwargs.values()):
-            # _check_vmap has its own error for a mapped waveform.
-            if isinstance(value, Tensor) and _is_functorch_wrapped(value) and not _is_vmap_tensor(value):
+        values = (*args, *kwargs.values())
+        # Once we suspend the transforms, any operation on a mapped tensor fails inside PyTorch.
+        # A backward pass supports mapped cotangents, so only the error below fits it.
+        if fn.__name__ != "backward":
+            _check_vmap(*values)
+        for value in values:
+            if isinstance(value, Tensor) and _is_functorch_wrapped(value):
                 raise RuntimeError(
                     "torchzimtohrli cannot use a tensor that torch.func.functionalize, or a transform "
                     "with it, wraps; score, and call backward, outside functionalize, or use the original "
@@ -207,10 +211,8 @@ def _is_vmap_tensor(signal: Tensor) -> bool:
     return False
 
 
-def _check_vmap(reference: object, estimate: object) -> None:
-    if (isinstance(reference, Tensor) and _is_vmap_tensor(reference)) or (
-        isinstance(estimate, Tensor) and _is_vmap_tensor(estimate)
-    ):
+def _check_vmap(*values: object) -> None:
+    if any(isinstance(value, Tensor) and _is_vmap_tensor(value) for value in values):
         raise ValueError(
             "torch.func.vmap is not supported because zimtohrli uses data-dependent "
             "validation and alignment routes; pass batched tensors directly to "
