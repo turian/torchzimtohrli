@@ -16,10 +16,10 @@ Scores, names, argument order and defaults do not change.
   pair. 0.9.6 stopped at 16,384. On CPU such a call can take
   [about 3.5 GiB of memory](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-long-clips).
 - **Some derivatives keep the limit of 16,384** and raise a `ValueError` that says
-  why: non-reentrant checkpoints, `torch.func`, forward mode, `create_graph=True`
-  and [a few CUDA cases](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
-- **Repeatable CUDA gradients.** Identical default calls now return the same bits.
-  In 0.9.6 [they could differ](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md#cuda-backward)
+  why: non-reentrant checkpoints, `torch.func`, forward mode, `create_graph=True`,
+  `save_on_cpu` and [a few CUDA cases](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
+- **Repeatable CUDA gradients.** Where [our CUDA kernels run](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#automatic-execution),
+  identical default calls now return the same bits. In 0.9.6 [they could differ](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md#cuda-backward)
   by about 5 × 10⁻⁷ of the largest gradient.
 
 ## Upgrading from 0.9.5
@@ -192,7 +192,7 @@ A single Google CPU worker was 3.8× faster at batch size 1 (0.254 s vs.
 
 A [96-sample gradient check](https://github.com/turian/torchzimtohrli/blob/main/docs/backward.md)
 passed on CPU and GPU with alignment fixed. Two longer checks remain
-unresolved.
+unresolved in float32.
 
 In [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) we
 use [Lean proofs](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md)
