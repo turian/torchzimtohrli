@@ -261,8 +261,22 @@ class _Rebuilt(Zimtohrli):
         super().__setstate__({**state, "lock": threading.Lock()})
 
 
+class _Edited(Zimtohrli):
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+
+    def __reduce_ex__(self, protocol):
+        reduced = super().__reduce_ex__(protocol)
+        del reduced[2]["lock"]
+        reduced[2]["mark"] = 1
+        return reduced
+
+
 @pytest.mark.parametrize("inside", [False, True])
-@pytest.mark.parametrize(("subclass", "args", "total"), [(_Locked, (), 0), (_Tagged, ("tag",), 2), (_Rebuilt, (), 2)])
+@pytest.mark.parametrize(
+    ("subclass", "args", "total"), [(_Locked, (), 0), (_Tagged, ("tag",), 2), (_Rebuilt, (), 2), (_Edited, (), 2)]
+)
 def test_a_subclass_decides_how_it_is_copied(subclass, args, total, inside):
     metric = subclass(*args)
     metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
@@ -274,4 +288,5 @@ def test_a_subclass_decides_how_it_is_copied(subclass, args, total, inside):
 
     (torch.func.functionalize(body) if inside else body)(torch.ones(()))
     assert (type(made[0]), made[0].total.item()) == (subclass, total)
-    assert hasattr(made[0], "lock") == (subclass is not _Tagged)
+    assert hasattr(made[0], "lock") == (subclass not in (_Tagged, _Edited))
+    assert hasattr(made[0], "mark") == (subclass is _Edited)

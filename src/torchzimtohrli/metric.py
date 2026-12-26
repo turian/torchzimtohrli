@@ -325,6 +325,10 @@ class _CopiedOutsideTransforms(dict[str, Any]):
 
     def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
         with _outside_func_transforms():
+            # A subclass may have edited this copy in place. Give the state those edits.
+            for key in self._state.keys() - self.keys():
+                del self._state[key]
+            self._state.update(self)
             return copy.deepcopy(self._state, memo)
 
     def __reduce__(self) -> tuple[Any, ...]:
