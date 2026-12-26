@@ -213,12 +213,11 @@ in every checkpoint on those versions. PyTorch 2.12 did not fix all such errors;
 see [the limits we document](api.md) for nested checkpoints and gradient
 penalties under forward mode.
 
-We compared 39,374 random programs with 0.9.7 on five PyTorch versions from 2.12.0 to
-2.16.0, and 23,423 of them used the adjoints. They mixed scores, penalties, nesting, hooks,
-transforms and random draws. Beyond rounding we found none that 0.9.7 gets right and this
-code does not. The other differences we saw ran forward mode over a gradient penalty at a
-detached point, with `determinism_check="none"`, which 0.9.7 gets wrong too. This is a
-search, not a proof.
+We compared 15,139 random programs with 0.9.7 on five PyTorch versions from 2.12.0 to
+2.16.0, and 7,166 of them used the adjoints. They mixed scores, penalties, leaves made
+in the region, nesting, hooks, transforms and random draws. We found none that 0.9.7 gets right
+and this code does not. The same search finds such programs in a version that chose its path
+differently for a wrapped leaf. This is a search, not a proof.
 
 We timed forward plus backward inside one non-reentrant checkpoint on one core of a shared
 Modal machine, with one thread and PyTorch 2.14.1. We report the median of ten fresh
@@ -227,13 +226,13 @@ peak resident memory after a warm-up on eight samples. All gradients had the sam
 
 | Batch, channels, samples | Recorded ms | Adjoint ms | Ratio | Recorded MiB | Adjoint MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1, 1, 16,384 | 10,940 | 3,161 | 3.46 | 620 | 70 |
-| 1, 2, 8,192 | 5,593 | 1,878 | 2.98 | 345 | 58 |
-| 2, 2, 4,096 | 2,998 | 1,048 | 2.86 | 243 | 56 |
-| 4, 2, 2,048 | 1,858 | 574 | 3.24 | 272 | 56 |
-| 8, 2, 1,024 | 1,188 | 405 | 2.93 | 202 | 57 |
-| 16, 1, 1,024 | 1,273 | 419 | 3.04 | 203 | 57 |
-| 32, 1, 512 | 962 | 326 | 2.95 | 261 | 60 |
+| 1, 1, 16,384 | 7,580 | 2,168 | 3.50 | 620 | 71 |
+| 1, 2, 8,192 | 4,071 | 1,367 | 2.98 | 344 | 57 |
+| 2, 2, 4,096 | 2,165 | 747 | 2.90 | 256 | 56 |
+| 4, 2, 2,048 | 1,314 | 402 | 3.26 | 269 | 56 |
+| 8, 2, 1,024 | 869 | 274 | 3.17 | 204 | 57 |
+| 16, 1, 1,024 | 900 | 282 | 3.19 | 238 | 57 |
+| 32, 1, 512 | 647 | 218 | 2.97 | 260 | 60 |
 
 Second derivatives gained as well, because the adjoint's own operations record a smaller
 graph than a replay of the filters. The gradient of a gradient's squared norm at 16,384
