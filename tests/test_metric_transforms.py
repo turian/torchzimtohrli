@@ -208,6 +208,31 @@ def test_a_copied_compiled_metric_stays_compiled(how):
     assert (copied["metric"].total.item(), copied["metric"].compute().item()) == (2, 0.75)
 
 
+@pytest.mark.skipif(sys.version_info >= (3, 15), reason="torch.compile is not supported on 3.15+")
+@pytest.mark.parametrize("make", [copy.deepcopy, Zimtohrli.state_dict])
+@pytest.mark.parametrize(("transform", "expected"), [(torch.func.vmap, 1.0), (torch.func.jacrev, 2.0)])
+def test_a_copy_in_compiled_code_keeps_the_totals_and_the_gradient(transform, expected, make, request):
+    metric = Zimtohrli()
+    metric.persistent(True)
+    metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
+    made = []
+
+    def body(value):
+        squared = (value * value).sum()
+        made.append(make(metric))
+        return squared
+
+    request.addfinalizer(lambda: torch._dynamo.reset())
+    try:
+        result = torch.compile(lambda value: transform(body)(value), backend="aot_eager")(torch.ones(3))
+    except RuntimeError as error:  # We refuse a pullback that PyTorch before 2.12 would lose.
+        assert "zero gradient" in str(error) and transform is torch.func.jacrev
+        return
+    assert result.tolist() == [expected] * 3
+    total = made[0]["total"] if isinstance(made[0], dict) else made[0].total
+    assert total.item() == 2
+
+
 class _Locked(Zimtohrli):
     def __init__(self):
         super().__init__()
