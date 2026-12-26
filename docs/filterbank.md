@@ -126,6 +126,11 @@ function that we use to detect transforms, so gradients stay right but slower, a
 The outer pass of a Hessian product also crosses the adjoint. It sums in a
 different order and agreed with the recorded graph to 1.2e-6 relative error.
 
+Forward mode over the backward pass alone, for example a dual cotangent,
+differentiates the adjoint one operation at a time. It is right but slow: for
+48,000 mono samples, one backward pass on one thread took 58 s with a dual
+cotangent and 2.4 s without. We see the cotangent only in backward and do not refuse it.
+
 We timed forward plus backward on an eight-vCPU Intel Xeon Linux box with
 PyTorch 2.14.1 and one thread, differentiating the estimate. Each entry is the
 median of 15 calls from three processes, except that the last row uses 1,000
@@ -179,11 +184,11 @@ decaying-noise pair of 16,384 samples, 10% to 20% of values changed, by at most
 With it, 16 calls gave the same bits on T4, A10, A100, L40S and L4, for 0.3 to
 0.7 ms more per call and no more peak memory. A [test](../tests/test_cuda_gradient.py)
 fails with PyTorch's operation. The cases that keep the recorded operations,
-listed next, `backend="torch"` and CUDA installs without our kernels still use
-`gather`. For those, set
+listed next, `backend="torch"` and calls without our kernels, including the
+fallback after a kernel fails to load, still use `gather`. For those, set
 `torch.use_deterministic_algorithms(True)`.
 
-Checkpoints, `save_on_cpu`, `torch.func` transforms, forward mode, batched
+Non-reentrant checkpoints, `save_on_cpu`, `torch.func` transforms, forward mode, batched
 cotangents and `create_graph=True` still differentiate the recorded operations.
 As on CPU, the outer pass of a Hessian product crosses the adjoint once.
 
