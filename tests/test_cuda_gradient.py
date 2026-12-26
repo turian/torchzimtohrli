@@ -125,6 +125,19 @@ def test_a_lane_does_not_depend_on_its_batch(adjoints):
     assert len(adjoints) == 6 and torch.equal(together, alone)
 
 
+@pytest.mark.parametrize("options", [{"create_graph": True}, {"is_grads_batched": True}], ids=str)
+def test_long_recorded_backward_is_refused(adjoints, options):
+    # Only the backward knows about these, and recording a long clip takes minutes.
+    preds = torch.zeros(16_385, device="cuda", requires_grad=True)
+    score = zimtohrli(preds, torch.zeros(16_385, device="cuda"))
+    seeds = torch.ones(2, device="cuda") if "is_grads_batched" in options else None
+    with pytest.raises(ValueError, match=r"autograd requires B\*C\*T <= 16384 when PyTorch"):
+        torch.autograd.grad(score, preds, seeds, retain_graph=True, **options)
+    assert not adjoints
+    (gradient,) = torch.autograd.grad(score, preds)
+    assert len(adjoints) == 1 and torch.isfinite(gradient).all()
+
+
 MISTAKES = {
     "resonator carry dropped": ("_RESONATE_ADJOINT", "x = m0 * adjoint;", "x = 0;"),
     "overlap into the next frame dropped": ("_BANK_ADJOINT", " + complement[t] * next", ""),

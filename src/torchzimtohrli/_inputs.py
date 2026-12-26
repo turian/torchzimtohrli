@@ -207,7 +207,7 @@ def check_recorded(lane_samples: int) -> None:
     if lane_samples > _MAX_RECORDED_LANE_SAMPLES:
         raise ValueError(
             f"autograd requires B*C*T <= {_MAX_RECORDED_LANE_SAMPLES} when PyTorch records every "
-            "operation: create_graph=True, torch.func, forward mode, saved-tensor hooks "
+            "operation: create_graph=True, batched cotangents, torch.func, forward mode, saved-tensor hooks "
             "(checkpoint, save_on_cpu), backend='torch' on CUDA or unavailable CUDA kernels"
         )
 
