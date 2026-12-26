@@ -90,7 +90,9 @@ holds the witnesses.
   and [on CUDA](https://github.com/turian/torchzimtohrli/pull/506).
 - CUDA powers can differ from the CPU's in the last bit. One 9,024-sample waveform
   [took another path](https://github.com/turian/torchzimtohrli/issues/491) on an
-  L4 for this reason. Its score did not change.
+  L4 for this reason. Its score did not change, but its estimate gradient differed
+  from the CPU's by 1.0% in norm (cosine 0.99995). On the CPU's path the
+  difference was 6e-7. T4, A10, A100 and L40S gave the same path as the L4.
 
 ## What remains for 1.0?
 

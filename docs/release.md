@@ -10,8 +10,8 @@ CI discards its archives. Public release needs a retained wheel and sdist, indep
 
 We compare the [GPU manifest](../src/torchzimtohrli/gpu-capabilities.json)
 with the expected bytes in both the wheel and the source archive.
-The custom tier lists the bank, bank_adjoint, fir, local_grid, resonate,
-resonate_adjoint, trailing_sum and walk kernels compiled with NVRTC.
+The custom tier lists the bank, bank_adjoint, fir, local_grid, repeat_sum,
+resonate, resonate_adjoint, trailing_sum and walk kernels compiled with NVRTC.
 We check the pinned wheel independently in
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/issues/300).
 Only runtime observations establish which code actually ran.
