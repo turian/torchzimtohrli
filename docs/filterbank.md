@@ -236,7 +236,7 @@ peak resident memory after a warm-up on eight samples. All gradients had the sam
 
 Second derivatives gained as well, because the adjoint's own operations record a smaller
 graph than a replay of the filters. The gradient of a gradient's squared norm at 16,384
-samples fell from 27.8 s to 11.3 s inside a checkpoint and from 21.3 s to 8.7 s outside
+samples fell from 28.7 s to 10.3 s inside a checkpoint and from 20.8 s to 9.3 s outside
 one (medians of six), with about half the memory growth.
 
 Reentrant checkpoints already used the adjoint, and their times did not change.
