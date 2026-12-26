@@ -171,6 +171,20 @@ We return the gradients of both lanes that the kernels receive: the case and its
 in time. A graph node's name is not enough: its backward pass can fall back to recorded
 operations. The verifier judges the counts and the gradients.
 
+## Observe repeated CUDA gradients
+
+We use `observe_repeated_gradient.py` to record whether identical default gradient calls
+return identical bits on a GPU. We copy it with `gpu_loader.py` from one pinned commit to a
+directory outside both checkouts. The verifier supplies one pair on stdin.
+
+```console
+python -I observe_repeated_gradient.py "$WHEEL" < decay.f32 > repeat.json
+```
+
+We differentiate the public score 16 times. For each call we return a digest of both
+gradients, the kernels that finished, and the most often that the call's own alignment
+path visits one frame on each side. The verifier decides whether the bits repeat.
+
 ## Observe the memory that the CUDA adjoint hands its kernels
 
 We use `observe_negated_cotangent.py` with `verify_wheel.py` to check

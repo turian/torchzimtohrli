@@ -122,7 +122,7 @@ class Promotion(unittest.TestCase):
                 check_stage(root, pin, COMMIT)
 
     def test_only_the_reviewed_pair(self):
-        self.assertEqual(dist.VERSION, "0.9.6")
+        self.assertEqual(dist.VERSION, "0.9.7")
         bundle, pin, hashes = candidate()
         self.assertEqual(verify_pair(bundle, pin, COMMIT), hashes)
         with self.assertRaisesRegex(ValueError, "manifest SHA-256"):
@@ -140,7 +140,7 @@ class Promotion(unittest.TestCase):
             *[
                 ({"archive_version": (name, wrong)}, "invalid release metadata")
                 for name in dist.ARCHIVES
-                for wrong in ("0.9.5", "0.9.7")
+                for wrong in ("0.9.6", "0.9.8")
             ],
         ]:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
@@ -321,7 +321,7 @@ class Promotion(unittest.TestCase):
             ("wrong attempt workflow path", artifact, run, attempt_run | {"path": ".github/workflows/ci.yml"}, "workflow path"),
             ("mismatched attempt_run run_attempt", artifact, run, attempt_run | {"run_attempt": 1}, "run_attempt mismatch"),
             ("stale attempt-1 artifact name for attempt-2 run", artifact | {"name": expected_staging_artifact_name(1)}, run, attempt_run, "artifact name"),
-            ("wrong version artifact name", artifact | {"name": f"{dist.NAME}-0.9.5-{run_attempt}"}, run, attempt_run, "artifact name"),
+            ("wrong version artifact name", artifact | {"name": f"{dist.NAME}-0.9.6-{run_attempt}"}, run, attempt_run, "artifact name"),
             ("unrelated artifact name", artifact | {"name": "qualified-assets"}, run, attempt_run, "artifact name"),
             ("missing attempt suffix in artifact name", artifact | {"name": f"{dist.NAME}-{dist.VERSION}"}, run, attempt_run, "artifact name"),
             ("boolean run_attempt", artifact, run | {"run_attempt": True}, attempt_run, "invalid run_attempt"),

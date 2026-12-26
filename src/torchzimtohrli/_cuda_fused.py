@@ -17,7 +17,7 @@ import torch
 from torch import Tensor
 
 from . import _filterbank, _resonator
-from ._inputs import _compiler_disable, _needs_grad, check_extent
+from ._inputs import _compiler_disable, _needs_grad, check_extent, check_recorded
 
 # One thread per output sample. Preserve the four groups of eight products,
 # including the right-hand zero padding within each individual waveform.
@@ -628,10 +628,10 @@ def _compile_kernels(
             nvrtc, (major, minor), driver_ver, nvrtc_ver, use_cubin=use_cubin,
         )
         if nsim:
-            from ._nsim import _SUM_SOURCE
+            from ._nsim import _REPEAT_SOURCE, _SUM_SOURCE
 
-            source, filename = _SUM_SOURCE, b"nsim.cu"
-            names = ["trailing_sum"]
+            source, filename = _SUM_SOURCE + _REPEAT_SOURCE, b"nsim.cu"
+            names = ["trailing_sum", "repeat_sum"]
         elif walk:
             from ._alignment import _GRID_SOURCE, _WALK_SOURCE
 
@@ -922,6 +922,7 @@ class _Frontend(torch.autograd.Function):
             return _frontend_adjoint(signal, grad_signal, grad_energy)
         # create_graph=True, a batched cotangent or a tangent: a kernel cannot
         # follow these, so differentiate the recorded operations instead.
+        check_recorded(pcm.numel() // 2)  # The lanes hold both inputs.
         with torch.enable_grad():
             drive = _resonator.drive(pcm)
             (result,) = torch.autograd.grad(

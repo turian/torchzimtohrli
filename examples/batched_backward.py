@@ -8,8 +8,8 @@ arrays have shape [B, 2, T], with signed float32 samples at 48 kHz.
 Each line gives the batch index, pair count, mean distance and L2 norm
 of the gradient with respect to the predicted samples.
 
-We split only B. One stereo pair must fit the 16,384-sample gradient
-limit, so the eight-second forward workload cannot use this example.
+We split only B into groups of at most 16,384 samples, so one stereo pair
+may have at most 8,192 samples per channel here.
 """
 
 import argparse
@@ -35,7 +35,7 @@ def backward_batch(preds: Tensor, target: Tensor, *, max_pairs: int = 32) -> Ten
         raise ValueError("samples and max_pairs must be positive")
     group = min(max_pairs, 16_384 // (channels * samples))
     if not group:
-        raise ValueError("one stereo pair exceeds the gradient limit of 8192 samples per channel")
+        raise ValueError("one stereo pair exceeds this example's limit of 8192 samples per channel")
     if not torch.is_grad_enabled():
         raise RuntimeError("backward_batch requires gradients to be enabled")
     if not preds.requires_grad or target.requires_grad:

@@ -36,7 +36,7 @@ import torch
 from scipy.signal import fftconvolve, firwin, resample_poly
 
 WINDOW = 48_000  # Loudest second, for the paths that are too slow on whole clips.
-GRADIENT_SAMPLES = 16_384  # The public limit for gradients.
+GRADIENT_SAMPLES = 16_384  # Short excerpts, within every gradient limit.
 FULL_PATHS = ("cuda_fused",)
 WINDOW_PATHS = ("cpu", "cuda_torch", "cuda_fused")
 GRADIENT_PATHS = ("cpu", "cuda_torch", "cuda_auto")

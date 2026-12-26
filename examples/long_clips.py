@@ -56,7 +56,7 @@ def segment_average(
     preds requires gradients, we also run backward for the mean over those
     waveforms, holding one segment's scorer graph at a time. The returned
     scores are detached. One segment times the number of waveforms must fit
-    the 16,384-sample gradient limit. We support first derivatives only.
+    the 960,000-sample gradient limit. We support first derivatives only.
     """
     if preds.shape != target.shape or preds.ndim == 0:
         raise ValueError("preds and target must have the same (..., time) shape")

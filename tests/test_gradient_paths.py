@@ -261,20 +261,23 @@ def test_autograd_ceiling_at_the_boundary_and_under_transforms():
     def prepare(reference, estimate):
         return prepare_pair(reference, estimate, batched=True, sample_rate=48_000, reduction="none")
 
-    for samples, accepted in ((4096, True), (4097, False)):
+    for name, samples, accepted in (
+        *((name, samples, samples == 4096) for name in ("func.grad", "func.vjp") for samples in (4096, 4097)),
+        ("reverse", 240_000, True), ("reverse", 240_001, False),
+    ):
         a = x.expand(4, 1, samples)
         transforms = {
             "reverse": lambda e: prepare(a, e)[1].sum().backward(),
             "func.grad": lambda e: torch.func.grad(lambda v: prepare(a, v)[1].sum())(e),
             "func.vjp": lambda e: torch.func.vjp(lambda v: prepare(a, v)[1].sum(), e),
         }
-        for name, transform in transforms.items():
-            estimate = a.clone().requires_grad_(name == "reverse")
-            if accepted:
+        transform = transforms[name]
+        estimate = a.clone().requires_grad_(name == "reverse")
+        if accepted:
+            transform(estimate)
+        else:
+            with pytest.raises(ValueError, match="autograd requires"):
                 transform(estimate)
-            else:
-                with pytest.raises(ValueError, match="autograd requires"):
-                    transform(estimate)
     # Forward-mode tangents obey the same B*C*T <= 16384 ceiling even without
     # requires_grad or enabled reverse-mode grad.
     for samples, accepted in ((4096, True), (4097, False)):
@@ -290,8 +293,8 @@ def test_autograd_ceiling_at_the_boundary_and_under_transforms():
 
 
 def test_autograd_ceiling_on_public_entry_points():
-    # The B*C*T <= 16,384 autograd ceiling holds on every public
-    # functional entry point across reverse mode, torch.func and forward AD.
+    # Every public functional entry point limits torch.func and forward AD to
+    # B*C*T <= 16,384 and ordinary reverse mode to 960,000.
     pattern = r"autograd requires B\*C\*T <= 16384"
 
     def pair(shape):
@@ -341,7 +344,12 @@ def test_autograd_ceiling_on_public_entry_points():
                     assert torch.isfinite(primal).all(), (name, side)
                     assert tangent is not None and torch.isfinite(tangent).all(), (name, side)
 
-        # Just above the ceiling on both exact (+1) and multi-lane shapes.
+        # Ordinary reverse mode has the higher ceiling.
+        r = torch.zeros(()).expand(*accepted_shape[:-1], 960_000 // ref[..., 0].numel() + 1)
+        with pytest.raises(ValueError, match=r"autograd requires B\*C\*T <= 960000"):
+            call(r, r.clone().requires_grad_())
+
+        # Just above the recorded ceiling on both exact (+1) and multi-lane shapes.
         zero = torch.tensor(0.0)
         for rejected_shape in rejected_shapes:
             r = zero.expand(rejected_shape)
@@ -359,8 +367,9 @@ def test_autograd_ceiling_on_public_entry_points():
                         return fn(other, v)
 
                 v_rev = e_plain.clone().requires_grad_()
-                with pytest.raises(ValueError, match=pattern):
-                    call_var(v_rev)
+                with torch.autograd.graph.save_on_cpu():
+                    with pytest.raises(ValueError, match=pattern):
+                        call_var(v_rev)
                 with pytest.raises(ValueError, match=pattern):
                     torch.func.grad(lambda v: call_var(v).sum())(e_plain)
                 with pytest.raises(ValueError, match=pattern):

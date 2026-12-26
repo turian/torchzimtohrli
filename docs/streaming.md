@@ -182,14 +182,16 @@ rank agreement or bias against whole-clip scores on speech or music, so we
 
 ## Backward on short windows
 
-We limit each autograd call to `B * C * T <= 16,384` primal channel samples
-(`_MAX_GRAD_LANE_SAMPLES` in `src/torchzimtohrli/_inputs.py`). At 256 samples
+We limit derivatives that PyTorch records operation by operation to
+`B * C * T <= 16,384` primal channel samples (`_MAX_RECORDED_LANE_SAMPLES` in
+`src/torchzimtohrli/_inputs.py`). Ordinary gradients accept
+[longer clips](#backward-on-long-clips). The example below and this table keep
+the short groups. At 256 samples
 per channel a stereo batch of 32 fits exactly. At 1,137 samples per channel we
 can differentiate seven stereo pairs per call (`7 * 2 * 1,137 = 15,918`). The
 final group can be smaller. We divide each group sum by the original `2 * B`,
-so every pair and channel has the same weight. An eight-second stereo pair
-alone exceeds the cap. Splitting a batch across examples cannot solve that
-case.
+so every pair and channel has the same weight. Splitting a batch across
+examples cannot help a pair that alone exceeds the limit.
 
 Because the filterbank emits `F = ceil(T / 564) = (T + 563) // 564` frames per
 channel (`564` samples / `11.75 ms` per frame at 48 kHz), **autograd execution
@@ -208,8 +210,8 @@ multi-frame DTW warping requires `F >= 3` (`T >= 1,129`, for example the
 | Stereo (`C=2`) | 7 | 1,137 (benchmark) | 23.69 ms | 3 | Multi-frame DTW active. The maximum is 1,170 samples per channel. |
 | Stereo (`C=2`) | 4 | 2,048 | 42.67 ms | 4 | Multi-frame DTW active |
 | Stereo (`C=2`) | 2 | 4,096 | 85.33 ms | 8 | Multi-frame DTW active (matches `tests/test_gradient_direction.py`) |
-| Stereo (`C=2`) | 1 | 8,192 | 170.67 ms | 15 | Maximum stereo autograd window (multi-frame DTW active) |
-| Mono (`C=1`) | 1 | 16,384 | 341.33 ms | 30 | Maximum mono autograd window (multi-frame DTW active) |
+| Stereo (`C=2`) | 1 | 8,192 | 170.67 ms | 15 | Maximum stereo window for recorded derivatives (multi-frame DTW active) |
+| Mono (`C=1`) | 1 | 16,384 | 341.33 ms | 30 | Maximum mono window for recorded derivatives (multi-frame DTW active) |
 
 | Pairs | Samples per channel | Mean forward s | Mean backward s | Mean total s | Earlier L4 peak allocation |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -223,6 +225,42 @@ These synchronized timings include the estimate-gradient copy back to the
 host. Totals include group dispatch and concatenation. We check finite,
 nonzero derivatives and replay. We evaluate [derivative accuracy](backward.md)
 separately.
+
+### Backward on long clips
+
+How long a clip can we differentiate? For ordinary reverse mode we accept
+`B * C * T <= 960,000` (`_MAX_GRAD_LANE_SAMPLES`), ten seconds of one stereo
+pair. We compared the float32 gradient with binary64 central differences on the
+same alignment path, for mono, stereo and eight channels at 16,384 samples and
+at 1, 5 and 10 seconds. Along the gradient the largest relative error was 7.8e-6
+on CPU and on an L4. We used noise, and noise under a varying delay of up to
+40 ms so that the path warps. Dropping half of the gradient changed the result
+by at least 25%. We have not repeated this on speech or music.
+
+We measured time and peak memory with PyTorch 2.14.1, on two cloud CPU cores
+and on one L4. Memory is the rise above the process or the allocations before
+the call. Each entry is one call.
+
+| Channels | Seconds | CPU forward s | CPU backward s | CPU MiB | L4 forward ms | L4 backward ms | L4 MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 4.3 | 2.2 | 211 | 13 | 34 | 20 |
+| 2 | 1 | 4.5 | 2.3 | 344 | 15 | 38 | 41 |
+| 8 | 1 | 7.1 | 3.8 | 1,294 | 22 | 43 | 166 |
+| 1 | 5 | 20.8 | 11.7 | 1,079 | 40 | 151 | 102 |
+| 2 | 5 | 25.0 | 13.1 | 1,706 | 65 | 176 | 206 |
+| 1 | 10 | 33.2 | 20.8 | 2,158 | 69 | 300 | 206 |
+| 2 | 10 | 47.3 | 23.6 | 3,384 | 78 | 349 | 408 |
+
+CPU memory sets the limit. The adjoint keeps two float32 values per band for
+each sample of both inputs, so eight channels of ten seconds took 12.9 GiB. At the
+limit, shapes from 64 clips of 15,000 samples to one stereo pair took 2.9 to
+3.5 GiB. The
+CUDA kernels replay one frame at a time and need far less.
+
+Recorded derivatives keep the limit of 16,384. For one second of mono on CPU
+reverse mode took 0.9 to 2.4 GiB, against 0.2 GiB with the adjoint. On the L4,
+`create_graph=True` took 71 s and 433 MiB for that second, against 34 ms and 20 MiB.
+Forward mode used little memory but took 51 s for 16,384 samples on either device.
 
 From the checkout root we can import the example below. It is outside
 the installed package. In [the training example](../examples/batched_backward.py) we instead keep

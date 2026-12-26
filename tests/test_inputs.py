@@ -107,7 +107,7 @@ def test_preflight_limits_even_for_expanded_views():
         distance_batch(x.expand(29, 1, 384_001), x.expand(29, 1, 384_001))
     with pytest.raises(ValueError, match="64 channel pairs"):
         distance_batch(x.expand(33, 2, 1), x.expand(33, 2, 1))
-    a = x.expand(2, 2, 4097)
+    a = x.expand(2, 2, 240_001)
     b = a.clone().requires_grad_()
     with pytest.raises(ValueError, match="autograd requires"):
         distance_batch(a, b)

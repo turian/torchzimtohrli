@@ -28,7 +28,7 @@ from xml.etree import ElementTree
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = "torchzimtohrli-distributions-v1"
 NAME = "torchzimtohrli"
-VERSION = "0.9.6"
+VERSION = "0.9.7"
 PREFIX = f"{NAME}-{VERSION}"
 INFO = f"{PREFIX}.dist-info"
 ARCHIVES = (f"{PREFIX}.tar.gz", f"{PREFIX}-py3-none-any.whl")
@@ -37,7 +37,7 @@ MODULES = {
     "_perceptual", "_resonator", "functional", "metric",
 }
 CAPABILITIES = "gpu-capabilities.json"
-GPU_CAPABILITIES = b'{"schema":"gpu-capabilities-v1","tier":"custom","kernels":["bank","bank_adjoint","fir","local_grid","resonate","resonate_adjoint","trailing_sum","walk"]}\n'
+GPU_CAPABILITIES = b'{"schema":"gpu-capabilities-v1","tier":"custom","kernels":["bank","bank_adjoint","fir","local_grid","repeat_sum","resonate","resonate_adjoint","trailing_sum","walk"]}\n'
 PACKAGE_DATA = {"py.typed", CAPABILITIES}
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
 PUBLIC_SUITES = ("test_api", "test_metric", "test_wav")

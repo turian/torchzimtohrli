@@ -120,7 +120,8 @@ With `create_graph=True`, forward-mode tangents, `torch.func` transforms or eage
 CUDA calls we differentiate the original operations. Some
 [checkpoints](#checkpoints) and all other saved-tensor hooks do the same.
 We also use the recorded graph for every call if PyTorch drops either private
-function that we use to detect transforms, so gradients stay right but slower.
+function that we use to detect transforms, so gradients stay right but slower, and
+[the lower limit](api.md#errors-and-development-limits) applies.
 The outer pass of a Hessian product also crosses the adjoint. It sums in a
 different order and agreed with the recorded graph to 1.2e-6 relative error.
 
@@ -224,11 +225,19 @@ require each to break that bound. The narrowest one, an unnormalized phase at
 the start of a frame, gives 3.3e-5. We first asked planted mistakes to reach
 1e-4 and lowered that to 1e-5 after seeing this result.
 
-**Identical calls can give slightly different CUDA gradients.** PyTorch may add
-in a different order each time. On L40S and A10 we ran a 16,384-sample gradient
-eight times. Up to 18% of its values changed between runs, by at most 5e-7 of
-the largest gradient. Scores had the same bits every time. With
-`torch.use_deterministic_algorithms(True)` every run gave the same bits.
+**Identical calls give the same CUDA gradient bits.** Up to 0.9.6 they could
+differ. The alignment path can visit one frame several times, and the backward
+of PyTorch's `gather` adds those visits with atomic operations, in any order.
+From three visits the order can change the rounding. We replayed each backward
+operation 32 times on fixed inputs, and only `gather` varied. In 16 calls on a
+decaying-noise pair of 16,384 samples, 10% to 20% of values changed, by at most
+5e-7 of the largest gradient. One more kernel now adds the visits in path order.
+With it, 16 calls gave the same bits on T4, A10, A100, L40S and L4, for 0.3 to
+0.7 ms more per call and no more peak memory. A [test](../tests/test_cuda_gradient.py)
+fails with PyTorch's operation. The cases that keep the recorded operations,
+listed next, `backend="torch"` and CUDA installs without our kernels still use
+`gather`. For those, set
+`torch.use_deterministic_algorithms(True)`.
 
 Checkpoints, `save_on_cpu`, `torch.func` transforms, forward mode, batched
 cotangents and `create_graph=True` still differentiate the recorded operations.
@@ -251,8 +260,7 @@ inputs. A gradient that is the first call in a process also spends about
 **Wide batches need more memory.** The kernels hold one frame of state per
 lane, about 1.1 MiB. A mono clip uses two lanes, one for each input, so 64 clips
 take 143 MiB where the recorded graph took 34.
-The 16,384-sample autograd cap keeps this bounded: at the 256-sample minimum it
-allows at most 64 mono clips.
+The limit of 64 channel pairs per call keeps this bounded.
 
 The kernels follow the inputs' device. On two L4s we
 [compared gradients](../tests/test_cuda_multigpu.py) with the recorded graph for

@@ -12,7 +12,8 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
-from torchzimtohrli import _cuda_fused
+from torchzimtohrli import _cuda_fused, _nsim
+from torchzimtohrli._api import _diagnose
 from torchzimtohrli.functional import zimtohrli
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
@@ -61,7 +62,7 @@ def _error(actual, expected):
 
 @pytest.mark.parametrize("samples", [256, 563, 564, 565, 1128, 1700, 4512, 4513])
 def test_scores_and_gradients_match_the_recorded_graph(adjoints, record_property, samples):
-    # Autograd accepts at most 16,384 samples in one call.
+    # The recorded graph accepts at most 16,384 samples in one call.
     pair = [x[: 16_384 // samples] for x in _pair(samples)]
     actual = _score(*pair)
     assert len(adjoints) == 1
@@ -123,6 +124,65 @@ def test_a_lane_does_not_depend_on_its_batch(adjoints):
     _, together, _ = _score(preds, target)
     alone = torch.cat([_score(p[None], t[None])[1] for p, t in zip(preds, target, strict=True)])
     assert len(adjoints) == 6 and torch.equal(together, alone)
+
+
+@pytest.mark.parametrize("options", [{"create_graph": True}, {"is_grads_batched": True}], ids=str)
+def test_long_recorded_backward_is_refused(adjoints, options):
+    # Only the backward knows about these, and recording a long clip takes minutes.
+    preds = torch.zeros(16_385, device="cuda", requires_grad=True)
+    score = zimtohrli(preds, torch.zeros(16_385, device="cuda"))
+    seeds = torch.ones(2, device="cuda") if "is_grads_batched" in options else None
+    with pytest.raises(ValueError, match=r"autograd requires B\*C\*T <= 16384 when PyTorch"):
+        torch.autograd.grad(score, preds, seeds, retain_graph=True, **options)
+    assert not adjoints
+    (gradient,) = torch.autograd.grad(score, preds)
+    assert len(adjoints) == 1 and torch.isfinite(gradient).all()
+
+
+def _decaying_noise():
+    # Different decays make both paths revisit frames. Two visits add the same way
+    # in either order, so only a frame with three or more can vary.
+    t = torch.arange(16_384) / 48_000
+    noise = torch.rand((2, 16_384), generator=torch.Generator().manual_seed(1)) * 2 - 1
+    return (noise * torch.exp(-t * torch.tensor([[20.0], [60.0]])))[:, None].cuda()
+
+
+def test_repeated_gradients_have_the_same_bits(monkeypatch):
+    target, preds = _decaying_noise()
+    trace = _diagnose(target[None], preds[None])
+    path = trace.paths[0, : trace.lengths[0]]
+    visits = [int(side.bincount().max()) for side in path.T]
+    print(f"CUDA_GRADIENT visits={visits}")
+    assert max(visits) >= 3
+
+    def distinct():
+        results = [torch.cat([x.flatten() for x in _score(preds, target)]) for _ in range(16)]
+        return len({tuple(x.view(torch.int32).tolist()) for x in results})
+
+    assert not torch.are_deterministic_algorithms_enabled()
+    assert distinct() == 1
+    # PyTorch's gather is the control. Whether it varies depends on the GPU, so we only report it.
+    with monkeypatch.context() as patch:
+        patch.setattr(_nsim, "_take_frames", lambda values, index, *, fused: values.gather(
+            1, index.expand(-1, -1, values.size(2))))
+        print(f"CUDA_GRADIENT distinct results with gather={distinct()}")
+
+
+def test_repeated_frames_add_in_path_order():
+    lanes, frames, steps, bins = 2, 9, 40, 128
+    generator = torch.Generator().manual_seed(2)
+    index = torch.randint(0, frames - 1, (lanes, steps, 1), generator=generator)  # Unsorted; one frame unused.
+    scale = torch.randint(-6, 17, (lanes, steps, bins), generator=generator)
+    grad = torch.ldexp(torch.rand((lanes, steps, bins), generator=generator) - 0.5, scale)
+    expected = torch.zeros(lanes, frames, bins)
+    for lane in range(lanes):
+        for step in range(steps):
+            expected[lane, index[lane, step, 0]] += grad[lane, step]
+    values = torch.rand((lanes, frames, bins), generator=generator).cuda().requires_grad_()
+    for cotangent in (grad.cuda(), torch._neg_view(-grad.cuda())):
+        taken = _nsim._take_frames(values, index.cuda(), fused=True)
+        assert type(taken.grad_fn).__name__ == "_TakeFramesBackward"
+        assert torch.equal(torch.autograd.grad(taken, values, cotangent)[0].cpu(), expected)
 
 
 MISTAKES = {
