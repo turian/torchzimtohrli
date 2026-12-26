@@ -1,1 +1,1 @@
-{"schema":"gpu-capabilities-v1","tier":"custom","kernels":["bank","bank_adjoint","fir","local_grid","resonate","resonate_adjoint","trailing_sum","walk"]}
+{"schema":"gpu-capabilities-v1","tier":"custom","kernels":["bank","bank_adjoint","fir","local_grid","repeat_sum","resonate","resonate_adjoint","trailing_sum","walk"]}
