@@ -84,13 +84,17 @@ def _has_nesting_fix(version: str) -> bool:
     return minor > (2, 12) or (minor == (2, 12) and released)
 
 
+def _cells(function: Callable) -> dict:
+    names = getattr(getattr(function, "__code__", None), "co_freevars", ())
+    return dict(zip(names, getattr(function, "__closure__", None) or ()))
+
+
 def _frame_of(pack: Callable) -> tuple[object | None, bool]:
     """The checkpoint that owns a pack hook, and whether this is its forward pass."""
     pack = inspect.unwrap(pack)
     if getattr(pack, "__module__", None) != "torch.utils.checkpoint":
         return None, False
-    names = getattr(getattr(pack, "__code__", None), "co_freevars", ())
-    cells = dict(zip(names, getattr(pack, "__closure__", None) or ()))
+    cells = _cells(pack)
     if "frame" in cells:
         return cells["frame"].cell_contents, True
     if "target_frame_ref" in cells:
@@ -116,16 +120,23 @@ def _reads_frames() -> bool:
         torch._C._autograd._push_saved_tensors_default_hooks
         torch._C._autograd._pop_saved_tensors_default_hooks
         torch.autograd.forward_ad._current_level
+        # _checkpoint_uses_adjoint and _compare_passes need these.
+        frame._torchzimtohrli_saves = []
+        frame.weak_holders[frame.recomp_counter[0]:]
+        frame.metadata_fn
+        _cells(inspect.unwrap(second))["gid"]
         return _frame_of(first) == (frame, True) and _frame_of(second) == (frame, False)
-    except (AttributeError, RuntimeError, TypeError, ValueError):
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
         return False
 
 
 # Otherwise every call under hooks keeps the recorded graph.
 _CHECKPOINT_ADJOINT = (
     _has_nesting_fix(torch.__version__)
-    and hasattr(torch._C._functorch, "is_functorch_wrapped_tensor")
-    and _unwrap is not None
+    and all(
+        hasattr(torch._C._functorch, name)
+        for name in ("is_functorch_wrapped_tensor", "is_batchedtensor", "get_unwrapped")
+    )
 )
 
 
@@ -156,6 +167,17 @@ def _stands_alone() -> bool:
         torch._C._autograd._push_saved_tensors_default_hooks(*hooks)
 
 
+def _compares_shapes(frame: object) -> bool:
+    """Whether the checkpoint compares the shapes that its two passes save.
+
+    determinism_check="none" turns that off. PyTorch then returns a value where it would
+    otherwise raise, and the value can be right by chance, for example when silence makes
+    every tensor zero. We keep the recorded graph there, so that chance stays the same.
+    """
+    describe = frame.metadata_fn
+    return describe is not None and describe(torch.empty(1)) != describe(torch.empty(2))
+
+
 def _checkpoint_uses_adjoint() -> bool:
     """Whether the innermost hook is a checkpoint that uses our adjoints.
 
@@ -169,9 +191,42 @@ def _checkpoint_uses_adjoint() -> bool:
     frame, forward = _frame_of(_top_pack())
     if frame is None or not _reads_frames():
         return False
-    if forward and not hasattr(frame, "_torchzimtohrli_adjoint"):
-        frame._torchzimtohrli_adjoint = _stands_alone()
-    return getattr(frame, "_torchzimtohrli_adjoint", False)
+    if forward and not hasattr(frame, "_torchzimtohrli_saves"):
+        frame._torchzimtohrli_saves = [] if _stands_alone() and _compares_shapes(frame) else None
+    return getattr(frame, "_torchzimtohrli_saves", None) is not None
+
+
+def _compare_passes(saves: int) -> None:
+    """Refuse a recomputation that saves a filter's tensors otherwise than the forward pass.
+
+    We count the filterbank adjoint's saved tensors, and 0 for the recorded graph.
+    The forward pass lists the count of each call that needs a gradient, and each
+    recomputation reads the list in order. After a difference, PyTorch would pair
+    the wrong tensors, often silently. That is harmless only if backward no longer
+    needs any tensor saved from here on, and we let such a call pass.
+    """
+    pack = inspect.unwrap(_top_pack())
+    frame, forward = _frame_of(pack)
+    listed = getattr(frame, "_torchzimtohrli_saves", None)
+    if listed is None:
+        return
+    if forward:
+        listed.append(saves)
+        return
+    # Each recomputation has its own hook, so we count its calls there.
+    index = getattr(pack, "_torchzimtohrli_calls", 0)
+    pack._torchzimtohrli_calls = index + 1
+    if index >= len(listed) or listed[index] == saves:
+        return
+    position = frame.recomp_counter[_cells(pack)["gid"].cell_contents]
+    if any(holder() is not None for holder in frame.weak_holders[position:]):
+        from torch.utils.checkpoint import CheckpointError
+
+        raise CheckpointError(
+            "this checkpoint's recomputation differentiates a torchzimtohrli score in another way "
+            "than its forward pass, so PyTorch could return a wrong gradient. Take the gradient "
+            "without torch.func.jvp, torch.func.jacfwd or forward mode, or do not checkpoint this score"
+        )
 
 
 class DriveTrace(NamedTuple):
@@ -210,13 +265,20 @@ def _saved_tensors_hooks_active() -> bool:
 
 
 def _only_reverse(*tensors: Tensor) -> bool:
-    """Whether these are CPU tensors that no transform wraps and that need a gradient."""
+    """Whether these are CPU tensors that need a gradient and that only reverse mode can reach.
+
+    Outside a checkpoint no transform may wrap them. Inside one, _adjoint_operands
+    leaves a wrapper only where the transform's own level needs the gradient.
+    """
     return (
         torch.is_grad_enabled()
         and any(t.requires_grad for t in tensors)
         and all(
             t.device.type == "cpu"
-            and not _is_functorch_wrapped(t)
+            and (
+                not _is_functorch_wrapped(t)
+                or (_saved_tensors_hooks_active() and not _is_batched(t))
+            )
             and torch.autograd.forward_ad.unpack_dual(t).tangent is None
             for t in tensors
         )
@@ -245,15 +307,24 @@ def _plain_reverse(*tensors: Tensor) -> bool:
 
 
 def _without_wrappers(tensor: Tensor) -> Tensor:
-    """Remove transform wrappers with no tangent, no mapped dimension and no gradient."""
-    value = tensor
-    while torch.autograd.forward_ad.unpack_dual(value).tangent is None:
-        if not _is_functorch_wrapped(value):
-            return value
-        if _is_batched(value) or value.requires_grad:
-            break
-        value = _unwrap(value)
+    """Remove outer transform wrappers with no tangent, no mapped dimension and no gradient."""
+    while (
+        _is_functorch_wrapped(tensor)
+        and torch.autograd.forward_ad.unpack_dual(tensor).tangent is None
+        and not _is_batched(tensor)
+        and not tensor.requires_grad
+    ):
+        tensor = _unwrap(tensor)
     return tensor
+
+
+def _gradient_levels(tensor: Tensor) -> int:
+    """How many levels of transforms, with the level below all of them, need its gradient."""
+    levels = int(tensor.requires_grad)
+    while _is_functorch_wrapped(tensor):
+        tensor = _unwrap(tensor)
+        levels += tensor.requires_grad
+    return levels
 
 
 def _adjoint_operands(*tensors: Tensor) -> tuple[Tensor, ...] | None:
@@ -261,13 +332,25 @@ def _adjoint_operands(*tensors: Tensor) -> tuple[Tensor, ...] | None:
 
     A checkpoint matches saved tensors by position. Our adjoints save fewer than
     the recorded operations, so both passes must choose alike.
-    torch.func.jvp over the backward pass wraps the recomputed operands without
-    giving them a tangent, so we remove those wrappers. An operand with a
-    tangent, for example from jvp inside the region, has it in both passes.
+    torch.func.jvp over the backward pass wraps every recomputed operand without
+    giving it a tangent. We remove such a wrapper, unless the region made a leaf
+    from it: the wrapper then holds the gradient, and the adjoint takes it as it
+    is. An operand with a tangent, for example from jvp inside the region, has it
+    in both passes, and both record the operations.
     """
     if _saved_tensors_hooks_active() and _checkpoint_uses_adjoint():
         tensors = tuple(map(_without_wrappers, tensors))
     return tensors if _plain_reverse(*tensors) else None
+
+
+def _choose_path(*tensors: Tensor) -> tuple[Tensor, ...] | None:
+    """_adjoint_operands for a filter that runs now. A checkpoint compares its two passes."""
+    operands = _adjoint_operands(*tensors)
+    if torch.is_grad_enabled() and _saved_tensors_hooks_active() and _checkpoint_uses_adjoint():
+        levels = max(map(_gradient_levels, tensors))
+        if levels:  # Otherwise neither path saves anything.
+            _compare_passes(0 if operands is None else levels)
+    return operands
 
 
 def _replay(excitation: Tensor, x: Tensor, y: Tensor) -> Iterator[tuple[Tensor, Tensor]]:
@@ -331,7 +414,7 @@ class _CheckpointedResonate(_Resonate):
 
 def _resonate(excitation: Tensor, x: Tensor, y: Tensor) -> Iterable[tuple[Tensor, Tensor]]:
     """Replay a supplied resonator FIR output, returning each post-update state."""
-    operands = _adjoint_operands(excitation, x, y)
+    operands = _choose_path(excitation, x, y)
     if operands is None:
         return _replay(excitation, x, y)
     node = _CheckpointedResonate if _saved_tensors_hooks_active() else _Resonate

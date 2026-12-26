@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import torch
 import torch.autograd.forward_ad as forward_ad
-from torch.utils.checkpoint import CheckpointError, checkpoint
+from torch.utils.checkpoint import checkpoint
 
 from torchzimtohrli import _inputs, zimtohrli, zimtohrli_details, zimtohrli_to_mos
 from torchzimtohrli._api import distance, distance_batch
@@ -459,11 +459,6 @@ def test_checkpoints_give_the_documented_derivative(trigger, pullback):
         }[pullback]
         if torch.__version__ < _WRONG_FROM[trigger, pullback]:
             with pytest.raises(RuntimeError):
-                forward()
-        elif trigger is _penalty_in_one_checkpoint and torch.__version__ >= "2.12":
-            # Our adjoints save fewer tensors than the recorded operations, which
-            # forward mode makes this recomputation use. The checkpoint notices.
-            with pytest.raises(CheckpointError):
                 forward()
         else:
             # PyTorch returns a wrong value. If it stops, revisit the note in docs/api.md.

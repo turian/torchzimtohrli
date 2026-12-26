@@ -163,7 +163,11 @@ its recomputation save different tensors, it can return a wrong gradient silentl
 even for work after the score. Inside a CPU checkpoint, with PyTorch 2.12 or
 later, the filterbank adjoint saves only its drive, where the checkpoint sees it, and
 the resonator saves nothing. We run the
-filterbank again during backward, so the checkpoint records no per-sample tape.
+filterbank again during backward, so the checkpoint records no per-sample tape while the
+region runs. Backward then rebuilds the tape for the whole clip, one score at a time. **For
+one score at the 960,000-sample limit a checkpoint therefore saves almost no peak memory.** In
+one run on a stereo clip of 480,000 samples per channel, peak resident memory grew by 3,207 MiB
+with a checkpoint and by 3,316 MiB without one, and the call took 100 s instead of 70 s.
 
 PyTorch does the matching. A score without gradients saves nothing, and each
 backward pass reads its own recomputation. If a waveform changes between the two
@@ -178,13 +182,25 @@ Both passes must choose between the adjoint and the recorded graph alike:
 - The forward pass decides whether the checkpoint uses the adjoints and stores
   its choice there. It does so only if nothing surrounds the checkpoint: no other
   checkpoint, saved-tensor hook, `torch.func` transform, forward mode or dispatch
-  mode. Selective checkpoints and all other saved-tensor hooks keep the recorded
-  graph.
+  mode. PyTorch must also compare the shapes that both passes save, so
+  `determinism_check="none"` keeps the recorded graph. So do selective checkpoints and all
+  other saved-tensor hooks.
 - Within such a checkpoint, only the operands decide. A score under `jvp` or
   `dual_level` inside the region has a tangent in both passes and is recorded in
   both. `torch.func.jvp` or `jacfwd` over the backward pass wraps the recomputed
-  operands without giving them a tangent or a gradient, so we remove the wrappers. `vmap` over
-  the backward pass maps none of them.
+  operands without giving them a tangent. If the wrapper needs no gradient, we remove it. If the
+  region made a leaf of its own, for example to weight a loss by a gradient norm, the
+  wrapper holds that leaf's gradient, and we apply the adjoint to the wrapper itself. `vmap` over
+  the backward pass maps none of the waveforms.
+
+**We also compare the passes.** The forward pass lists how it differentiated each score that
+needs a gradient, and the recomputation reads the list. If an entry differs and backward
+still needs a tensor saved from there on, we raise a `CheckpointError`. We know of two kinds of
+programs that reach this error, and PyTorch refused the recorded graph in every one we tried:
+
+- The region reads a tensor that gained a tangent only after the forward pass.
+- Forward mode runs over the backward pass, and one score mixes a leaf that the region made with
+  a tensor that already needs a gradient. PyTorch then saves many tensors twice.
 
 [Tests](../tests/test_fast_backward.py) compare checkpointed calls with the same
 checkpoint around the recorded graph, over several regions and ways of pulling

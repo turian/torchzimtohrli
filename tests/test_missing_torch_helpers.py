@@ -47,7 +47,7 @@ def _checkpoint_in_vmap(reference, estimate, v):
     # PR 433 found silent wrong gradients here when the two passes took different paths.
     e, w = estimate.clone().requires_grad_(), torch.tensor(0.2, requires_grad=True)
     out = checkpoint(lambda e, w: distance(reference, e) + w.sin(), e, w,
-                     use_reentrant=False, determinism_check="none")
+                     use_reentrant=False)
     seeds = torch.tensor([1.0, -2.0])
     try:
         return torch.func.vmap(lambda c: torch.autograd.grad(out, (e, w), c))(seeds)

@@ -350,6 +350,8 @@ then does not match the returned score.
 These calls use the slower recorded graph:
 
 - selective checkpoints;
+- checkpoints with `determinism_check="none"`, because PyTorch then does not compare what
+  the two passes save;
 - a checkpoint inside another checkpoint, inside `torch.autograd.graph.save_on_cpu`
   or other saved-tensor hooks, or whose forward pass runs under forward mode or a
   `torch.func` transform;
@@ -627,10 +629,10 @@ region calls our scores. Two known triggers are a checkpoint nested inside
 another, and a gradient penalty inside the region that differentiates at a
 detached point. Other regions may trigger it too. Upgrading does not avoid this:
 we reproduced wrong values from 2.5 to 2.16. Neither `determinism_check` nor
-`set_checkpoint_early_stop(False)` guards against every case. Where a CPU checkpoint uses
-our adjoint, our example of the second trigger raises a `CheckpointError` instead of
-returning a wrong value. With `determinism_check="none"` some one-sample clips still
-return one. Plain backward gave
+`set_checkpoint_early_stop(False)` guards against every case. Our [CPU checkpoints](filterbank.md#checkpoints) do not
+change this: both examples return the same wrong values with the adjoint as with the recorded
+graph. We raise a `CheckpointError` where we see that the two passes of such a checkpoint
+differentiate a score differently and backward still needs its tensors. Plain backward gave
 the right gradient in every case we tried. So did
 `torch.autograd.forward_ad.dual_level` around the backward pass, with the
 gradient taken by `torch.autograd.grad`; do not use `.backward()` there. We add

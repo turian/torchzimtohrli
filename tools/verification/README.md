@@ -154,7 +154,9 @@ non-reentrant checkpoint, and list the graph nodes of each run. An optional argu
 such as `cuda:0` selects a GPU. The checkpoint stands alone, with no other hook around
 it. The node names show whether it used the recorded graph, as up to 0.9.7, or the
 hand-written pass. On CPU we also return the `torch.func.jvp` of each gradient in a factor
-on its weights, with `create_graph=True`, or the name of the error. The verifier derives
+on its weights, with `create_graph=True`, or the name of the error. A last CPU checkpoint
+takes the same gradient at a leaf that its own region makes. We read that gradient through
+`torch.func.jvp` over the backward pass. The verifier derives
 the expected gradient itself.
 
 ## Observe the CUDA gradient kernels

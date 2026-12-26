@@ -131,7 +131,7 @@ def test_checkpointed_work_after_the_score_keeps_its_gradient(monkeypatch, fault
     w, seeds = torch.tensor(0.8, requires_grad=True), torch.tensor([1.0, -2.0])
     loss = torch.utils.checkpoint.checkpoint(
         lambda p, w: zimtohrli(p, target) + w.sin(), preds, w,
-        use_reentrant=False, determinism_check="none",
+        use_reentrant=False, determinism_check="none" if fault else "default",
     )
     try:
         grads = torch.func.vmap(lambda c: torch.autograd.grad(loss, w, c)[0])(seeds)

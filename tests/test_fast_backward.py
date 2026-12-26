@@ -275,6 +275,12 @@ def _by_jacfwd(out, wrt, seeds):
     return torch.stack([c * row for c in seeds])
 
 
+def _by_jvp(out, wrt, seeds):
+    one = torch.tensor(1.0)
+    row = torch.func.jvp(lambda c: torch.autograd.grad(out, wrt, c)[0], (one,), (one,))[1]
+    return torch.stack([c * row for c in seeds])
+
+
 def _random_pair(shape):
     gen = torch.Generator().manual_seed(3)
     reference = torch.rand(shape, generator=gen) * 1.6 - 0.8
@@ -300,8 +306,8 @@ REGIONS = {
 }
 
 
-def _region_gradients(monkeypatch, region, shape, pullback, early_stop=True):
-    """Gradients through an unchecked checkpoint, then through the recorded graph."""
+def _region_gradients(monkeypatch, region, shape, pullback, early_stop=True, check="default"):
+    """Gradients through a checkpoint, then through the recorded graph."""
     function, weights, operand = REGIONS[region]
     reference, estimate = _random_pair(shape)
     e = estimate.requires_grad_()
@@ -314,7 +320,7 @@ def _region_gradients(monkeypatch, region, shape, pullback, early_stop=True):
     with set_checkpoint_early_stop(early_stop):
         out = checkpoint(
             lambda e, w: function(reference, e, w), e, w,
-            use_reentrant=False, determinism_check="none",
+            use_reentrant=False, determinism_check=check,
         )
         return pullback(out, wrt, seeds), torch.stack(rows)
 
@@ -332,14 +338,15 @@ def test_checkpointed_regions_match_inside_vmap(monkeypatch, region, shape, earl
 @transforms_under_hooks
 @pytest.mark.parametrize("pullback", [_by_vmap, _by_jacfwd])
 def test_a_checkpoint_that_sees_two_paths_gives_a_wrong_gradient(monkeypatch, pullback):
-    call = lambda: _region_gradients(monkeypatch, "scalar weight after", (1, 1, 300), pullback)
-    actual, expected = call()
+    call = lambda check: _region_gradients(
+        monkeypatch, "scalar weight after", (1, 1, 300), pullback, check=check)
+    actual, expected = call("default")
     assert torch.equal(actual, expected)
     # Without the hook test, the checkpoint sees what we save. A recomputation
     # inside a transform uses the recorded graph and the forward does not, so
-    # this region fails silently.
+    # this region fails silently unless PyTorch compares the shapes.
     monkeypatch.setattr(_resonator, "_saved_tensors_hooks_active", lambda: False)
-    actual, expected = call()
+    actual, expected = call("none")
     assert (actual - expected).abs().amax() > 1e-2
 
 
@@ -350,7 +357,7 @@ def _penalty_gradients(pullback):
     seeds = torch.tensor([1.0, -2.0])
     rows = torch.stack([torch.autograd.grad(out, e, c, retain_graph=True)[0] for c in seeds])
     out = checkpoint(
-        lambda e: _penalty(reference, e), e, use_reentrant=False, determinism_check="none")
+        lambda e: _penalty(reference, e), e, use_reentrant=False)
     return pullback(out, e, seeds), rows
 
 
@@ -382,8 +389,7 @@ def test_a_gradient_penalty_works_in_a_surrounded_checkpoint(monkeypatch, outer,
     reference, estimate = _random_pair((1, 1, 300))
     e, w = estimate.requires_grad_(), torch.tensor(0.2, requires_grad=True)
     region = lambda e, w: _penalty(reference, e) * w.sin()
-    inner = lambda e, w: checkpoint(
-        region, e, w, use_reentrant=False, determinism_check="none")
+    inner = lambda e, w: checkpoint(region, e, w, use_reentrant=False)
     seeds = torch.tensor([1.0, -2.0])
     with monkeypatch.context() as patch:
         _recorded(patch)
@@ -392,7 +398,7 @@ def test_a_gradient_penalty_works_in_a_surrounded_checkpoint(monkeypatch, outer,
 
     def call():
         if outer == "checkpoint":
-            out = checkpoint(inner, e, w, use_reentrant=False, determinism_check="none")
+            out = checkpoint(inner, e, w, use_reentrant=False)
         else:
             with torch.autograd.graph.save_on_cpu():
                 out = inner(e, w)
@@ -403,16 +409,81 @@ def test_a_gradient_penalty_works_in_a_surrounded_checkpoint(monkeypatch, outer,
 
 
 @pytest.mark.skipif(not HAS_NESTING_FIX, reason="these versions keep the recorded graph")
-def test_a_recomputation_that_changes_path_is_noticed(monkeypatch):
-    # We know of no such call, so we force the forward pass onto the other path.
-    # The checkpoint sees what the adjoints save, so it compares the two passes.
+@pytest.mark.parametrize("records", ["forward", "recomputation"])
+def test_a_recomputation_that_changes_path_is_refused(monkeypatch, records):
+    # We force one pass onto the other path.
     reference, estimate = _random_pair((1, 1, 64))
-    e = estimate.requires_grad_()
-    with monkeypatch.context() as patch:
-        _recorded(patch)
-        out = checkpoint(distance_batch, reference, e, use_reentrant=False)
-    with pytest.raises(CheckpointError):
-        out.sum().backward()
+    e, w = estimate.requires_grad_(), torch.tensor(0.7, requires_grad=True)
+    score = lambda e: distance_batch(reference, e).sum()
+
+    def gradient(region):
+        with monkeypatch.context() as patch:
+            if records == "forward":
+                _recorded(patch)
+            out = _checkpoint(region, e, w)
+        with monkeypatch.context() as patch:
+            if records == "recomputation":
+                _recorded(patch)
+            return torch.autograd.grad(out, w)[0]
+
+    with pytest.raises(CheckpointError, match="in another way than its forward pass"):
+        gradient(OWN_LEAVES["gradient norm"](score))
+    if records == "recomputation":
+        # Backward needs nothing from this score on, so the difference does no harm.
+        assert torch.equal(gradient(lambda e, w: (w.sin(), score(e))[0]), w.detach().cos())
+        # Without our comparison PyTorch pairs the wrong tensors and says nothing.
+        monkeypatch.setattr(_resonator, "_compare_passes", lambda saves: None)
+        wrong = gradient(OWN_LEAVES["gradient norm"](score))
+        right = torch.autograd.grad(OWN_LEAVES["gradient norm"](score)(e, w), w)[0]
+        assert _error(wrong, right) > 0.5
+
+
+def _own_leaf(value):
+    # PyTorch refuses requires_grad_() inside a transform, but not this.
+    leaf = value.detach()
+    leaf.requires_grad = True
+    return leaf
+
+
+def _slope(score, value):
+    leaf = _own_leaf(value)
+    return torch.autograd.grad(score(leaf), leaf)[0]
+
+
+def _slope_at_zero(score, value):
+    shift = torch.zeros_like(value, requires_grad=True)
+    return torch.autograd.grad(score(value + shift), shift)[0]
+
+
+# Regions that differentiate the score at a leaf of their own, without create_graph.
+OWN_LEAVES = {
+    "gradient norm": lambda score: lambda e, w: w * _slope(score, e).norm(),
+    "added leaf": lambda score: lambda e, w: w * _slope_at_zero(score, e.detach()).norm(),
+    "attack, then score": lambda score: lambda e, w: score(e * w + 0.01 * _slope(score, e).sign()),
+    "slope not used": lambda score: lambda e, w: (_slope(score, e), (w * e).sin().sum())[1],
+    # The first score decides that the checkpoint uses the adjoint, before any transform.
+    "inside jvp": lambda score: lambda e, w: w * score(e) + torch.func.jvp(
+        lambda w: w * _slope(score, e).norm(), (w,), (torch.ones_like(w),))[0],
+}
+
+
+@transforms_under_hooks
+@pytest.mark.parametrize("check", ["default", "none"])
+@pytest.mark.parametrize("pullback", [_by_vmap, _by_jacfwd, _by_jvp])
+@pytest.mark.parametrize("region", OWN_LEAVES)
+def test_a_region_may_differentiate_at_its_own_leaf(monkeypatch, region, pullback, check):
+    # torch.func.jvp over the backward pass wraps the recomputed leaf, and the wrapper
+    # needs the gradient. The adjoint must take it, or the two passes differ.
+    reference, estimate = _random_pair((1, 1, 64))
+    function = OWN_LEAVES[region](lambda e: distance_batch(reference, e).sum())
+    e, w = estimate.requires_grad_(), torch.tensor(0.7, requires_grad=True)
+    expected = torch.autograd.grad(function(e, w), w)[0]
+    calls = _count_adjoints(monkeypatch)
+    out = checkpoint(function, e, w, use_reentrant=False, determinism_check=check)
+    forward = len(calls)
+    actual = pullback(out, w, torch.tensor([1.0, -2.0]))
+    assert expected and torch.allclose(actual, torch.stack([expected, -2 * expected]), rtol=1e-6, atol=0)
+    assert (forward > 0) == (len(calls) > forward) == (HAS_NESTING_FIX and check == "default")
 
 
 @pytest.mark.parametrize("operand", ["e", "w"])
@@ -486,7 +557,7 @@ def test_a_score_around_a_nested_checkpoint_keeps_the_recorded_outcome(
 
     calls = _count_adjoints(monkeypatch)
     actual = outcome()
-    assert bool(calls) is HAS_NESTING_FIX
+    assert bool(calls) is (HAS_NESTING_FIX and check == "default")
     monkeypatch.setattr(_resonator, "_CHECKPOINT_ADJOINT", False)
     expected = outcome()
     assert (actual is None) == (expected is None)
@@ -512,6 +583,11 @@ def test_checkpoints_use_the_adjoint_exactly_with_the_nesting_fix(monkeypatch):
     forward = len(calls)
     out.sum().backward()
     assert (forward > 0) == (len(calls) > forward) == HAS_NESTING_FIX
+    # Without PyTorch's comparison of shapes we keep the recorded graph.
+    calls.clear()
+    checkpoint(
+        distance_batch, reference, e, use_reentrant=False, determinism_check="none").sum().backward()
+    assert not calls
 
 
 def test_importing_the_package_loads_no_slow_torch_module():
@@ -546,7 +622,7 @@ def _keep(region, *args, saved=None):
             else checkpointing.CheckpointPolicy.PREFER_RECOMPUTE)
         options["context_fn"] = lambda: checkpointing.create_selective_checkpoint_contexts(policy)
     return checkpoint(
-        region, *args, use_reentrant=False, determinism_check="none", **options)
+        region, *args, use_reentrant=False, **options)
 
 
 # PyTorch refuses a gradient penalty when the policy saves mul or stack.
@@ -714,7 +790,7 @@ def test_short_checkpointed_scores_match_inside_vmap(monkeypatch, batch, channel
         _recorded(patch)
         out = score(e)
         rows = [torch.autograd.grad(out, e, c, retain_graph=True)[0] for c in seeds]
-    out = checkpoint(score, e, use_reentrant=False, determinism_check="none")
+    out = checkpoint(score, e, use_reentrant=False)
     assert torch.equal(_by_vmap(out, e, seeds), torch.stack(rows))
 
 
@@ -967,6 +1043,9 @@ CROSS = {
     "inner jvp": lambda score, e, w: _inner_jvp(score, e) * w,
     "inner dual": lambda score, e, w: _inner_dual(score, e) * w,
     "inner vmap": lambda score, e, w: _inner_vmap(score, e) * w + w.sin(),
+    "own leaf": lambda score, e, w: score(e * w + 0.01 * _slope(score, e).sign()),
+    # Two levels of the transform need this gradient, so PyTorch saves twice and refuses.
+    "own leaf and operand": lambda score, e, w: (_slope_at_zero(score, e) * e).sum() * w,
 }
 
 
