@@ -18,7 +18,8 @@ from torch import Tensor
 
 from . import _filterbank, _resonator
 from ._inputs import (
-    _compiler_disable, _is_functorch_wrapped, _needs_grad, check_extent, check_recorded,
+    _compiler_disable, _is_functorch_wrapped, _needs_grad, _outside_functionalize, check_extent,
+    check_recorded,
 )
 
 # One thread per output sample. Preserve the four groups of eight products,
@@ -608,6 +609,30 @@ def _bind_context(device: torch.device) -> None:
         torch.cuda.Event().record(torch.cuda.current_stream(device))
 
 
+def _has_memory(tensor: Tensor) -> bool:
+    """Whether a kernel can read this tensor. We ask the storage, because a view adds its offset."""
+    try:
+        return tensor.untyped_storage().data_ptr() != 0
+    except RuntimeError:  # Wrappers refuse to give an address.
+        return False
+
+
+def _checked_launch(kernel):
+    """Refuse a null pointer. A kernel that reads one ends all CUDA work in the process."""
+
+    @wraps(kernel, assigned=())
+    def launch(*, args, **grid):
+        for value in args:
+            if isinstance(value, Tensor) and not _has_memory(value):
+                raise RuntimeError(
+                    "a cuda_fused kernel cannot read a tensor without memory of its own, such as one made "
+                    "inside torch.func.functionalize or a wrapper subclass; use backend='torch'"
+                )
+        return kernel(args=args, **grid)
+
+    return launch
+
+
 def _compile_kernels(
     device: torch.device, *, walk: bool = False, gradient: bool = False, nsim: bool = False
 ):
@@ -680,7 +705,7 @@ def _compile_kernels(
         _bind_context(device)
         try:
             module = _cuda_load_module(bytes(binary), names)
-            return tuple(module[name] for name in names)
+            return tuple(_checked_launch(module[name]) for name in names)
         except (RuntimeError, OSError) as exc:
             if isinstance(exc, _KernelLoadError) or _is_oom_error(exc):
                 raise
@@ -917,6 +942,7 @@ class _Frontend(torch.autograd.Function):
 
     @staticmethod
     @_compiler_disable
+    @_outside_functionalize
     def backward(ctx, grad_signal, grad_energy):
         pcm, signal = ctx.saved_tensors
         create_graph = torch.is_grad_enabled()

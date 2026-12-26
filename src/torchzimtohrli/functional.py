@@ -7,7 +7,9 @@ import torch
 from torch import Tensor
 
 from ._api import _compiler_disable, _score
-from ._inputs import _autocast_disabled, _check_pair, _cuda_device_guard, _is_vmap_tensor
+from ._inputs import (
+    _autocast_disabled, _check_pair, _cuda_device_guard, _is_vmap_tensor, _outside_functionalize,
+)
 from ._nsim import reduce_channels
 from ._perceptual import _BLOCK
 
@@ -270,6 +272,7 @@ def _prepare_waveforms(preds: Tensor, target: Tensor, fs: int) -> tuple[Tensor, 
 
 
 @_compiler_disable
+@_outside_functionalize
 def zimtohrli(
     preds: Tensor,
     target: Tensor,
@@ -343,6 +346,7 @@ def zimtohrli_details(
 
 
 @_compiler_disable
+@_outside_functionalize
 def zimtohrli_details(
     *,
     reference: Tensor,

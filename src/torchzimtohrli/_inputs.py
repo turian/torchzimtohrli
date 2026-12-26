@@ -20,6 +20,7 @@ _MAX_RECORDED_LANE_SAMPLES = 16_384
 _is_functorch_wrapped = getattr(torch._C._functorch, "is_functorch_wrapped_tensor", lambda _: False)
 _is_batched = getattr(torch._C._functorch, "is_batchedtensor", lambda _: False)
 _get_unwrapped = getattr(torch._C._functorch, "get_unwrapped", lambda _: None)
+_transform_levels = getattr(torch._C._functorch, "get_interpreter_stack", lambda: None)
 
 
 _COMPILE_DISABLE_REASON = (
@@ -113,6 +114,36 @@ def _compiler_disable(fn):
     wrapper._torchdynamo_disable_msg = _COMPILE_DISABLE_REASON  # type: ignore[attr-defined]
     wrapper._torchdynamo_disable_recursive = True  # type: ignore[attr-defined]
     return wrapper
+
+
+def _outside_functionalize(fn):
+    """Give plain tensors inside torch.func.functionalize the same result as outside it.
+
+    There, PyTorch wraps each tensor made from Python numbers, such as our filter
+    taps. A kernel would read a wrapper as a null pointer, and PyTorch's own
+    operations fail later. We change no input, so nothing needs functionalizing,
+    and no transform follows a plain tensor. We refuse wrapped ones.
+    """
+
+    @wraps(fn)
+    def outside(*args, **kwargs):
+        levels = _transform_levels()
+        if not levels or all(level.key().name != "Functionalize" for level in levels):
+            return fn(*args, **kwargs)
+        for value in (*args, *kwargs.values()):
+            # _check_vmap has its own error for a mapped waveform.
+            if isinstance(value, Tensor) and _is_functorch_wrapped(value) and not _is_vmap_tensor(value):
+                raise RuntimeError(
+                    "torchzimtohrli cannot use a tensor that torch.func.functionalize, or a transform "
+                    "with it, wraps; score, and call backward, outside functionalize, or use the original "
+                    "waveforms inside it instead of passing them as its arguments"
+                )
+        from torch._functorch.pyfunctorch import temporarily_clear_interpreter_stack
+
+        with temporarily_clear_interpreter_stack():
+            return fn(*args, **kwargs)
+
+    return outside
 
 
 def _cuda_device_guard(device: torch.device) -> AbstractContextManager[None]:

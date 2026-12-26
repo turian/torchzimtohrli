@@ -349,7 +349,7 @@ def test_normalize_device_resolves_current_cuda_index_and_cache_keys(monkeypatch
         k0 = _cuda_fused._kernels(torch.device("cuda"))
         current = 1
         k1 = _cuda_fused._kernels(torch.device("cuda"))
-        assert k0 != k1
+        assert [k.__wrapped__ for k in k0] != [k.__wrapped__ for k in k1]
         assert loaded_devices == [0, 1]
     finally:
         _cuda_fused._kernels.cache_clear()

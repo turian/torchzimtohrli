@@ -33,6 +33,7 @@ from ._inputs import (
     _cuda_device_guard,
     _get_unwrapped,
     _is_functorch_wrapped,
+    _outside_functionalize,
 )
 from .functional import (
     _check_backend,
@@ -537,6 +538,7 @@ class Zimtohrli(Metric):
             )
 
     @_compiler_disable
+    @_outside_functionalize
     @_keeps_state_unwrapped
     def forward(self, preds: Tensor, target: Tensor) -> Tensor:
         """Reject invalid inputs before TorchMetrics resets the running totals."""
@@ -916,6 +918,7 @@ class Zimtohrli(Metric):
 
         return checked
 
+    @_outside_functionalize
     def update(self, preds: Tensor, target: Tensor) -> None:
         """Accumulate a sum and count without retaining the individual results."""
         self._check_metric_device(preds, target)
@@ -950,6 +953,7 @@ class Zimtohrli(Metric):
                     new_total = (self.total.detach() + count).clone()
                 self.sum_distance, self.total = new_sum, new_total
 
+    @_outside_functionalize
     def compute(self) -> Tensor:
         """Return the global mean as float32, or NaN when no waveforms have been observed."""
         with self._device_guard(), _autocast_disabled(self.sum_distance.device):
