@@ -196,7 +196,9 @@ Both passes must choose between the adjoint and the recorded graph alike:
 **We also compare the passes.** The forward pass lists how it differentiated each score that
 needs a gradient, and the recomputation reads the list. If an entry differs and backward
 still needs a tensor saved from there on, we raise a `CheckpointError`. We know of two kinds of
-programs that reach this error, and PyTorch refused the recorded graph in every one we tried:
+programs that reach this error. PyTorch usually refuses the recorded graph there too. Where shapes
+happen to match, it can return the right gradient for one input and silently a wrong one for
+another:
 
 - The region reads a tensor that gained a tangent only after the forward pass.
 - Forward mode runs over the backward pass, and one score mixes a leaf that the region made with

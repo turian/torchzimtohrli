@@ -635,7 +635,8 @@ graph. We raise a `CheckpointError` where we see that the two passes of such a c
 differentiate a score differently and backward still needs its tensors. Plain backward gave
 the right gradient in every case we tried. So did
 `torch.autograd.forward_ad.dual_level` around the backward pass, with the
-gradient taken by `torch.autograd.grad`; do not use `.backward()` there. We cannot
+gradient taken by `torch.autograd.grad`; do not use `.backward()` there. One case can still be
+silently wrong: the region reads a tensor that gained its tangent after the forward pass. We cannot
 refuse every such call, because a score cannot tell whether forward mode will
 follow, and an affected checkpoint need not call torchzimtohrli.
 [`tests/test_runtime_compat.py`](../tests/test_runtime_compat.py) pins one
