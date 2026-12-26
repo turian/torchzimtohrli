@@ -3,7 +3,7 @@
 **torchzimtohrli implements the Zimtohrli full-reference psychoacoustic dissimilarity score in native PyTorch.**
 For inputs shaped `[..., time]`, `zimtohrli(preds, target)` returns one lower-is-closer `float32` score per waveform pair, shaped `[...]` on the input device.
 It supports GPU-accelerated batch scoring and experimental [backpropagation](#what-changes-for-training).
-See the [0.9.6 hardware and dependency matrix](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md)
+See the [0.9.7 hardware and dependency matrix](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md)
 for the tested CPU, CUDA and multi-GPU configurations.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
@@ -99,7 +99,7 @@ maps the 0.9.3 call forms to their 0.9.4 replacements.
 
 ## What we plan to keep stable in 1.x
 
-We propose to keep the [published 0.9.6 API](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.6)
+We propose to keep the [published 0.9.7 API](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.7)
 for scoring. The [compatibility policy](https://github.com/turian/torchzimtohrli/blob/main/COMPATIBILITY.md)
 starts at 1.0.0. It covers documented top-level calls and result fields.
 Internal modules can change in any release.
@@ -200,12 +200,12 @@ and executable tests to find discrepancies between the paper,
 Google’s reference code, and downstream practitioner assumptions (such as
 whether the dissimilarity score satisfies mathematical metric axioms).
 
-For [the published 0.9.6 files](https://pypi.org/project/torchzimtohrli/0.9.6/#files),
-we compared [210 ODAQ trials against Google’s reference](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-8083806603).
+For [the published 0.9.7 files](https://pypi.org/project/torchzimtohrli/0.9.7/#files),
+we compared [210 ODAQ trials against Google’s reference](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-8089339804).
 The largest absolute differences on CPU and CUDA were 2⁻²⁴ per channel and
-3.09 × 10⁻⁸ for stereo RMS. We [reinstalled both files from PyPI](https://github.com/turian/torch2fmodel/issues/635#issuecomment-8085008768)
+3.09 × 10⁻⁸ for stereo RMS. We [reinstalled both files from PyPI](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8089464833)
 and ran the tensor and WAV examples. We report
-[the paired verification results](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.6)
+[the paired verification results](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.7)
 separately from the training limits below.
 
 ### Known limitations of torchzimtohrli

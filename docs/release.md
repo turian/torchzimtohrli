@@ -2,8 +2,8 @@
 
 ## Scope
 
-[0.9.6](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.6) is published, along with its
-[paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.6). We follow this guide for the next release.
+[0.9.7](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.7) is published, along with its
+[paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.7). We follow this guide for the next release.
 CI discards its archives. Public release needs a retained wheel and sdist, independent [artifact qualification](https://github.com/turian/verifyzimtohrli/issues/9) and owner approval on [the release tracking issue](https://github.com/turian/torchzimtohrli/issues/12).
 
 ## Which CUDA kernels do we ship?
@@ -23,14 +23,14 @@ for matching version tags, worker timing, evidence and approvals.
 We bump the version in three steps so the installed-tie cross-check stays green.
 
 1. **verifyzimtohrli first.** We bump `Cargo.toml`, `Cargo.lock`,
-   `lakefile.toml` and `CITATION.cff`. `src/bin/tie.rs`, `src/bin/candidate.rs`
+   `fuzz/Cargo.lock`, `lakefile.toml` and `CITATION.cff`. `src/bin/tie.rs`, `src/bin/candidate.rs`
    and `scripts/check_permissions.rs` accept the crate version on their own.
    In each we add the outgoing version as a literal, because the bump
    otherwise drops support for it. We also add it to the two `matches!` in
    `candidate.rs` and to `VERSIONS` in `scripts/gpu_sweep/capabilities.rs`, or we
-   would stop opening its published archives. We add its digests to `PUBLISHED`
-   in `check_permissions.rs` and extend the download loop in `candidate.yml`. We update the version cases in
-   `tests/tie.rs`, `tests/candidate.rs` and `tests/permissions.rs`.
+   would stop opening its published archives. We update the version cases in
+   `tests/tie.rs`, `tests/candidate.rs`, `tests/permissions.rs` and
+   `tests/application.rs`.
 2. **torchzimtohrli second.** We pin the merged verifyzimtohrli commit in
    [the CI workflow](../.github/workflows/ci.yml) and bump these places in the
    same change.
@@ -45,9 +45,14 @@ We bump the version in three steps so the installed-tie cross-check stays green.
      `tests/test_installed_tie.py`, `tests/test_publish.py` and
      `tests/test_release.py`.
 3. **After publication.** The [installed-gradient check](https://github.com/turian/verifyzimtohrli/blob/main/src/bin/installed-gradient.rs)
-   names one published wheel by version and SHA-256, and its
+   and the [score laws](https://github.com/turian/verifyzimtohrli/blob/main/src/bin/score-laws.rs)
+   each name one published wheel by version and SHA-256. Their
    [workflow](https://github.com/turian/verifyzimtohrli/blob/main/.github/workflows/pinned-claims.yml)
-   downloads that wheel from PyPI. We move both to the new wheel. We then
+   downloads that wheel from PyPI, [their lanes](https://github.com/turian/verifyzimtohrli/blob/main/.github/wheel-claims.mk)
+   name its file, and the [checkpoint claim](https://github.com/turian/verifyzimtohrli/blob/main/.github/workflows/metric-subclass.yml)
+   downloads it too. We move them all to the new wheel and keep the older wheels that must
+   show a known failure. We add the new digests to `PUBLISHED` in `check_permissions.rs`
+   and extend the download loop in `candidate.yml`. We then
    update the [support matrix](support-matrix.md), README, `docs/omnibus.md`
    and `docs/packaging.md` with the published links and results.
 
