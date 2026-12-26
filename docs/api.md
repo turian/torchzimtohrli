@@ -311,8 +311,9 @@ input carries a forward-mode AD tangent (`torch.func.jvp`, `torch.func.jacfwd`,
 and `torch.inference_mode()`), we additionally limit `B*C*T`.
 Ordinary first-order reverse mode through the [CPU adjoint](filterbank.md#cpu-backward)
 or the [CUDA gradient kernels](filterbank.md#cuda-backward) allows 960,000, ten
-seconds of one stereo pair. Every derivative that PyTorch records operation by
-operation allows 16,384: `torch.func`, forward mode, saved-tensor hooks,
+seconds of one stereo pair. So does a CPU checkpoint that uses the adjoint (see below).
+Every derivative that PyTorch records operation by
+operation allows 16,384: `torch.func`, forward mode, other saved-tensor hooks,
 `create_graph=True`, `backend="torch"` on CUDA, batched cotangents on CUDA, and
 CUDA without the kernels. We refuse these before scoring, except that
 `create_graph=True` and batched cotangents are unknown until backward and raise there.
@@ -335,12 +336,34 @@ channel lanes are independent to the bit, we compute per-example gradients in
 one backward pass through `zimtohrli(preds, target).sum()` (or
 `zimtohrli(preds, target, channel_dim=-2).sum()`).
 
-Inside any saved-tensor hook, including non-reentrant
-`torch.utils.checkpoint.checkpoint` and `torch.autograd.graph.save_on_cpu`, we
-use the graph that PyTorch records. A checkpoint therefore takes the same path
-in its forward pass and its recomputation. These calls do not get the speed or
-memory savings of the [CPU adjoint](filterbank.md#cpu-backward) or the speed of
-the [CUDA gradient kernels](filterbank.md#cuda-backward).
+On PyTorch 2.12 and later, a non-reentrant `torch.utils.checkpoint.checkpoint` on
+CPU uses the [CPU adjoint](filterbank.md#cpu-backward) for checkpointed scores.
+Inside our two filters the checkpoint then saves one tensor per score instead of
+several for every sample. [We explain](filterbank.md#checkpoints) how both of its
+passes stay on the same path.
+
+If a waveform changes between the two passes, for example through a random draw
+with `preserve_rng_state=False` or a parameter update before backward, the
+gradient belongs to the recomputed waveform, as with any PyTorch operation. It
+then does not match the returned score.
+
+These calls use the slower recorded graph:
+
+- selective checkpoints;
+- checkpoints with `determinism_check="none"`, because PyTorch then does not compare what
+  the two passes save;
+- a checkpoint inside another checkpoint, inside `torch.autograd.graph.save_on_cpu`
+  or other saved-tensor hooks, or whose forward pass runs under forward mode or a
+  `torch.func` transform;
+- scores directly under saved-tensor hooks;
+- every checkpoint before PyTorch 2.12;
+- every CUDA checkpoint, which therefore does not use the faster
+  [CUDA gradient kernels](filterbank.md#cuda-backward).
+
+We keep the recorded graph there because PyTorch itself can return a wrong gradient when
+hooks surround a checkpoint and [forward mode runs over its backward
+pass](#mixed-precision-collections-and-distributed-training). A different graph would change which of those cases
+raise an error.
 
 The `B*C*T <= 16,384` cap on recorded derivatives bounds only **primal input elements** for a
 single first-order forward or reverse pass. Dense transforms (`jacrev`,
@@ -606,11 +629,15 @@ region calls our scores. Two known triggers are a checkpoint nested inside
 another, and a gradient penalty inside the region that differentiates at a
 detached point. Other regions may trigger it too. Upgrading does not avoid this:
 we reproduced wrong values from 2.5 to 2.16. Neither `determinism_check` nor
-`set_checkpoint_early_stop(False)` guards against every case. Plain backward gave
+`set_checkpoint_early_stop(False)` guards against every case. Our [CPU checkpoints](filterbank.md#checkpoints) do not
+change this: both examples return the same wrong values with the adjoint as with the recorded
+graph. We raise a `CheckpointError` where we see that the two passes of such a checkpoint
+differentiate a score differently and backward still needs its tensors. Plain backward gave
 the right gradient in every case we tried. So did
 `torch.autograd.forward_ad.dual_level` around the backward pass, with the
-gradient taken by `torch.autograd.grad`; do not use `.backward()` there. We add
-no error of our own, because a score cannot tell whether forward mode will
+gradient taken by `torch.autograd.grad`; do not use `.backward()` there. One case can still be
+silently wrong: the region reads a tensor that gained its tangent after the forward pass. We cannot
+refuse every such call, because a score cannot tell whether forward mode will
 follow, and an affected checkpoint need not call torchzimtohrli.
 [`tests/test_runtime_compat.py`](../tests/test_runtime_compat.py) pins one
 example of each trigger.

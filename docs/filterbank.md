@@ -109,17 +109,17 @@ Recording every small tensor operation dominated the cost of a CPU gradient.
 For ordinary reverse mode on CPU we now record each filter as one graph node.
 The forward operations are unchanged. We keep only the injected phase and the
 third accumulator at each sample, then run the transposed recurrence backward
-in time. The resonator is linear, so its adjoint reads no saved state. We save
-its inputs only to rebuild the graph for `create_graph=True`. We accumulate in
+in time. The resonator is linear, so its adjoint reads and saves nothing. We accumulate in
 autograd's order, and on our signals the first derivatives agree
 [bit for bit](../tests/test_fast_backward.py) with the recorded graph. The
 tests plant a dropped carry, a lost overlap, a missing decay and reversed
 operands in the adjoint, and reject each one.
 
-With `create_graph=True`, forward-mode tangents, `torch.func` transforms,
-saved-tensor hooks or eager CUDA calls we differentiate the original operations.
-Checkpointed scores therefore gain nothing: a non-reentrant checkpoint matches
-saved tensors by position, so its two passes must record the same operations.
+With `create_graph=True` PyTorch differentiates the adjoint's own operations, so
+second derivatives, and `torch.func.jvp` or `torch.func.grad` over such a backward
+pass, work as well. For forward-mode tangents, `torch.func` transforms or eager
+CUDA calls we differentiate the original operations. Some
+[checkpoints](#checkpoints) and all other saved-tensor hooks do the same.
 We also use the recorded graph for every call if PyTorch drops either private
 function that we use to detect transforms, so gradients stay right but slower, and
 [the lower limit](api.md#errors-and-development-limits) applies.
@@ -155,6 +155,93 @@ machines. Across five boxes, the long mono pair gave 2.0 to 2.9.
 For the long mono pair only, resident memory grew by a median of 272 MiB before
 backward with the recorded graph and 73 MiB with the adjoint. The serial
 forward loop is now the largest cost for long lanes.
+
+### Checkpoints
+
+A non-reentrant checkpoint matches saved tensors by position. If its forward and
+its recomputation save different tensors, it can return a wrong gradient silently,
+even for work after the score. Inside a CPU checkpoint, with PyTorch 2.12 or
+later, the filterbank adjoint saves only its drive, where the checkpoint sees it, and
+the resonator saves nothing. We run the
+filterbank again during backward, so the checkpoint records no per-sample tape while the
+region runs. Backward then rebuilds the tape for the whole clip, one score at a time. **For
+one score at the 960,000-sample limit a checkpoint therefore saves almost no peak memory.** In
+one run on a stereo clip of 480,000 samples per channel, peak resident memory grew by 3,207 MiB
+with a checkpoint and by 3,316 MiB without one, and the call took 100 s instead of 70 s.
+
+PyTorch does the matching. A score without gradients saves nothing, and each
+backward pass reads its own recomputation. If a waveform changes between the two
+passes, through a rounding difference, a random draw or a changed parameter, the
+adjoints read the recomputed tensors, as the recorded graph does. With
+`create_graph=True` they do not call `torch.autograd.grad` themselves. That would start a
+second backward pass, for which the checkpoint recomputes its region again, and a region
+that draws random numbers would then mix two draws in one gradient.
+
+Both passes must choose between the adjoint and the recorded graph alike:
+
+- The forward pass decides whether the checkpoint uses the adjoints and stores
+  its choice there. It does so only if nothing surrounds the checkpoint: no other
+  checkpoint, saved-tensor hook, `torch.func` transform, forward mode or dispatch
+  mode. PyTorch must also compare the shapes that both passes save, so
+  `determinism_check="none"` keeps the recorded graph. So do selective checkpoints and all
+  other saved-tensor hooks.
+- Within such a checkpoint, only the operands decide. A score under `jvp` or
+  `dual_level` inside the region has a tangent in both passes and is recorded in
+  both. `torch.func.jvp` or `jacfwd` over the backward pass wraps the recomputed
+  operands without giving them a tangent. If the wrapper needs no gradient, we remove it. If the
+  region made a leaf of its own, for example to weight a loss by a gradient norm, the
+  wrapper holds that leaf's gradient, and we apply the adjoint to the wrapper itself. `vmap` over
+  the backward pass maps none of the waveforms.
+
+**We also compare the passes.** The forward pass lists how it differentiated each score that
+needs a gradient, and the recomputation reads the list. If an entry differs and backward
+still needs a tensor saved from there on, we raise a `CheckpointError`. We know of two kinds of
+programs that reach this error. PyTorch usually refuses the recorded graph there too. Where shapes
+happen to match, it can return the right gradient for one input and silently a wrong one for
+another:
+
+- The region reads a tensor that gained a tangent only after the forward pass.
+- Forward mode runs over the backward pass, and one score mixes a leaf that the region made with
+  a tensor that already needs a gradient. PyTorch then saves many tensors twice.
+
+[Tests](../tests/test_fast_backward.py) compare checkpointed calls with the same
+checkpoint around the recorded graph, over several regions and ways of pulling
+back, with estimates that change between the passes.
+
+Before 2.12, forward mode recomputes some nested checkpoints with the wrong saved
+tensors, in PyTorch alone too, and saving other tensors than the recorded graph
+turned one such error into a wrong gradient. We therefore keep the recorded graph
+in every checkpoint on those versions. PyTorch 2.12 did not fix all such errors;
+see [the limits we document](api.md) for nested checkpoints and gradient
+penalties under forward mode.
+
+We compared 15,139 random programs with 0.9.7 on five PyTorch versions from 2.12.0 to
+2.16.0, and 7,166 of them used the adjoints. They mixed scores, penalties, leaves made
+in the region, nesting, hooks, transforms and random draws. We found none that 0.9.7 gets right
+and this code does not. The same search finds such programs in a version that chose its path
+differently for a wrapped leaf. This is a search, not a proof.
+
+We timed forward plus backward inside one non-reentrant checkpoint on one core of a shared
+Modal machine, with one thread and PyTorch 2.14.1. We report the median of ten fresh
+processes, alternating between 0.9.7 (recorded) and this code (adjoint), and the growth in
+peak resident memory after a warm-up on eight samples. All gradients had the same bits:
+
+| Batch, channels, samples | Recorded ms | Adjoint ms | Ratio | Recorded MiB | Adjoint MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1, 1, 16,384 | 7,580 | 2,168 | 3.50 | 620 | 71 |
+| 1, 2, 8,192 | 4,071 | 1,367 | 2.98 | 344 | 57 |
+| 2, 2, 4,096 | 2,165 | 747 | 2.90 | 256 | 56 |
+| 4, 2, 2,048 | 1,314 | 402 | 3.26 | 269 | 56 |
+| 8, 2, 1,024 | 869 | 274 | 3.17 | 204 | 57 |
+| 16, 1, 1,024 | 900 | 282 | 3.19 | 238 | 57 |
+| 32, 1, 512 | 647 | 218 | 2.97 | 260 | 60 |
+
+Second derivatives gained as well, because the adjoint's own operations record a smaller
+graph than a replay of the filters. The gradient of a gradient's squared norm at 16,384
+samples fell from 28.7 s to 10.3 s inside a checkpoint and from 20.8 s to 9.3 s outside
+one (medians of six), with about half the memory growth.
+
+Reentrant checkpoints already used the adjoint, and their times did not change.
 
 ## CUDA backward
 

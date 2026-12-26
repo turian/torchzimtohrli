@@ -18,7 +18,7 @@ from ._inputs import (
 )
 from ._nsim import nsim, reduce_channels
 from ._perceptual import perceptual, scale_pair
-from ._resonator import _plain_reverse, drive
+from ._resonator import _adjoint_operands, drive
 
 
 @dataclass(frozen=True)
@@ -126,7 +126,7 @@ def _score(
             else:
                 del combined
         if backend == "torch":
-            if _needs_grad(combined) and not _plain_reverse(combined):
+            if _needs_grad(combined) and _adjoint_operands(combined) is None:
                 check_recorded(reference.numel())
             signal = drive(combined, chunk_size=chunk_size)
             del combined

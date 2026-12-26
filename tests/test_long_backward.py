@@ -147,33 +147,45 @@ def test_clips_above_the_ceiling_are_refused_not_silently_scored(shape, samples)
             call()
 
 
+def _offloaded(score, e):
+    with torch.autograd.graph.save_on_cpu():
+        return score(e)
+
+
 def test_long_recorded_derivatives_are_refused():
     # Zeros keep the only scored call cheap; each refusal comes before recording.
     samples = 16_385
     target, tangent = torch.zeros(samples), torch.ones(samples)
     preds = target.clone().requires_grad_()
     score = lambda e: zimtohrli(e, target)  # noqa: E731
+    keep = lambda f: lambda e: torch.utils.checkpoint.checkpoint(f, e, use_reentrant=False)  # noqa: E731
     calls = {
-        "checkpoint": lambda: torch.utils.checkpoint.checkpoint(score, preds, use_reentrant=False),
+        "nested checkpoints": lambda: keep(keep(score))(preds),
+        "save_on_cpu": lambda: _offloaded(score, preds),
         "torch.func": lambda: torch.func.grad(score)(target),
         "forward mode": lambda: torch.func.jvp(score, (target,), (tangent,)),
         # The forward pass cannot know about create_graph, so backward refuses.
         "create_graph": lambda: torch.autograd.grad(score(preds), preds, create_graph=True),
     }
+    if torch.__version__ < "2.12":
+        calls["checkpoint"] = lambda: keep(score)(preds)
     for call in calls.values():
         with pytest.raises(ValueError, match=r"autograd requires B\*C\*T <= 16384 when PyTorch"):
             call()
     assert preds.grad is None
 
 
-def test_reentrant_checkpoint_matches_the_ordinary_long_gradient():
-    # Its backward replays the clip without hooks, so the adjoints serve it.
+@pytest.mark.parametrize("reentrant", [True, False])
+def test_checkpoint_matches_the_ordinary_long_gradient(reentrant):
+    # The adjoints serve both kinds. A reentrant one replays the clip without hooks.
+    if not reentrant and torch.__version__ < "2.12":
+        pytest.skip("this PyTorch keeps the recorded graph")
     reference, estimate = signals(16_385, 1)
     gradients = []
     for score in (
         lambda x: zimtohrli(x, reference),
         lambda x: torch.utils.checkpoint.checkpoint(
-            lambda e: zimtohrli(e, reference), x, use_reentrant=True
+            lambda e: zimtohrli(e, reference), x, use_reentrant=reentrant
         ),
     ):
         x = estimate.clone().requires_grad_()

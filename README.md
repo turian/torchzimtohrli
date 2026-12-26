@@ -225,7 +225,9 @@ separately from the training limits below.
   In ordinary reverse mode we accept
   [at most 960,000 primal samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits),
   or ten seconds of one stereo pair. Non-reentrant checkpoints, `torch.func`, forward mode and
-  `create_graph=True` stop at 16,384. Windows of up to 564 samples
+  `create_graph=True` stop at 16,384. After 0.9.7, on PyTorch 2.12 or later,
+  [most CPU checkpoints](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits)
+  accept the full 960,000. Windows of up to 564 samples
   emit only a single frame with zero DTW decisions (see the
   [emitted-frames table](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows)).
   Three active gradient pathologies—upward jumps on route flips, dead gradients
