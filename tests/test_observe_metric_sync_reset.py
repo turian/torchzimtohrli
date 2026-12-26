@@ -15,18 +15,18 @@ def test_observer_reports_each_sequence():
     spec.loader.exec_module(mod)
     observed = mod.observe({
         "schema": "metric-sync-reset-recipe-v1",
-        "local": {"sum": 20.0, "total": 2},
-        "other": {"sum": 70.0, "total": 1},
+        "local": {"sum": 0.5, "total": 2},
+        "other": {"sum": 1.0, "total": 1},
         "samples": 4800,
     })
     assert observed == {
-        "automatic": [30.0, 30.0],
-        "local_first": {"local": 10.0, "synced": 30.0},
-        "synced_first": {"synced": [30.0, 30.0], "unsync_error": None, "local": 10.0},
-        "interrupted_reset": {"interrupted": True, "sum": 20.0, "total": 2},
-        "interrupted_unsync": {"interrupted": True, "sum": 90.0, "total": 3},
+        "automatic": [0.5, 0.5],
+        "local_first": {"local": 0.25, "synced": 0.5},
+        "synced_first": {"synced": [0.5, 0.5], "unsync_error": None, "local": 0.25},
+        "interrupted_reset": {"interrupted": True, "sum": 0.5, "total": 2},
+        "interrupted_unsync": {"interrupted": True, "sum": 1.5, "total": 3},
         "while_synced": {
-            name: {"error": "TorchMetricsUserError", "sum": 20.0, "total": 2}
+            name: {"error": "TorchMetricsUserError", "sum": 0.5, "total": 2}
             for name in ("update", "merge_state", "load_state_dict")
         },
     }

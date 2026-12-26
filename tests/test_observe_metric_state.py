@@ -27,7 +27,7 @@ def _sample_recipe() -> dict:
                 "initial_state": None,
                 "checkpoint": {
                     "sum_distance": {"dtype": "float16", "value": 65500.0},
-                    "total": {"dtype": "int32", "value": 655},
+                    "total": {"dtype": "int32", "value": 65500},
                 },
                 "update": None,
                 "merge_into_fresh": True,
@@ -37,7 +37,7 @@ def _sample_recipe() -> dict:
                 "initial_state": None,
                 "checkpoint": {
                     "sum_distance": {"dtype": "float16", "value": 2048.0},
-                    "total": {"dtype": "int32", "value": 1000},
+                    "total": {"dtype": "int32", "value": 2048},
                 },
                 "update": {
                     "sample_rate": 48000,
