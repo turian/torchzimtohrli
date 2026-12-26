@@ -61,6 +61,26 @@ def test_binary32_allocation_can_disagree_with_emission(samples, emitted, alloca
         assert mapped[0, -1, 0].item() == pytest.approx(9.363868, abs=2e-6)
 
 
+def test_every_accepted_length_allocates_one_step_per_frame_label():
+    # Alignment windows count labels 0, 564, ... below the sample count. Scoring
+    # allocates spectrogram_steps. Recheck this before raising the input limit.
+    differ = [n for n in range(1, 816_000 + 1) if spectrogram_steps(n) != (n + 563) // 564]
+    assert differ == []
+
+
+@pytest.mark.parametrize("samples", [563, 564, 565, 1128, 1129])
+def test_window_frame_labels_match_the_allocated_steps(samples):
+    from torchzimtohrli import zimtohrli_details
+
+    signal = torch.zeros(samples)
+    signal[0] = 0.25
+    _, alignment = zimtohrli_details(reference=signal, degraded=signal, return_alignment=True)
+    for count in (1, 3):
+        windows = alignment.windows(count, clock="later")
+        assert windows.total_frames.sum(-1).tolist() == [spectrogram_steps(samples)]
+        assert torch.equal(windows.step_counts.sum(-1), alignment.lengths)
+
+
 @pytest.mark.parametrize(("samples", "wrong_count"), [(564, 2), (565, 1)])
 def test_detect_extra_flush_or_missing_tail(samples, wrong_count):
     with pytest.raises(ValueError, match="emitted frames"):

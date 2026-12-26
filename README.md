@@ -7,6 +7,24 @@ See the [0.9.5 hardware and dependency matrix](https://github.com/turian/torchzi
 for the tested CPU, CUDA and multi-GPU configurations.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
+## Upgrading from 0.9.5
+
+**0.9.6 corrects or refuses calls for which 0.9.5 could return a wrong result
+without an error.** Names, argument order and defaults stay the same. We list
+[the known cases](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md#what-did-095-get-wrong).
+These changes can affect existing code.
+
+- `torch.jit.trace` of the scorer now raises an error.
+- Before PyTorch 2.12, so does `torch.compile` around `torch.func.jacrev` or
+  `torch.func.vjp` of the score.
+- After a manual `sync()`, `compute()` no longer ends the sync. Call `unsync()`
+  before `update()`, `forward()`, `merge_state()` or `load_state_dict()`, which
+  now raise an error while the metric is synced.
+- With `dist_sync_on_step=True`, once one rank rejects a batch and carries on,
+  later steps and `compute()` raise an error on every rank.
+- 0.9.5 and earlier cannot unpickle a metric that 0.9.6 pickled. State
+  dictionaries still load.
+
 ## Upgrading from 0.9.4
 
 [0.9.5](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5) keeps
@@ -85,7 +103,7 @@ Internal modules can change in any release.
 
 **During inference, a valid score can leave the end of a recording unvisited.**
 Even equal-length inputs can have [empty time windows](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md#does-every-time-window-have-an-aligned-step).
-Releases after 0.9.5 accept `return_alignment=True` in
+From 0.9.6, we accept `return_alignment=True` in
 `zimtohrli_details` and return `(details, alignment)` in one call.
 This option is not yet part of the interface we plan to keep stable in 1.x.
 We use `alignment.windows(16, clock="reference")` for reference-time
@@ -93,8 +111,8 @@ questions. We report `step_counts` and treat empty windows as missing.
 
 > [!CAUTION]
 > **[Training remains experimental](#what-changes-for-training).** Alignment
-> can skip a changed tail entirely. Both skipped samples and similarity
-> clipping can give zero gradients. A local step can also change the path
+> can skip a changed tail entirely. Both skipped samples and exactly
+> silent estimates can give zero gradients. A local step can also change the path
 > and increase dissimilarity. We limit gradient calls to 16,384 samples per
 > input across all channels and pairs, and avoid this score as the sole loss.
 
@@ -177,6 +195,13 @@ separately from the training limits below.
 
 ### Known limitations of torchzimtohrli
 
+- **0.9.5 can return a wrong result without an error in some known cases.** They
+  involve quiet impulses on CPU, manual metric syncs, mixed metric collections,
+  one kind of second derivative and `torch.jit.trace`. With
+  `dist_sync_on_step=True`, step means are also wrong after one rank rejects a
+  batch and carries on. Before PyTorch 2.12, a compiled Jacobian can be zero. We list
+  [each case and its status](https://github.com/turian/torchzimtohrli/blob/main/docs/support-matrix.md).
+  0.9.6 corrects or refuses them, apart from the gaps that the list names.
 - **Rounding can change the alignment.** On [one 5,640-sample pair](https://github.com/turian/torchzimtohrli/issues/180),
   an earlier CPU build returned 0.00958 where Google returned 0.01363.
   Our regression checks Google’s scores and paths in both argument orders.
@@ -188,7 +213,7 @@ separately from the training limits below.
   emit only a single frame with zero DTW decisions (see the
   [emitted-frames table](https://github.com/turian/torchzimtohrli/blob/main/docs/streaming.md#backward-on-short-windows)).
   Three active gradient pathologies—upward jumps on route flips, dead gradients
-  on unvisited tails, and zero gradients at the similarity-clamp boundary—make
+  on unvisited tails, and zero gradients at exact silence—make
   torchzimtohrli unsuitable as a standalone training loss. See
   [training gradient hazards](#training-gradient-hazards-do-not-optimize-standalone).
   [Two 1,137-sample gradient checks](https://github.com/turian/torchzimtohrli/issues/8#issuecomment-7730292674)
@@ -392,7 +417,7 @@ on the same host. A single Google CPU worker was 3.8× faster at batch size 1
 (0.254 s vs. 0.967 s), and four Google CPU workers had the lower batch time at
 14 and 16 pairs.
 
-| Stereo pairs | Google CPU workers | Google CPU | PyTorch L4 | L4 audio seconds per second |
+| Stereo pairs | Google CPU workers | Google CPU time | PyTorch L4 time | L4 audio seconds per second |
 | ---: | ---: | ---: | ---: | ---: |
 | 1 | 1 | 0.254 s | 0.967 s | 8.3 |
 | 14 | 4 | 1.047 s | 1.204 s | 93.0 |
@@ -405,6 +430,12 @@ disjoint batches after a first call and a replay. We include transfers,
 validation, alignment and score retrieval. First CUDA calls took 1.66–1.81 s.
 The largest channel gap from Google was 5.96 × 10⁻⁸. These generated
 timing inputs give us no listening evidence.
+
+We give the commands for timing both scorers on one host in
+[the paired timing guide](https://github.com/turian/torchzimtohrli/blob/main/docs/paired.md).
+We track the [Google CPU timing baseline](https://github.com/turian/verifyzimtohrli/issues/92)
+and the [measurements of each scoring stage](https://github.com/turian/torchzimtohrli/issues/23)
+separately.
 
 At our 14-pair checkpoint, batched PyTorch CUDA scoring on the L4 took 1.156 s
 in one trial. Sequential batch-1 PyTorch CUDA calls on the same inputs took
@@ -514,14 +545,19 @@ profile are witnessed deterministically in
   when the estimate leads the reference, samples that feed only unvisited
   trailing estimate frames receive an exact zero derivative until a discrete
   decision (the global scaling peak or the alignment route) flips.
-- **Zero loss and dead gradient at the similarity-clamp boundary
+- **Zero loss, and in releases through 0.9.5 a dead gradient, near the reference
   ([torchzimtohrli#212](https://github.com/turian/torchzimtohrli/issues/212)):**
   Small degradations (such as a `0.1 dB` attenuation on our 4,096-sample
-  witnesses) can round pre-clamp NSIM to `1.0` in `float32`, yielding
-  dissimilarity `0.0`. On PyTorch `2.14+`, `torch.clamp(0, 1)` returns
-  subgradient `0` at `1.0` in both reverse-mode and forward-mode AD, zeroing
-  the gradient even though the pre-clamp derivative still points toward the
-  reference.
+  witnesses) can round NSIM to `1.0` in `float32`, yielding dissimilarity
+  `0.0`. Through 0.9.5 with PyTorch `2.14+`, the final `torch.clamp(0, 1)` then
+  zeroed the whole gradient without a warning. Exact NSIM never exceeds 1, so
+  later releases keep the clamped score and differentiate the unclamped
+  similarity. With RMS channel pooling, a channel that scores exactly zero
+  still gets a zero gradient.
+- **Zero gradient at exact silence:** the filterbank squares the signal, so an
+  estimate channel that is exactly silent is a stationary point with a zero
+  first derivative. Gradient descent cannot leave it, so we start from a
+  nonzero estimate.
 
 ## Psychoacoustic blind spots and cross-corpus summary
 
@@ -568,6 +604,35 @@ and non-metric behaviors inherited from Google's scorer:
   `d(x, 20 dB) + d(20 dB, 10 dB) = 0.018883 < d(x, 10 dB) = 0.023715` (`+25.6%`);
   on `tri3_gain`,
   `d(x, 0.9x) + d(0.9x, 0.5x) = 0.000346 < d(x, 0.5x) = 0.000414` (`+19.7%`).
+
+We pin four further behaviors on supplied waveforms on CPU, in
+`tests/test_blind_spots.py` in our [tests](https://github.com/turian/torchzimtohrli/tree/main/tests).
+They follow from the pinned forward profile. We have not replayed these
+waveforms through Google's scorer, and we have no listener ratings for them.
+
+- **The walk can skip most of the reference:** the alignment walks forward
+  and [stops at the first edge it reaches](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md).
+  An estimate that falls silent after its first six frames can reach its last
+  frame while the walk is still at reference frame 5 of 20. A chord that
+  fills reference frames 6–19 then never enters the similarity, and the score
+  is below 1/50 of the score of that stretch alone. We cannot treat a small
+  score as evidence that the estimate covers the reference.
+- **The front end is far from flat:** its linear filter cuts 26.8 dB at
+  1,078 Hz and 25.4 dB at 2,801 Hz, and boosts 15.4 dB at 13 kHz, 8.8 dB at
+  22 kHz, 6.6 dB at 24 kHz and 2.2 dB at 0 Hz. Against silence, a constant
+  offset of 0.5 or a 24 kHz alternation at 0.5, both outside human hearing,
+  scores many times higher than a 6 dB gain change on a 1 kHz tone.
+  Callers who want such content ignored must filter both signals themselves.
+- **Descending the score can move a peak the wrong way:** the loudest cell
+  sets the [pair scaling](https://github.com/turian/torchzimtohrli/blob/main/docs/perceptual.md).
+  When one frame of a reference peaks at 1.0 and the estimate's at 0.85,
+  seven steps of SGD on that frame's gain lower it to 0.60 and more than
+  halve the score. The score at the matching gain of 1.0 is higher than at
+  0.85, so the gradient follows the score.
+- **A mixture can score further than its endpoint:** for
+  `x = 0.5 sin(1 kHz) + 0.3 sin(3 kHz)` and `y` with the second term negated,
+  the equal mixture of `x` and `y` scores more than 10 times as far from `x`
+  as `y` does.
 
 On open human-listening corpora (`MEASURED` in
 [verifyzimtohrli#370](https://github.com/turian/verifyzimtohrli/issues/370#issuecomment-7838735948)
@@ -626,8 +691,8 @@ from the clean checkout used in the study.
 @software{turian_torchzimtohrli,
   author = {Turian, Joseph},
   title = {{torchzimtohrli}},
-  version = {0.9.5},
-  year = {2026},
+  version = {0.9.6},
+  note = {Development snapshot},
   url = {https://github.com/turian/torchzimtohrli}
 }
 ```

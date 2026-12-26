@@ -47,6 +47,42 @@ def test_a_shared_zero_changes_the_frame_count_and_score(device, stop, expected)
     assert scores[2] - scores[1] > 0.01
 
 
+@torch.no_grad()
+def test_an_unrepeated_frame_lookup_changes_the_public_score(device, monkeypatch):
+    # The walk repeats reference frame 1. We hand NSIM a lookup which advances
+    # to frame 2 at that step, and leave the walk and both spectrograms alone.
+    target, pred = (v.to(device) for v in probe.shifted_pair())
+    nsim = _api.nsim
+
+    def replay(alter):
+        seen = {}
+
+        def lookup(a, b, paths, lengths):
+            assert paths[0, :3].tolist() == [[0, 0], [1, 1], [1, 2]]
+            used = paths.clone()
+            if alter:
+                used[0, 2, 0] = 2
+            trace = {}
+            similarity = nsim(a, b, used, lengths, trace=trace)
+            seen.update(reference=a[0].clone(), gathered=trace["aligned_a"][0].clone())
+            return similarity
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_api, "nsim", lookup)
+            return zimtohrli(pred, target).item(), seen
+
+    score, original = replay(False)
+    changed, altered = replay(True)
+    # Google's score for this pair.
+    assert score == pytest.approx(0.0007315874099731445, abs=2**-24, rel=0)
+    frames = original["reference"]
+    assert not torch.equal(frames[1], frames[2])
+    assert torch.equal(original["gathered"][2], frames[1])
+    assert torch.equal(altered["gathered"][2], frames[2])
+    assert abs(changed - score) > 2**-24
+    assert zimtohrli(pred, target).item() == score
+
+
 def test_shifted_vjp_against_native_finite_differences(device, monkeypatch):
     # The development command checks both perturbations at all four steps
     # on Torch. Here we use the two finest independent SSE2 chords.

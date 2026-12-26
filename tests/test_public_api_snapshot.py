@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
+import hashlib
 from importlib import metadata
 import importlib.util
 import inspect
@@ -161,15 +162,24 @@ class PublicApiSnapshot(unittest.TestCase):
         # Google bca3c9cd, static SSE2, GCC 14.2, contraction off. Synthesize
         # once on CPU so both backends see exactly the same float32 samples.
         # Native scores and build record: https://github.com/turian/torchzimtohrli/issues/404
-        # The verifier regenerates the six waves in this order. SHA-256 of
-        # their concatenated little-endian float32 bytes (quiet then loud):
-        # cf2a3c21dd4761305d9ba3b532a318a62046dd083a266b1308fc54b749e289b2
+        # The verifier regenerates the six waves in this order and requires the
+        # same SHA-256 of their concatenated little-endian float32 bytes (quiet
+        # then loud). No sine here lies within 70,000 float64 ulps of a float32
+        # rounding boundary, so libraries that differ in the last bit agree.
         t = torch.arange(48_000, dtype=torch.float64) / 48_000
+        cases = []
         for hz, change in ((1000, 0.013409435749053955), (15000, 0.028046607971191406),
                            (23000, 0.01617377996444702)):
             tone = torch.sin(2 * math.pi * hz * t).float()
             quiet = 1e-6 * tone
-            loud = quiet + 0.5 * tone
+            cases.append((hz, change, quiet, quiet + 0.5 * tone))
+        digest = hashlib.sha256()
+        for _, _, quiet, loud in cases:
+            for wave in (quiet, loud):
+                digest.update(bytes(wave.view(torch.uint8).tolist()))
+        self.assertEqual(digest.hexdigest(),
+                         "cf2a3c21dd4761305d9ba3b532a318a62046dd083a266b1308fc54b749e289b2")
+        for hz, change, quiet, loud in cases:
             for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
                 with self.subTest(hz=hz, device=device):
                     ref = torch.stack([quiet, quiet, loud, loud]).to(device)
@@ -503,11 +513,18 @@ class RunnableExamplesSmoke(unittest.TestCase):
         self.assertFalse(torch.allclose(guide["rms"], channels.mean(-1)))
 
     def test_documented_api_and_metric(self):
-        example, = _python_examples("docs/api.md")
+        example, compiled = _python_examples("docs/api.md")
         api = {}
         exec(example, api)
         self.assertEqual(api["score"].dtype, torch.float32)
         self.assertTrue(torch.isfinite(api["pooled"]).all())
+        # test_compile_and_dtype.py runs the compiler. Here we check that the example runs.
+        torch.manual_seed(0)
+        noisy = (torch.rand(480) - 0.5).requires_grad_()
+        with mock.patch.object(torch, "compile", lambda model: model):
+            exec(compiled, dict(torch=torch, zimtohrli=tz.zimtohrli, model=torch.nn.Identity(),
+                                noisy=noisy, clean=noisy.detach() / 2))
+        self.assertTrue(noisy.grad.isfinite().all() and noisy.grad.any())
         if HAS_TORCHMETRICS:
             _, metric = _python_examples("README.md")
             batch = {}

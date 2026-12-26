@@ -968,12 +968,13 @@ def test_missing_loose_or_duplicated_build_backend_pin_fails(tmp_path):
          f'{locked}\nsource = {{ registry = "https://example.invalid/simple" }}', "from PyPI"),
         (lock, 'hash = "sha256:215416892214', 'hash = "md5:215416892214', "Expected SHA-256 hashes"),
         *((name, pin, new, message)
-          for name in (launcher, "tools/modal_cuda.py", "tools/multigpu_audit.py", "tools/pyohrli_fuzz/modal_fuzz.py")
+          for name in (launcher, "tools/modal_cuda.py", "tools/multigpu_audit.py",
+                       "tools/pyohrli_fuzz/modal_fuzz.py")
           for new, message in (('"uv-build"', "exact pinned package"),
                                ('"uv-build==0.13.12"', f"in {name}"), (f"{pin}, {pin}", f"in {name}"))),
         *((name, pin + end, new, f"in {name}")
-          for name, end in ((launcher, ","), ("tools/modal_cuda.py", ")"), ("tools/multigpu_audit.py", ","),
-                            ("tools/pyohrli_fuzz/modal_fuzz.py", ","))
+          for name, end in ((launcher, ","), ("tools/modal_cuda.py", ")"),
+                            ("tools/multigpu_audit.py", ","), ("tools/pyohrli_fuzz/modal_fuzz.py", ","))
           for new in (end.strip(","), f"# {pin}\n{end.strip(',')}")),
         (package, "test -z", "uv run --with uv_build==0.13.12 test -z", "Align uv-build"),
         (package, "test -z", "uv run --with uv-build test -z", "exact pinned package"),
@@ -1100,6 +1101,8 @@ _LAUNCHER = '# /// script\n# dependencies = ["modal==1.7.0"]\n# ///\nimport moda
 @pytest.mark.parametrize("command", [
     """cmd = "pip3.12 --version; " + "pip-3.12 install " + " ".join(PACKAGES) + "; echo " + state""",
     """cmd = ["/usr/bin/pip3.12"] + ["--version"]""",
+    'cmd = "pip install --require-hashes -r /tmp/pyohrli/requirements.lock"',
+    'cmd = "pip install --no-deps /tmp/wheel/torchzimtohrli-*.whl"',
 ])
 def test_declared_versioned_and_concatenated_pip_commands_pass(command):
     dependencies.extract_script_packages(_LAUNCHER + command, "launcher.py")
@@ -1111,6 +1114,11 @@ def test_declared_versioned_and_concatenated_pip_commands_pass(command):
     ('cmd = ["/usr/bin/pip3.12", "install", extra]', "pip-install argv"),
     ('cmd = ["python", "-m", "pip"] + ["install", extra]', "pip-install argv"),
     ('cmd = [sys.executable, "-m", "pip"] + verb + ["install", extra]', "pip-install argv"),
+    ('cmd = "pip install -r /tmp/other.txt"', "Un-audited requirements file"),
+    ('cmd = "pip install --requirement requirements.lock"', "Un-audited requirements file"),
+    ('cmd = "pip install --requirement=/tmp/other.txt"', "Attached or abbreviated"),
+    ('cmd = "pip install -r/tmp/other.txt"', "Attached or abbreviated"),
+    ('cmd = "pip install /tmp/wheel/other-*.whl"', "inline pip-install package"),
     ('cmd = "pip " + "install extra==2"', "inline pip-install package"),
     ('cmd = "set -e; " + "pip install " + extra', "inline pip-install package"),
     ('cmd = f"pip install " + extra', "inline pip-install package"),

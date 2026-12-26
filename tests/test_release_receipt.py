@@ -11,13 +11,14 @@ from scripts import release
 class ReleaseReceiptTest(unittest.TestCase):
     ref = "c" * 40
     python = "3.13.18"
-    lock = hashlib.sha256(b"lock").hexdigest()
+    lock_bytes = b'[[package]]\nname = "torchmetrics"\nversion = "1.9.0"\n'
+    lock = hashlib.sha256(lock_bytes).hexdigest()
 
     def manifest(self):
         return {
             "schema": "torchzimtohrli-distributions-v1", "commit": self.ref,
             "build": {"python": self.python}, "uv_lock_sha256": self.lock,
-            "artifacts": [{"filename": name, "sha256": "a" * 64,
+            "artifacts": [{"filename": name, "sha256": "a" * 64, "module_sha256": {"metric.py": "e" * 64},
                            "installed_tests": {"test_api": 1, "test_metric": 1, "test_wav": 1}}
                           for name in sorted(release.FILES)],
         }
@@ -43,11 +44,12 @@ class ReleaseReceiptTest(unittest.TestCase):
         receipt = release.check_manifest(log, self.ref, self.python, expected_lock_sha256=self.lock)
         row = {"commit": self.ref, "python": self.python, "torch": "2.15.0+cpu",
                "manifest_sha256": log.split()[1].decode(), "wheel_sha256": "a" * 64,
-               "installed_tests": {"test_api": 1, "test_metric": 1, "test_wav": 1}}
+               "installed_tests": {"test_api": 1, "test_metric": 1, "test_wav": 1},
+               "torchmetrics": "1.9.0", "module_count": 1}
 
         def check(*rows):
             data = "".join(f"2026-12-15T00:00:00Z INSTALLED_WHEEL {json.dumps(r)}\n" for r in rows)
-            return release.check_compatibility(data.encode(), self.ref, receipt)
+            return release.check_compatibility(data.encode(), self.ref, receipt, self.lock_bytes)
 
         self.assertEqual(check(row), row)
         for rows in ((), (row, row)):
@@ -55,7 +57,7 @@ class ReleaseReceiptTest(unittest.TestCase):
                 check(*rows)
         for key, wrong in {"commit": "d" * 40, "python": "3.12.16", "torch": "2.14.1+cpu",
                            "manifest_sha256": "b" * 64, "wheel_sha256": "b" * 64,
-                           "installed_tests": {}}.items():
+                           "installed_tests": {}, "torchmetrics": "1.8.2", "module_count": 2}.items():
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 check(row | {key: wrong})
 
@@ -96,6 +98,41 @@ class ReleaseReceiptTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "did not pass"):
                 check(others + [controls | {"conclusion": status}])
         self.assertEqual(check(steps), expected)
+
+    def test_historical_installation_step_name(self):
+        old = "Check both clean installations without networking"
+        required = (release.BUILD, old)
+        job = {"name": "CPU compatibility", "conclusion": "success",
+               "steps": [{"name": name, "number": number, "conclusion": "success"}
+                         for number, name in enumerate(required, 1)]}
+        entry = release.installation_log(job, required_steps=required)
+        self.assertEqual(entry, f"CPU compatibility/2_{old}.txt")
+        self.assertFalse(entry.endswith(f"_{release.TIE_INSTALL}.txt"))
+
+    def test_malformed_commit_and_missing_git_object(self):
+        import io
+        from contextlib import redirect_stderr
+        from unittest.mock import patch
+
+        for ref in ("C" * 40, "c" * 39, "main"):
+            with patch("sys.argv", ["release.py", "--ref", ref]), redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit):
+                    release.main()
+            self.assertIn("full lowercase commit SHA", error.getvalue())
+        # A passing run at an absent commit, so check_run reaches the real Git read.
+        absent = "0" * 40
+        run = {"head_sha": absent, "head_branch": "main", "event": "push",
+               "path": ".github/workflows/ci.yml", "id": 42, "run_attempt": 1,
+               "repository": {"full_name": release.REPO}, "head_repository": {"full_name": release.REPO},
+               "html_url": "https://example.test/runs/42", "status": "completed", "conclusion": "success"}
+        jobs = {"total_count": len(release.PYTHONS), "jobs": [{"name": name} for name in release.PYTHONS]}
+        replies = [json.dumps(reply).encode() for reply in (run, jobs)]
+        with patch("sys.argv", ["release.py", "--ref", absent, "--run", "42"]), \
+                patch.object(release, "github", side_effect=replies), \
+                redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(release.main(), 2)
+        self.assertIn("BLOCKED", error.getvalue())
+        self.assertIn(f"{absent}:uv.lock", error.getvalue())
 
     def test_run_binding_and_incomplete_matrix(self):
         from unittest.mock import patch

@@ -16,6 +16,8 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from ._inputs import _compiler_disable
+
 _MUL0 = 0.97018703367139569
 _MUL1 = -0.02209312182872265
 
@@ -298,6 +300,7 @@ class _Resonate(torch.autograd.Function):
         raise RuntimeError("a mapped excitation must use the recorded graph")
 
     @staticmethod
+    @_compiler_disable
     def backward(ctx, grad_x, grad_y):
         if torch.is_grad_enabled():
             # create_graph=True: differentiate the recorded operations instead.

@@ -26,7 +26,6 @@ ROUTE_XFAIL_REASON = (
     f"{ROUTE_ISSUE}: cannot pass while the forward profile is pinned; "
     "an XPASS means the witness moved, not that the discontinuity was resolved"
 )
-CLAMP_ISSUE = "https://github.com/turian/torchzimtohrli/issues/212"
 _CLAMP_BOUNDARY_ZERO = clamp_boundary_zero()
 
 
@@ -511,33 +510,21 @@ def test_a_tenth_of_a_decibel_rounds_the_similarity_to_one(
     name, tenth_db_case, tenth_db_pre_clamp
 ):
     # Clamp-boundary characterization, observed on macOS arm64 and Linux x86-64 CI.
-    # A 0.1 dB attenuation scores exactly zero with an exactly zero gradient.
-    # The dead zone has no single radius (rounding in individual binary32
+    # A 0.1 dB attenuation scores exactly zero but keeps its gradient.
+    # The zero-score zone has no single radius (rounding in individual binary32
     # cells governs whether pre_clamp hits 1.0 at a given attenuation; on
-    # macOS arm64 four sines and chirp are live at 0.15 dB and dead again at
-    # 0.2 dB, while noise stays dead through 0.25 dB), so this exact 1.0
-    # witness depends on binary32 platform rounding. Before the clamp the
-    # derivative toward the reference is nonzero, while the clamp's derivative
-    # at its upper bound is zero.
+    # macOS arm64 four sines and chirp score above zero at 0.15 dB and zero
+    # again at 0.2 dB, while noise scores zero through 0.25 dB), so this exact
+    # 1.0 witness depends on binary32 platform rounding. Torch 2.14 and later
+    # give torch.clamp a zero slope here, which nsim must not pass on.
     reference, estimate, d0, g = tenth_db_case(name)
     similarity, before = tenth_db_pre_clamp(name)
     assert d0 == 0 and similarity == 1.0
     assert before.double() @ (reference - estimate).double() < 0
-    if _CLAMP_BOUNDARY_ZERO:
-        assert torch.count_nonzero(g) == 0
-    else:
-        assert torch.equal(g, before)
+    assert torch.equal(g, before)
 
 
-@pytest.mark.xfail(
-    condition=_CLAMP_BOUNDARY_ZERO,
-    strict=True,
-    raises=AssertionError,
-    reason=CLAMP_ISSUE,
-)
 def test_a_tenth_of_a_decibel_has_a_descent_direction(tenth_db_case):
-    # Subject to the same binary32 clamp-bound rounding as above; noise stays
-    # dead through 0.25 dB on macOS arm64.
     reference, estimate, _, g = tenth_db_case("noise")
     assert g.double() @ (reference - estimate).double() < 0
 
@@ -600,8 +587,8 @@ def test_clamp_boundary_and_adjacent_ulps_reverse_and_forward_ad(device):
 @_clamp_devices
 def test_nsim_lower_clamp_and_interior_slope(device):
     # A padded lane with zero active steps reaches the final clamp with exact
-    # +0.0. Its input gradient is masked on both versions of Torch. Inspect the
-    # actual clamp edge instead, alongside a live one-step lane on the same path.
+    # +0.0. Its input gradient is masked. Inspect the slope of the clamp itself,
+    # alongside a live one-step lane on the same path.
     a = torch.full((2, 1, 1), 16.0, dtype=torch.float32, device=device)
     b = torch.full_like(a, 1.0, requires_grad=True)
     paths = torch.zeros((2, 1, 2), dtype=torch.long, device=device)
@@ -613,7 +600,7 @@ def test_nsim_lower_clamp_and_interior_slope(device):
     assert 0 < raw[1].item() < 1
     assert torch.equal(score, raw)
     slope, input_grad = torch.autograd.grad(score.sum(), (raw, b))
-    assert slope.tolist() == [0.0 if _CLAMP_BOUNDARY_ZERO else 1.0, 1.0]
+    assert slope.tolist() == [1.0, 1.0]
     assert input_grad[0].item() == 0 and input_grad[1].item() > 0
 
 
@@ -656,17 +643,22 @@ def test_nsim_upper_clamp_and_adjacent_ulp_reverse_and_forward_ad(device):
 
     assert primal_jvp.item() == 1.0 and fwd_out.primal.item() == 1.0
     assert fwd_out.tangent is not None
-    if _CLAMP_BOUNDARY_ZERO:
-        assert torch.count_nonzero(clamped_jacrev) == 0
-        assert torch.count_nonzero(clamped_jacfwd) == 0
-        assert tangent_jvp.item() == 0.0
-        assert fwd_out.tangent.item() == 0.0
-    else:
-        torch.testing.assert_close(clamped_jacrev, pre_jacrev, rtol=1e-6, atol=1e-7)
-        torch.testing.assert_close(clamped_jacfwd, pre_jacrev, rtol=1e-6, atol=1e-7)
-        expected_dir = float((pre_jacrev.double() * v_boundary.double()).sum())
-        assert tangent_jvp.item() == pytest.approx(expected_dir, rel=1e-5, abs=1e-7)
-        assert fwd_out.tangent.item() == pytest.approx(expected_dir, rel=1e-5, abs=1e-7)
+    # The exact score has this slope: binary64 NSIM is below 1 here and does not round.
+    # Tolerances are relative only, because the derivatives themselves are small.
+    def exact(x: torch.Tensor) -> torch.Tensor:
+        return nsim(a.double(), x, paths, lengths)[0]
+
+    h, x64, v64 = 1e-3, b_boundary.double(), v_boundary.double()
+    assert exact(x64).item() < 1.0
+    secant = ((exact(x64 + h * v64) - exact(x64 - h * v64)) / (2 * h)).item()
+    assert secant > 0
+    for slope in (
+        (clamped_jacrev.double() * v64).sum().item(),
+        (clamped_jacfwd.double() * v64).sum().item(),
+        tangent_jvp.item(),
+        fwd_out.tangent.item(),
+    ):
+        assert slope == pytest.approx(secant, rel=0.05, abs=0)
 
     # Adjacent-ULP interior witness: b = 0.9990 * a lands at 1 - 2^-24 (strictly
     # inside (0, 1)), so reverse and forward AD both recover the live pre-clamp slope.
@@ -705,13 +697,8 @@ def test_a_tenth_of_a_decibel_forward_mode_ad_matches_clamp_boundary(
 
     assert primal_jvp.item() == 0.0 and fwd_out.primal.item() == 0.0
     assert fwd_out.tangent is not None
-    if _CLAMP_BOUNDARY_ZERO:
-        assert float(g.double() @ v.double()) == 0.0
-        assert tangent_jvp.item() == 0.0
-        assert fwd_out.tangent.item() == 0.0
-    else:
-        assert tangent_jvp.item() == pytest.approx(pre_dir, rel=1e-4, abs=1e-7)
-        assert fwd_out.tangent.item() == pytest.approx(pre_dir, rel=1e-4, abs=1e-7)
+    for slope in (float(g.double() @ v.double()), tangent_jvp.item(), fwd_out.tangent.item()):
+        assert slope == pytest.approx(pre_dir, rel=1e-2, abs=0)
 
 
 @pytest.mark.parametrize("samples", [3, 31, 32, 33, 565])
@@ -744,7 +731,7 @@ def test_a_detached_last_sample_is_detected(monkeypatch):
 def test_a_single_sample_is_never_read():
     # A one-sample drive never reaches the last accumulator. Both spectrograms
     # equal the loudness of silence and the pre-clamp derivative is zero,
-    # separating "never read" from the clamp dead zone.
+    # separating "never read" from a similarity that rounds to one.
     for value in (-1.0, -0.25, 0.5, 1.0):
         reference = torch.tensor([value])
         estimate = torch.tensor([-value / 2])

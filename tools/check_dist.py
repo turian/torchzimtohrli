@@ -28,7 +28,7 @@ from xml.etree import ElementTree
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = "torchzimtohrli-distributions-v1"
 NAME = "torchzimtohrli"
-VERSION = "0.9.5"
+VERSION = "0.9.6"
 PREFIX = f"{NAME}-{VERSION}"
 INFO = f"{PREFIX}.dist-info"
 ARCHIVES = (f"{PREFIX}.tar.gz", f"{PREFIX}-py3-none-any.whl")
@@ -37,10 +37,21 @@ MODULES = {
     "_perceptual", "_resonator", "functional", "metric",
 }
 CAPABILITIES = "gpu-capabilities.json"
-GPU_CAPABILITIES = b'{"schema":"gpu-capabilities-v1","tier":"custom","kernels":["bank","fir","resonate","walk"]}\n'
+GPU_CAPABILITIES = b'{"schema":"gpu-capabilities-v1","tier":"custom","kernels":["bank","bank_adjoint","fir","local_grid","resonate","resonate_adjoint","trailing_sum","walk"]}\n'
 PACKAGE_DATA = {"py.typed", CAPABILITIES}
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
 PUBLIC_SUITES = ("test_api", "test_metric", "test_wav")
+# Runnable without arguments, before and after installing the metrics extra.
+TORCH_EXAMPLES = ("examples/long_clips.py", "examples/resample.py", "examples/train.py")
+METRIC_EXAMPLES = ("examples/evaluate.py", "examples/tensors.py")
+BATCH_EXAMPLE = "examples/batched_backward.py"
+# TorchMetrics brings the NumPy that this example reads its saved batch with.
+WRITE_BATCH = """
+import numpy as np
+t = np.arange(96, dtype=np.float32) / 48_000
+target = np.tile(0.5 * np.sin(2 * np.pi * 440 * t), (16, 2, 1)).astype(np.float32)
+np.savez("batch.npz", preds=0.6 * np.roll(target, 23, axis=-1), target=target)
+"""
 
 
 @contextmanager
@@ -426,7 +437,8 @@ def _stage_installed_tests(work: Path, commit: str, *, standalone: bool) -> None
     paths = ["examples/score_wav.py", *(f"tests/{suite}.py" for suite in PUBLIC_SUITES)]
     if not standalone:
         paths.extend((
-            "examples/tensors.py", "tools/installed_tie.py", "tests/test_installed_tie.py",
+            *TORCH_EXAMPLES, *METRIC_EXAMPLES, BATCH_EXAMPLE,
+            "tools/installed_tie.py", "tests/test_installed_tie.py",
             "tools/probe_gradients.py", "tests/test_public_api_snapshot.py",
         ))
 
@@ -477,6 +489,10 @@ def _exercise_observers(work: Path, commit: str, wheel_sha256: str, env: dict) -
         "gpu_loader", "test_gpu_loader_install",
     ):
         (work / f"{name}.py").write_bytes(_reviewed_blob(commit, f"tools/verification/{name}.py"))
+    # The launcher tests use the verifier's names for the launcher and its scorer.
+    for name, path in (("verify-wheel.py", "tools/verification/verify_wheel.py"),
+                       ("odaq.py", "benchmarks/odaq.py")):
+        (work / name).write_bytes(_reviewed_blob(commit, path))
     venv = work / ".venv"
     python = venv / "bin/python"
     (work / "walk.json").write_text(json.dumps([[[[0], [1]], [[1], [0]]]]))
@@ -488,11 +504,10 @@ def _exercise_observers(work: Path, commit: str, wheel_sha256: str, env: dict) -
         [python, "-IB", "test_gpu_loader_install.py", venv / ARCHIVES[1], wheel_sha256],
         cwd=work, check=True, env=env,
     )
-    # The separate launcher integration requires the verifier's /odaq.py mount.
     subprocess.run(
-        [python, "-IB", "test_odaq_device.py", "DeviceTest.test_coverage",
-         "DeviceTest.test_devices", "DeviceTest.test_nsim_coverage"],
-        cwd=work, check=True, env=env,
+        [python, "-IB", "test_odaq_device.py"], cwd=work, check=True,
+        env=dict(env, VIRTUAL_ENV=str(venv), ZIMT_WHEEL_SHA256=wheel_sha256,
+                 ZIMT_ODAQ_SCRIPT=str(work / "odaq.py")),
     )
     # SciPy belongs to the locked development environment only.
     ranks = subprocess.check_output([sys.executable, "-IB", "observe_ranks.py"], cwd=work,
@@ -527,18 +542,23 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
     run = ("run", "--locked", "--project", ROOT, "--no-sync", "python", "-I")
     _check_installed_modules(work, ("uv", *run), receipt["module_sha256"], env, expect_metrics=False)
 
-    # Exercise the functional WAV example with Torch alone before installing [metrics].
+    # Exercise the functional examples with Torch alone before installing [metrics].
     _stage_installed_tests(work, commit, standalone=False)
     for filename, value in (("prediction.wav", 0), ("reference.wav", -16384)):
         with wave.open(str(work / filename), "wb") as wav:
             wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
             wav.writeframes(value.to_bytes(2, "little", signed=True) * 64)
     uv(*run, "examples/score_wav.py", "reference.wav", "prediction.wav")
+    for example in TORCH_EXAMPLES:
+        uv(*run, example)
 
-    # Install the optional metrics extra and run the stateful metric example before test deps.
+    # Install the optional metrics extra and run the stateful metric examples before test deps.
     uv(*deps, "--inexact", "--extra", "metrics")
     uv("pip", "check", "--python", python)
-    uv(*run, "examples/tensors.py")
+    for example in METRIC_EXAMPLES:
+        uv(*run, example)
+    uv(*run, "-c", WRITE_BATCH)
+    uv(*run, BATCH_EXAMPLE, "batch.npz")
 
     uv(*deps, "--inexact", "--extra", "metrics", "--group", "test")
     uv(*run, "-c", PROBE, json.dumps(receipt["module_sha256"]), "1", VERSION)

@@ -33,9 +33,10 @@ a tie. On CPU we add in the order of Google’s SSE2 build: every fourth square
 goes to one of four totals $t_0,\ldots,t_3$, then we form
 $(t_0+t_2)+(t_1+t_3)$. Google’s other builds can differ. SSE4 and 128-bit NEON
 use the same order, AVX2 keeps eight totals and AVX-512 keeps sixteen. CUDA
-keeps Torch’s own sum. We have not measured whether CPU and CUDA agree on
-such ties. We only know constructed frames that trigger a difference, not a
-recording.
+adds in the same order: a small kernel on the fused route and ordinary Torch
+additions elsewhere. The CUDA power can still differ from the CPU power in the
+last bit of an equal sum, so CPU and CUDA can take different paths through a
+[tie](https://github.com/turian/torchzimtohrli/issues/491).
 
 For example, take one-bin frames $a=(0,0,8)$ and $b=(0,0,0)$, already
 scaled. From $(1,1)$ we choose $(1,2)$ at zero cost and stop. Tracing back
@@ -43,6 +44,14 @@ from $(2,2)$ includes the unmatched 8. This [independent alignment
 probe](https://github.com/turian/verifyzimtohrli/issues/7) distinguishes
 two routes even when an application only returns one number. We do not
 assume these supplied frames arise from waveforms.
+
+Stopping at the first edge is a choice of this walk, which we reproduce from
+Google’s implementation. It is not part of dynamic time warping, whose usual
+path joins both corners. It can also matter on audio. In a [native
+example](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502)
+removing a late impulse left a dissimilarity of exactly zero in both Google’s
+C++ and torchzimtohrli, while a forced diagonal path did not. We have not
+measured whether that difference is audible.
 
 ## Does every time window have an aligned step?
 
@@ -55,7 +64,7 @@ Here we divide one second into 16 equal windows. We label frame `i` by
 sample `564 * i` on its own clock. A step can repeat one index. We count
 every valid step once and exclude padding. We request the
 [alignment](api.md#inspecting-the-alignment) along with the usual scores.
-This option requires a release after 0.9.5.
+This option requires 0.9.6 or later.
 
 ```python
 import math
@@ -237,8 +246,8 @@ temporaries, allocator overhead and the rest of the scorer.
 ## CUDA inference
 
 For [fused scoring](api.md#automatic-execution) with equal lengths and
-128 bins, we reverse the active estimate frames once. We fill a binary64
-grid of local costs one diagonal at a time. One CUDA block per lane then
+128 bins, one kernel fills a binary64 grid of local costs from the float32
+frames, one thread per cell. One CUDA block per lane then
 computes the prefixes and walks forward, keeping three diagonals in
 34,728 bytes of shared memory per block. We disable multiply-add contraction
 so the discounted product rounds before the addition. We retain the same
@@ -252,12 +261,14 @@ cells before allocation. When a legal batch of $L$ lanes exceeds that
 per-launch budget but a single lane still fits, we split the lanes into
 the fewest balanced chunks of at most $L_c$ lanes that satisfy the same
 cap, release each grid before the next chunk, and concatenate the paths
-and lengths. The reversed copy uses $4L_c(F-1)D$ bytes per chunk. We keep
+and lengths. The kernel fills each grid from the float32 frames, without another copy of them. We keep
 the eager route for singleton grids, larger single-lane grids, inputs
 above 28 lanes beyond 681 frames, gradients that do not use the
 [CUDA gradient kernels](filterbank.md#cuda-backward), and other layouts.
 For example, at 1,030 or 1,447 frames we split 28 lanes into two 14-lane
-CUDA walks.
+CUDA walks. The 681- and 1,447-frame limits are the
+[input limits](../README.md#inputs-and-limits) of 384,000 and 816,000 samples,
+at one frame per 564 samples rounded up.
 
 ## Checking the walk
 

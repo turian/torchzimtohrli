@@ -34,6 +34,10 @@ in the CPython 3.13 installation step. We check its identity, wheel digest,
 verdicts, finest step and decrease. For earlier commits and the other
 interpreters we report `installed_gradient` as `null`.
 
+The primary job also installs the same wheel beside Torch 2.15.0+cpu and logs
+`INSTALLED_WHEEL`. The [hosted rehearsal](release.md) binds that receipt to the
+primary manifest.
+
 We record `module_sha256` and the number of executed tests per suite in
 `installed_tests` for each archive in `dist/manifest.json`. The
 [metric tests](../tests/test_metric.py) check that a validation error with
@@ -67,7 +71,10 @@ uv run --locked --offline --no-sync python -I tools/check_dist.py \
   --verify-manifest dist/manifest.json --expected-sha256 "$EXPECTED_SHA256"
 ```
 
-This mode uses only the standard library. We check the exact manifest
+This mode uses only the standard library and, unlike the audit that writes
+the manifest, reads no Git objects. It can run on retrieved files without a
+checkout. It checks the archives against the reviewed manifest, not against
+source. We check the exact manifest
 bytes before opening either archive. For the manifest and both archives,
 we require POSIX `O_NOFOLLOW` and `O_NONBLOCK`. We inspect the open
 descriptor and read only regular files through that descriptor. This

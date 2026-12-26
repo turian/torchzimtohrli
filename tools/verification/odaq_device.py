@@ -2,6 +2,7 @@
 
 from collections import Counter
 from contextlib import contextmanager
+import ctypes
 import hashlib
 import inspect
 import os
@@ -15,8 +16,9 @@ def _stereo_hashes(batch):
     """Hash each logical [channel, sample] row as contiguous little-endian binary32."""
     if batch.dtype != torch.float32:
         raise ValueError("expected binary32 ODAQ samples")
-    rows = batch.numpy(force=True).astype("<f4", order="C", copy=False)
-    return [hashlib.sha256(row).hexdigest() for row in rows]
+    # The installed distribution check has no NumPy. The scorer requires a little-endian host.
+    rows = batch.detach().cpu().contiguous()
+    return [hashlib.sha256(ctypes.string_at(row.data_ptr(), row.nbytes)).hexdigest() for row in rows]
 
 
 @contextmanager

@@ -151,6 +151,10 @@ spacing, which rounds up and increases the mean by $2^{-19}$. In a
 neighboring lane with only eight valid steps, the ninth position stays
 masked in both runs.
 
+Exact similarity never exceeds 1, so the final clamp only removes rounding. We
+return the clamped value and differentiate the unclamped one. Otherwise PyTorch
+2.14 and later give a similarity that rounds to 1 an all-zero gradient.
+
 We use a zero gradient convention for nonpositive square-root arguments,
 including zero RMS. This keeps inactive entries and negative direct-call
 arguments finite without claiming differentiability at a branch boundary.
@@ -179,6 +183,13 @@ active-window sum would therefore break upstream reference parity. We preserve
 sequential float32 prefix-sum subtraction in forward evaluation and keep
 direct local window sums in `backward` and `jvp` so gradients remain
 strictly local.
+
+On the fused CUDA path, one [kernel](../src/torchzimtohrli/_nsim.py) per window
+sum performs the same binary32 additions and subtractions in the same order as
+the loop, in place of one launch for every step or band. CPU, `backend="torch"`
+and mapped tensors keep the loop. Its [tests](../tests/test_cuda_trailing_sum.py)
+compare the two bit for bit and plant a wider running sum and a skipped
+subtraction.
 
 SIMD fused operations, powers and reduction order can change rounding. We
 still require native traces and frozen tolerances for

@@ -60,10 +60,11 @@ def _lanes(values, device):
     return torch.stack((lane, lane.flip(0))) if _takes_pairs(device) else lane[None]
 
 
-def _case(case, device):
+def lane_gradients(case, device):
+    """Run one case both ways and keep every lane."""
     waveforms = _lanes(case["waveform"], device)
     cotangents = (_lanes(case["drive"], device), _lanes(case["energy"], device))
-    record = {}
+    lanes = [{} for _ in waveforms]
     for name, run in (
         ("plain", _front_end),
         ("checkpointed", lambda x: checkpoint(_front_end, x, use_reentrant=False)),
@@ -72,8 +73,13 @@ def _case(case, device):
         outputs = run(leaf)
         nodes = _nodes(outputs)
         (gradient,) = torch.autograd.grad(outputs, leaf, cotangents)
-        record[name] = {"gradient": gradient[0].tolist(), "nodes": nodes}
-    return record
+        for lane, values in zip(lanes, gradient.tolist(), strict=True):
+            lane[name] = {"gradient": values, "nodes": nodes}
+    return lanes
+
+
+def _case(case, device):
+    return lane_gradients(case, device)[0]
 
 
 def observe(raw, device):

@@ -41,6 +41,30 @@ def test_detached_resonator_changes_late_energy_and_distance_gradients(monkeypat
     torch.testing.assert_close(de[563], 4 * energy, rtol=1e-4, atol=0)
     resonate = _resonator._resonate
 
+    # An independent prediction for the detached derivative, from forward runs.
+    # No FIR window at sample 564 or later reaches sample 563, so the second
+    # frame hears it through two additive responses: the drive before the cut,
+    # still ringing in the rotators, and the drive after it, which only the
+    # resonator carry reaches. Keeping one at a time gives their energies.
+    drive = _api.drive
+
+    def energy_keeping(keep):
+        def part(waveforms, **kwargs):
+            signal = drive(waveforms, **kwargs)
+            kept = torch.zeros_like(signal)
+            kept[:, keep] = signal[:, keep]
+            return kept
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_api, "drive", part)
+            zimtohrli(preds.detach(), target)
+        return late.pop()
+
+    early, carried = energy_keeping(slice(None, 564)), energy_keeping(slice(564, None))
+    # With E = x²·sum((c + d)²), dropping the carried d from the derivative
+    # leaves 2x·sum(c(c + d)) = (E + E_c - E_d) / x, and x is one half.
+    predicted = 2 * (energy + early - carried)
+
     def disconnect(excitation, x, y):
         # Only the middle block. The final 31-sample flush stays connected.
         if excitation.size(1) == 32:
@@ -52,6 +76,7 @@ def test_detached_resonator_changes_late_energy_and_distance_gradients(monkeypat
         same_energy, same_score, broken_de, broken_ds = readout()
     assert same_energy == energy and same_score == score
     assert not torch.isclose(broken_de[563], 4 * energy, rtol=1e-4, atol=0)
+    torch.testing.assert_close(broken_de[563], predicted, rtol=1e-4, atol=0)
     assert not torch.isclose(broken_ds[563], ds[563])
     # Samples physically after the cut could not have entered either carry.
     assert torch.equal(broken_de[595:], de[595:])

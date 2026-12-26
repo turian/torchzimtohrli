@@ -58,10 +58,10 @@ def test_manifest_rejects_missing_or_stale_lock_digest(manifest):
 
 
 def test_manifest_rejects_wrong_version_archive_names(manifest):
-    assert release.WHEEL == "torchzimtohrli-0.9.5-py3-none-any.whl"
+    assert release.WHEEL == "torchzimtohrli-0.9.6-py3-none-any.whl"
     assert release.FILES == {
-        "torchzimtohrli-0.9.5.tar.gz",
-        "torchzimtohrli-0.9.5-py3-none-any.whl",
+        "torchzimtohrli-0.9.6.tar.gz",
+        "torchzimtohrli-0.9.6-py3-none-any.whl",
     }
     ref, python = manifest["commit"], manifest["build"]["python"]
     sdist, wheel = manifest["artifacts"]
@@ -72,7 +72,7 @@ def test_manifest_rejects_wrong_version_archive_names(manifest):
         sdist["filename"]: sdist["sha256"],
         wheel["filename"]: wheel["sha256"],
     }
-    for wrong in ("0.9.4", "0.9.6"):
+    for wrong in ("0.9.5", "0.9.7"):
         bad_sdist = sdist | {"filename": f"torchzimtohrli-{wrong}.tar.gz"}
         bad_wheel = wheel | {"filename": f"torchzimtohrli-{wrong}-py3-none-any.whl"}
         for bad_artifacts in ([bad_sdist, bad_wheel], [bad_sdist, wheel], [sdist, bad_wheel]):
@@ -201,7 +201,7 @@ def test_installed_replay_matches_both_archives_and_restores_the_wheel(manifest)
         check(source, wheel, changed, restored, wheel)
     with pytest.raises(ValueError, match="identity differs"):
         check(source, wheel | {"commit": "e" * 40}, changed, restored)
-    for wrong_version in ("0.9.4", "0.9.6"):
+    for wrong_version in ("0.9.5", "0.9.7"):
         with pytest.raises(ValueError, match="identity differs"):
             check(
                 source, wheel | {"observation": obs | {"version": wrong_version}}, changed, restored
@@ -405,7 +405,7 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
     workflow_text = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
     required_by_job = release.workflow_required_steps(workflow_text)
     ref = "a" * 40
-    lock_bytes = b"reviewed-lock-contents"
+    lock_bytes = b'[[package]]\nname = "torchmetrics"\nversion = "1.9.0"\n'
     lock_sha = hashlib.sha256(lock_bytes).hexdigest()
     module_sha = "b" * 64
     sdist, = release.FILES - {release.WHEEL}
@@ -485,6 +485,7 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
                         "commit": ref, "python": python, "torch": "2.15.0+cpu",
                         "manifest_sha256": manifest_sha, "wheel_sha256": wheel_sha,
                         "installed_tests": {"test_api": 2, "test_metric": 3, "test_wav": 1},
+                        "torchmetrics": "1.9.0", "module_count": 1,
                     }
                     logs.writestr(
                         f"{job_name}/{compat_step['number']}_{release.TORCH_215}.txt",
@@ -574,6 +575,19 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
     assert execute(omit_torch_215_in_jobs=True, ci_text=historical_ci) == 0
 
 
+def test_only_a_historical_workflow_may_use_the_older_install_step_name(monkeypatch):
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+    old = "Check both clean installations without networking"
+    renamed = workflow.read_text().replace(release.TIE_INSTALL, old)
+    ref = "a" * 40
+    monkeypatch.setattr(release, "_predates_baseline", lambda commit: False)
+    with pytest.raises(ValueError, match="missing qualification steps"):
+        release.workflow_required_steps(renamed, ref=ref)
+    monkeypatch.setattr(release, "_predates_baseline", lambda commit: commit == ref)
+    required = release.workflow_required_steps(renamed, ref=ref)
+    assert all(old in steps for steps in required.values())
+
+
 def test_torch_215_runs_only_on_the_primary_interpreter():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
     required = release.workflow_required_steps(workflow.read_text())
@@ -598,3 +612,12 @@ def test_torch_215_runs_only_on_the_primary_interpreter():
     for invalid in ((), primary + primary, (release.BUILD,)):
         with pytest.raises(ValueError, match="required_steps"):
             release.installation_log(job, required_steps=invalid)
+
+
+@pytest.mark.parametrize("name", ["ci", "platform-smoke"])
+def test_every_main_commit_keeps_its_own_run(name):
+    # GitHub cancels a waiting run when a newer one joins its concurrency group,
+    # and a release needs the push run of its exact commit.
+    workflow = (release.ROOT / f".github/workflows/{name}.yml").read_text()
+    group = "${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}"
+    assert f'\nconcurrency:\n  group: "{group}"\n' in workflow

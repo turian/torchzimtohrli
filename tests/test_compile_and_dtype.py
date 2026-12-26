@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
+import os
+import pkgutil
 import statistics
 import subprocess
 import sys
@@ -30,11 +33,11 @@ def _sample_pair(length: int = 16, *, device: str = "cpu") -> tuple[torch.Tensor
     return est, ref
 
 
-def _run_compile_subprocess(code: str) -> str:
+def _run_compile_subprocess(code: str, *args: str) -> str:
     """Execute torch.compile checks in an isolated subprocess so Dynamo weakref caches
     never perturb sys.settrace-based interrupt tests in the main pytest process."""
     proc = subprocess.run(
-        [sys.executable, "-c", code],
+        [sys.executable, "-c", code, *args],
         capture_output=True,
         text=True,
         timeout=120,
@@ -105,7 +108,8 @@ import inspect
 import sys
 import torch
 from torchzimtohrli import zimtohrli, zimtohrli_details, zimtohrli_to_mos
-from torchzimtohrli._api import _COMPILE_DISABLE_REASON, distance, distance_batch
+from torchzimtohrli._api import distance, distance_batch
+from torchzimtohrli._inputs import _COMPILE_DISABLE_REASON
 
 _HAS_DISABLE_REASON = "reason" in inspect.signature(torch.compiler.disable).parameters
 
@@ -209,10 +213,15 @@ for name, expected_fn, fn in [
 """
 
 
-# The limit docs/api.md documents: before PyTorch 2.12 a compiled jacrev or vjp over our score
-# can return zeros. These are observations of PyTorch, pinned so that that page stays accurate.
-_COMPILED_JACOBIAN_LIMIT_SCRIPT = r"""
+# Before PyTorch 2.12 a compiled jacrev or vjp over our score could return zeros. We refuse
+# such a call there, and later releases must give the eager gradient.
+_COMPILED_JACOBIAN_SCRIPT = r"""
+import subprocess
+import sys
+
 import torch
+import torch._dynamo
+from torchzimtohrli import _inputs as guard
 from torchzimtohrli import zimtohrli
 
 idx = torch.arange(1200, dtype=torch.float32)
@@ -222,7 +231,12 @@ preds = target * 0.8 + 0.01 * torch.sin(idx * 0.57)
 def score(x):
     return zimtohrli(x, target)
 
-affected = torch.torch_version.TorchVersion(torch.__version__) < "2.12"
+def more(x):
+    # Arithmetic after the score is what exposed PyTorch's zeros.
+    return 3 - score(x) * 2 + x.square().mean()
+
+def model_then_score(x):
+    return score((x * 0.9).clamp(-0.875, 0.875))
 
 def vjp(f):
     def pullback(x):
@@ -230,70 +244,87 @@ def vjp(f):
         return pull(torch.ones_like(value))[0]
     return pullback
 
+def inside(f):
+    jacobian = torch.func.jacrev(f)
+    return lambda x: jacobian(x) + 0
+
+def backward(f):
+    def step(x):
+        x = x.detach().requires_grad_()
+        f(x).backward()
+        return x.grad
+    return step
+
 def compiled(f):
+    torch._dynamo.reset()
     return torch.compile(f, backend="aot_eager")
 
-def check(name, got, want, zero):
+def check(name, got, want):
     assert want.any(), f"{name}: eager result is zero"
-    if zero:
-        assert not got.any(), f"{name}: expected the documented zeros, got max {got.abs().max()}"
+    assert torch.allclose(got, want, rtol=1e-6, atol=0), f"{name}: differs from eager, max {got.abs().max()}"
+
+def refused(f):
+    try:
+        compiled(f)(preds)
+    except RuntimeError as error:
+        assert "zero gradient" in str(error) and "torchzimtohrli" in str(error), error
+        return True
+    return False
+
+affected = torch.torch_version.TorchVersion(torch.__version__) < "2.12"
+assert guard._LOSES_PULLBACK == affected
+lossy = [(f"{t.__name__} of {f.__name__}", t(f))
+         for t in (torch.func.jacrev, vjp, inside) for f in (score, model_then_score, more)]
+
+# 1. The right gradient, or an error. Never zeros.
+for name, eager in lossy:
+    want = eager(preds)
+    if affected:
+        assert refused(eager), f"{name}: expected an error on PyTorch {torch.__version__}"
     else:
-        assert torch.allclose(got, want, rtol=1e-6, atol=0), f"{name}: differs from eager"
+        check(name, compiled(eager)(preds), want)
 
-def later(name, zero):
-    # A function without our package, compiled afterwards, on an input of the same shape.
-    check(name, compiled(torch.func.jacrev(lambda a: a**2))(preds), torch.func.jacrev(lambda a: a**2)(preds), zero)
-
-def more(x):
-    return 3 - score(x) * 2 + x.square().mean()
-
-# Uncompiled transforms leave nothing behind.
-torch.func.jacrev(more)(preds)
-later("after an eager jacrev", zero=False)
-
-def model_then_score(x):
-    return score((x * 0.9).clamp(-0.875, 0.875))
-
-# The score alone, or after a model, is right on every call. Later compiled calls are not.
-for name, f in (("the score alone", score), ("a model then the score", model_then_score)):
-    torch._dynamo.reset()
-    eager = torch.func.jacrev(f)
-    fn = compiled(eager)
-    for call in ("first", "second"):
-        check(f"{call} jacrev of {name}", fn(preds), eager(preds), zero=False)
-    later(f"after jacrev of {name}", zero=affected)
-    torch._dynamo.reset()
-    later("after torch._dynamo.reset()", zero=False)
-
-for name, transform, zero in (
-    ("jacrev", torch.func.jacrev, affected),
-    ("vjp", vjp, affected),
-    ("grad", torch.func.grad, False),
-):
-    torch._dynamo.reset()
-    check(f"{name} with arithmetic after the score", compiled(transform(more))(preds), transform(more)(preds), zero)
-
-# After such a call, a newly compiled jacrev of the score alone can return zeros too.
-torch._dynamo.reset()
-compiled(torch.func.jacrev(more))(preds)
-alone = torch.func.jacrev(score)
-check("jacrev of the score alone after damage", compiled(alone)(preds), alone(preds), zero=affected)
-
-# The damage reaches any other compiled jacrev, also one compiled earlier and new ones on another
-# input shape. torch._dynamo.reset() clears it, until the next compiled jacrev over our score.
-longer = (torch.cat([preds, preds[:300]]), torch.cat([target, target[:300]]))
+# 2. After an error, torch._dynamo.reset() leaves a compiled jacrev without our score right.
+square = torch.func.jacrev(lambda a: a**2)
 seven = torch.linspace(0.5, 1.5, 7)
-for stage in ("in a fresh compiler", "after torch._dynamo.reset()"):
-    torch._dynamo.reset()
-    square = torch.func.jacrev(lambda a: a**2)
-    early = compiled(square)
-    check(f"{stage}: jacrev compiled before our score", early(preds), square(preds), zero=False)
-    for x, y in ((preds, target), longer):
-        eager = torch.func.jacrev(lambda a: zimtohrli(a, y))
-        check(f"{stage}: jacrev of the score on {x.numel()} samples", compiled(eager)(x), eager(x), zero=False)
-    check(f"{stage}: the same earlier jacrev", early(preds), square(preds), zero=affected)
-    new = torch.func.jacrev(lambda a: a**2)
-    check(f"{stage}: a new jacrev on 7 samples", compiled(new)(seven), new(seven), zero=affected)
+try:
+    check("a later jacrev", compiled(square)(seven), square(seven))
+except torch._dynamo.exc.BackendCompilerFailed as error:
+    # PyTorch 2.4 may be unable to compile any jacrev. We stop here only if a fresh process without
+    # our package fails the same way. The steps below all compile a jacrev.
+    missing = "Cannot access storage of TensorWrapper"
+    if torch.torch_version.TorchVersion(torch.__version__) >= "2.5" or missing not in str(error):
+        raise
+    plain = "import torch; torch.compile(torch.func.jacrev(lambda a: a**2), backend='aot_eager')(torch.ones(7))"
+    fresh = subprocess.run([sys.executable, "-c", plain], capture_output=True, text=True, timeout=60)
+    assert missing in fresh.stderr, f"only fails after our error:\n{fresh.stderr}"
+    sys.exit(0)
+
+# 3. We refuse nothing else, even where the check is on. We turn it on for every release, so that
+#    this also tests how we recognize the call on the release that runs here.
+guard._LOSES_PULLBACK = True
+for name, eager in lossy:
+    eager(preds)
+    assert refused(eager), f"{name}: the check does not recognize a compiled call"
+mapped = lambda x: torch.func.vmap(lambda c: c * torch.func.jacrev(more)(x))(torch.ones(2))
+mapped(preds)
+assert refused(mapped), "jacrev under vmap: the check does not recognize a compiled call"
+for transform in (torch.func.grad, backward):
+    for f in (score, more):
+        check(f"{transform.__name__} of {f.__name__}", compiled(transform(f))(preds), transform(f)(preds))
+hessian = torch.func.hessian(lambda t: more(preds * t[0] + 0.01 * torch.cos(idx * 0.11) * t[1]))
+check("hessian", compiled(hessian)(torch.tensor([1.0, 0.5])), hessian(torch.tensor([1.0, 0.5])))
+eager = torch.func.jacrev(more)
+uncompiled = torch.compiler.disable(eager)
+check("an uncompiled jacrev in a compiled function", compiled(lambda x: uncompiled(x) * 1)(preds), eager(preds))
+
+# 4. Planted mistake: without the check, an affected release returns zeros.
+guard._LOSES_PULLBACK = False
+got = compiled(eager)(preds)
+if affected:
+    assert not got.any(), "PyTorch no longer returns zeros here, so the check may be too broad"
+else:
+    check("jacrev without the check", got, eager(preds))
 """
 
 
@@ -302,7 +333,7 @@ import inspect
 import sys
 import torch
 from torchzimtohrli import Zimtohrli
-from torchzimtohrli._api import _COMPILE_DISABLE_REASON
+from torchzimtohrli._inputs import _COMPILE_DISABLE_REASON
 
 _HAS_DISABLE_REASON = "reason" in inspect.signature(torch.compiler.disable).parameters
 
@@ -381,6 +412,85 @@ for label, expected_fn, fn in [
 """
 
 
+_COMPILED_STEP_SCRIPT = r"""
+import importlib.util
+from pathlib import Path
+import sys
+import torch
+import torch._dynamo
+import torchzimtohrli as tz
+from torchzimtohrli._nsim import _TrailingSum as PLANTED
+
+BACKEND = sys.argv[1]
+ROOT = Path(tz.__file__).parent
+SCORE = tz.zimtohrli
+METRIC = tz.Zimtohrli if importlib.util.find_spec("torchmetrics") is not None else None
+same_bits = torch.equal
+target = torch.linspace(-0.75, 0.75, 1200, dtype=torch.float32)
+preds = (target.roll(5) * 0.65).contiguous()
+
+# Count the package's own functions that TorchDynamo compiles. There must be none, except
+# "wrapper" and "checked", which only pass their arguments on to a function that stays eager.
+compiled = []
+def record(code, _new):
+    if Path(code.co_filename).parent == ROOT and code.co_name not in ("wrapper", "checked"):
+        compiled.append(f"{Path(code.co_filename).name}:{code.co_name}")
+torch._dynamo.convert_frame.register_bytecode_hook(record)
+
+def compile_(fn):
+    torch._dynamo.reset()
+    compiled.clear()
+    return torch.compile(fn, backend=BACKEND)
+
+# 1. The whole step inside torch.compile, with backward. On CPU, PyTorch runs our
+#    custom backward functions while TorchDynamo is still watching.
+def step(x, r):
+    loss = SCORE((x * 0.5).clamp(-0.875, 0.875), r).sum() * 0.5
+    loss.backward()
+    return loss.detach()
+
+def run(fn):
+    x = preds.detach().clone().requires_grad_(True)
+    return fn(x, target), x.grad
+
+loss_e, grad_e = run(step)
+loss_c, grad_c = run(compile_(step))
+assert not compiled, f"TorchDynamo compiled our code in a compiled step: {compiled}"
+assert same_bits(loss_e, loss_c) and same_bits(grad_e, grad_c), "compiled step differs from eager"
+assert bool(torch.isfinite(grad_c).all() and grad_c.any())
+
+# 2. A metric's bound method. Older PyTorch lost self here.
+if METRIC is not None:
+    m = METRIC()
+    value = compile_(m.forward)(preds, target)
+    assert not compiled and same_bits(value, METRIC()(preds, target)) and int(m.total) == 1
+
+# 3. Metric state written inside a compiled step. With mode="reduce-overhead" on CUDA,
+#    PyTorch reuses the memory of a compiled graph's outputs, so state must come from eager code.
+if METRIC is not None:
+    other = METRIC()
+    other.update(preds, target)
+    def reset_and_merge(x, r):
+        m.reset()
+        m.update(x, r)
+        m.merge_state(other)
+        m.unsync(should_unsync=False)
+        return m.compute()
+    value = compile_(reset_and_merge)(preds, target)
+    assert not compiled, f"TorchDynamo compiled our metric: {compiled}"
+    assert same_bits(value, other.compute()) and int(m.total) == 2
+
+# Planted mistake: one backward function without the decorator. The count must see it.
+orig = PLANTED.backward
+PLANTED.backward = staticmethod(orig.__wrapped__)
+try:
+    run(compile_(step))
+finally:
+    PLANTED.backward = staticmethod(orig)
+assert any(name.endswith(":backward") for name in compiled), "the count misses a compiled backward function"
+"""
+
+
 def test_import_and_eager_calls_do_not_load_dynamo_or_mutate_warnings():
     """Importing torchzimtohrli and eager scoring stay fast (3-run median < 100 ms) without loading torch._dynamo."""
     samples_ms = [
@@ -395,7 +505,7 @@ def test_import_and_eager_calls_do_not_load_dynamo_or_mutate_warnings():
 
 def test_public_entries_carry_compiler_disable_marker():
     """Every public scoring entry point carries lazy @torch.compiler.disable metadata (all Pythons)."""
-    from torchzimtohrli._api import _COMPILE_DISABLE_REASON
+    from torchzimtohrli._inputs import _COMPILE_DISABLE_REASON
 
     entries = [zimtohrli, zimtohrli_details, distance, distance_batch]
     if _HAS_TORCHMETRICS:
@@ -404,6 +514,10 @@ def test_public_entries_carry_compiler_disable_marker():
         entries.extend(
             [
                 metric_module.Zimtohrli.forward,
+                metric_module.Zimtohrli.sync,
+                metric_module.Zimtohrli.reset,
+                metric_module.Zimtohrli.merge_state,
+                metric_module.Zimtohrli.unsync,
                 metric_module._run_wrapped_update,
                 metric_module._run_wrapped_compute,
             ]
@@ -416,6 +530,39 @@ def test_public_entries_carry_compiler_disable_marker():
         assert not hasattr(fn, "_torchdynamo_orig_callable")
 
 
+def test_every_custom_backward_stays_eager():
+    """TorchDynamo would otherwise trace these for a minute per input shape in a compiled CPU step."""
+    import torchzimtohrli
+
+    for module in pkgutil.iter_modules(torchzimtohrli.__path__):
+        if module.name != "metric":  # needs torchmetrics and defines no custom function
+            importlib.import_module(f"torchzimtohrli.{module.name}")
+    functions = [f for f in torch.autograd.Function.__subclasses__() if f.__module__.startswith("torchzimtohrli.")]
+    assert len(functions) >= 4
+    for function in functions:
+        # A custom function may define vjp instead of backward.
+        name = "backward" if "backward" in vars(function) else "vjp"
+        assert getattr(getattr(function, name), "_torchdynamo_disable", False), (
+            f"{function.__qualname__}.{name} needs @_compiler_disable"
+        )
+
+
+@_REQUIRES_COMPILE
+def test_compiled_step_leaves_our_code_eager():
+    """A compiled step that calls backward never compiles our code."""
+    _run_compile_subprocess(_COMPILED_STEP_SCRIPT, "aot_eager")
+
+
+@_REQUIRES_COMPILE
+@pytest.mark.skipif(
+    os.environ.get("TORCHZIMTOHRLI_TEST_INDUCTOR") != "1",
+    reason="set TORCHZIMTOHRLI_TEST_INDUCTOR=1 where g++ is installed",
+)
+def test_compiled_step_runs_with_the_default_compiler():
+    """The same contract with Inductor, which users get by default and which generates C++."""
+    _run_compile_subprocess(_COMPILED_STEP_SCRIPT, "inductor")
+
+
 @_REQUIRES_COMPILE
 def test_torch_compile_aot_eager_and_fullgraph_functional_with_planted_control():
     """Outer compiled ops around zimtohrli/distance/distance_batch match eager bitwise and reject fullgraph."""
@@ -423,12 +570,8 @@ def test_torch_compile_aot_eager_and_fullgraph_functional_with_planted_control()
 
 
 @_REQUIRES_COMPILE
-@pytest.mark.skipif(
-    torch.torch_version.TorchVersion(torch.__version__) < "2.6",
-    reason="the compiled Jacobian limit is unmeasured before PyTorch 2.6",
-)
-def test_compiled_jacobian_limit_is_as_documented():
-    _run_compile_subprocess(_COMPILED_JACOBIAN_LIMIT_SCRIPT)
+def test_compiled_jacobian_is_right_or_refused():
+    _run_compile_subprocess(_COMPILED_JACOBIAN_SCRIPT)
 
 
 _DIRECT_COMPILE_SCRIPT = r"""

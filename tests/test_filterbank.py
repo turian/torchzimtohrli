@@ -60,8 +60,19 @@ def test_rotation_words_from_binary32_angles(device):
     ]
 
 
+def nudged_window_exp(value):
+    """The window exponential with offset 119 one binary32 step high.
+
+    CUDA expf missed by that much there on an L4. We plant the step ourselves,
+    because another device or CUDA release may round differently.
+    """
+    out = value.double().exp().float()
+    out[119] = torch.nextafter(out[119], out.new_tensor(float("inf")))
+    return out
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_window_words_from_binary64_exp_and_planted_f32_exp_control(monkeypatch, device):
+def test_window_words_from_binary64_exp_and_planted_one_step_control(monkeypatch, device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
 
@@ -106,19 +117,10 @@ def test_window_words_from_binary64_exp_and_planted_f32_exp_control(monkeypatch,
                 getattr(host, field).view(torch.int32),
             ), field
 
-    # Planted negative control: reverting _exp_f32 to float32 exp (or injecting
-    # CUDA expf's 1-ULP error at offset 119 on CPU: 0x3c20c441 vs 0x3c20c440)
-    # shifts weight[119] by 2 ULP and complement[119] by 128 ULP via
-    # cancellation in 1 - weight.
-    def planted_f32_exp(value):
-        if device == "cuda":
-            return value.exp()
-        out = value.double().exp().float().clone()
-        out[119] = torch.nextafter(out[119], out.new_tensor(float("inf")))
-        return out
-
+    # Planted negative control: one step in exp shifts weight[119] by 2 ULP and
+    # complement[119] by 128 ULP, through cancellation in 1 - weight.
     with monkeypatch.context() as patch:
-        patch.setattr(_filterbank, "_exp_f32", planted_f32_exp)
+        patch.setattr(_filterbank, "_exp_f32", nudged_window_exp)
         drifted = _coefficients(target)
     assert word(drifted.weight[119].item()) == 0x3F7D832E
     assert word(drifted.complement[119].item()) == 0x3C1F3480

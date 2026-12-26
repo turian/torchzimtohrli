@@ -214,7 +214,11 @@ def float32_ulp_distance(hex_a: str, hex_b: str) -> int | None:
 
 
 def nsim_ulp_distance(dist_hex_a: str, dist_hex_b: str) -> int | None:
-    """Return unsigned IEEE-754 binary32 ULP distance on NSIM = float32(1.0 - d), or None."""
+    """Return unsigned IEEE-754 binary32 ULP distance on NSIM = float32(1.0 - d), or None.
+
+    The value is exact only when NSIM is at least 0.5. Below that, binary32 is finer
+    than the step of d, so the recovered NSIM is not the scorer's own.
+    """
     val_a = hex_to_float32(dist_hex_a)
     val_b = hex_to_float32(dist_hex_b)
     if not (math.isfinite(val_a) and math.isfinite(val_b)):
@@ -958,10 +962,23 @@ class PersistentPyohrliWorker:
         est_path: Path,
         num_samples: int,
         *,
+        est_samples: int | None = None,
         verify_distance: bool = False,
     ) -> CppEvalResult:
         cmd = "VERIFY_DISTANCE" if verify_distance else "EVAL"
-        resp = self._send_and_receive(cmd, str(ref_path), str(est_path), str(int(num_samples)))
+        counts = [num_samples] if est_samples is None else [num_samples, est_samples]
+        return self._evaluate(cmd, ref_path, est_path, counts)
+
+    def eval_spectra_files(
+        self, ref_path: Path, est_path: Path, ref_steps: int, est_steps: int
+    ) -> CppEvalResult:
+        """Scale, align and compare two supplied [steps, 128] perceptual spectrograms."""
+        return self._evaluate("SPECTRA", ref_path, est_path, [ref_steps, est_steps])
+
+    def _evaluate(
+        self, cmd: str, ref_path: Path, est_path: Path, counts: Sequence[int]
+    ) -> CppEvalResult:
+        resp = self._send_and_receive(cmd, str(ref_path), str(est_path), *(str(int(n)) for n in counts))
         if (
             resp.kind != "OK"
             or resp.dist_f32_hex is None

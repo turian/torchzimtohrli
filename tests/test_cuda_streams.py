@@ -79,7 +79,7 @@ def _force_default_stream(monkeypatch, mutant_kernel: str) -> None:
 
     def patched(device: torch.device, *, walk: bool = False):
         kernels = original(device, walk=walk)
-        names = ("walk",) if walk else ("fir", "resonate", "bank")
+        names = ("walk", "local_grid") if walk else ("fir", "resonate", "bank")
         return tuple(
             on_default(k, device) if n == mutant_kernel else k
             for n, k in zip(names, kernels, strict=True)
@@ -313,7 +313,7 @@ def test_all_fused_kernels_launch_on_current_non_default_stream_in_cupti():
             zimtohrli(preds_src, target_src, backend="cuda_fused")
 
     _assert_kernels_on_stream(
-        device, stream_a, ("fir", "resonate", "bank", "walk"), _run_public
+        device, stream_a, ("fir", "resonate", "bank", "walk", "trailing_sum"), _run_public
     )
 
 

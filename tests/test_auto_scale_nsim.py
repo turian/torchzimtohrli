@@ -33,9 +33,9 @@ def test_auto_scale_direction_reaches_aligned_bins(device, monkeypatch):
             trace.update(reference=a, estimate=b, winners=indices)
             return values, indices
 
-        def observe_nsim(a, b, paths, lengths):
+        def observe_nsim(a, b, paths, lengths, **options):
             trace.update(scaled_a=a, scaled_b=b, paths=paths, lengths=lengths)
-            return nsim(a, b, paths, lengths, trace=trace)
+            return nsim(a, b, paths, lengths, trace=trace, **options)
 
         with monkeypatch.context() as patch:
             patch.setattr(_cuda_fused, "frontend", observe_frontend)

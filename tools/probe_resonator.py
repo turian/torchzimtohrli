@@ -344,8 +344,15 @@ def _vacant(destination):
             and not destination.exists())
 
 
+def _serialize(record):
+    return json.dumps(record, allow_nan=False, separators=(",", ":")).encode("utf-8")
+
+
 def _publish(record, destination):
-    payload = json.dumps(record, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    return _link_new(_serialize(record), destination)
+
+
+def _link_new(payload, destination):
     # A hard link publishes the complete, closed file exclusively, even if a
     # second writer claimed the destination or left a dangling symlink.
     temp_name = None
@@ -367,9 +374,16 @@ def _publish(record, destination):
 
 def _save_difference(difference, destination):
     if destination:
+        # A TypeError while writing, such as an unsupported temporary-file
+        # option, is a defect of ours and propagates.
         try:
-            _publish(difference, destination)
-        except (OSError, TypeError, ValueError, RecursionError):
+            payload = _serialize(difference)
+        except (TypeError, ValueError, RecursionError):
+            print("WARN: could not save the private diagnostic")
+            return
+        try:
+            _link_new(payload, destination)
+        except (OSError, ValueError):
             print("WARN: could not save the private diagnostic")
 
 

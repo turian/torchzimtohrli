@@ -12,6 +12,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from ._inputs import _compiler_disable
 from ._nsim import _sqrt_f32
 from ._resonator import _adjoint_operands, _saved_tensors_hooks_active
 
@@ -53,8 +54,9 @@ class _Coefficients(NamedTuple):
 def _exp_f32(value: Tensor) -> Tensor:
     # CPU SLEEF and CUDA expf can miss the binary32 exp by up to two steps,
     # which cancellation in 1 - weight magnifies to 128 steps. Keep the input
-    # arithmetic in float32 and round back before the next op, matching C++
-    # ChunkedAnalyzer's std::exp(float) and 1.0f - weight_value.
+    # arithmetic in float32 and round back before the next op. This gives the
+    # bits of C++ ChunkedAnalyzer's std::exp(float) at the 564 window offsets,
+    # not at every binary32 input (see docs/filterbank.md).
     return value.double().exp().float()
 
 
@@ -224,6 +226,7 @@ class _FrameEnergy(torch.autograd.Function):
         return energy
 
     @staticmethod
+    @_compiler_disable
     def backward(ctx, grad):
         drive, *tape = ctx.saved_tensors
         if torch.is_grad_enabled():

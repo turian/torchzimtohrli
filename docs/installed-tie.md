@@ -92,3 +92,8 @@ little-endian float32 bytes. The same job then runs the
 [independent comparison](https://github.com/turian/verifyzimtohrli/issues/90) as a separate step.
 It requires the pinned verifier inputs and their own expected decisions, which
 this [installed regression](https://github.com/turian/torchzimtohrli/issues/88) does not read.
+Before it compares, that step requires the checker's checkout to be at the pinned
+revision and the manifest to match the digest in the installation log. It records
+the Rust compiler, and rejects a report about another scope or module. Our
+[tests](../tests/test_compare_tie.py) give it a checker that always passes and
+require rejection.

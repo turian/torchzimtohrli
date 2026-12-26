@@ -6,6 +6,7 @@ import pytest
 import torch
 from torch.utils._pytree import tree_leaves
 
+from test_filterbank import nudged_window_exp
 from test_nsim_validation import _ScalarReadCounter
 from tools.probe_gradients import waveform_pair
 from torchzimtohrli._api import distance, distance_batch
@@ -185,10 +186,10 @@ def test_cuda_coefficients_and_energy_match_cpu_bit_exact(monkeypatch):
     assert torch.equal(gpu_trace.drive.cpu().view(torch.int32), cpu_trace.drive.view(torch.int32))
     assert torch.equal(gpu_trace.energy.cpu().view(torch.int32), cpu_trace.energy.view(torch.int32))
 
-    # Planted negative control: reverting _exp_f32 to float32 exp reintroduces
-    # CUDA-vs-CPU coefficient cancellation drift and energy drift.
+    # Planted negative control: a one-step error in the window exponential must
+    # show as CUDA-vs-CPU coefficient and energy drift.
     with monkeypatch.context() as patch:
-        patch.setattr(_filterbank, "_exp_f32", lambda value: value.exp())
+        patch.setattr(_filterbank, "_exp_f32", nudged_window_exp)
         drifted_coeff = _filterbank._coefficients(cuda)
         drifted_trace = _diagnose(ref_b.to(cuda), est_b.to(cuda))
     assert not torch.equal(

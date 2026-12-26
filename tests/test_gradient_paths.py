@@ -10,7 +10,7 @@ from contextlib import contextmanager
 import pytest
 import torch
 
-from tools.probe_gradients import clamp_boundary_zero, waveform_pair
+from tools.probe_gradients import waveform_pair
 from torchzimtohrli import _nsim, _perceptual, zimtohrli_details
 from torchzimtohrli._api import distance, distance_batch
 from torchzimtohrli._api import _diagnose
@@ -18,7 +18,6 @@ from torchzimtohrli._inputs import prepare_pair
 from torchzimtohrli.functional import zimtohrli
 
 HAS_TORCHMETRICS = importlib.util.find_spec("torchmetrics") is not None
-_CLAMP_BOUNDARY_ZERO = clamp_boundary_zero()
 
 def _routes(samples=2900):
     # Four lanes, one silent, with ordered routes of 8, 6, 6 and 7 pairs.
@@ -203,10 +202,7 @@ def test_reference_gradient_is_the_swapped_estimate_gradient(monkeypatch, fault)
         same = distance(one, one)
         (g,) = torch.autograd.grad(same, one)
         assert same == 0 and torch.isfinite(g).all()
-        if _CLAMP_BOUNDARY_ZERO:
-            assert not g.count_nonzero()
-        else:
-            assert g.abs().max() < 1e-6
+        assert g.abs().max() < 1e-6
 
 
 def _families(lengths):

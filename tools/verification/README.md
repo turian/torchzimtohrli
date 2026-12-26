@@ -10,6 +10,11 @@ verification run. We keep them outside the wheel and source distribution.
 by commit separately from the wheel under test. The verifier supplies the
 inputs and checks the observations against its own expectations.
 
+`observe_sum_order.py` returns the fused and rolling CUDA paths on frames
+that the verifier supplies, to compare the
+[order of additions](https://github.com/turian/torchzimtohrli/issues/491) with
+Google's.
+
 We check the installed files and wheel identity in `verify_wheel.py` before
 loading the scorer. We record device use in `odaq_device.py` and return paths,
 lengths and prefix costs in `observe_walk.py`. The separate `observe_ranks.py`
@@ -37,7 +42,10 @@ We keep these observations on the study worker and disable them for timing.
 We use `observe_score_laws.py` with `verify_wheel.py` to record the CPU path,
 operator input dtypes, trailing sums and ordered mono scores for a supplied JSON
 recipe. Each score matrix uses references as rows and predictions as columns.
-We also return one scalar call and a permuted batch for each matrix. We keep
+We also return one scalar call and a permuted batch for each matrix. The recipe
+supplies one alignment lane, and we reject any other number. We record the `exp`
+and `sqrt` input dtypes by calling those two helpers directly, so a public
+scorer that skipped one would need its own observation. We keep
 the witnesses, wheel edits and verdicts in [verifyzimtohrli](https://github.com/turian/verifyzimtohrli/issues/399).
 
 We use `observe_walk_paths.py` with `verify_wheel.py` to record the ordered
@@ -52,6 +60,16 @@ that `Zimtohrli` returns around a manual `sync()`, its totals after an
 interrupted `reset()` or `unsync()`, and what `update()`, `merge_state()` and
 `load_state_dict()` do while the metric is synced.
 
+We use `observe_metric_dist_sync.py` with `verify_wheel.py` to start two `gloo`
+ranks and record what `forward()` and `compute()` return under
+`dist_sync_on_step=True` after one rank rejects a batch and carries on, beside
+each pair's own distance.
+
+We use `observe_compiled_jacobian.py` with `verify_wheel.py` to record what a
+compiled `torch.func.jacrev` returns for a function of the score, and for `a**2`
+before and after it. PyTorch before 2.12 can return zeros without an error, so
+there it reports the error that our scorer raises instead.
+
 We use `observe_metric_transforms.py` with `verify_wheel.py` to record whether
 `Zimtohrli` state written inside `torch.func.grad` or `jvp` still holds
 transform wrappers, and whether the metric can then be copied and pickled.
@@ -59,6 +77,23 @@ transform wrappers, and whether the metric can then be copied and pickled.
 We use `observe_jit_trace.py` with `verify_wheel.py` to record what eager calls
 and `torch.jit.trace` programs return for the valid and invalid estimates that
 the recipe describes, or what tracing itself raises.
+
+## Real audio that may be shared
+
+We use `observe_fsd50k.py` to record Torch and pinned Google on the
+[CC0 and CC BY clips](https://github.com/turian/verifyzimtohrli/issues/6) named
+by a manifest from the verifier. It reads a source checkout, not an installed
+wheel, so it qualifies no release. It fetches the audio itself, derives the
+estimates stated in its header and prints scores, gradient comparisons and
+input digests. [The launcher](../modal_fsd50k.py) runs it on one Modal L4 with
+a 900 s limit. All 32 clips need two runs.
+
+```sh
+uv run --script tools/modal_fsd50k.py --commit "$COMMIT" --manifest subset.json --run \
+  -- --start 0 --count 16 --eager 2
+uv run --script tools/modal_fsd50k.py --commit "$COMMIT" --manifest subset.json --run \
+  -- --start 16 --count 16
+```
 
 ## Replay controls from inputs alone
 
@@ -119,6 +154,22 @@ non-reentrant checkpoint, and list the graph nodes of each run. An optional argu
 such as `cuda:0` selects a GPU. The checkpoint stands alone, with no other hook around
 it. The node names show whether it used the recorded graph, as on `main`, or the
 hand-written pass from the `checkpoint-adjoint` branch, which is not on `main` yet. The verifier derives the expected gradient itself.
+
+## Observe the CUDA gradient kernels
+
+We use `observe_gpu_gradient.py` to record whether the two gradient kernels ran on a GPU,
+and what they returned. We copy it with `observe_front_end_gradient.py` and `gpu_loader.py`
+from one pinned commit to a directory outside both checkouts.
+
+```console
+python -I observe_gpu_gradient.py "$WHEEL" < recipe.json > gradient.json
+```
+
+The recipe is the one above. We compare the installed modules with the wheel, record the
+bytes and format of each loaded binary, and count the kernels that finish in each case.
+We return the gradients of both lanes that the kernels receive: the case and its reversal
+in time. A graph node's name is not enough: its backward pass can fall back to recorded
+operations. The verifier judges the counts and the gradients.
 
 ## Observe the memory that the CUDA adjoint hands its kernels
 

@@ -4,8 +4,8 @@ We identify each tested archive by its SHA-256 and keep the source commit and
 lock digest alongside it, because a version string alone can refer to many
 builds. The latest release is [0.9.5](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5)
 ([PyPI files](https://pypi.org/project/torchzimtohrli/0.9.5/#files)), and the
-[citation](../CITATION.cff) names it. Main can contain later changes under
-the same version string until the next version bump.
+[citation](../CITATION.cff) names 0.9.6, which we are preparing. Main can contain
+later changes under the same version string until the next version bump.
 Each published tag retains its own build backend and archive hashes.
 The [0.9.5 results](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.5)
 apply only to those archives. The
@@ -13,6 +13,27 @@ apply only to those archives. The
 cover the Python package. The
 [independent numerical checks](https://github.com/turian/verifyzimtohrli/issues/9)
 require their own frozen fixtures, budgets, hardware and candidate digest.
+
+## Which checks need committed source?
+
+A receipt that names a commit is only useful if the bytes came from that
+commit.
+
+| Check | What it requires |
+| --- | --- |
+| The CI package build and the [distribution audit](../tools/check_dist.py) | No modified or untracked files. The audit also compares the archived module digests with the `HEAD` objects. |
+| [`make cite`](../tools/citation.py) | No modified tracked files. |
+| [Recurrence drift report](recurrence.md#recording-the-drift) | No modified or untracked files. |
+| [Modal fuzzing with `--local-repo`](../tools/pyohrli_fuzz/modal_fuzz.py) | No uncommitted files outside its listed overlay paths. |
+| [Publication tests](../tests/test_publish.py) | Modules as committed at `HEAD`, because they build candidates from the working tree. |
+
+The [detached verification](installed.md) of a retrieved manifest and archives
+needs no Git checkout. The distribution unit test for it reads its module
+fixtures from `HEAD`, so uncommitted module edits do not change them.
+
+The lock keeps Torch 2.14.1 on CPython through 3.14, although newer releases
+exist, so that replays run on the version behind our recorded bit-level
+results. We move it in a reviewed change and check 2.15 separately.
 
 ## Reproduce the development checks
 
@@ -121,6 +142,11 @@ does `uv run --locked --exact`. The metric test modules then skip. A plain
 `uv run --locked` keeps an installed extra (we checked uv 0.13.10), and
 `--no-sync` leaves the environment exactly as we synced it.
 
+CI runs the whole source suite without TorchMetrics on every matrix
+interpreter. We considered keeping only the import and error probe on all but
+one interpreter. We keep the whole suite, because the two source suites now run
+side by side, so dropping one would save little wall time and lose coverage.
+
 We use a separate environment containing only the locked build backend.
 Installing it directly from the lock lets us build offline without a cached
 package index. We compare the original project file and the backend’s
@@ -133,10 +159,18 @@ archive in its own temporary environment outside the checkout. We remove
 the sdist build backend before exercising the installed code. The
 [installation probe](../tools/check_dist.py) checks the import location and
 injects the checkout to confirm rejection. With Torch alone, it verifies that
-`import torchzimtohrli` and the [PCM16 WAV](../examples/score_wav.py) example
-run and that accessing `Zimtohrli` raises `ModuleNotFoundError` naming
+`import torchzimtohrli` and the [PCM16 WAV](../examples/score_wav.py),
+[resampling](../examples/resample.py), [training](../examples/train.py) and
+[long clip](../examples/long_clips.py) examples run and that accessing
+`Zimtohrli` raises `ModuleNotFoundError` naming
 `torchzimtohrli[metrics]`. It then installs the locked `metrics` extra and runs
-the [tensor](../examples/tensors.py) example before adding test dependencies.
+the [tensor](../examples/tensors.py), [evaluation](../examples/evaluate.py) and
+[batched backward](../examples/batched_backward.py) examples before adding test
+dependencies. We write a small generated batch for the last one. We do not run the
+[two-rank evaluation](../examples/distributed_eval.py) here, because it needs the
+loopback interface, which is down in the offline job's network namespace. The
+[platform workflow](../.github/workflows/platform-smoke.yml) runs the two-rank
+example on Linux and macOS with a separate installation built from the same commit.
 We then add the locked test group and check the
 [0.9.4 public names and signatures](../tests/test_public_api_snapshot.py)
 against both installations. We require executed public API, TorchMetrics and

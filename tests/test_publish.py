@@ -12,9 +12,11 @@ import tempfile
 import textwrap
 import unittest
 import zipfile
+from email.message import Message
 from pathlib import Path
 
 from scripts.publish import (
+    require_optional_metrics,
     STAGING_WORKFLOW,
     expected_staging_artifact_name,
     verify_pair,
@@ -22,6 +24,7 @@ from scripts.publish import (
 )
 from scripts.stage import check_stage
 from tools import check_dist as dist
+from metrics_requirement_cases import ACCEPTED, REJECTED
 
 
 def digest(data):
@@ -119,7 +122,7 @@ class Promotion(unittest.TestCase):
                 check_stage(root, pin, COMMIT)
 
     def test_only_the_reviewed_pair(self):
-        self.assertEqual(dist.VERSION, "0.9.5")
+        self.assertEqual(dist.VERSION, "0.9.6")
         bundle, pin, hashes = candidate()
         self.assertEqual(verify_pair(bundle, pin, COMMIT), hashes)
         with self.assertRaisesRegex(ValueError, "manifest SHA-256"):
@@ -137,13 +140,32 @@ class Promotion(unittest.TestCase):
             *[
                 ({"archive_version": (name, wrong)}, "invalid release metadata")
                 for name in dist.ARCHIVES
-                for wrong in ("0.9.4", "0.9.6")
+                for wrong in ("0.9.5", "0.9.7")
             ],
         ]:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
                 changed, changed_pin, _ = candidate(**change)
                 verify_pair(changed, changed_pin, COMMIT)
         self.assertEqual(verify_pair(bundle, pin, COMMIT), hashes)
+
+    def test_shared_metrics_requirement_cases(self):
+        def fields(requirement):
+            message = Message()
+            message["Provides-Extra"] = "metrics"
+            for line in (
+                "torch>=2.4.0 ; python_full_version < '3.15'",
+                "torch>=2.15 ; python_full_version >= '3.15'",
+                requirement,
+            ):
+                message["Requires-Dist"] = line
+            return message
+
+        for line in ACCEPTED:
+            with self.subTest(accepted=line):
+                require_optional_metrics(fields(line), "archive")
+        for line in REJECTED:
+            with self.subTest(rejected=line), self.assertRaisesRegex(ValueError, "invalid release requirements"):
+                require_optional_metrics(fields(line), "archive")
 
     def test_served_retry_window_exceeds_fastly_negative_cache(self):
         workflow = (dist.ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
@@ -299,7 +321,7 @@ class Promotion(unittest.TestCase):
             ("wrong attempt workflow path", artifact, run, attempt_run | {"path": ".github/workflows/ci.yml"}, "workflow path"),
             ("mismatched attempt_run run_attempt", artifact, run, attempt_run | {"run_attempt": 1}, "run_attempt mismatch"),
             ("stale attempt-1 artifact name for attempt-2 run", artifact | {"name": expected_staging_artifact_name(1)}, run, attempt_run, "artifact name"),
-            ("wrong version artifact name", artifact | {"name": f"{dist.NAME}-0.9.4-{run_attempt}"}, run, attempt_run, "artifact name"),
+            ("wrong version artifact name", artifact | {"name": f"{dist.NAME}-0.9.5-{run_attempt}"}, run, attempt_run, "artifact name"),
             ("unrelated artifact name", artifact | {"name": "qualified-assets"}, run, attempt_run, "artifact name"),
             ("missing attempt suffix in artifact name", artifact | {"name": f"{dist.NAME}-{dist.VERSION}"}, run, attempt_run, "artifact name"),
             ("boolean run_attempt", artifact, run | {"run_attempt": True}, attempt_run, "invalid run_attempt"),

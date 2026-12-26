@@ -11,6 +11,15 @@ uv run --locked --offline --no-sync python -I benchmarks/stages.py \
     --case checkpoint --batch 14 --channels 2 --device cuda --warmup 0 --repeats 1
 ```
 
+On CUDA the public control and the replay run different code. The public
+call uses `backend="auto"` under inference mode. From 4,096 samples on a
+supported installation it selects the fused front-end kernels, and it may
+use the compiled alignment walk. The replay always runs the eager PyTorch
+front end and alignment. Its `drive`, `filterbank` and `alignment` times
+therefore do not describe the public call. The exact distance agreement
+we require compares the two results, not their speed. We have not run the
+checkpoint case on a GPU to check this agreement there.
+
 We use `--device cpu` for CPU and increase `--repeats` for dispersion.
 The default latency case exercises only one frame. We need the checkpoint
 case to observe the alignment walk.

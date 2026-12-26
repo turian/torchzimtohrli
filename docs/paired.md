@@ -25,13 +25,23 @@ done
 We generate four disjoint stereo batches at each width with
 [`measure.inputs`](../benchmarks/measure.py). Each channel has 384,000 float32
 samples at 48 kHz. Widths share prefixes. We copy into the same host buffers
-and check the hashes before timing. We run Google first with up to four
-workers, capped at the pair count. Its interval includes pool dispatch,
+and check the hashes before timing. We alternate which scorer runs first, call
+by call, starting with Google, and record the order in each record. With five
+calls the three new batches run Google first twice and CUDA first once, so the
+order is not balanced. Google uses up to four workers, capped at the pair
+count. Its interval includes pool dispatch,
 collection and conversion to binary64. The first pool call includes startup.
 We synchronize CUDA, start the clock, transfer both inputs, call
 `zimtohrli(preds, target)` without gradients, return the channel scores to
 the host and synchronize again. We observe actual automatic dispatch and
-require fused CUDA for this comparison. First use includes any kernel compilation.
+require fused CUDA for this comparison. We also record the grid shape of each
+compiled alignment walk that launches, in `walk_launches`. An empty list means
+the eager walk ran. First use includes any kernel compilation.
+
+The first call and its warm replay score the same inputs. Google's scores must
+repeat bit for bit and CUDA's within `1e-6 + 1e-5 × abs(first)`. We record the
+largest CUDA difference in `warm_replay`. We have not run this version of the
+script on a GPU.
 
 Each JSON record separates the first call, its warm replay and three new
 batches. We report the mean for comparison with earlier runs and divide

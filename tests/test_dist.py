@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import os
 import stat
 import subprocess
@@ -17,12 +18,22 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from metrics_requirement_cases import ACCEPTED, REJECTED
 from tools.check_dist import (
-    ARCHIVES, INFO, LICENSES, MODULES, NAME, PACKAGE_DATA, PREFIX, PROBE, ROOT, SCHEMA, VERSION,
+    ARCHIVES, BATCH_EXAMPLE, INFO, LICENSES, METRIC_EXAMPLES, MODULES, NAME, PACKAGE_DATA, PREFIX, PROBE, ROOT,
+    SCHEMA, TORCH_EXAMPLES, VERSION,
     _change_tie, _check_reviewed_modules, _direction_receipt, _executed_tests, _module_hashes, _probe_reason,
-    _package_fields, _stage_archive, _stage_installed_tests, _wheel_files, check_retrieval,
+    _package_fields, _reviewed_blob, _stage_archive, _stage_installed_tests, _wheel_files, check_retrieval,
     validate, validate_wheel, verify_manifest,
 )
+
+
+def _data_files(package):
+    """List the files beside the modules in a package directory."""
+    return {
+        path.name for path in package.iterdir()
+        if path.is_file() and path.suffix != ".py" and path.name != ".DS_Store"
+    }
 
 
 def write_modules(path, modules):
@@ -83,8 +94,24 @@ class DistributionChecks(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid optional extras"):
                     _package_fields({name: no_extra}, wheel=wheel)
 
+    def test_shared_metrics_requirement_cases(self):
+        def metadata(requirement):
+            return (
+                "Provides-Extra: metrics\n"
+                "Requires-Dist: torch>=2.4.0 ; python_full_version < '3.15'\n"
+                "Requires-Dist: torch>=2.15 ; python_full_version >= '3.15'\n"
+                f"Requires-Dist: {requirement}\n\n"
+            ).encode()
+
+        for line in ACCEPTED:
+            with self.subTest(accepted=line):
+                _package_fields({"PKG-INFO": metadata(line)}, wheel=False)
+        for line in REJECTED:
+            with self.subTest(rejected=line), self.assertRaises(ValueError):
+                _package_fields({"PKG-INFO": metadata(line)}, wheel=False)
+
     def test_validate_rejects_wrong_archive_version(self):
-        self.assertEqual(VERSION, "0.9.5")
+        self.assertEqual(VERSION, "0.9.6")
         project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
         self.assertEqual(VERSION, project["version"])
         tie_spec = importlib.util.spec_from_file_location(
@@ -150,7 +177,7 @@ class DistributionChecks(unittest.TestCase):
         for wheel in (False, True):
             valid = build_files(wheel=wheel, version=VERSION)
             self.assertEqual(validate(valid, wheel=wheel, citation=citation)["version"], VERSION)
-            for wrong in ("0.9.4", "0.9.6"):
+            for wrong in ("0.9.5", "0.9.7"):
                 with self.subTest(wheel=wheel, wrong=wrong):
                     matching_citation = citation.replace(
                         f'\nversion: "{VERSION}"', f'\nversion: "{wrong}"', 1
@@ -161,7 +188,7 @@ class DistributionChecks(unittest.TestCase):
                         validate(bad, wheel=wheel, citation=matching_citation)
 
     def test_installed_probe_rejects_wrong_version(self):
-        self.assertEqual(VERSION, "0.9.5")
+        self.assertEqual(VERSION, "0.9.6")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             purelib = root / "purelib"
@@ -212,10 +239,10 @@ class DistributionChecks(unittest.TestCase):
                     check=False,
                 )
 
-            ok = run_with_installed_version("0.9.5")
+            ok = run_with_installed_version("0.9.6")
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("no-torchmetrics", ok.stdout)
-            for wrong in ("0.9.4", "0.9.6"):
+            for wrong in ("0.9.5", "0.9.7"):
                 with self.subTest(installed=wrong):
                     bad = run_with_installed_version(wrong)
                     self.assertNotEqual(bad.returncode, 0)
@@ -231,12 +258,12 @@ class DistributionChecks(unittest.TestCase):
                 with self.subTest(marker=case):
                     marker.unlink()
                     plant()
-                    bad = run_with_installed_version("0.9.5")
+                    bad = run_with_installed_version("0.9.6")
                     self.assertNotEqual(bad.returncode, 0)
                     self.assertIn("missing or invalid PEP 561 py.typed marker", bad.stderr)
                     marker.unlink(missing_ok=True)
                     marker.write_bytes(b"")
-            restored = run_with_installed_version("0.9.5")
+            restored = run_with_installed_version("0.9.6")
             self.assertEqual(restored.returncode, 0, restored.stderr)
 
     def test_count_only_executed_installed_tests(self):
@@ -267,11 +294,24 @@ class DistributionChecks(unittest.TestCase):
     def test_distribution_inventory_matches_runtime_modules(self):
         package = Path(__file__).resolve().parents[1] / "src" / NAME
         self.assertEqual({path.stem for path in package.glob("*.py")}, MODULES)
-        self.assertEqual(
-            {path.name for path in package.iterdir() if path.is_file() and path.suffix != ".py"},
-            PACKAGE_DATA,
-        )
+        self.assertEqual(_data_files(package), PACKAGE_DATA)
         self.assertEqual((package / "py.typed").read_bytes(), b"")
+
+    def test_inventory_ignores_only_finder_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            for name in ("__init__.py", "py.typed", ".DS_Store", "stray.wav"):
+                (package / name).write_bytes(b"")
+            self.assertEqual(_data_files(package), {"py.typed", "stray.wav"})
+
+    def test_gpu_capabilities_declare_every_shipped_kernel(self):
+        package = ROOT / "src" / NAME
+        source = "".join(path.read_text() for path in package.glob("*.py"))
+        kernels = re.findall(r"__global__ void (\w+)\(", source)
+        # A kernel written any other way must not slip past the pattern above.
+        self.assertEqual(len(kernels), source.count("__global__"))
+        declared = json.loads((package / "gpu-capabilities.json").read_bytes())["kernels"]
+        self.assertEqual(declared, sorted(kernels))
 
     def test_gpu_capabilities_require_the_complete_profile(self):
         data = (ROOT / "src" / NAME / "gpu-capabilities.json").read_bytes()
@@ -405,6 +445,13 @@ class DistributionChecks(unittest.TestCase):
         for unreadable in (None, b"Traceback", b"[]", b"{}"):
             self.assertEqual(_probe_reason(unreadable), "no report")
 
+    def test_every_example_runs_from_the_archives_or_is_the_known_exception(self):
+        # It needs the loopback interface, which is down in the offline job's network namespace.
+        exceptions = {"examples/distributed_eval.py"}
+        installed = {"examples/score_wav.py", *TORCH_EXAMPLES, *METRIC_EXAMPLES, BATCH_EXAMPLE}
+        examples = {f"examples/{path.name}" for path in (ROOT / "examples").glob("*.py")}
+        self.assertEqual(examples, installed | exceptions)
+
     def test_installed_scripts_match_producer_before_staging(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -412,7 +459,9 @@ class DistributionChecks(unittest.TestCase):
             work.mkdir()
             public = ("examples/score_wav.py", "tests/test_api.py", "tests/test_metric.py", "tests/test_wav.py")
             scripts = (
-                *public, "examples/tensors.py", "tools/installed_tie.py", "tests/test_installed_tie.py",
+                *public, "examples/long_clips.py", "examples/resample.py", "examples/train.py",
+                "examples/evaluate.py", "examples/tensors.py", "examples/batched_backward.py",
+                "tools/installed_tie.py", "tests/test_installed_tie.py",
                 "tools/probe_gradients.py", "tests/test_public_api_snapshot.py",
             )
             for path in scripts:
@@ -475,7 +524,8 @@ class DistributionChecks(unittest.TestCase):
     def test_detached_cli_checks_pinned_identity_and_regular_files(self):
         checkout = Path(__file__).resolve().parents[1]
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
-        modules = {p.name: p.read_bytes() for p in (checkout / "src" / NAME).glob("*.py")}
+        # Read committed bytes, so that uncommitted module edits cannot fail this check.
+        modules = {f"{m}.py": _reviewed_blob(commit, f"src/{NAME}/{m}.py") for m in MODULES}
         digests = {name: hashlib.sha256(data).hexdigest() for name, data in modules.items()}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

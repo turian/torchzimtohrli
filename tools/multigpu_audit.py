@@ -475,7 +475,7 @@ def _subcell_p0_1() -> dict[str, Any]:
     def _run_trailing_sum(dev: torch.device, fwd_cur: int, bwd_cur: int):
         torch.cuda.set_device(fwd_cur)
         x = ts_cpu.to(dev).requires_grad_(True)
-        y = _TrailingSum.apply(x, 5, 1)
+        y = _TrailingSum.apply(x, 5, 1, True)
         assert torch.cuda.current_device() == fwd_cur
         torch.cuda.set_device(bwd_cur)
         (gx,) = torch.autograd.grad(y.sum(), (x,))
@@ -486,7 +486,7 @@ def _subcell_p0_1() -> dict[str, Any]:
         xt = tan_cpu.to(dev)
         with torch.autograd.forward_ad.dual_level():
             dual = torch.autograd.forward_ad.make_dual(xp, xt)
-            out_dual = _TrailingSum.apply(dual, 5, 1)
+            out_dual = _TrailingSum.apply(dual, 5, 1, True)
             jvp_out = torch.autograd.forward_ad.unpack_dual(out_dual).tangent
         assert torch.cuda.current_device() == fwd_cur
         assert jvp_out is not None and jvp_out.device == dev

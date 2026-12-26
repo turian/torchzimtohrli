@@ -26,6 +26,27 @@ end we fold pending energy into a partial frame if one exists. An exact
 multiple of 564 emits no additional frame. We leave the caller's
 spectrogram allocation and loudness transform to the next stage.
 
+## The overlap window and its reference
+
+Google evaluates the window as `1 / (1 + std::exp(float))` in binary32. We
+evaluate only the exponential in binary64 and round it once. At all 564
+window offsets this gives the bits of glibc 2.36 `expf`. It does not do so
+for every input: an exhaustive comparison found 135,248 binary32 values with
+$|x| \le 8.03125$ where the two differ.
+
+Google's window also depends on floating-point contraction. A build with
+`-march=x86-64-v3` and contraction allowed changes 203 `weight` and 80
+`complement` words. Our authority is therefore the pinned
+`-O3 -march=x86-64 -ffp-contract=off` build (`gcc:14.2.0-bookworm`, glibc
+2.36) of
+[google/zimtohrli at `bca3c9cd`](https://github.com/google/zimtohrli/tree/bca3c9cdaa505b2c1c2c4ef083c514db9f5f1d94).
+We [measured both effects](https://github.com/turian/torchzimtohrli/pull/297#issuecomment-7816768310)
+during review. The [filterbank test](../tests/test_filterbank.py) requires
+the pinned build's window digests, and the
+[companion verifier](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#filterbank-overlap-window-exp-sensitivity-and-glibc-rounding-behavior)
+records the probe. We have not checked in a script that repeats the
+comparison of the C++ build variants.
+
 ## Development checks
 
 We can replay a single sample or arbitrary chunks with the private
@@ -202,6 +223,12 @@ measured 2e-7 to 5e-7. The
 require each to break that bound. The narrowest one, an unnormalized phase at
 the start of a frame, gives 3.3e-5. We first asked planted mistakes to reach
 1e-4 and lowered that to 1e-5 after seeing this result.
+
+**Identical calls can give slightly different CUDA gradients.** PyTorch may add
+in a different order each time. On L40S and A10 we ran a 16,384-sample gradient
+eight times. Up to 18% of its values changed between runs, by at most 5e-7 of
+the largest gradient. Scores had the same bits every time. With
+`torch.use_deterministic_algorithms(True)` every run gave the same bits.
 
 Checkpoints, `save_on_cpu`, `torch.func` transforms, forward mode, batched
 cotangents and `create_graph=True` still differentiate the recorded operations.

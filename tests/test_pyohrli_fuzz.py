@@ -509,6 +509,9 @@ class PathCoverageAndStereoBackendParityTests(unittest.TestCase):
         self.assertEqual(len(stats["non_bit_exact_witnesses"]), 0)
         self.assertEqual(stats["above_threshold_divergences"][0]["classification"], "stereo_mono_replay_mismatch")
         self.assertEqual(fuzz_driver._count_stage_failures(stats), 1)
+        # The channel still appears in the path-coverage totals.
+        for totals in (bstat, stats):
+            self.assertEqual((totals["paths_checked"], totals["paths_skipped"]), (0, 1))
 
     def test_eager_vs_fused_parity_never_mislabeled_as_stereo_reduction_mismatch(self):
         self.assertEqual(
@@ -583,6 +586,30 @@ class PathCoverageAndStereoBackendParityTests(unittest.TestCase):
         )
         self.assertEqual(len(findings_same), 1)
         self.assertEqual(findings_same[0]["classification"], "stereo_reduction_mismatch")
+
+        # Case 4: a wrong public mean is seen by both CUDA passes and reported once.
+        reported = [
+            finding
+            for bkn in ("cuda_fused", "torch")
+            for finding in fuzz_driver._check_stereo_and_backend_parity(
+                case_label="cuda_reduction_bug",
+                family="multi_sine",
+                dev="cuda",
+                bkn=bkn,
+                samples=4096,
+                channels=2,
+                got_vals=pub_vals,
+                public_none_vals=pub_vals,
+                public_mean=exp_mean + 0.25,
+                public_rms=exp_rms,
+                expected_public_backend="cuda_fused",
+                abs_tol=1e-6,
+            )
+        ]
+        self.assertEqual(
+            [(f["backend"], f["reason"]) for f in reported],
+            [("cuda/cuda_fused", "reduction_formula_mismatch")],
+        )
 
 
 class PlantedFmadControlTests(unittest.TestCase):
@@ -1162,7 +1189,14 @@ class ModalStagingProvenanceAndCliValidationTests(unittest.TestCase):
             self.assertNotEqual(prov_local.staged_source_sha256, prov2.staged_source_sha256)
 
             # 3. --local-repo --verify-repo creates clean detached checkout bound to HEAD,
-            #    includes valid .git metadata, and strips origin remote.
+            #    includes valid .git metadata of that commit alone, and has no remote.
+            side = subprocess.run(
+                ["git", "-C", str(repo), "commit-tree", f"{c1}^{{tree}}", "-p", c1, "-m", "side"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            subprocess.run(["git", "-C", str(repo), "branch", "side", side], check=True)
             stage_verify = base / "stage_verify"
             prov_verify = modal_fuzz.stage_inputs(
                 stage_verify,
@@ -1188,6 +1222,12 @@ class ModalStagingProvenanceAndCliValidationTests(unittest.TestCase):
                 text=True,
             ).stdout.strip()
             self.assertEqual(remotes, "")
+            for other in (c1, side):
+                found = subprocess.run(
+                    ["git", "-C", str(stage_verify / "repo"), "cat-file", "-e", other],
+                    capture_output=True,
+                )
+                self.assertNotEqual(found.returncode, 0, other)
 
 
 if __name__ == "__main__":
