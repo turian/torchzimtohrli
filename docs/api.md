@@ -51,7 +51,7 @@ assert channels.shape == (2, 1) and pooled.shape == (2,)
 
 ## Inspecting the alignment
 
-Releases after 0.9.5 accept `return_alignment=True` and return
+From 0.9.6, we accept `return_alignment=True` and return
 `(details, alignment)`. Release 0.9.5 raises `TypeError` for this option.
 We have not yet included the option or its result types in the interface we
 plan to keep stable in 1.x. We do not export `ZimtohrliAlignment` or
