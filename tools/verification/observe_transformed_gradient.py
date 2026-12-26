@@ -4,8 +4,10 @@ The verifier supplies one pair as consecutive little-endian float32 signals, ref
 We score its first SAMPLES samples, the shortest clip whose default call without gradients
 uses the forward kernels. Each transform differentiates y times that score, or half of y
 squared times it, so the answer is the score itself. Two more cases differentiate the score
-with respect to the estimate outside an inner transform. We return values, errors, the
-kernels that the ordinary call finished and gradient norms. The verifier judges the record.
+with respect to the estimate outside an inner transform. Last, we take y times the score inside
+torch.func.functionalize, because up to 0.9.7 a kernel then read a null pointer, which ends all
+CUDA work in the process. We return values, errors, the kernels that the ordinary call
+finished and gradient norms. The verifier judges the record.
 """
 
 from hashlib import sha256
@@ -71,8 +73,8 @@ def observe(wheel, raw):
     def outside(gradient):
         return attempt(lambda: (gradient() - expected).norm().item())
 
-    return {
-        "schema": "torchzimtohrli-transformed-gradient-v1",
+    record = {
+        "schema": "torchzimtohrli-transformed-gradient-v2",
         "wheel_sha256": wheel_hash,
         "observers_sha256": {
             name: sha256((here / name).read_bytes()).hexdigest()
@@ -96,6 +98,8 @@ def observe(wheel, raw):
             "backward": outside(lambda: recorded(inner)),
         },
     }
+    record["functionalize"] = inside(lambda f: func.functionalize(f)(one), "auto")
+    return record
 
 
 if __name__ == "__main__":

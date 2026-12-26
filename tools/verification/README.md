@@ -187,7 +187,7 @@ path visits one frame on each side. The verifier decides whether the bits repeat
 
 We use `observe_transformed_gradient.py` in the same way, with the same pair, to record what scores of plain
 tensors give inside `torch.func` transforms, and whether an inner transform keeps the
-gradient of the score outside it.
+gradient of the score outside it. The case inside `functionalize` runs last, because it can end the CUDA context.
 
 ```console
 python -I observe_transformed_gradient.py "$WHEEL" < decay.f32 > transform.json
