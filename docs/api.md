@@ -506,9 +506,12 @@ does there. Indexing a `MetricCollection` that groups equal metrics, or calling 
 [copies their totals in TorchMetrics](https://github.com/Lightning-AI/torchmetrics/blob/v1.9.0/src/torchmetrics/collections.py#L338-L356),
 which we cannot correct, so do that outside the transform. Unpickle a metric outside it too:
 inside, its totals are right but remain tied to the transform.
-Inside a transform, we do not promise the same copy as outside for a metric subclass that both edits
-the state from our `__reduce_ex__` in place and uses a dict type for it with its own `__deepcopy__`,
-`__copy__`, `clear` or attributes.
+
+Two rare metric subclasses see a difference inside a transform. A subclass with its own `__setstate__`
+receives a dict type of ours from `copy.copy`, with the same items in the same order. And if a subclass
+edits the state from our `__reduce_ex__` in place, `copy.deepcopy` keeps the edits but copies item by
+item. If that state is a dict type with its own `__deepcopy__`, `__copy__`, `clear` or attributes, the
+copy can then differ from one made outside.
 
 `merge_state` applies the same scalar, layout, finiteness, non-negativity,
 1-per-example and `total == 0 => sum_distance == 0` state contract as `load_state_dict`

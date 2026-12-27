@@ -324,16 +324,11 @@ class _CopiedOutsideTransforms(dict[str, Any]):
         super().__init__(state)
         self._state = state
 
-    def unwrapped(self) -> dict[str, Any]:
-        """Return the state itself, unless a subclass has edited our items in place."""
-        state = self._state
-        same = self.keys() == state.keys() and all(value is state[key] for key, value in self.items())
-        return state if same else self
-
     def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
         with _outside_func_transforms():
             state = self._state
-            if self.unwrapped() is state:
+            pairs = zip(self.items(), state.items())
+            if len(self) == len(state) and all(a is b and x is y for (a, x), (b, y) in pairs):
                 return copy.deepcopy(state, memo)
             # A subclass edited our items in place, so we copy those. We leave the state alone,
             # because it may be the metric's own __dict__, and take only its type.
@@ -563,17 +558,6 @@ class Zimtohrli(Metric):
         if _transforms_active() and isinstance(reduced, tuple) and len(reduced) > 2 and isinstance(reduced[2], dict):
             return (*reduced[:2], _CopiedOutsideTransforms(reduced[2]), *reduced[3:])
         return reduced
-
-    @_compiler_disable
-    def __copy__(self) -> Any:
-        # This is copy.copy's own path for a class without __copy__, except that __setstate__
-        # gets the state itself: a shallow copy shares its tensors, so it needs no wrapper.
-        reduced = self.__reduce_ex__(4)
-        if isinstance(reduced, str):
-            return self
-        if len(reduced) > 2 and isinstance(reduced[2], _CopiedOutsideTransforms):
-            reduced = (*reduced[:2], reduced[2].unwrapped(), *reduced[3:])
-        return copy._reconstruct(self, None, *reduced)  # type: ignore[attr-defined]
 
     @_compiler_disable
     def state_dict(self, *args: Any, **kwargs: Any) -> dict[str, Any]:

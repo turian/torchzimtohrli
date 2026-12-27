@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import copy
+import copyreg
 import pickle
 import sys
 import threading
@@ -336,16 +337,15 @@ class _OwnState(Zimtohrli):
 
 
 @pytest.mark.parametrize("transform", [None, torch.func.functionalize, torch.func.vmap, torch.func.grad])
-@pytest.mark.parametrize("make", [copy.deepcopy, copy.copy])
 @pytest.mark.parametrize("kind", [dict, OrderedDict, _KeepsOne, _Linked, _Counted])
-def test_a_state_of_another_type_is_copied_the_same_inside_a_transform(kind, make, transform):
+def test_a_state_of_another_type_is_copied_the_same_inside_a_transform(kind, transform):
     metric = _OwnState()
     metric.kind, metric.kept = kind, [1]
     metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
     made = []
 
     def body(value):
-        made.append(make(metric))
+        made.append(copy.deepcopy(metric))
         return value.sum()
 
     _Counted.calls = 0
@@ -354,10 +354,63 @@ def test_a_state_of_another_type_is_copied_the_same_inside_a_transform(kind, mak
     assert type(state) is kind
     assert _Counted.calls == 0
     assert kind is not _Linked or state.me is state
-    assert (copied.kept is metric.kept) == (make is copy.copy or kind is _KeepsOne)
-    assert (copied.total is metric.total) == (make is copy.copy)
+    assert (copied.kept is metric.kept) == (kind is _KeepsOne)
+    assert copied.total is not metric.total
     assert (copied.sum_distance.item(), copied.total.item()) == (1.5, 2)
     _assert_plain(copied)
+
+
+def _reorder(state):
+    state["first"] = state.pop("first")
+
+
+def _replace(state):
+    state["first"] = "new"
+
+
+@pytest.mark.parametrize("edit", [_reorder, _replace])
+def test_an_edit_that_keeps_the_keys_survives_inside_a_transform(edit):
+    class Edited(Zimtohrli):
+        def __reduce_ex__(self, protocol):
+            reduced = super().__reduce_ex__(protocol)
+            edit(reduced[2])
+            return reduced
+
+    metric = Edited()
+    metric.first = "old"
+    metric.last = None
+    made = [copy.deepcopy(metric)]
+    torch.func.functionalize(lambda value: made.append(copy.deepcopy(metric)) or value)(torch.ones(()))
+    outside, inside = made
+    assert inside.first == outside.first == ("new" if edit is _replace else "old")
+    assert list(inside.__dict__) == list(outside.__dict__)
+    order = list(inside.__dict__)
+    assert (order.index("first") > order.index("last")) == (edit is _reorder)
+    assert metric.first == "old"
+
+
+class _Copies:
+    def __copy__(self):
+        return "from the mixin"
+
+
+@pytest.mark.parametrize("inside", [False, True])
+def test_other_ways_to_choose_a_shallow_copy_still_work(inside, monkeypatch):
+    class Mixed(Zimtohrli, _Copies):
+        pass
+
+    class Registered(Zimtohrli):
+        pass
+
+    monkeypatch.setitem(copyreg.dispatch_table, Registered, lambda metric: (str, ("registered",)))
+    made = []
+
+    def body(value):
+        made.extend([copy.copy(Mixed()), copy.copy(Registered())])
+        return value
+
+    (torch.func.functionalize(body) if inside else body)(torch.ones(()))
+    assert [str(copied) for copied in made] == ["from the mixin", "registered"]  # == on a metric makes a metric.
 
 
 def test_copying_a_live_state_leaves_the_metric_alone():
