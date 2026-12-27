@@ -165,3 +165,16 @@ def test_observer_names_itself():
     observed = _load_observer().observe_recipe_bytes(recipe)
     assert observed["observer_sha256"] == hashlib.sha256(OBSERVER_PATH.read_bytes()).hexdigest()
 
+
+
+def test_a_failed_run_leaves_no_old_output(tmp_path):
+    recipe, output = tmp_path / "recipe.json", tmp_path / "observation.json"
+    for error in (FileNotFoundError, ValueError):  # A missing recipe, then an invalid one.
+        output.write_text("old")
+        with pytest.raises(error):
+            _load_observer().main(["--recipe", str(recipe), "--output", str(output)])
+        assert output.read_text() == ""
+        recipe.write_text("{}")
+    with pytest.raises(SystemExit):
+        _load_observer().main(["--recipe", str(recipe), "--output", str(recipe)])
+    assert recipe.read_text() == "{}"

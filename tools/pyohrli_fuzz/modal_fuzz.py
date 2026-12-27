@@ -575,6 +575,12 @@ def build_shrink_script(args: argparse.Namespace, scorer_commit: str, mutants: l
     )
 
 
+def remove_observations(output: Path, names: list[str]) -> None:
+    """Remove older observations, so that a search that writes nothing leaves no file."""
+    for name in names:
+        (output / f"{name}.jsonl").unlink(missing_ok=True)
+
+
 def fetch_observations(sandbox, output: Path, names: list[str]) -> None:
     """Copy the private observations here before the sandbox goes, even after a failed run."""
     output.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -781,6 +787,8 @@ def main(argv: list[str] | None = None) -> int:
         if not args.run:
             print("Dry run only; pass --run to allocate Modal compute.", flush=True)
             return 0
+        if args.mode == "shrink":
+            remove_observations(args.output, ["scorer", *mutant_names(args.mutants)])
         return run_modal(args, stage_dir, scorer_commit, provenance=provenance)
 
 

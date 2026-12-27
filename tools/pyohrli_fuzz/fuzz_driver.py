@@ -2218,6 +2218,9 @@ def main(argv: list[str] | None = None) -> int:
     if Path.cwd() == Path("/"):
         os.chdir(tempfile.gettempdir())
     args = parse_args(argv)
+    if args.output_json is not None:
+        # Empty an older report, so that a run that fails cannot leave it as its result.
+        write_private_text(args.output_json, "")
 
     import torch
 

@@ -107,3 +107,35 @@ def test_the_launcher_searches_every_changed_copy_and_saves_all_observations(too
 def test_the_launcher_refuses_incomplete_search_options(tools, arguments):
     with pytest.raises(ValueError):
         tools.launcher.validate_cli_args(tools.launcher.parse_args(arguments))
+
+
+def test_a_failed_search_leaves_no_old_observations(tools, tmp_path, monkeypatch):
+    launcher, output = tools.launcher, tmp_path / "out"
+    failed = SimpleNamespace(exec=lambda *command: SimpleNamespace(stdout=io.StringIO(), wait=lambda: 1))
+
+    def search(args, *_, **__):
+        launcher.fetch_observations(failed, args.output, ["scorer"])
+        return 1
+
+    staged = SimpleNamespace(staged_source_sha256="", repo_sha256="", harness_sha256="",
+                             includes_git_metadata=False, overlaid_files=())
+    monkeypatch.setattr(launcher, "validate_cli_args", lambda args: "a" * 40)
+    monkeypatch.setattr(launcher, "stage_inputs", lambda *_, **__: staged)
+    monkeypatch.setattr(launcher, "run_modal", search)
+    output.mkdir()
+    (output / "scorer.jsonl").write_text("old")
+    arguments = ["--mode", "shrink", "--output", str(output)]
+    assert launcher.main(arguments) == 0  # A dry run searches nothing and removes nothing.
+    assert (output / "scorer.jsonl").read_text() == "old"
+    assert launcher.main([*arguments, "--run"]) == 1
+    assert not list(output.iterdir())
+
+
+def test_a_failed_campaign_leaves_no_old_report(tools, tmp_path):
+    import fuzz_driver
+
+    report = tmp_path / "report.json"
+    report.write_text("old")
+    with pytest.raises(OSError):
+        fuzz_driver.main(["--worker-bin", str(tmp_path / "missing"), "--output-json", str(report)])
+    assert report.read_text() == ""

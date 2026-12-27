@@ -345,10 +345,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional output path for the metric-state-observation-v1 JSON (defaults to stdout).",
     )
     args = parser.parse_args(argv)
-
-    if args.recipe == "-":
-        raw_recipe = sys.stdin.buffer.read()
-    else:
+    # Read standard input first, because the shell may have opened the output file as our input.
+    raw_recipe = sys.stdin.buffer.read() if args.recipe == "-" else None
+    if args.output is not None:
+        recipe = Path(args.recipe)
+        if raw_recipe is None and recipe.exists() and args.output.exists() and args.output.samefile(recipe):
+            parser.error("--output is the recipe file")
+        # Empty an older output, so that a run that fails cannot leave it as its result.
+        args.output.write_text("", encoding="utf-8")
+    if raw_recipe is None:
         raw_recipe = Path(args.recipe).read_bytes()
 
     observation = observe_recipe_bytes(raw_recipe)

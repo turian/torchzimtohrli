@@ -171,7 +171,7 @@ def _derivatives(recipe):
 
 
 def _edges(recipe):
-    """Project the Hessian on one direction in three modes, where a derivative rule meets 0 / 0."""
+    """Project the Hessian on one direction in three modes, where a derivative rule could meet 0 / 0."""
     preds, target = _pair(recipe["samples"], recipe["noise_seed"])
     silence = torch.zeros_like(target)
     square = torch.where(torch.arange(len(target)) % 40 < 20, 1.0, -1.0)
