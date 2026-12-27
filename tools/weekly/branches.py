@@ -8,12 +8,13 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
 
-from fuzz_driver import (DEFAULT_ABS_TOL, GOOGLE_ZIMTOHRLI_COMMIT, HIGHWAY_COMMIT, _eval_cpp_channel,
-                         exact_tie, float32_to_hex, hash_alignment_path)
+from fuzz_driver import (DEFAULT_ABS_TOL, GOOGLE_ZIMTOHRLI_COMMIT, HIGHWAY_COMMIT,
+                         _write_f32, exact_tie, float32_to_hex, hash_alignment_path)
 import saved_cases
 from torchzimtohrli import _api, _perceptual
 from torchzimtohrli.functional import zimtohrli
@@ -25,6 +26,11 @@ LENGTHS = tuple(sorted({1, 2, 31, 32, 33} | {HOP * k + d for k in range(1, 15) f
 GAINS = (0, -1, -6, -12, -20, -60, -126, -149)
 BRANCHES = ("exact tie", "exact tie with sound in both", "off-diagonal path", "reference peak larger", "estimate peak larger",
             "equal peaks", "silent input", "subnormal input", "single frame")
+# Two costs so close that rounding before the alignment picks the path. We saw this about once
+# in 3,000 cases, so we do not excuse a second one in a campaign of 200.
+NEAR_TIE, NEAR_TIES_ALLOWED = "near tie", 1
+# Spectrogram values run from 6 to about 64. In 77,000 cases ours differed from Google's by at most 7.8e-4.
+WRONG_SPECTROGRAM, SPECTROGRAM_TOL = "wrong spectrogram", 1e-3
 
 
 def recipe(seed, index):
@@ -101,19 +107,36 @@ GENERATOR = {"name": "branch", "sha256": saved_cases.source_sha256(make, repr((H
 
 
 def compare(google, case, cases=None):
-    """Return (absolute score difference, same path, branches reached)."""
+    """Return (absolute score difference, same path, branches reached).
+
+    The branches also name a spectrogram that differs by more than rounding, or else a near
+    tie that explains another path.
+    """
     ref, est = make(case)
     # A stand-in for Google's program has no worker to check.
     with nullcontext() if cases is None else cases.scoring(getattr(google, "worker", None), ref[None], est[None]):
         value, length, path, hit = score(ref, est)
         expected = google(ref, est)
-    difference, same_path = abs(value - expected.distance), (length, path) == (expected.path_len, expected.path_sha256)
+        same_path = (length, path) == (expected.path_len, expected.path_sha256)
+        # A stand-in may return no spectrograms.
+        apart = getattr(expected, "spectrogram_difference", 0.0)
+        scores = [value, expected.distance, apart]
+        # Written so that a nonfinite difference also fails.
+        if not apart <= SPECTROGRAM_TOL:
+            hit = hit | {WRONG_SPECTROGRAM}
+        elif not same_path and hasattr(google, "near_tie") and np.isfinite(scores).all():
+            near, probed = google.near_tie(expected, value, length, path)
+            scores.append(probed)
+            if near and (cases is None or cases.excused < NEAR_TIES_ALLOWED):
+                hit = hit | {NEAR_TIE}
+    difference, near = abs(value - expected.distance), NEAR_TIE in hit
     if cases is not None:
         cases.add(GENERATOR, case, ref[None], est[None], [{
             "backend": "cpu/torch", "channel": 0,
             "google": saved_cases.result(float32_to_hex(expected.distance), expected.path_len, expected.path_sha256),
             "torch": saved_cases.result(float32_to_hex(value), length, path),
-        }], failed=not same_path or not difference <= DEFAULT_ABS_TOL, scores=(value, expected.distance))
+        }], failed=WRONG_SPECTROGRAM in hit or not near and (not same_path or not difference <= DEFAULT_ABS_TOL),
+            scores=scores, excused=near)
     return difference, same_path, hit
 
 
@@ -124,9 +147,11 @@ def minimize(google, case, difference, cases):
             if key == "samples" and value >= case["samples"]:
                 break
             smaller = {**case, key: value}
-            found, same_path, _ = compare(google, smaller, cases)
+            found, same_path, hit = compare(google, smaller, cases)
+            if NEAR_TIE in hit and not cases.withheld:
+                continue
             # A nonfinite difference also fails.
-            if cases.withheld or not same_path or not found <= DEFAULT_ABS_TOL:
+            if cases.withheld or WRONG_SPECTROGRAM in hit or not same_path or not found <= DEFAULT_ABS_TOL:
                 raise SystemExit("Branch campaign failed while shortening. Saved comparisons replay finite failures.")
             if found >= difference:
                 case, difference = smaller, found
@@ -144,14 +169,18 @@ def campaign(google, seed, count):
             difference, same_path, hit = compare(google, case, cases)
             reached.update(hit)
             cases.ties("exact tie" in hit, "exact tie with sound in both" in hit)
+            if NEAR_TIE in hit:
+                continue
             exact += difference == 0
             failed["path"] += not same_path
+            failed["spectrogram"] += WRONG_SPECTROGRAM in hit
             # Written so that a nonfinite difference also fails.
             failed["score"] += not difference <= DEFAULT_ABS_TOL
             if difference > largest:
                 worst, largest = case, difference
         if failed.total() or cases.withheld:
             raise SystemExit(f"Branch campaign failed ({failed['path']} paths, {failed['score']} scores, "
+                             f"{failed['spectrogram']} spectrograms, "
                              f"{cases.withheld} withheld). "
                              "Saved comparisons replay finite failures. Investigate the rest privately.")
         missing = [name for name in BRANCHES if not reached[name]]
@@ -171,8 +200,37 @@ def campaign(google, seed, count):
 
 
 def native(worker, directory):
-    def google(ref, est):
-        return _eval_cpp_channel(worker, Path(directory), ref, est)
+    directory = Path(directory)
 
+    def write(pair):
+        files = directory / "branch_ref.f32", directory / "branch_est.f32"
+        for file, values in zip(files, pair):
+            _write_f32(file, values.ravel())
+        return files
+
+    def google(ref, est):
+        """Return Google's result, our spectrograms and their largest difference from Google's."""
+        files = write((ref, est))
+        given = worker.analyze_f32_files(*files, len(ref))
+        with torch.no_grad():
+            _, stages = _api._score(*(torch.from_numpy(x)[None, None] for x in (ref, est)), diagnostics=True, backend="torch")
+        ours = [side[0].numpy() for side in (stages.reference, stages.estimate)]
+        theirs = [np.fromfile(f"{file}.spectrogram", dtype="<f4").reshape(-1, side.shape[1]) for file, side in zip(files, ours)]
+        # np.max keeps a NaN from either side.
+        apart = np.max([np.abs(a - b).max() if a.shape == b.shape else np.inf for a, b in zip(ours, theirs)])
+        return SimpleNamespace(distance=given.distance, path_len=given.path_len, path_sha256=given.path_sha256,
+                               spectrograms=ours, spectrogram_difference=float(apart))
+
+    def near_tie(expected, value, length, path):
+        """Return whether Google's alignment takes our path from our spectrograms, and its score.
+
+        A mistake in our scaling, alignment or final score would prevent that. The caller checks
+        the spectrograms.
+        """
+        given = worker.eval_spectra_files(*write(expected.spectrograms), *map(len, expected.spectrograms))
+        same = (given.path_len, given.path_sha256) == (length, path) and abs(given.distance - value) <= DEFAULT_ABS_TOL
+        return same, given.distance
+
+    google.near_tie = near_tie
     google.compiler, google.worker = worker.ready_info.compiler_version, worker
     return google
