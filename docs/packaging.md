@@ -91,12 +91,15 @@ We keep `torchmetrics>=1.9` under the optional `metrics` extra
 (`pip install "torchzimtohrli[metrics]"`). PyTorch 2.4.0 is the lowest release
 that provides the device-typed `torch.is_autocast_enabled(device_type)`,
 CPU `float16` autocast and `torch.OutOfMemoryError` APIs used by our guards
-while passing the full CPU test suite on Python 3.11. Three upstream PyTorch
+while passing the full CPU test suite on Python 3.11. Four upstream PyTorch
 differences apply below 2.14.
 
 - Our CUDA kernels need a loader that PyTorch has from 2.8 on. Before that,
   `backend="auto"` scores with ordinary PyTorch on CUDA, and
   `backend="cuda_fused"` raises an error.
+- On PyTorch 2.4 to 2.7 a program that uses the `gloo` backend can hang in
+  `destroy_process_group`, after it has its results. This is a deadlock in PyTorch, which
+  we also saw without our package. Use PyTorch 2.8 or later for distributed evaluation on CPU.
 - `torch.compiler.disable` does not accept `reason=` before PyTorch 2.8, so we
   fall back to `torch.compiler.disable(fn)`.
 - `torch.clamp(0, 1)` returns subgradient 1 at the boundary `1.0` on PyTorch
