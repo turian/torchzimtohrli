@@ -34,6 +34,8 @@ all damage and on codecs alone. Brackets hold 98.75% intervals.
 - **Both kinds:** the first arm also raises SNR on its own. We consider straight-through + spectral only if
   straight-through itself passes.
 
+### What else do the comparisons show?
+
 - **On codecs, straight-through 2f + spectral beat the spectral loss on both measures.** It
   still lost SNR there against the untouched audio, by 0.158 [0.081, 0.260] dB. We saw a similar
   pattern on ODAQ's own damage. It is not shown because it gained only 0.034 dB on all damage, lost SNR on
