@@ -119,6 +119,9 @@ def replay(record, worker=None):
               f"alignment path {'matches Google' if path else 'differs from Google'}, "
               f"scorer result {'identical to' if unchanged else 'changed from'} the saved one, "
               f"changed versions: {', '.join(changed) or 'none'}")
+    if record["generator"]["name"] == "branch" and "spectrogram_difference" not in record:
+        detail += ", saved before we compared spectrograms, which only the weekly job can measure"
+        return 1 if cases.failures else 2, detail
     apart = record.get("spectrogram_difference", 0.0)
     if apart > branches.SPECTROGRAM_TOL:
         detail += f", saved spectrogram difference {apart:.3g}, which only the weekly job can measure again"

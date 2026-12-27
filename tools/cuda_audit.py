@@ -876,26 +876,13 @@ def _check_installed(wheel: Path, pin: str) -> None:
                 raise ValueError(f"installed module differs from wheel: {name}")
 
 
-def _worker_run(args: argparse.Namespace) -> int:
-    import numpy as np
+def _print_environment(args: argparse.Namespace) -> None:
     import torch
-    from torchzimtohrli import _alignment, _cuda_fused, _filterbank, _resonator
-    from torchzimtohrli._api import _score
-    from torchzimtohrli.functional import zimtohrli
-
-    repo_root = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(repo_root / "tests"))
-    from test_constants_parity import (
-        bitwise_diff,
-        compare_device_constants,
-    )
+    from torchzimtohrli import _cuda_fused
 
     if not torch.cuda.is_available():
         raise SystemExit("BLOCKED: CUDA device unavailable")
-
-    total_t0 = time.perf_counter()
     device = torch.device("cuda", torch.cuda.current_device())
-    cpu = torch.device("cpu")
 
     # 1. Environment receipt
     san_ver = subprocess.run(
@@ -940,40 +927,49 @@ def _worker_run(args: argparse.Namespace) -> int:
     }
     print("CUDA_AUDIT_ENV " + serialize_audit_json(env_info), flush=True)
 
-    sections: dict[str, dict[str, Any]] = {}
-    all_ok = True
 
-    def record(name: str, ok: bool, detail: dict[str, Any]) -> None:
-        nonlocal all_ok
-        if not ok:
-            all_ok = False
-        payload = {"section": name, "ok": ok, **detail}
-        sections[name] = payload
-        print("CUDA_AUDIT_SECTION " + serialize_audit_json(payload), flush=True)
+def _suite_sections(record: Any) -> None:
+    """Record the section that runs unit tests. A skipped test is not a pass."""
+    import torch
+    from test_constants_parity import compare_device_constants
 
     # 2. Device-independent constants parity (CPU vs CUDA, 0 ULP)
     t0 = time.perf_counter()
-    inventory, const_mismatches = compare_device_constants(cpu, device)
+    inventory, const_mismatches = compare_device_constants(
+        torch.device("cpu"), torch.device("cuda", torch.cuda.current_device()))
     pytest_proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-rs", "tests/test_constants_parity.py"],
-        cwd=repo_root,
+        [sys.executable, "-m", "pytest", "-q", "-rs", "--color=no", "tests/test_constants_parity.py"],
+        cwd=Path(__file__).resolve().parents[1],
         capture_output=True,
         text=True,
         check=False,
     )
-    const_ok = len(const_mismatches) == 0 and pytest_proc.returncode == 0
+    tail = pytest_proc.stdout.strip().splitlines()[-4:]
+    all_ran = bool(tail) and re.match(r"[1-9]\d* passed(, \d+ warnings?)? in ", tail[-1]) is not None
     record(
         "constants_parity",
-        const_ok,
+        len(const_mismatches) == 0 and pytest_proc.returncode == 0 and all_ran,
         {
             "seconds": round(time.perf_counter() - t0, 3),
             "total_constants": len(inventory),
             "mismatch_count": len(const_mismatches),
             "mismatches": const_mismatches,
             "pytest_returncode": pytest_proc.returncode,
-            "pytest_tail": pytest_proc.stdout.strip().splitlines()[-4:],
+            "pytest_tail": tail,
         },
     )
+
+
+def _gpu_sections(args: argparse.Namespace, record: Any) -> None:
+    """Record the sections that measure on the GPU."""
+    import numpy as np
+    import torch
+    from test_constants_parity import bitwise_diff
+    from torchzimtohrli import _cuda_fused, _filterbank, _resonator
+    from torchzimtohrli._api import _score
+    from torchzimtohrli.functional import zimtohrli
+
+    device = torch.device("cuda", torch.cuda.current_device())
 
     # 3. Planted compute-sanitizer positive controls (4/4) under PYTORCH_NO_CUDA_MEMORY_CACHING=1
     initcheck_scope = _detect_initcheck_scope()
@@ -1519,6 +1515,25 @@ def _worker_run(args: argparse.Namespace) -> int:
                 **{k: v for k, v in cpp_summary.items() if k != "ok"},
             },
         )
+
+
+def _worker_run(args: argparse.Namespace) -> int:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+    total_t0 = time.perf_counter()
+    _print_environment(args)
+    sections: dict[str, dict[str, Any]] = {}
+    all_ok = True
+
+    def record(name: str, ok: bool, detail: dict[str, Any]) -> None:
+        nonlocal all_ok
+        if not ok:
+            all_ok = False
+        payload = {"section": name, "ok": ok, **detail}
+        sections[name] = payload
+        print("CUDA_AUDIT_SECTION " + serialize_audit_json(payload), flush=True)
+
+    _suite_sections(record)
+    _gpu_sections(args, record)
 
     total_seconds = round(time.perf_counter() - total_t0, 3)
     summary = {

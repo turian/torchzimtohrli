@@ -211,18 +211,25 @@ def test_a_replay_never_excuses_a_tie_flip(tools, tmp_path, monkeypatch, capsys)
     assert "PASS" not in capsys.readouterr().out
 
 
-def test_a_replay_does_not_pass_a_wrong_spectrogram_that_it_cannot_measure(tools, capsys):
-    case = {"shape": "gain", "samples": 600, "gain": 0, "swap": False, "seed": 3}
-    for apart, status, label in ((9e-4, 0, "PASS"), (2e-3, 2, "NOT MEASURED")):
-        def google(ref, est):
-            value, length, path, _ = tools.branches.score(ref, est)
-            return SimpleNamespace(distance=value, path_len=length, path_sha256=path, spectrogram_difference=apart)
+@pytest.mark.parametrize("apart,change,status,label", [
+    (9e-4, 0, 0, "PASS"), (2e-3, 0, 2, "NOT MEASURED"), (2e-3, 2e-6, 1, "FAIL"),
+    # We saved older records without a spectrogram difference.
+    (None, 0, 2, "NOT MEASURED"), (None, 2e-6, 1, "FAIL"),
+])
+def test_a_replay_does_not_pass_a_spectrogram_that_it_cannot_measure(tools, capsys, apart, change, status, label):
+    def google(ref, est):
+        value, length, path, _ = tools.branches.score(ref, est)
+        return SimpleNamespace(distance=value + change, path_len=length, path_sha256=path, spectrogram_difference=apart or 0.0)
 
-        cases = tools.saved.Cases("branches", "commit", None, None, None)
-        tools.branches.compare(google, case, cases)
-        assert tools.replay.replay_all([json.loads(json.dumps(cases.worst))]) == status
-        output = capsys.readouterr().out
-        assert output.startswith(label) and ("0.002" in output) == (status == 2)
+    cases = tools.saved.Cases("branches", "commit", None, None, None)
+    tools.branches.compare(google, {"shape": "gain", "samples": 600, "gain": 0, "swap": False, "seed": 3}, cases)
+    record = json.loads(json.dumps(cases.worst))
+    if apart is None:
+        del record["spectrogram_difference"]
+    assert tools.replay.replay_all([record]) == status
+    output = capsys.readouterr().out
+    assert output.startswith(label) and ("0.002" in output) == (apart == 2e-3)
+    assert ("saved before we compared spectrograms" in output) == (apart is None)
 
 
 def test_known_tied_inputs_are_never_excused(tools, tmp_path, monkeypatch):
@@ -239,6 +246,7 @@ def test_an_unreadable_record_is_reported_and_the_next_one_replays(tools, tmp_pa
         {**good, "recipe": {**STEREO, "samples": 10**12}}, {**good, "recipe": {**STEREO, "channels": 10**6}},
         {**good, "recipe": {**STEREO, "extra": 1}}, {**good, "versions": {}},
         {**good, "generator": {"name": "branch"}},
+        *({**good, "spectrogram_difference": apart} for apart in (NAN, float("inf"))),
     ]
     lines = [tools.saved.SAVED + text for text in ["{cut", *map(json.dumps, bad), json.dumps(good)]]
     path = tmp_path / "log"
