@@ -235,6 +235,45 @@ def test_a_copy_in_compiled_code_keeps_the_totals_and_the_gradient(transform, ex
     assert total.item() == 2
 
 
+@pytest.mark.skipif(sys.version_info >= (3, 15), reason="torch.compile is not supported on 3.15+")
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+@pytest.mark.parametrize("inside_a_parent", [False, True])
+def test_compiled_code_can_load_a_checkpoint(inside_a_parent, backend, request):
+    metric = Zimtohrli()
+    module = torch.nn.ModuleDict({"metric": metric}) if inside_a_parent else metric
+    prefix = "metric." if inside_a_parent else ""
+    saved = {prefix + "sum_distance": torch.tensor(1.5, dtype=torch.float64), prefix + "total": torch.tensor(2)}
+
+    def step(value):
+        module.load_state_dict(saved)
+        return value * 2
+
+    request.addfinalizer(lambda: torch._dynamo.reset())
+    assert torch.compile(step, backend=backend)(torch.ones(2)).tolist() == [2.0, 2.0]
+    assert (metric.total.item(), metric.compute().item()) == (2, 0.75)
+
+
+class _OwnReduce(Zimtohrli):
+    def __reduce_ex__(self, protocol):
+        return copyreg.__newobj__, (type(self),), self.__getstate__()
+
+
+@pytest.mark.skipif(sys.version_info >= (3, 15), reason="torch.compile is not supported on 3.15+")
+def test_compiled_code_inside_functionalize_refuses_a_copy_it_would_get_wrong(request):
+    metric = _OwnReduce()
+    metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
+    made = []
+
+    def body(value):
+        made.append(copy.deepcopy(metric))
+        return value * 2
+
+    request.addfinalizer(lambda: torch._dynamo.reset())
+    with pytest.raises(RuntimeError, match="cannot copy this metric inside torch.func.functionalize"):
+        torch.func.functionalize(torch.compile(body, backend="eager"))(torch.ones(2))
+    assert made == []
+
+
 class _Locked(Zimtohrli):
     def __init__(self):
         super().__init__()

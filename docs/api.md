@@ -114,9 +114,10 @@ PyTorch also scores plain tensors that do not depend on the differentiated
 variable. These transforms wrap every tensor created inside them, and a wrapper has
 no memory for a kernel to read. On a T4 such a score of 48,000 samples took 12 s,
 against 23 ms for a single call outside, where repeated calls took 12 to 14 ms. So
-compute a constant score before the transform. Up to 0.9.7 these calls raised "Cannot access data pointer of Tensor that doesn't have
-storage" from 4,096 samples. `torch.func.vmap` alone wraps no plain tensors, so
-constant scores inside it still use the kernels.
+compute a constant score before the transform. Up to 0.9.7 these calls raised "Cannot
+access data pointer of Tensor that doesn't have storage" from 4,096 samples.
+`torch.func.vmap` alone wraps no plain tensors, so constant scores inside it still use
+the kernels.
 
 Inside `torch.func.functionalize`, alone or combined with these transforms, `zimtohrli`,
 `zimtohrli_details`, `distance`, `distance_batch` and the metric give plain waveforms the same
@@ -513,8 +514,10 @@ which we cannot correct, so do that outside the transform.
 Some rare metric subclasses still see a difference inside a transform. If `__reduce_ex__` returns a
 new state instead of editing ours, a copy made inside `functionalize` raises `RuntimeError`. Copy
 such a metric outside the transform. Up to 0.9.7, that copy held arbitrary totals, without an error,
-and so did a copy of a subclass with `__slots__`, which is now right. Tensors that such a subclass
-adds itself can stay tied to `grad` or `jvp`.
+and so did a copy of a subclass whose `__getstate__` returns a pair of dicts, which is now right.
+Tensors that such a subclass adds itself can stay tied to `grad` or `jvp`. We cannot refuse the copy
+if the new state also leaves out `_defaults` or makes it a plain dict. That copy still holds
+arbitrary totals.
 
 Two other differences leave the totals right. A subclass with its own `__setstate__`
 receives a dict type of ours from `copy.copy`, with the same items in the same order. And if a subclass
