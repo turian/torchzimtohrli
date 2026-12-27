@@ -428,6 +428,24 @@ def _fast_stub_score(
     return (preds - target).square().mean(dim=-1)
 
 
+def _run_traced(trace, call, *args):
+    """Trace one call with the garbage collector paused.
+
+    A collection runs cleanup code for objects that earlier tests left behind. Its
+    trace events would move every later stop, so a replay could end before its stop.
+    A context manager would add events of its own at the end.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    sys.settrace(trace)
+    try:
+        return call(*args)
+    finally:
+        sys.settrace(None)
+        if was_enabled:
+            gc.enable()
+
+
 def _trace_points(invoke, metric: Zimtohrli) -> list[tuple[str, str, int, str]]:
     points: list[tuple[str, str, int, str]] = []
 
@@ -437,11 +455,7 @@ def _trace_points(invoke, metric: Zimtohrli) -> list[tuple[str, str, int, str]]:
             points.append((filename, frame.f_code.co_name, frame.f_lineno, event))
         return record
 
-    sys.settrace(record)
-    try:
-        invoke(metric)
-    finally:
-        sys.settrace(None)
+    _run_traced(record, invoke, metric)
     return points
 
 
@@ -481,13 +495,10 @@ def _interrupt_at(invoke, metric: Zimtohrli, stop: int) -> KeyboardInterrupt | N
                 raise KeyboardInterrupt
         return interrupt
 
-    sys.settrace(interrupt)
     try:
-        invoke(metric)
+        _run_traced(interrupt, invoke, metric)
     except KeyboardInterrupt as error:
         return error
-    finally:
-        sys.settrace(None)
     return None
 
 
@@ -637,6 +648,19 @@ def test_interrupt_sweep_notices_an_interrupt_lost_at_the_very_end(monkeypatch):
             assert all(raised) == (cls is not broken), (mode, cls.__name__, raised)
 
 
+def test_tracing_pauses_the_garbage_collector():
+    def interrupted(_):
+        enabled.append(gc.isenabled())
+        raise KeyboardInterrupt
+
+    enabled = []
+    assert gc.isenabled()
+    _trace_points(lambda _: enabled.append(gc.isenabled()), None)
+    assert enabled == [False] and gc.isenabled()
+    assert _interrupt_at(interrupted, None, 0) is not None
+    assert enabled == [False, False] and gc.isenabled()
+
+
 @pytest.mark.parametrize("use_forward", [True, False], ids=["forward", "update"])
 def test_second_interrupt_uses_single_dict_restore(use_forward, monkeypatch):
     # With a first interrupt in scoring and a second at every later trace point,
@@ -671,13 +695,8 @@ def test_second_interrupt_uses_single_dict_restore(use_forward, monkeypatch):
 
         probe = make_metric()
         monkeypatch.setattr(metric_module, "zimtohrli", first_interrupt)
-        sys.settrace(record)
-        try:
-            call(probe)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            sys.settrace(None)
+        with contextlib.suppress(KeyboardInterrupt):
+            _run_traced(record, call, probe)
         assert unwind_points
 
         unrestored = 0
@@ -698,13 +717,8 @@ def test_second_interrupt_uses_single_dict_restore(use_forward, monkeypatch):
                 return second_interrupt
 
             monkeypatch.setattr(metric_module, "zimtohrli", first_interrupt)
-            sys.settrace(second_interrupt)
-            try:
-                call(metric)
-            except KeyboardInterrupt:
-                pass
-            finally:
-                sys.settrace(None)
+            with contextlib.suppress(KeyboardInterrupt):
+                _run_traced(second_interrupt, call, metric)
 
             same_sum = torch.equal(metric.sum_distance, before[0])
             same_total = torch.equal(metric.total, before[1])
