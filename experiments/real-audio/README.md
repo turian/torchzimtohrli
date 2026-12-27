@@ -15,6 +15,8 @@ amendments, before scoring any recording.
 - **On ODAQ damage (coding artifacts and dialogue separation), no arm reliably raised
   SNR.** The spectral loss alone changed it by -0.66 dB.
 
+**A [larger study on FSD50K](fsd50k.md) did not confirm the straight-through advantage.**
+
 We ran no listening test. These results do not show that anything sounds better.
 
 ## Method
@@ -253,19 +255,13 @@ held-out scores would spoil these recordings for that purpose.
 defines the arms and measures, and [`study.py`](study.py) tunes, runs and applies the
 rules.
 
-## Which study comes next?
+## What did the next study find?
 
-We have built, but not yet run, a second study on freely licensed
-[FSD50K](https://zenodo.org/records/4060432) recordings. It addresses three limits
-above: few recordings, learning rates at the edge of the range and mostly synthetic
-damage. It holds out 400 clips of two seconds, each from a different Freesound
-uploader, and half of its damage comes from MP3, AAC and Opus.
+[A second study](fsd50k.md) used 400 freely licensed FSD50K recordings, real codecs for half of the damage
+and more learning rates. The straight-through advantage did not repeat, and no combined loss passed.
 [`fsd50k.py`](fsd50k.py) chooses the clips and writes their credits,
 [`fsd50k_study.py`](fsd50k_study.py) holds the decision rules, and
-[`fsd50k_modal.py`](fsd50k_modal.py) runs them on Modal and lists the commands. We
-publish the protocol before this study scores any clip. FSD50K is by Eduardo Fonseca,
-Xavier Favory, Jordi Pons, Frederic Font and Xavier Serra, under
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Each clip keeps its own licence.
+[`fsd50k_modal.py`](fsd50k_modal.py) runs them on Modal and lists the commands.
 
 ## Data and credits
 
