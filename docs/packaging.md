@@ -94,12 +94,15 @@ CPU `float16` autocast and `torch.OutOfMemoryError` APIs used by our guards
 while passing the full CPU test suite on Python 3.11. Four upstream PyTorch
 differences apply below 2.14.
 
-- Our CUDA kernels need a loader that PyTorch has from 2.8 on. Before that,
-  `backend="auto"` scores with ordinary PyTorch on CUDA, and
-  `backend="cuda_fused"` raises an error.
+- With a default install on Linux x86-64, our CUDA kernels need PyTorch 2.10 or
+  later. With `cuda-bindings` installed as well, 2.8 is enough. Earlier releases
+  lack the loader that we use. Without the kernels, `backend="auto"` scores with
+  ordinary PyTorch, and `backend="cuda_fused"` raises an error.
 - On PyTorch 2.4 to 2.7 a program that uses the `gloo` backend can hang in
   `destroy_process_group`, after it has its results. This is a deadlock in PyTorch, which
-  we also saw without our package. Use PyTorch 2.8 or later for distributed evaluation on CPU.
+  we also saw without our package. Use PyTorch 2.8 or later for distributed evaluation on
+  CPU, or pause for a second before that call, as our
+  [example](../examples/distributed_eval.py) does.
 - `torch.compiler.disable` does not accept `reason=` before PyTorch 2.8, so we
   fall back to `torch.compiler.disable(fn)`.
 - `torch.clamp(0, 1)` returns subgradient 1 at the boundary `1.0` on PyTorch

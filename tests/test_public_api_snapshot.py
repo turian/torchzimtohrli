@@ -558,8 +558,6 @@ class RunnableExamplesSmoke(unittest.TestCase):
         HAS_TORCHMETRICS and dist.is_available() and dist.is_gloo_available() and sys.platform != "win32",
         "requires torchzimtohrli[metrics] and POSIX gloo",
     )
-    # There destroy_process_group waits for a Gloo thread while it holds the lock that thread needs.
-    @unittest.skipIf(torch.__version__ < "2.8", "PyTorch before 2.8 can deadlock when it closes a gloo group")
     def test_distributed_eval_recipe(self):
         cmd = [sys.executable]
         if sys.flags.isolated:

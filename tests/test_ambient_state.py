@@ -207,7 +207,7 @@ def test_default_device_catches_a_factory_without_a_device(monkeypatch):
     # every later compiled call in this process. So import it first.
     if sys.version_info < (3, 15):
         with warnings.catch_warnings():  # Dynamo imports sympy, which adds a filter.
-            import torch._dynamo  # noqa: F401
+            from torch import _dynamo  # noqa: F401
     arange = torch.arange
     monkeypatch.setattr(torch, "arange", lambda *a, device=None, **k: arange(*a, **k))
     # PyTorch <= 2.8 lazily imports sympy on first meta-device dispatch, which

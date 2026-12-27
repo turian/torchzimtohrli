@@ -161,7 +161,7 @@ def test_nsim_vmap_masks_out_of_bounds_coords_with_zero_scalar_reads():
     l_v = lengths.unsqueeze(1)
 
     # The first mapped call imports Dynamo, which reads a scalar of its own on PyTorch 2.6 and 2.7.
-    torch.func.vmap(nsim)(a_v, b_v, p_v, l_v)
+    torch.func.vmap(torch.sin)(a_v)
     with _ScalarReadCounter() as counter:
         clean = torch.func.vmap(nsim)(a_v, b_v, p_v, l_v)
     assert counter.scalar_reads == 0
