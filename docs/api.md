@@ -507,7 +507,11 @@ does there. Indexing a `MetricCollection` that groups equal metrics, or calling 
 which we cannot correct, so do that outside the transform. Unpickle a metric outside it too:
 inside, its totals are right but remain tied to the transform.
 
-Two rare metric subclasses see a difference inside a transform. A subclass with its own `__setstate__`
+Some rare metric subclasses still see a difference inside a transform. If `__getstate__` returns a
+pair of dicts, or `__reduce_ex__` builds a new dict instead of editing ours, a copy made inside
+`functionalize` holds arbitrary totals, without an error. Copy such a metric outside the transform.
+
+Two other differences leave the totals right. A subclass with its own `__setstate__`
 receives a dict type of ours from `copy.copy`, with the same items in the same order. And if a subclass
 edits the state from our `__reduce_ex__` in place, `copy.deepcopy` keeps the edits but copies item by
 item. If that state is a dict type with its own `__deepcopy__`, `__copy__`, `clear` or attributes, the
