@@ -213,7 +213,7 @@ class Cases:
             "generator": generator, "recipe": recipe, "samples_sha256": hashes, "results": rows,
             "versions": versions(*self.pins),
         }
-        if failed and len(self.saved) < FAILURES:
+        if (failed or excused) and len(self.saved) < FAILURES:
             self._save(record)
         # A later equal difference wins, so shortening replaces the longer case.
         if (failed, largest) >= self.rank:

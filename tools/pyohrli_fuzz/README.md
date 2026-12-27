@@ -49,14 +49,14 @@ Whenever `|torch - cpp|` exceeds the triage threshold (`--abs-tol`), we compare 
 
 Two alignment steps can cost almost the same. The spectrograms of the two programs differ in their last bits, and that can pick another path. In [the clip that first failed the weekly job](https://github.com/turian/torchzimtohrli/issues/598), the two costs differed by 4 parts in 100 million. We excuse such a case only if both of these hold:
 
-- Google's alignment takes our path when we give it our spectrograms, with a score within the triage threshold. A mistake in our alignment or our final score would fail here.
-- The case is a `dtw_tie_flip` by the rule above. We apply it even if the scores already agree within the threshold.
+- Google's program takes our path when we give it our spectrograms, with a score within the triage threshold. A mistake in our scaling, alignment or final score would fail here.
+- Our spectrograms agree with Google's to within `0.001`. The values run from 6 to about 64, and rounding moved them by at most `0.0008` in 8,501 cases.
 
-We saw one in 6,300 fresh cases, so a campaign of 200 fails if it finds two. We count them as `excused_tie_flips`. A replay still reports them as `FAIL`.
+We saw 101 such cases in 305,600, or about one in 3,000. We excuse only the first in a campaign, also while it shortens its worst case. We count them as `excused_tie_flips` and save each one. A replay still reports them as `FAIL`. This rule is stricter than the tie-flip classification above, which the older campaigns use.
 
 ## Saved comparisons
 
-The weekly log keeps the first five failing inputs of each stage and the largest difference of every stage, including stages that pass. Each `Saved comparison` line holds the recipe with the input's own seed, a hash of the generator's source, SHA-256 hashes of the samples, both scores and paths, and the versions used. We save no samples and no campaign seed. We withhold an input if any of its scores is nonfinite or its comparison did not end normally, because it may be security-relevant. We only count it, as `withheld`, and the run then fails. If the run is stopped, for example by its time limit, we count the input in progress as `interrupted` instead.
+The weekly log keeps the first five failing or excused inputs of each stage and the largest difference of every stage, including stages that pass. Each `Saved comparison` line holds the recipe with the input's own seed, a hash of the generator's source, SHA-256 hashes of the samples, both scores and paths, and the versions used. We save no samples and no campaign seed. We withhold an input if any of its scores is nonfinite or its comparison did not end normally, because it may be security-relevant. We only count it, as `withheld`, and the run then fails. If the run is stopped, for example by its time limit, we count the input in progress as `interrupted` instead.
 
 To score the saved inputs again with the scorer in this checkout, save the job log to a file and run:
 

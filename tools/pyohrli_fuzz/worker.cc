@@ -18,6 +18,9 @@
 //        or  ERR\t<req_id>\t<err_id>\t<single_line_message>
 //   Request: SPECTRA\t<req_id>\t<ref_f32_path>\t<est_f32_path>\t<ref_steps>\t<est_steps>
 //   Reply:   as VERIFY_DISTANCE. The files hold steps x 128 perceptual values.
+//   Request: ANALYZE\t<req_id>\t<ref_f32_path>\t<est_f32_path>\t<num_samples>
+//   Reply:   as VERIFY_DISTANCE, after writing each clip's perceptual values, in the
+//            same layout, to its path with ".spectrogram" added.
 //   EVAL and VERIFY_DISTANCE take an optional sixth field, the estimate's own length.
 //   Request: QUIT\t<req_id>
 //   Reply:   BYE\t<req_id>
@@ -46,6 +49,7 @@
 #include <iostream>
 #include <limits>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -241,6 +245,17 @@ bool ReadFloat32File(const std::string& path, size_t num_samples,
   return true;
 }
 
+void WriteSpectrogram(const std::string& path, const zimtohrli::Spectrogram& spec) {
+  std::ofstream out(path, std::ios::binary);
+  const size_t count = spec.num_steps * zimtohrli::kNumRotators;
+  if (count > 0) {
+    out.write(reinterpret_cast<const char*>(&spec.values[0]), count * sizeof(float));
+  }
+  if (!out.flush()) {
+    throw std::runtime_error("Cannot write " + path);
+  }
+}
+
 std::vector<std::string> SplitTab(const std::string& line) {
   std::vector<std::string> parts;
   size_t start = 0;
@@ -379,7 +394,7 @@ int main(int argc, char** argv) {
       std::cout << "PONG\t" << req_id << "\n" << std::flush;
       continue;
     }
-    if (cmd == "EVAL" || cmd == "VERIFY_DISTANCE" || cmd == "SPECTRA") {
+    if (cmd == "EVAL" || cmd == "VERIFY_DISTANCE" || cmd == "SPECTRA" || cmd == "ANALYZE") {
       const bool spectra = cmd == "SPECTRA";
       if ((parts.size() != 6 && (spectra || parts.size() != 5)) || req_id.empty() || parts[2].empty() || parts[3].empty() ||
           parts[4].empty()) {
@@ -413,6 +428,10 @@ int main(int argc, char** argv) {
         auto spec_a = load(ref_samples, ref_count);
         auto spec_b = load(est_samples, est_count);
         const size_t num_steps = spec_a.num_steps;
+        if (cmd == "ANALYZE") {
+          WriteSpectrogram(parts[2] + ".spectrogram", spec_a);
+          WriteSpectrogram(parts[3] + ".spectrogram", spec_b);
+        }
 
         float dist = 1.0f;
         std::vector<std::pair<size_t, size_t>> route;

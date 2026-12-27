@@ -13,8 +13,7 @@ import numpy as np
 import torch
 
 from fuzz_driver import (DEFAULT_ABS_TOL, GOOGLE_ZIMTOHRLI_COMMIT, HIGHWAY_COMMIT, EvalSnapshot,
-                         _classify_channel_divergence, _eval_cpp_channel, _write_f32, exact_tie,
-                         float32_to_hex, hash_alignment_path)
+                         _eval_cpp_channel, _write_f32, exact_tie, float32_to_hex, hash_alignment_path)
 import saved_cases
 from torchzimtohrli import _api, _perceptual
 from torchzimtohrli.functional import zimtohrli
@@ -27,8 +26,10 @@ GAINS = (0, -1, -6, -12, -20, -60, -126, -149)
 BRANCHES = ("exact tie", "exact tie with sound in both", "off-diagonal path", "reference peak larger", "estimate peak larger",
             "equal peaks", "silent input", "subnormal input", "single frame")
 # Two costs so close that rounding before the alignment picks the path. We saw this about once
-# in 6,000 cases, so two among 200 suggest a mistake.
+# in 3,000 cases, so we do not excuse a second one in a campaign of 200.
 NEAR_TIE, NEAR_TIES_ALLOWED = "near tie", 1
+# Spectrogram values run from 6 to about 64. In 8,501 cases ours differed from Google's by at most 7.8e-4.
+SPECTROGRAM_TOL = 1e-3
 
 
 def recipe(seed, index):
@@ -117,9 +118,10 @@ def compare(google, case, cases=None):
         scores = [value, expected.distance]
         same_path = (length, path) == (expected.path_len, expected.path_sha256)
         if not same_path and hasattr(google, "near_tie") and np.isfinite(scores).all():
-            near, probed = google.near_tie(ref, est, expected, EvalSnapshot(value, length, path))
+            near, probed = google.near_tie(ref, est, EvalSnapshot(value, length, path))
             scores += probed
-            hit = hit | {NEAR_TIE} if near else hit
+            if near and (cases is None or cases.excused < NEAR_TIES_ALLOWED):
+                hit = hit | {NEAR_TIE}
     difference, near = abs(value - expected.distance), NEAR_TIE in hit
     if cases is not None:
         cases.add(GENERATOR, case, ref[None], est[None], [{
@@ -171,9 +173,6 @@ def campaign(google, seed, count):
             raise SystemExit(f"Branch campaign failed ({failed['path']} paths, {failed['score']} scores, "
                              f"{cases.withheld} withheld). "
                              "Saved comparisons replay finite failures. Investigate the rest privately.")
-        if reached[NEAR_TIE] > NEAR_TIES_ALLOWED:
-            raise SystemExit(f"Branch campaign failed ({reached[NEAR_TIE]} near ties, at most "
-                             f"{NEAR_TIES_ALLOWED} expected)")
         missing = [name for name in BRANCHES if not reached[name]]
         if missing:
             raise SystemExit(f"Branch campaign never reached: {', '.join(missing)}")
@@ -196,11 +195,12 @@ def native(worker, directory):
     def google(ref, est):
         return _eval_cpp_channel(worker, directory, ref, est)
 
-    def near_tie(ref, est, expected, ours):
+    def near_tie(ref, est, ours):
         """Return whether rounding before the alignment explains the other path, and every score we took.
 
-        Google's own alignment must take our path from our spectrograms, which a mistake in our
-        alignment would prevent. One last-place step of the samples must also make both agree.
+        Google's own alignment must take our path from our spectrograms, with our score. A mistake
+        in our scaling, alignment or final score would prevent that. Our spectrograms must agree
+        with Google's to within rounding.
         """
         with torch.no_grad():
             _, stages = _api._score(*(torch.from_numpy(x)[None, None] for x in (ref, est)), diagnostics=True, backend="torch")
@@ -208,13 +208,15 @@ def native(worker, directory):
         for file, side in zip(files, sides):
             _write_f32(file, side.numpy().ravel())
         given = worker.eval_spectra_files(*files, *map(len, sides))
-        verdict, _ = _classify_channel_divergence(
-            worker, directory, ref, est, expected, device="cpu", backend="torch", abs_tol=DEFAULT_ABS_TOL,
-            baseline_torch=ours, path_only=True)
-        same = ((given.path_len, given.path_sha256) == (ours.path_len, ours.path_sha256)
-                and abs(given.distance - ours.distance) <= DEFAULT_ABS_TOL)
-        return same and verdict.classification == "dtw_tie_flip", [
-            given.distance, *(probe[name] for probe in verdict.probes for name in ("cpp_dist", "torch_dist"))]
+        if ((given.path_len, given.path_sha256) != (ours.path_len, ours.path_sha256)
+                or not abs(given.distance - ours.distance) <= DEFAULT_ABS_TOL):
+            return False, [given.distance]
+        for file, samples in zip(files, (ref, est)):
+            _write_f32(file, samples)
+        again = worker.analyze_f32_files(*files, len(ref))
+        theirs = [np.fromfile(f"{file}.spectrogram", dtype="<f4").reshape(-1, 128) for file in files]
+        close = all(a.shape == b.shape and np.abs(a.numpy() - b).max() <= SPECTROGRAM_TOL for a, b in zip(sides, theirs))
+        return close, [given.distance, again.distance]
 
     google.near_tie = near_tie
     google.compiler, google.worker = worker.ready_info.compiler_version, worker
