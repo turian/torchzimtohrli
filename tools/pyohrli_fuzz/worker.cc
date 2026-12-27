@@ -21,7 +21,7 @@
 //   Request: ANALYZE\t<req_id>\t<ref_f32_path>\t<est_f32_path>\t<num_samples>
 //   Reply:   as VERIFY_DISTANCE, after writing each clip's perceptual values, in the
 //            same layout, to its path with ".spectrogram" added.
-//   EVAL and VERIFY_DISTANCE take an optional sixth field, the estimate's own length.
+//   EVAL, VERIFY_DISTANCE and ANALYZE take an optional sixth field, the estimate's own length.
 //   Request: QUIT\t<req_id>
 //   Reply:   BYE\t<req_id>
 //

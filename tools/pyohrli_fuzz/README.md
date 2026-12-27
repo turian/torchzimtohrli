@@ -45,14 +45,13 @@ Whenever `|torch - cpp|` exceeds the triage threshold (`--abs-tol`), we compare 
 - Otherwise, if either side's path flips under `±1 ULP`, or the sides agree only on a third path, we classify the case as `unresolved_path_sensitive` (never excused as a tie flip).
 - Otherwise, both paths are locally stable under `±1 ULP` perturbation and we classify the case as a `path_divergence`.
 
-## Near ties in the branch campaign
+## Spectrograms and near ties in the branch campaign
 
-Two alignment steps can cost almost the same. The spectrograms of the two programs differ in their last bits, and that can pick another path. In [the clip that first failed the weekly job](https://github.com/turian/torchzimtohrli/issues/598), the two costs differed by 4 parts in 100 million. We excuse such a case only if both of these hold:
+The branch campaign also compares our two spectrograms with Google's for every input. It fails if any value differs by more than `0.001`. The values run from 6 to about 64, and rounding moved them by at most `0.0008` in 77,000 cases. This finds a small front-end mistake even if the score barely changes. A smaller mistake can still escape.
 
-- Google's program takes our path when we give it our spectrograms, with a score within the triage threshold. A mistake in our scaling, alignment or final score would fail here.
-- Our spectrograms agree with Google's to within `0.001`. The values run from 6 to about 64, and rounding moved them by at most `0.0008` in 8,501 cases.
+Two alignment steps can cost almost the same. Then the last bits of the spectrograms can pick another path. In [the clip that first failed the weekly job](https://github.com/turian/torchzimtohrli/issues/598), the two costs differed by 4 parts in 100 million. We excuse such a case if the spectrograms agree as above and Google's program takes our path when we give it our spectrograms, with a score within the triage threshold. A mistake in our scaling, alignment or final score would fail here.
 
-We saw 101 such cases in 305,600, or about one in 3,000. We excuse only the first in a campaign, also while it shortens its worst case. We count them as `excused_tie_flips` and save each one. A replay still reports them as `FAIL`. This rule is stricter than the tie-flip classification above, which the older campaigns use.
+We saw 101 such cases in 305,600, or about one in 3,000. We excuse only the first in a campaign, also while it shortens its worst case. We count them as `excused_tie_flips` and save each one. A replay still reports them as `FAIL`. This rule accepts more near ties than the tie-flip classification above, which the older campaigns use, but only one per campaign.
 
 ## Saved comparisons
 
@@ -64,7 +63,7 @@ To score the saved inputs again with the scorer in this checkout, save the job l
 make google-replay CASE=weekly.log
 ```
 
-We print one line per record: `PASS`, `FAIL` or `NOT MEASURED`. An input passes only if it follows Google's path and its score is within the triage threshold, so a replay never excuses a tie flip. `replay.py` exits 0 if all pass, 1 if one fails and 2 if one could not be measured. `make` turns 1 into 2, so read the printed lines. We first rebuild the samples and skip the record if any hash differs, it cannot be read or it asks for more samples than the scorer accepts. We compare with the saved Google scores, so the replay needs no C++ compiler. To run Google's program again too, build the worker and pass `--worker` to `replay.py`.
+We print one line per record: `PASS`, `FAIL` or `NOT MEASURED`. An input passes only if it follows Google's path and its score is within the triage threshold, so a replay never excuses a tie flip. It does not compare spectrograms, so an input that failed only on those can pass. `replay.py` exits 0 if all pass, 1 if one fails and 2 if one could not be measured. `make` turns 1 into 2, so read the printed lines. We first rebuild the samples and skip the record if any hash differs, it cannot be read or it asks for more samples than the scorer accepts. We compare with the saved Google scores, so the replay needs no C++ compiler. To run Google's program again too, build the worker and pass `--worker` to `replay.py`.
 
 Each stage also prints a `Comparisons` line with the number of scores compared, distinct inputs, exactly tied inputs and excused tie flips, also when the stage fails or the run is asked to terminate. The weekly job fails unless all nine stages compared something and withheld nothing.
 

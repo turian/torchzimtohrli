@@ -258,9 +258,9 @@ def stand_in_worker(tmp_path, before="pass", after="pass"):
     worker.write_text(f"""#!{sys.executable} -I
 import sys
 sys.path[:0] = {[str(TOOLS / "pyohrli_fuzz"), str(TOOLS / "weekly")]}
-import numpy as np, os, struct
+import numpy as np, os, struct, torch
 from pathlib import Path
-from branches import score
+from branches import _api, score
 from fuzz_driver import GOOGLE_ZIMTOHRLI_COMMIT, float32_to_hex
 from saved_cases import samples_sha256
 log = Path({str(tmp_path / "log")!r})
@@ -270,7 +270,7 @@ for line in sys.stdin:
     if command == "SPECTRA":  # Another path than any scorer takes, so nothing counts as a near tie.
         print("OK", number, "3f000000", "3fe0000000000000", 1, "f" * 64, 1, sep="\\t", flush=True)
         continue
-    if command != "EVAL":
+    if command not in ("EVAL", "ANALYZE"):
         print({{"QUIT": "BYE", "PING": "PONG"}}[command], number, sep="\\t", flush=True)
         if command == "QUIT":
             break
@@ -281,6 +281,11 @@ for line in sys.stdin:
     count = len(log.read_text().splitlines())
     {before}
     value, length, path, _ = score(*pair)
+    if command == "ANALYZE":
+        with torch.no_grad():
+            _, stages = _api._score(*(torch.from_numpy(x)[None, None] for x in pair), diagnostics=True, backend="torch")
+        for name, side in zip(paths, (stages.reference, stages.estimate)):
+            side.numpy().tofile(name + ".spectrogram")
     print("OK", number, float32_to_hex(value), struct.pack(">d", value).hex(), length, path, length, sep="\\t", flush=True)
     {after}
 """)
@@ -356,7 +361,7 @@ def test_the_branch_campaign_withholds_an_input_and_fails(tools, tmp_path, monke
 
     google.worker = Worker()
     monkeypatch.setenv(tools.saved.FILE, str(path))
-    with pytest.raises(SystemExit, match="0 paths, 0 scores, 1 withheld"):
+    with pytest.raises(SystemExit, match="0 paths, 0 scores, 0 spectrograms, 1 withheld"):
         tools.branches.campaign(google, 20261224, 3)
     assert len(inputs) == 3 and tools.saved.read(path.read_text()) == []
 
