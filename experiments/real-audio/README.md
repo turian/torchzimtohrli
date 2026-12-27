@@ -253,6 +253,18 @@ held-out scores would spoil these recordings for that purpose.
 defines the arms and measures, and [`study.py`](study.py) tunes, runs and applies the
 rules.
 
+## Which study comes next?
+
+We have built, but not yet run, a second study on freely licensed
+[FSD50K](https://zenodo.org/records/4060432) recordings. It addresses three limits
+above: few recordings, learning rates at the edge of the range and mostly synthetic
+damage. It holds out 400 clips of two seconds, each from a different Freesound
+uploader, and half of its damage comes from MP3, AAC and Opus.
+[`fsd50k.py`](fsd50k.py) chooses the clips and writes their credits,
+[`fsd50k_study.py`](fsd50k_study.py) holds the decision rules, and
+[`fsd50k_modal.py`](fsd50k_modal.py) runs them on Modal and lists the commands. We
+publish the protocol before we score any clip.
+
 ## Data and credits
 
 - **ODAQ v1:** [Torcoli et al., Fraunhofer IIS and Netflix](https://zenodo.org/records/10405774),

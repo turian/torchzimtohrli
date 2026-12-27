@@ -3,6 +3,7 @@
 from argparse import Namespace
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+import runpy
 import shlex
 import subprocess
 import sys
@@ -207,3 +208,25 @@ def test_multigpu_audit_refuses_unbounded_spend(flags, monkeypatch):
     with pytest.raises(SystemExit) as refusal:
         multigpu_audit.main()
     assert refusal.value.code == 2
+
+
+FSD50K_STUDY = Path(__file__).parents[1] / "experiments/real-audio/fsd50k_modal.py"
+
+
+@pytest.mark.parametrize("flags", (
+    ["--run"], ["--run", "--protocol", "https://example.org/"], ["--check", "--max-cost", "26"], ["--check", "--max-cost", "0"], []))
+def test_the_fsd50k_study_needs_a_published_protocol_and_a_bounded_cost(flags, monkeypatch):
+    study = runpy.run_path(str(FSD50K_STUDY))
+    monkeypatch.setattr(modal_cuda, "stage", lambda *_: pytest.fail("staged"))
+    monkeypatch.setattr(sys, "argv", [str(FSD50K_STUDY), "--commit", "0" * 40, *flags])
+    with pytest.raises(SystemExit) as refusal:
+        study["main"]()
+    assert refusal.value.code == 2
+
+
+def test_the_fsd50k_study_stops_before_it_passes_its_cost_limit():
+    budget = runpy.run_path(str(FSD50K_STUDY))["Budget"](1.0)
+    budget.add(3600, 0.5 / 3600)
+    budget.check(0.4)
+    with pytest.raises(SystemExit, match="stopped"):
+        budget.check(0.5)

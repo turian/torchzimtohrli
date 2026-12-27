@@ -33,6 +33,7 @@ from descend import (
     LEARNING_RATES,
     SCORERS,
     STEPS,
+    SYNTHETIC,
     controls,
     damage,
     descend,
@@ -85,41 +86,40 @@ def job(task):
 def tasks(clips, kind, arms, rates, steps, pairs=PAIRS):
     if kind == "orientation":
         return [(kind, c, arm, None, pair, steps) for c in clips for arm in arms for pair in range(pairs)]
-    names = ("attenuation 6 dB", "noise 20 dB", "clipping 30%")
-    return [(kind, c, arm, rate, d, steps) for c in clips for arm in arms for rate in rates[arm] for d in (*c["processed"], *names)]
+    return [(kind, c, arm, rate, d, steps) for c in clips for arm in arms for rate in rates[arm] for d in (*c["processed"], *SYNTHETIC)]
 
 
 def by_family(rows, value, part=None):
-    """Average ODAQ versions, then damage types, then originals, so each family counts once."""
+    """Average ODAQ versions, then damage types, then originals, so each family counts once. Codec damage is real too."""
     cells = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     for r in rows:
-        real = r["damage"].startswith("ODAQ")
+        real = r["damage"] not in SYNTHETIC
         if (part is None or real == (part == "real")) and not math.isnan(r[value]):
-            cells[r["family"]][r["original"]]["ODAQ" if real else r["damage"]].append(r[value])
+            cells[r["family"]][r["original"]]["ODAQ" if r["damage"].startswith("ODAQ") else r["damage"]].append(r[value])
     return {f: float(np.mean([np.mean([np.mean(v) for v in damages.values()]) for damages in originals.values()]))
             for f, originals in sorted(cells.items())}
 
 
-def interval(values):
-    """Return the mean and the 95% limits from resampling families."""
+def interval(values, level=0.95):
+    """Return the mean and its limits from resampling families."""
     values = np.asarray(values, dtype=np.float64)
     if not len(values) or not np.isfinite(values).all():
         raise ValueError("cannot average these values")
     picks = np.random.default_rng(426).integers(0, len(values), (RESAMPLES, len(values)))
-    low, high = np.quantile(values[picks].mean(1), (0.025, 0.975))
+    low, high = np.quantile(values[picks].mean(1), ((1 - level) / 2, (1 + level) / 2))
     return float(values.mean()), float(low), float(high)
 
 
-def difference(rows, arm, base, value, part=None):
+def difference(rows, arm, base, value, part=None, level=0.95):
     a, b = (by_family([r for r in rows if r["arm"] == name], value, part) for name in (arm, base))
     assert a.keys() == b.keys(), "arms cover different families"
-    return interval([a[f] - b[f] for f in a])
+    return interval([a[f] - b[f] for f in a], level)
 
 
-def choose(rows):
+def choose(rows, arms=ARMS, rates=LEARNING_RATES):
     def mean(arm, rate):
         return interval(list(by_family([r for r in rows if (r["arm"], r["rate"]) == (arm, rate)], SNR).values()))[0]
-    return {arm: (max(LEARNING_RATES, key=lambda rate: mean(arm, rate)),) for arm in ARMS}
+    return {arm: (max(rates, key=lambda rate: mean(arm, rate)),) for arm in arms}
 
 
 def show(value):

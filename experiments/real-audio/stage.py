@@ -73,11 +73,14 @@ def read_wav(raw):
     return values.reshape(-1, 2)
 
 
-def excerpt_start(left, digest):
-    """Pick a start from the hash, among those within 20 dB of the loudest excerpt with room on both sides."""
+def excerpt_start(left, digest, samples=SAMPLES, after=HALF - SAMPLES // 2):
+    """Pick a start from the hash, among those within 20 dB of the loudest excerpt with room on both sides.
+
+    We leave CONTEXT samples before the excerpt and `after` samples behind it.
+    """
     energy = np.concatenate(([0.0], np.cumsum(left**2)))
-    starts = np.arange(CONTEXT, len(left) - HALF - SAMPLES // 2 + 1)
-    power = energy[starts + SAMPLES] - energy[starts]
+    starts = np.arange(CONTEXT, len(left) - samples - after + 1)
+    power = energy[starts + samples] - energy[starts]
     if not power.max() > 0:
         raise ValueError("silent original")
     loud = starts[power >= power.max() / 100]

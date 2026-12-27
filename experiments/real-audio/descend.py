@@ -1,4 +1,4 @@
-"""Waveform descent for the real-audio gradient protocol.
+"""Waveform descent for the real-audio gradient protocols.
 
 https://github.com/turian/torchzimtohrli/issues/426#issuecomment-8001067130
 """
@@ -22,6 +22,7 @@ RATE, STEPS = 48000, 50
 REJECTED = (ValueError, FloatingPointError)
 LEARNING_RATES = (1e-5, 3e-5, 1e-4, 3e-4)
 SCORERS = ("2f released", "2f straight-through", "zimtohrli")
+SYNTHETIC = ("attenuation 6 dB", "noise 20 dB", "clipping 30%")
 ARMS = ("spectral", *SCORERS, *(f"{name} + spectral" for name in SCORERS))
 
 
@@ -41,12 +42,12 @@ def straight_through(enabled):
 
 @contextlib.contextmanager
 def recorded_paths():
-    """Collect the path from every Zimtohrli alignment that the scorer runs."""
+    """Collect the path of every clip from each Zimtohrli alignment that the scorer runs."""
     original, paths = _api.align, []
 
     def align(*args, **kwargs):
         path, lengths = original(*args, **kwargs)
-        paths.append(path[0, : int(lengths[0])].clone())
+        paths.append([lane[:n].clone() for lane, n in zip(path, lengths.tolist(), strict=True)])
         return path, lengths
     _api.align = align
     try:
@@ -56,17 +57,17 @@ def recorded_paths():
 
 
 def spectral_loss(x, y):
-    total = x.new_zeros(())
+    total = x.new_zeros(x.shape[:-1])
     for size in (256, 512, 1024, 2048):
-        window = torch.hann_window(size, dtype=x.dtype)
+        window = torch.hann_window(size, dtype=x.dtype, device=x.device)
         a, b = (torch.stft(v, size, size // 4, window=window, return_complex=True).abs() for v in (x, y))
-        total = total + (a - b).norm() / b.norm() + ((a + 1e-5).log() - (b + 1e-5).log()).abs().mean()
+        total = total + (a - b).norm(dim=(-2, -1)) / b.norm(dim=(-2, -1)) + ((a + 1e-5).log() - (b + 1e-5).log()).abs().mean((-2, -1))
     return total / 4
 
 
 def two_f(x, y, context):
     """Score the excerpts after the same original context, so that modulation can count."""
-    return torch2fmodel.two_f_model_details(reference=torch.cat((context, y)), degraded=torch.cat((context, x))).raw
+    return torch2fmodel.two_f_model_details(reference=torch.cat((context, y), -1), degraded=torch.cat((context, x), -1)).raw
 
 
 def zimt(x, y):
@@ -74,7 +75,11 @@ def zimt(x, y):
 
 
 def scorer_loss(name, x, y, context):
-    """Lower is better for every arm."""
+    """Lower is better for every arm. The waveform arm is a control, because its loss is the error that SNR measures."""
+    if name == "waveform":
+        return (x - y).square().sum(-1)
+    if name == "spectral":
+        return spectral_loss(x, y)
     if name == "zimtohrli":
         return zimt(x, y)
     with straight_through(name.endswith("straight-through")):
@@ -104,68 +109,89 @@ def band_error(x, y):
 
 
 def descend(arm, start, target, context, rate, steps=STEPS, sign=1.0):
-    """Take Adam steps inside [-1, 1]. Stop at the last good audio if a score or gradient is not finite."""
+    """Take Adam steps inside [-1, 1]. Stop at the last good audio if a score or gradient is not finite.
+
+    In a [clips, samples] batch each clip takes its own steps, and we return one record per clip.
+    """
+    if start.ndim == 1:
+        x, (faults,) = descend(arm, start[None], target[None], context[None], rate, steps, sign)
+        return x[0], faults
     name = arm.removesuffix(" + spectral")
     combined = arm.endswith(" + spectral")
     x = start.clone().requires_grad_()
     good = start
     optimizer = torch.optim.Adam([x], lr=rate)
-    weight, zero, bad = None, 0, 0
+    weight, bad, zero, trace = None, 0, 0, []
     with recorded_paths() as paths:
         for _ in range(steps):
-            parts = []
-            if name != "spectral":
-                try:
-                    parts.append(torch.autograd.grad(scorer_loss(name, x, target, context), x)[0])
-                except REJECTED:
-                    # The input is finite and in range, so the scorer rejected its own arithmetic.
-                    bad = 1
-                    break
-            if combined or name == "spectral":
-                parts.append(torch.autograd.grad(spectral_loss(x, target), x)[0])
-            if combined and weight is None:
-                weight = (parts[1].norm() / parts[0].norm()).item() if parts[0].any() else 0.0
+            try:
+                loss = scorer_loss(name, x, target, context)
+                parts = [torch.autograd.grad(loss.sum(), x)[0]]
+            except REJECTED:
+                # The input is finite and in range, so the scorer rejected its own arithmetic.
+                bad = 1
+                break
+            if combined:
+                parts.append(torch.autograd.grad(spectral_loss(x, target).sum(), x)[0])
+                if weight is None:
+                    own, other = (p.norm(dim=-1, keepdim=True) for p in parts)
+                    weight = torch.where(own > 0, other / own, 0.0)
             gradient = weight * parts[0] + parts[1] if combined else parts[0]
             if not gradient.isfinite().all():
                 bad = 1
                 break
-            zero += not bool(parts[0].any())
+            zero = zero + ~parts[0].any(-1)
             good = x.detach().clone()
+            trace.append((loss.detach(), (good - target).square().sum(-1)))
             x.grad = sign * gradient
             optimizer.step()
             with torch.no_grad():
                 x.clamp_(-1, 1)
         else:
             good = x.detach()
+    if bad and len(start) > 1:
+        # One clip failed. Run each alone, so that the others are not cut short.
+        alone = [descend(arm, *clip, rate, steps, sign) for clip in zip(start, target, context, strict=True)]
+        return torch.stack([x for x, _ in alone]), [faults for _, faults in alone]
     if name == "zimtohrli" and not bad and len(paths) != steps:
         raise RuntimeError("missed an alignment")
-    changes = sum(not torch.equal(a, b) for a, b in itertools.pairwise(paths))
-    return good, {"zero": zero, "nonfinite": bad, "path changes": changes}
+    # A step goes wrong when the arm's own score improves while the waveform error grows.
+    wrong = sum((b[0] < a[0]) & (b[1] > a[1]) for a, b in itertools.pairwise(trace)) if len(trace) > 1 else torch.zeros(len(start))
+    zero = zero.tolist() if trace else [0] * len(start)
+    return good, [{"zero": zero[i], "nonfinite": bad, "wrong steps": int(wrong[i]), "steps compared": max(len(trace) - 1, 0),
+                   "path changes": sum(not torch.equal(a[i], b[i]) for a, b in itertools.pairwise(paths))}
+                  for i in range(len(start))]
 
 
 def outcome(x, start, y, context):
-    def change(score):
+    """Score one clip, or each clip of a [clips, samples] batch."""
+    if x.ndim == 1:
+        return outcome(x[None], start[None], y[None], context[None])[0]
+
+    def change(score, *clips):
         try:
-            return (score(x) - score(start)).item()
+            a, b, *rest = clips
+            return (score(a, *rest) - score(b, *rest)).tolist()
         except REJECTED:
-            return math.nan
+            if len(clips[0]) == 1:
+                return [math.nan]
+            return [change(score, *(c[i : i + 1] for c in clips))[0] for i in range(len(clips[0]))]
     with torch.no_grad():
-        return {
-            "snr gain dB": snr(x, y) - snr(start, y),
-            "band error change dB": band_error(x, y) - band_error(start, y),
-            "2f change": change(lambda v: two_f(v, y, context)),
-            "zimtohrli change": change(lambda v: zimt(v, y)),
-        }
+        moves = change(two_f, x, start, y, context), change(zimt, x, start, y)
+    # The two measures always run on the CPU, whatever ran the descent.
+    return [{"snr gain dB": snr(a, c) - snr(b, c), "band error change dB": band_error(a, c) - band_error(b, c),
+             "2f change": two, "zimtohrli change": zi}
+            for a, b, c, two, zi in zip(x.cpu(), start.cpu(), y.cpu(), *moves, strict=True)]
 
 
 def damage(y, seed):
     noise = torch.randn(y.shape, generator=torch.Generator().manual_seed(seed), dtype=y.dtype)
     peak = y.abs().max()
-    return {
-        "attenuation 6 dB": y * 10 ** (-6 / 20),
-        "noise 20 dB": (y + noise * y.norm() / noise.norm() * 0.1).clamp(-1, 1),
-        "clipping 30%": y.clamp(-0.3 * peak, 0.3 * peak),
-    }
+    return dict(zip(SYNTHETIC, (
+        y * 10 ** (-6 / 20),
+        (y + noise * y.norm() / noise.norm() * 0.1).clamp(-1, 1),
+        y.clamp(-0.3 * peak, 0.3 * peak),
+    ), strict=True))
 
 
 def moved(source, cents, level):
