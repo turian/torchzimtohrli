@@ -142,6 +142,28 @@ def test_an_interrupted_run_terminates_the_sandbox_and_does_not_pass(launcher, m
     assert log.terminated == 1
 
 
+@pytest.mark.parametrize("launcher", RUNS)
+def test_an_interrupt_before_the_sandbox_exists_does_not_pass(launcher, monkeypatch):
+    def create(*_, **__):
+        raise KeyboardInterrupt
+
+    _fake_modal(monkeypatch, [])
+    monkeypatch.setattr(sys.modules["modal"].Sandbox, "create", create)
+    with pytest.raises(KeyboardInterrupt):
+        RUNS[launcher]()
+
+
+def test_both_platforms_export_the_probes_before_the_worker_uses_them(monkeypatch):
+    log = _fake_modal(monkeypatch, ["line\n"])
+    RUNS["modal_cuda"]()
+    ((_, _, modal_script, *_),) = log.executed
+    job = modal_cuda.hf_command(Namespace(flavor="t4-small", commit="c" * 40, exports=""), ["t"])
+    for script in (modal_script, job[job.index("-c") + 1]):
+        assert script.endswith(modal_cuda.WORKER)
+        assert modal_cuda.PROBES in script.removesuffix(modal_cuda.WORKER)
+    assert "export " in modal_cuda.PROBES and " PYTEST_PROBE=" in modal_cuda.PROBES
+
+
 def test_fuzz_launcher_limits_what_the_sandbox_can_use(monkeypatch):
     log = _fake_modal(monkeypatch, ["line\n"])
     assert RUNS["modal_fuzz"]() == 7

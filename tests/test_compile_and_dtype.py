@@ -34,8 +34,7 @@ def _sample_pair(length: int = 16, *, device: str = "cpu") -> tuple[torch.Tensor
 
 
 def _run_compile_subprocess(code: str, *args: str) -> str:
-    """Execute torch.compile checks in an isolated subprocess so Dynamo weakref caches
-    never perturb sys.settrace-based interrupt tests in the main pytest process."""
+    """Run torch.compile checks in a fresh process."""
     proc = subprocess.run(
         [sys.executable, "-c", code, *args],
         capture_output=True,
