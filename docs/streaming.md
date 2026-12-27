@@ -237,6 +237,13 @@ on CPU and on an L4. We used noise, and noise under a varying delay of up to
 40 ms so that the path warps. Dropping half of the gradient changed the result
 by at least 25%. We have not repeated this on speech or music.
 
+Steady tones are less exact. On 16 mostly tonal clips that we chose because
+their slopes looked wrong, the float32 gradient differed from a float64
+evaluation by 0.5% to 8% of its norm, though by at most 0.3% along the gradient.
+The cause is rounding in the filterbank's forward states, not the backward pass.
+Moving the input by one float32 rounding changed the float64 gradient by up to
+7.5%.
+
 We measured time and peak memory with PyTorch 2.14.1, on two cloud CPU cores
 and on one L4. Memory is the rise above the process or the allocations before
 the call. Each entry is one call.

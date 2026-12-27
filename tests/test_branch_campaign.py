@@ -109,7 +109,7 @@ class Worker:
         for file, side in zip(files, expected):
             np.testing.assert_array_equal(np.fromfile(file, dtype="<f4"), side.ravel())
 
-    def analyze_f32_files(self, reference, estimate, samples):
+    def analyze_f32_files(self, reference, estimate, samples, est_samples):
         self.read((reference, estimate), self.pair)
         for file, side in zip((reference, estimate), self.spectrograms(*(side.copy() for side in self.sides))):
             side.tofile(f"{file}.spectrogram")
