@@ -194,8 +194,9 @@ Both passes must choose between the adjoint and the recorded graph alike:
   the backward pass maps none of the waveforms.
 
 **We also compare the passes.** The forward pass lists how it differentiated each score that
-needs a gradient, and the recomputation reads the list. If an entry differs and backward
-still needs a tensor saved from there on, we raise a `CheckpointError`. We know of two kinds of
+needs a gradient, and the recomputation reads the list. If an entry differs, or if the
+recomputation starts more scores than the forward pass did, and backward
+still needs a tensor saved from there on, we raise a `CheckpointError`. We know of three kinds of
 programs that reach this error. PyTorch usually refuses the recorded graph there too. Where shapes
 happen to match, it can return the right gradient for one input and silently a wrong one for
 another:
@@ -203,6 +204,15 @@ another:
 - The region reads a tensor that gained a tangent only after the forward pass.
 - Forward mode runs over the backward pass, and one score mixes a leaf that the region made with
   a tensor that already needs a gradient. PyTorch then saves many tensors twice.
+- The region runs an extra score only when it is recomputed. That breaks PyTorch's rules for
+  checkpoints, and the extra score's tensors take the place of later ones.
+
+We look for an extra score before it saves anything, because PyTorch stops recomputing as soon as
+it has replaced every tensor. We do so in recorded checkpoints too, except with
+`determinism_check="none"` or before PyTorch 2.12. **We cannot see every such region.** A gradient can still be silently
+wrong if the extra operations before the score, such as the product in `score(e * w)`, already
+replace all tensors that are left. It can also be wrong if the extra score runs before one of the
+region's own scores, because we compare only their number.
 
 [Tests](../tests/test_fast_backward.py) compare checkpointed calls with the same
 checkpoint around the recorded graph, over several regions and ways of pulling

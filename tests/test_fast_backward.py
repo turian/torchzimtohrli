@@ -21,7 +21,7 @@ from torch.utils import checkpoint as checkpointing
 from torch.utils.checkpoint import CheckpointError, checkpoint, set_checkpoint_early_stop
 
 from tools.probe_gradients import waveform_pair
-from torchzimtohrli import _cuda_fused, _filterbank, _perceptual, _resonator
+from torchzimtohrli import _api, _cuda_fused, _filterbank, _perceptual, _resonator
 from torchzimtohrli._api import distance, distance_batch
 
 BLOCK = _filterbank._BLOCK
@@ -436,6 +436,92 @@ def test_a_recomputation_that_changes_path_is_refused(monkeypatch, records):
         wrong = gradient(OWN_LEAVES["gradient norm"](score))
         right = torch.autograd.grad(OWN_LEAVES["gradient norm"](score)(e, w), w)[0]
         assert _error(wrong, right) > 0.5
+
+
+def _extra_score_gradients(region_score, extra, tail_shapes, early_stop=True, around=nullcontext):
+    """The gradients of later terms when only the recomputation runs an extra score.
+
+    extra(score, e, w) runs that score. The tails' gradient is their cosine.
+    """
+    reference, estimate = _random_pair((1, 1, 5))
+    e, w = estimate.requires_grad_(), torch.tensor(0.7, requires_grad=True)
+    generator = torch.Generator().manual_seed(4)
+    tails = [(3 * torch.rand(shape, generator=generator)).requires_grad_() for shape in tail_shapes]
+    score = lambda e: distance_batch(reference, e).sum()
+    passes = []
+
+    def region(e, w, *tails):
+        passes.append(None)
+        out = w.sin() + (score(e.detach() * w) if region_score else 0)
+        if len(passes) > 1:
+            extra(score, e, w)
+        return out + sum(tail.sin().sum() for tail in tails)
+
+    with set_checkpoint_early_stop(early_stop), around():
+        out = _checkpoint(region, e, w, *tails)
+    gradients = torch.autograd.grad(out, tails, retain_graph=True)
+    assert len(passes) == 2
+    return gradients, [tail.detach().cos() for tail in tails]
+
+
+# Each score with the first tensors that it saves for backward. The first is the
+# waveform, saved by the caller's own product with w.
+EXTRA_SCORES = {
+    "of a product": (lambda score, e, w: score(e.detach() * w), [(1, 1, 5), (32,), (32,), (2, 5)]),
+    "of a leaf": (lambda score, e, w: score(e), [(32,), (32,), (2, 5)]),
+}
+
+
+@pytest.mark.skipif(not HAS_NESTING_FIX, reason="these versions keep the recorded graph")
+@pytest.mark.parametrize("extra,later,region_score", [
+    ("of a product", 4, True), ("of a product", 3, True), ("of a product", 2, True),
+    ("of a leaf", 3, True), ("of a leaf", 2, True), ("of a leaf", 1, True),
+    # The first score decides that a checkpoint uses the adjoint, so here the extra one is recorded.
+    ("of a product", 3, False), ("of a leaf", 1, False)])
+def test_an_extra_score_in_the_recomputation_is_refused(monkeypatch, extra, later, region_score):
+    run, shapes = EXTRA_SCORES[extra]
+    for early_stop in (True, False):
+        with pytest.raises(CheckpointError, match="in another way than its forward pass"):
+            _extra_score_gradients(region_score, run, shapes[:later], early_stop)
+    # Without our check PyTorch pairs the extra score's tensors with the later terms.
+    monkeypatch.setattr(_api, "_refuse_extra_score", lambda waveforms: None)
+    monkeypatch.setattr(_resonator, "_refuse_if_needed", lambda pack, frame: None)
+    wrong, right = _extra_score_gradients(region_score, run, shapes[:later])
+    assert min(map(_error, wrong, right)) > 0.1
+
+
+@pytest.mark.skipif(not HAS_NESTING_FIX, reason="we compare the two passes from PyTorch 2.12")
+def test_an_extra_score_is_refused_in_a_checkpoint_that_keeps_the_recorded_graph(monkeypatch):
+    run, shapes = EXTRA_SCORES["of a leaf"]
+    call = lambda: _extra_score_gradients(True, run, shapes[:1], around=torch.autograd.graph.save_on_cpu)
+    calls = _count_adjoints(monkeypatch)
+    with pytest.raises(CheckpointError, match="in another way than its forward pass"):
+        call()
+    monkeypatch.setattr(_api, "_refuse_extra_score", lambda waveforms: None)
+    assert min(map(_error, *call())) > 0.1 and not calls
+
+
+def test_an_extra_score_that_backward_does_not_need_is_allowed():
+    # PyTorch stops the recomputation before this score, or no later tensor is needed.
+    reference, estimate = _random_pair((1, 1, 300))
+    e, w = estimate.requires_grad_(), torch.tensor(0.7, requires_grad=True)
+    score = lambda e: distance_batch(reference, e).sum()
+    for later in (False, True):
+        passes = []
+
+        def region(e, w):
+            passes.append(None)
+            out = score(e) * w
+            if len(passes) > 1:
+                score(e * w)
+            unused = (e * w).sin() if later else None
+            return out, unused
+
+        out, _ = _checkpoint(region, e, w)
+        del _
+        actual = torch.autograd.grad(out, (e, w))
+        expected = torch.autograd.grad(score(e) * w, (e, w))
+        assert len(passes) == 2 and all(map(torch.equal, actual, expected))
 
 
 def _own_leaf(value):
