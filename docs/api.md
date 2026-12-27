@@ -113,10 +113,11 @@ Inside six transforms, `torch.func.grad`, `vjp`, `jvp`, `jacrev`, `jacfwd` and `
 PyTorch also scores plain tensors that do not depend on the differentiated
 variable. These transforms wrap every tensor created inside them, and a wrapper has
 no memory for a kernel to read. On a T4 such a score of 48,000 samples took 12 s,
-against 23 ms outside, so compute a constant score before the transform. Up to
-0.9.7 these calls raised "Cannot access data pointer of Tensor that doesn't have
-storage" from 4,096 samples. `torch.func.vmap` alone wraps no plain tensors, so
-constant scores inside it still use the kernels.
+against 23 ms for a single call outside, where repeated calls took 12 to 14 ms. So
+compute a constant score before the transform. Up to 0.9.7 these calls raised "Cannot
+access data pointer of Tensor that doesn't have storage" from 4,096 samples.
+`torch.func.vmap` alone wraps no plain tensors, so constant scores inside it still use
+the kernels.
 
 Inside `torch.func.functionalize`, alone or combined with these transforms, `zimtohrli`,
 `zimtohrli_details`, `distance`, `distance_batch` and the metric give plain waveforms the same
@@ -230,10 +231,10 @@ PyTorch 2.12 or later, or take the gradient of a scalar loss with
 `torch.func.hessian`. Otherwise keep the whole derivative out of `torch.compile`:
 the `jacrev` or `vjp` call, and also the function that `vjp` returns.
 
-- **What we measured.** On CPU with `backend="aot_eager"`, PyTorch 2.6.0 to 2.11.0
-  returned zeros without our check, and 2.12.0 did not. On 2.4.0 our tests require
-  our error, but we have not measured whether it would return zeros. We have not
-  measured 2.5, CUDA or the default compiler backend.
+- **What we measured.** On CPU with `backend="aot_eager"`, PyTorch 2.4.0 to 2.11.0
+  returned zeros without our check, and 2.12.0 did not. The default compiler backend also
+  returned zeros on 2.5.0, 2.5.1 and 2.6.0, the only releases where we tried it. We have
+  not measured CUDA.
 - **Cause.** The fault is in PyTorch. Our score runs outside the compiled graph,
   and PyTorch then compiles the second half of `jacrev` on its own, without the
   history it needs. A graph break in any other code has the same effect.
@@ -334,6 +335,10 @@ operation allows 16,384: `torch.func`, forward mode, other saved-tensor hooks,
 `create_graph=True`, `backend="torch"` on CUDA, batched cotangents on CUDA, and
 CUDA without the kernels. We refuse these before scoring, except that
 `create_graph=True` and batched cotangents are unknown until backward and raise there.
+We also miss an outer derivative when an inner transform scores a new tensor, as in
+`torch.func.grad(lambda y: y * zimtohrli(x * 0.5, target))(one)`, where `x` requires a
+gradient. Its gradient is right, but on a T4 it took 12 s and 49 MiB for 16,385 samples,
+and 35 s and 145 MiB for 48,000.
 For reverse-mode evaluation we can use `torch.no_grad()` or
 `torch.inference_mode()` with the functional API. Forward-mode tangents must be
 detached or unwrapped before scoring longer inputs. The metric call
@@ -504,12 +509,15 @@ held arbitrary totals, usually without an error, because PyTorch's own tensor co
 does there. Indexing a `MetricCollection` that groups equal metrics, or calling its `items()` or
 `values()`,
 [copies their totals in TorchMetrics](https://github.com/Lightning-AI/torchmetrics/blob/v1.9.0/src/torchmetrics/collections.py#L338-L356),
-which we cannot correct, so do that outside the transform. Unpickle a metric outside it too:
-inside, its totals are right but remain tied to the transform.
+which we cannot correct, so do that outside the transform.
 
-Some rare metric subclasses still see a difference inside a transform. If `__getstate__` returns a
-pair of dicts, or `__reduce_ex__` builds a new dict instead of editing ours, a copy made inside
-`functionalize` holds arbitrary totals, without an error. Copy such a metric outside the transform.
+Some rare metric subclasses still see a difference inside a transform. If `__reduce_ex__` returns a
+new state instead of editing ours, a copy made inside `functionalize` raises `RuntimeError`. Copy
+such a metric outside the transform. Up to 0.9.7, that copy held arbitrary totals, without an error,
+and so did a copy of a subclass whose `__getstate__` returns a pair of dicts, which is now right.
+Tensors that such a subclass adds itself can stay tied to `grad` or `jvp`. We cannot refuse the copy
+if the new state also leaves out `_defaults` or makes it a plain dict. That copy still holds
+arbitrary totals.
 
 Two other differences leave the totals right. A subclass with its own `__setstate__`
 receives a dict type of ours from `copy.copy`, with the same items in the same order. And if a subclass

@@ -191,6 +191,8 @@ def check_wrapper_subclass(device, samples):
 
 CHECKS = {name.removeprefix("check_"): value for name, value in list(globals().items())
           if name.startswith("check_")}
+# On CUDA these expect our kernels, which a default install has from PyTorch 2.10.
+NEEDS_KERNELS = {"backward", "explicit_kernels", "wrapper_subclass"}
 
 
 @pytest.mark.parametrize("case", sorted(CHECKS.keys() - {"explicit_kernels"}))
@@ -205,6 +207,8 @@ def test_on_cpu(case):
 def test_on_cuda(case):
     if case == "metric":
         pytest.importorskip("torchmetrics")
+    if case in NEEDS_KERNELS and (reason := _cuda_fused._unavailable_reason(torch.device("cuda"))):
+        pytest.skip(reason)
     path = os.pathsep.join((str(ROOT / "src"), os.environ.get("PYTHONPATH", "")))
     run = subprocess.run([sys.executable, __file__, case], env={**os.environ, "PYTHONPATH": path},
                          capture_output=True, text=True, timeout=300)

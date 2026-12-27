@@ -12,13 +12,14 @@ import os
 import subprocess
 import sys
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import cache
 
 import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from test_ambient_state import _deterministic
 from test_cuda import _decisions
 from test_gradient_identities import _hvp_residual, _signs
 from test_gradient_direction import _advanced_noise, _clipped_tone, _sign_step, chirp, noise, tones
@@ -585,8 +586,8 @@ def test_a_real_kernel_failure_falls_back_to_the_cpu_result(monkeypatch, fault):
         raise RuntimeError("binding fault")
 
     def corrupt(binary, names):
-        # Without the ELF signature every driver returns an error. With a good header and an
-        # empty body, driver 620.70.10 ends the process on B200 and RTX PRO 6000.
+        # Driver 620.70.10, the only one we measured, returns an error for a file without the ELF
+        # signature. With a good header and an empty body, it ends the process on B200 and RTX PRO 6000.
         return load(bytes(4) + binary[4:], names)
 
     monkeypatch.delenv(_cuda_fused._STRICT_ENV, raising=False)
@@ -646,7 +647,10 @@ def _call(backend, grad=False):
         value = zimtohrli(estimate, reference, backend=backend)
     if not grad:
         return value
-    (gradient,) = torch.autograd.grad(value.sum(), estimate)
+    # PyTorch's gather adds the visits to a repeated frame in any order, unless we ask for one.
+    # The gradient kernels add them in path order.
+    with _deterministic() if backend == "torch" else nullcontext():
+        (gradient,) = torch.autograd.grad(value.sum(), estimate)
     return torch.cat((value.detach().flatten(), gradient.flatten()))
 
 

@@ -30,9 +30,10 @@ def _close_group() -> None:
     """Close this rank's process group.
 
     Before 2.8, PyTorch waits here for a gloo thread while it holds the lock that the thread needs
-    to free a tensor. A pause lets the thread finish first.
+    to free a tensor. From 2.8, a thread that frees one while Python exits can abort the process, or
+    hang it on Python 3.13 with PyTorch 2.10. A pause lets the thread finish first.
     """
-    if torch.__version__ < "2.8":
+    if torch.__version__ < "2.14" or sys.version_info < (3, 13):
         time.sleep(1)
     dist.destroy_process_group()
 
