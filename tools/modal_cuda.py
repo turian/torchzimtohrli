@@ -105,10 +105,24 @@ if expected is not None:
             if name in expected["substitutes"]:
                 print(f"GPU_CHECK WARN: {name} substitutes for the requested device", flush=True)
 """
+# pytest exits 0 when it skips every test. This runs it and also requires one pass.
+PYTEST = r"""
+import sys, pytest
+class Passes:
+    count = 0
+    def pytest_runtest_logreport(self, report):
+        self.count += report.when == "call" and report.passed
+passes = Passes()
+status = int(pytest.main(sys.argv[1:], plugins=[passes]))
+if status == 0 and not passes.count:
+    raise SystemExit("NO TEST PASSED: every selected test was skipped")
+raise SystemExit(status)
+"""
+PROBES = f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)} PYTEST_PROBE={shlex.quote(PYTEST)}; "
 WORKER = ('exec 2>&1; nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader '
           '|| echo "nvidia-smi unavailable"; '
           'python -m pip install -q --no-deps --no-build-isolation --no-index -e .; '
-          'python -c "$ENVIRONMENT_PROBE"; exec python -u -m pytest -q -rs -s -p no:cacheprovider "$@"')
+          'python -c "$ENVIRONMENT_PROBE"; exec python -u -c "$PYTEST_PROBE" -q -rs -s -p no:cacheprovider "$@"')
 
 
 def expectation(gpu):
@@ -156,6 +170,8 @@ def run_in_sandbox(modal, name, image, *, gpu, cpus, seconds, banner, command):
             return process.wait()
         finally:
             sandbox.terminate()
+    # app.run() swallows Ctrl-C, so we get here only after one. A caller must not read it as a pass.
+    raise KeyboardInterrupt
 
 
 def modal_run(args, archive, tests):
@@ -167,7 +183,7 @@ def modal_run(args, archive, tests):
              .add_local_file(archive, remote_path="/inputs/source.tar.gz"))
     gpu = None if args.gpu == "none" else args.gpu
     script = ("set -eu; mkdir /tmp/repo; cd /tmp/repo; tar xzf /inputs/source.tar.gz; "
-              f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {args.exports}"
+              f"{PROBES}{args.exports}"
               f"{'' if gpu is None else expectation(gpu)}{WORKER}")
     return run_in_sandbox(modal, "torchzimtohrli-cuda-stress", image, gpu=gpu, cpus=2, seconds=600,
                           banner=lambda ids: f"{ids} modal={modal.__version__} gpu={args.gpu} "
@@ -183,7 +199,7 @@ def hf_command(args, tests):
               f"urllib.request.urlretrieve(sys.argv[1], \"s.tgz\")' {SOURCE}{args.commit}; "
               "mkdir repo; tar xzf s.tgz -C repo --strip-components=1; cd repo; "
               f"python -m pip install -q {' '.join(PACKAGES)}; "
-              f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)}; {args.exports}{expected}{WORKER}")
+              f"{PROBES}{args.exports}{expected}{WORKER}")
     return ["hf", "jobs", "run", "--flavor", args.flavor, "--timeout", "10m",
             f"docker.io/{IMAGE}", "sh", "-c", script, "worker", *tests]
 
