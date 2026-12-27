@@ -326,13 +326,17 @@ class _CopiedOutsideTransforms(dict[str, Any]):
 
     def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, Any]:
         with _outside_func_transforms():
-            # We copy our own items, because a subclass may have edited them in place. We leave the
-            # state alone, because it may be the metric's own __dict__, and take only its type.
-            if id(self._state) in memo:
-                return memo[id(self._state)]
-            empty = copy.copy(self._state)
+            state = self._state
+            pairs = zip(self.items(), state.items())
+            if len(self) == len(state) and all(a is b and x is y for (a, x), (b, y) in pairs):
+                return copy.deepcopy(state, memo)
+            # A subclass edited our items in place, so we copy those. We leave the state alone,
+            # because it may be the metric's own __dict__, and take only its type.
+            if id(state) in memo:
+                return memo[id(state)]
+            empty = copy.copy(state)
             empty.clear()
-            result = memo[id(self._state)] = copy.deepcopy(empty, memo)
+            result = memo[id(state)] = copy.deepcopy(empty, memo)
             for key, value in self.items():
                 result[copy.deepcopy(key, memo)] = copy.deepcopy(value, memo)
             return result
