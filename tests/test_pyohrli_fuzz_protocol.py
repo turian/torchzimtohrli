@@ -15,6 +15,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -513,6 +514,19 @@ class PinsAndGuardrailsTests(unittest.TestCase):
         self.assertNotIn("-e .", modal_fuzz.build_wheel_install_command())
         cmd = protocol.build_worker_command(Path("/opt/pyohrli_fuzz/pyohrli_worker"))
         self.assertEqual(cmd, ["/opt/pyohrli_fuzz/pyohrli_worker", "--rlimit-as-mb", "4096"])
+
+    def test_modal_launcher_rejects_resources_outside_the_caps(self):
+        for name, cap in (("cpu", 16), ("memory", 32768), ("timeout", 3600)):
+            for bad in (cap + 1, 0, -1):
+                with self.subTest(name=name, bad=bad), self.assertRaisesRegex(ValueError, f"{name} must be between"):
+                    modal_fuzz.validate_cli_args(modal_fuzz.parse_args([f"--{name}", str(bad)]))
+            args = modal_fuzz.parse_args([f"--{name}", str(cap)])
+            with mock.patch.object(modal_fuzz, "_has_valid_git_metadata", return_value=False), \
+                    self.assertRaisesRegex(ValueError, "lacks valid git metadata"):  # The next check.
+                modal_fuzz.validate_cli_args(args)
+        self.assertEqual(modal_fuzz.parse_args(["--gpu", "none"]).gpu, "none")
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            modal_fuzz.parse_args(["--gpu", "H100:8"])
 
     def test_all_hypothesis_settings_use_quiet_verbosity_and_no_database(self):
         driver_src = (HARNESS / "fuzz_driver.py").read_text(encoding="utf-8")

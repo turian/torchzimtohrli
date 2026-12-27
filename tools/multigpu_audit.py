@@ -27,6 +27,13 @@ import time
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from . import cuda_audit, modal_cuda
+else:
+    sys.path.append(str(Path(__file__).resolve().parent))
+    import cuda_audit
+    import modal_cuda
+
 # pytorch/pytorch:2.14.1-cuda13.0-cudnn9-runtime, Python 3.12, CUDA 13.0.3.
 IMAGE = "pytorch/pytorch@sha256:3c0b174a1339193a5bcc4b37d737c9f5ca3c4782a2293d3888e4271367eddf44"
 PACKAGES = (
@@ -39,78 +46,50 @@ PACKAGES = (
 )
 ALL_CELLS = ("p0_1", "p0_2", "p0_3", "p0_4", "p0_5", "p0_6")
 DEFAULT_SANDBOX_TIMEOUT = 480
+# Spend bounds for one Modal allocation.
+GPUS = ("L4:2",)
+MAX_TIMEOUT = cuda_audit.MAX_TIMEOUT
 
 
-def stage(commit: str, directory: Path) -> Path:
-    if not re.fullmatch("[0-9a-f]{40}", commit):
-        raise ValueError("Supply a full 40-character lowercase commit")
-    archive = directory / "source.tar.gz"
-    subprocess.run(
-        ["git", "archive", "--format=tar.gz", "-o", str(archive), commit],
-        cwd=Path(__file__).resolve().parents[1],
-        check=True,
-    )
-    return archive
+def worktree_dirty() -> bool:
+    """Report whether the launch checkout differs from its commit. We never upload the difference."""
+    return bool(subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=normal"],
+        cwd=Path(__file__).resolve().parents[1], check=True, capture_output=True, text=True,
+    ).stdout.strip())
 
 
-def modal_run(args: argparse.Namespace, archive: Path) -> int:
+def modal_run(args: argparse.Namespace, archive: Path, source: str) -> int:
     import modal
 
-    harness_path = Path(__file__).resolve()
     image = (
         modal.Image.from_registry(IMAGE)
         .env({"PIP_BREAK_SYSTEM_PACKAGES": "1"})
         .pip_install(*PACKAGES)
         .add_local_file(archive, remote_path="/inputs/source.tar.gz")
-        .add_local_file(harness_path, remote_path="/inputs/multigpu_audit.py")
     )
-    app = modal.App("torchzimtohrli-multigpu-audit")
-    timeout = int(args.timeout)
     worker_args = ["--worker", "--cells", args.cells]
     if args.run_pytest:
         worker_args.extend(["--run-pytest", args.run_pytest])
     if args.check_dist:
         worker_args.append("--check-dist")
-
+    # The audit script comes from the archive, so the commit names all the code that ran.
+    script = (
+        "set -eu; exec 2>&1; mkdir -p /tmp/repo; cd /tmp/repo; "
+        "tar xzf /inputs/source.tar.gz; "
+        "nvidia-smi --query-gpu=index,name,uuid,driver_version,memory.total --format=csv,noheader; "
+        "python -m pip install -q --no-deps --no-build-isolation --no-index -e .; "
+        'exec python -u tools/multigpu_audit.py "$@"'
+    )
     t0 = time.monotonic()
-    with modal.enable_output(), app.run():
-        sandbox = modal.Sandbox.create(
-            "sleep",
-            str(timeout),
-            app=app,
-            image=image,
-            gpu=args.gpu,
-            cpu=(4, 4),
-            memory=(16384, 16384),
-            timeout=timeout,
-        )
-        try:
-            print(
-                f"MULTIGPU_MODAL_META app={app.app_id} sandbox={sandbox.object_id} "
-                f"modal={modal.__version__} gpu={args.gpu} image={IMAGE} "
-                f"commit={args.commit} timeout={timeout}",
-                flush=True,
-            )
-            script = (
-                "set -eu; mkdir -p /tmp/repo; cd /tmp/repo; "
-                "tar xzf /inputs/source.tar.gz; "
-                "nvidia-smi --query-gpu=index,name,uuid,driver_version,memory.total --format=csv,noheader; "
-                "python -m pip install -q --no-deps --no-build-isolation --no-index -e .; "
-                'exec python -u /inputs/multigpu_audit.py "$@"'
-            )
-            proc = sandbox.exec("sh", "-c", script, "worker", *worker_args)
-            for line in proc.stdout:
-                print(line, end="", flush=True)
-            rc = proc.wait()
-            elapsed = time.monotonic() - t0
-            print(
-                f"MULTIGPU_MODAL_DONE app={app.app_id} sandbox={sandbox.object_id} "
-                f"rc={rc} wall_s={elapsed:.2f}",
-                flush=True,
-            )
-            return rc
-        finally:
-            sandbox.terminate()
+    rc = modal_cuda.run_in_sandbox(
+        modal, "torchzimtohrli-multigpu-audit", image, gpu=args.gpu, cpus=4, seconds=args.timeout,
+        banner=lambda ids: f"MULTIGPU_MODAL_META {ids} modal={modal.__version__} gpu={args.gpu} "
+                           f"image={IMAGE} {source} timeout={args.timeout}",
+        command=("sh", "-c", script, "worker", *worker_args),
+    )
+    print(f"MULTIGPU_MODAL_DONE rc={rc} wall_s={time.monotonic() - t0:.2f}", flush=True)
+    return rc
 
 
 # ---------------------------------------------------------------------------
@@ -2010,8 +1989,9 @@ def run_worker(cells: list[str], *, run_pytest: str | None = None, check_dist: b
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--commit", help="40-character lowercase git commit for Modal staging")
-    parser.add_argument("--gpu", default="L4:2", help="Modal GPU spec (default: L4:2)")
-    parser.add_argument("--timeout", type=int, default=DEFAULT_SANDBOX_TIMEOUT)
+    parser.add_argument("--gpu", choices=GPUS, default="L4:2", help="Modal GPU spec (default: L4:2)")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_SANDBOX_TIMEOUT,
+                        help=f"Modal sandbox timeout seconds, at most {MAX_TIMEOUT}")
     parser.add_argument("--cells", default="all", help="Comma-separated P0 cells or 'all'")
     parser.add_argument("--run", action="store_true", help="Allocate the Modal GPU sandbox")
     parser.add_argument("--worker", action="store_true", help="Execute worker directly on CUDA host")
@@ -2035,15 +2015,18 @@ def main() -> int:
 
     if not args.commit or not re.fullmatch("[0-9a-f]{40}", args.commit):
         parser.error("--commit must be a full 40-character lowercase commit")
+    if not 0 < args.timeout <= MAX_TIMEOUT:
+        parser.error(f"--timeout must be between 1 and {MAX_TIMEOUT} seconds")
 
     with tempfile.TemporaryDirectory() as tmp:
-        archive = stage(args.commit, Path(tmp))
+        archive = modal_cuda.stage(args.commit, Path(tmp))
+        source = f"commit={args.commit} worktree_dirty={str(worktree_dirty()).lower()}"
         print(
-            f"Staged {args.commit} ({archive.stat().st_size} bytes) for {args.gpu} "
+            f"Staged {source} ({archive.stat().st_size} bytes) for {args.gpu} "
             f"cells={','.join(cells)}",
             flush=True,
         )
-        return modal_run(args, archive) if args.run else 0
+        return modal_run(args, archive, source) if args.run else 0
 
 
 if __name__ == "__main__":
