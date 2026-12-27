@@ -115,7 +115,7 @@ class Passes:
 passes = Passes()
 status = int(pytest.main(sys.argv[1:], plugins=[passes]))
 if status == 0 and not passes.count:
-    raise SystemExit("NO TEST PASSED: every selected test was skipped")
+    raise SystemExit("No test passed")
 raise SystemExit(status)
 """
 PROBES = f"export ENVIRONMENT_PROBE={shlex.quote(ENVIRONMENT)} PYTEST_PROBE={shlex.quote(PYTEST)}; "
