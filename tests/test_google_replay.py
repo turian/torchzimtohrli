@@ -267,6 +267,9 @@ log = Path({str(tmp_path / "log")!r})
 print("READY", "SSE2", "0x4000", "0x4000", "stand-in", GOOGLE_ZIMTOHRLI_COMMIT, sep="\\t", flush=True)
 for line in sys.stdin:
     command, number, *paths = line.rstrip().split("\\t")
+    if command == "SPECTRA":  # A path that no scorer takes, so nothing counts as a near tie.
+        print("OK", number, "3f000000", "3fe0000000000000", 1, "f" * 64, 1, sep="\\t", flush=True)
+        continue
     if command != "EVAL":
         print({{"QUIT": "BYE", "PING": "PONG"}}[command], number, sep="\\t", flush=True)
         if command == "QUIT":

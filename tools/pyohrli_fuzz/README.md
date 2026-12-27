@@ -29,7 +29,7 @@ Because this harness drives Google's C++ code with adversarial inputs, any refer
 - [`worker.cc`](worker.cc): Persistent C++ reference worker calling the pinned Google C++ library as Pyohrli does. It replicates `Zimtohrli::Distance`'s `RescaleToMatchEnergy + DTW + 1 - NSIM` sequence so it can emit big-endian IEEE-754 binary32 and binary64 hex distances alongside DTW alignment path length and packed `<2I` SHA-256 path digest, guarded by a `VERIFY_DISTANCE` mode checking bit-exact equality against `Zimtohrli::Distance`.
 - [`protocol.py`](protocol.py): Pure-stdlib IPC client, strict IEEE-754 hex codec, ULP distance and non-bit-exact witness helpers, order-permutation state-leakage gate, and `±1 ULP` DTW tie-flip classifier.
 - [`fuzz_driver.py`](fuzz_driver.py): Runs startup/state-leakage/816,001-rejection gates, two differential planted controls against Google C++ (`+1e-4` distance bias and off-by-one sample shift), a separate candidate-vs-unmodified-candidate CUDA `--fmad=true` contraction check (on GPU), deterministic boundary/DTW-plateau/stereo checks (`1..816,000` samples), and `Hypothesis` short (`0.01 s–1 s` plus `1..4,097` and `564 ± 1` boundaries) and long (`1 s–17 s`, up to `815,999` and `816,000` samples) discovery campaigns.
-- [`branches.py`](../weekly/branches.py): Steers short inputs toward exact alignment ties, silence, onsets at frame edges, gains down to the smallest subnormal and single frames. We fail if a named branch is never reached, a path differs or a score differs by more than the triage threshold. We otherwise shorten the worst case and save it. We run it in the [weekly workflow](../../.github/workflows/weekly.yml), where GitHub's runner supplies the compiler and Google's source.
+- [`branches.py`](../weekly/branches.py): Steers short inputs toward exact alignment ties, silence, onsets at frame edges, gains down to the smallest subnormal and single frames. We fail if a named branch is never reached, a path differs or a score differs by more than the triage threshold. We excuse one [near tie](#near-ties-in-the-branch-campaign) per 200 cases. We otherwise shorten the worst case and save it. We run it in the [weekly workflow](../../.github/workflows/weekly.yml), where GitHub's runner supplies the compiler and Google's source.
 - [`saved_cases.py`](saved_cases.py): Saves comparisons as recipes that rebuild their inputs, and counts the comparisons that ran.
 - [`replay.py`](../weekly/replay.py): Rebuilds saved comparisons and scores them again. The weekly job also uses it to plant a wrong tie-break, find it, replay it in a new process and confirm that the real scorer passes.
 - [`shrink.py`](shrink.py): Searches six kinds of input with Hypothesis and shortens the first difference in each, as described [below](#shorten-a-difference). It records observations and gives no verdict.
@@ -44,6 +44,15 @@ Whenever `|torch - cpp|` exceeds the triage threshold (`--abs-tol`), we compare 
 - Otherwise, if at least one `±1 ULP` probe reaches same-path agreement within the triage threshold and that same probe's path is one of the two baseline paths, we classify the case as a discrete `dtw_tie_flip`.
 - Otherwise, if either side's path flips under `±1 ULP`, or the sides agree only on a third path, we classify the case as `unresolved_path_sensitive` (never excused as a tie flip).
 - Otherwise, both paths are locally stable under `±1 ULP` perturbation and we classify the case as a `path_divergence`.
+
+## Near ties in the branch campaign
+
+Two alignment steps can cost almost the same. The spectrograms of the two programs differ in their last bits, and that can pick another path. In [the clip that first failed the weekly job](https://github.com/turian/torchzimtohrli/issues/598), the two costs differed by 4 parts in 100 million. We excuse such a case only if both of these hold:
+
+- Google's alignment takes our path when we give it our spectrograms, with a score within the triage threshold. A mistake in our alignment or our final score would fail here.
+- The case is a `dtw_tie_flip` by the rule above. We apply it even if the scores already agree within the threshold.
+
+We saw one in 6,300 fresh cases, so a campaign of 200 fails if it finds two. We count them as `excused_tie_flips`. A replay still reports them as `FAIL`.
 
 ## Saved comparisons
 

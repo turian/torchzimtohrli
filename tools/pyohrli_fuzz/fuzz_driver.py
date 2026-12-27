@@ -220,6 +220,7 @@ def _classify_channel_divergence(
     abs_tol: float,
     torch_eval_fn=None,
     baseline_torch: EvalSnapshot | None = None,
+    path_only: bool = False,
 ) -> tuple[DivergenceClassification, EvalSnapshot]:
     """Run path extraction and ±1 ULP probes whenever |torch - cpp| > abs_tol."""
     baseline_cpp = EvalSnapshot(
@@ -267,7 +268,7 @@ def _classify_channel_divergence(
         outcomes.append(UlpProbeOutcome(label=label, cpp=p_cpp, torch=p_torch))
 
     return (
-        classify_divergence(baseline_cpp, baseline_torch, outcomes, abs_tol=abs_tol),
+        classify_divergence(baseline_cpp, baseline_torch, outcomes, abs_tol=abs_tol, path_only=path_only),
         baseline_torch,
     )
 
