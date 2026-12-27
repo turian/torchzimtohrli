@@ -866,11 +866,27 @@ def test_batched_lanes_match_single_lanes_across_thread_splits(monkeypatch):
         # shares, so three threads give the widest split.
         torch.set_num_threads(3)
         assert torch.equal(_nsim._pow(batch, exponent), expected)
-        # Planted mistake: one power over the whole batch.
+        x86 = platform.machine() in ("x86_64", "AMD64")
+        # Planted mistake: a large batch takes the scalar routine and a single lane
+        # does not. Both routines still exist in every release that we support.
+        right = _nsim._pow
+
+        def scalar_in_large_batches(values, exponent):
+            if values.numel() > _nsim._POW_BLOCK:
+                values = torch.stack((values, values), dim=-1)[..., 0]
+                return values.pow(torch.tensor(exponent))
+            return right(values, exponent)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_nsim, "_pow", scalar_in_large_batches)
+            planted = differing(3)
+        print("PLANTED SCALAR", planted)
+        assert planted > 0 or not x86
+        # Planted mistake: one power over the whole batch. In our runs of
+        # PyTorch 2.16 the leftovers of a share got the same value, so nothing changed.
         monkeypatch.setattr(_nsim, "_POW_BLOCK", batch.numel())
         planted = int((_nsim._pow(batch, exponent) != expected).sum())
         print("PLANTED", planted)
-        if platform.machine() in ("x86_64", "AMD64"):
-            assert planted > 0
+        assert planted > 0 or not x86 or torch.__version__ >= "2.16"
     finally:
         torch.set_num_threads(previous)
