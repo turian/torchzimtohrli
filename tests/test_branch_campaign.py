@@ -134,6 +134,31 @@ def move(amount, which=1):
     return change
 
 
+def test_the_known_near_tie_is_checked_whichever_path_google_takes(branches, tmp_path, monkeypatch, capsys):
+    pair = branches.make(branches.NEAR_TIE_CLIP)
+    for name, path, line in (("cases", "0" * 64, "another"), ("cases_same", None, "ours")):
+        monkeypatch.setenv(branches.saved_cases.FILE, str(tmp_path / name))
+        branches.check_near_tie(branches.native(Worker(branches, pair, path=path), tmp_path))
+        assert capsys.readouterr().out.endswith(f"path: {line}\n")
+        text = (tmp_path / name).read_text()
+        (summary,) = branches.saved_cases.counts(text)
+        assert summary["stage"] == "near_tie" and summary["compared"] == 1 and summary["excused_tie_flips"] == (path is not None)
+        # A replay would report the excused clip as a failure, so we do not save it.
+        assert [record["recipe"] for record in branches.saved_cases.read(text)] == [branches.NEAR_TIE_CLIP] * (path is None)
+
+
+@pytest.mark.parametrize("path", [None, "0" * 64], ids=["our path", "another path"])
+@pytest.mark.parametrize("planted,largest", [
+    ({"aligned": lambda distance, length, path: (distance, length, "1" * 64)}, "0"),
+    ({"aligned": lambda distance, length, path: (distance + 2e-6, length, path)}, "0"),
+    ({"spectrograms": lambda a, b: (a, b + np.float32(2e-3))}, r"0\.002"),
+])
+def test_the_known_near_tie_check_fails_on_a_planted_mistake(branches, tmp_path, path, planted, largest):
+    google = branches.native(Worker(branches, branches.make(branches.NEAR_TIE_CLIP), path=path, **planted), tmp_path)
+    with pytest.raises(SystemExit, match=rf"not excused \(largest spectrogram difference {largest}\)$"):
+        branches.check_near_tie(google)
+
+
 def judge(branches, tmp_path, **planted):
     cases = branches.saved_cases.Cases("branches", *"abcd")
     google = branches.native(Worker(branches, branches.make(SOUND), **planted), tmp_path)
@@ -149,6 +174,8 @@ def test_a_near_tie_is_excused_counted_and_saved(branches, tmp_path, planted):
     assert branches.NEAR_TIE in hit and cases.excused == 1 and cases.failures == cases.withheld == 0
     (record,) = cases.saved
     assert record["recipe"] == SOUND and not record["failed"]
+    apart = 9e-4 if "spectrograms" in planted else 0
+    assert record["spectrogram_difference"] == pytest.approx(apart, abs=1e-5)
 
 
 @pytest.mark.parametrize("aligned,withheld", [
@@ -174,6 +201,9 @@ def test_a_wrong_spectrogram_always_fails(branches, tmp_path, path, spectrograms
     hit, cases = judge(branches, tmp_path, path=path, spectrograms=spectrograms)
     assert branches.WRONG_SPECTROGRAM in hit and branches.NEAR_TIE not in hit
     assert (cases.failures, cases.excused, cases.withheld) == (1, 0, withheld)
+    # We name no number for a withheld input.
+    assert (cases.finish()["largest_spectrogram_difference"] is None) == bool(withheld)
+    assert withheld or cases.saved[0]["spectrogram_difference"] == cases.largest_spectrogram_difference > 1e-3
 
 
 def test_rounding_in_a_spectrogram_passes(branches, tmp_path):
@@ -209,7 +239,40 @@ def test_a_campaign_excuses_one_near_tie_but_not_two(branches, capsys, calls, me
         assert "Worst branch case" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("call,message", [(30, r"\(0 paths, 0 scores, 1 spectrograms, 0 withheld"), (61, "while shortening")])
+@pytest.mark.parametrize("call,message", [(30, r"1 spectrograms, 0 withheld\) \(largest spectrogram difference 0\.002\)"),
+                                          (61, r"while shortening \(largest spectrogram difference 0\.002\)")])
 def test_a_campaign_fails_on_one_wrong_spectrogram(branches, call, message):
     with pytest.raises(SystemExit, match=message):
         branches.campaign(planted_calls(branches, {call}, spectrogram_difference=2e-3), 20261224, 60)
+
+
+def test_the_fixed_campaign_excuses_no_near_tie(branches):
+    with pytest.raises(SystemExit, match=r"\(1 paths, 0"):
+        branches.campaign(planted_calls(branches, {30}, path_sha256="0" * 64), 20261224, 60, near_ties=0)
+    with pytest.raises(SystemExit, match="while shortening"):
+        branches.campaign(planted_calls(branches, {61}, path_sha256="0" * 64), 20261224, 60, near_ties=0)
+
+
+@pytest.mark.parametrize("step", [0.0, 2**-24], ids=["no difference", "equal differences"])
+@pytest.mark.parametrize("shorten", [False, True])
+def test_the_worst_case_is_the_saved_one_even_if_an_excused_case_differs_more(branches, tmp_path, monkeypatch, step, shorten):
+    path, google = tmp_path / "cases", stand_in(branches, lambda ref, distance, path: (distance + step, path))
+    monkeypatch.setenv(branches.saved_cases.FILE, str(path))
+    if not shorten:
+        monkeypatch.setattr(branches, "minimize", lambda google, case, difference, *_: (case, difference))
+    calls = 0
+
+    def planted(ref, est):
+        nonlocal calls
+        calls += 1
+        given = google(ref, est)
+        if calls == 30:
+            given.distance, given.path_sha256 = given.distance + 1e-4, "0" * 64
+        return given
+
+    planted.near_tie = lambda expected, value, *_: (True, value)
+    worst, largest = branches.campaign(planted, 20261224, 60)
+    excused, record = branches.saved_cases.read(path.read_text())
+    (summary,) = branches.saved_cases.counts(path.read_text())
+    assert excused["difference"] > 9e-5 and summary["excused_tie_flips"] == 1
+    assert record["recipe"] == worst and record["difference"] == summary["largest_difference"] == largest == step

@@ -202,6 +202,18 @@ class WeeklyReference(unittest.TestCase):
         self.assertEqual(code, 2, output)
         self.assertIn("NOT MEASURED worker error in branches, fixed seed", output)
 
+    def test_branch_campaigns_check_the_near_tie_first_and_excuse_none_in_the_fixed_one(self):
+        worker, branches = mock.MagicMock(unexpected_restart_count=0), mock.Mock(NEAR_TIES_ALLOWED=1)
+        worker.__enter__.return_value = worker
+        driver = mock.Mock(PersistentPyohrliWorker=mock.Mock(return_value=worker))
+        google = branches.native.return_value
+        with (tempfile.NamedTemporaryFile() as cases, mock.patch.dict(os.environ, {reference.saved_cases.FILE: cases.name}),
+              mock.patch.dict(sys.modules, branches=branches, fuzz_driver=driver)):
+            reference.branch_campaigns("worker", "tmp", {"fixed": 1, "rotating": 2})
+        self.assertEqual(branches.mock_calls, [
+            mock.call.native(worker, "tmp"), mock.call.check_near_tie(google),
+            mock.call.campaign(google, 1, 200, near_ties=0), mock.call.campaign(google, 2, 200, near_ties=1)])
+
     def test_names_failures_in_main_and_in_the_replay_control(self):
         build, replay = mock.Mock(WORKER_BIN="worker"), mock.Mock()
         build.build_cpp_stage_command.side_effect = ValueError()
