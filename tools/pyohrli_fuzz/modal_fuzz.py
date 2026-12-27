@@ -104,6 +104,11 @@ DEFAULT_CPU = 16
 DEFAULT_GPU = "L4"
 DEFAULT_MEMORY_MIB = 32768
 DEFAULT_TIMEOUT_SECONDS = 1800
+# The most one run may request from the metered sandbox.
+GPUS = (DEFAULT_GPU, "none")
+MAX_CPU = DEFAULT_CPU
+MAX_MEMORY_MIB = DEFAULT_MEMORY_MIB
+MAX_TIMEOUT_SECONDS = 3600
 
 GOOGLE_CPP_SOURCES = (
     "cpp/zimt/zimtohrli.cc",
@@ -326,8 +331,9 @@ def validate_cli_args(args: argparse.Namespace, *, repo_root: Path = ROOT) -> st
         raise ValueError("--mutants needs --mode shrink")
     if args.shrink_examples <= 0:
         raise ValueError("shrink_examples must be > 0")
-    if args.cpu <= 0 or args.memory <= 0 or args.timeout <= 0:
-        raise ValueError("cpu, memory, and timeout must be > 0")
+    for name, cap in (("cpu", MAX_CPU), ("memory", MAX_MEMORY_MIB), ("timeout", MAX_TIMEOUT_SECONDS)):
+        if not 1 <= getattr(args, name) <= cap:
+            raise ValueError(f"{name} must be between 1 and {cap}")
 
     if not _has_valid_git_metadata(repo_root):
         raise ValueError(f"Repository root lacks valid git metadata: {repo_root}")
@@ -745,7 +751,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--eager-stride", type=int, default=40)
     parser.add_argument("--path-check-stride", type=int, default=DEFAULT_PATH_CHECK_STRIDE)
     parser.add_argument("--cpu", type=int, default=DEFAULT_CPU)
-    parser.add_argument("--gpu", default=DEFAULT_GPU)
+    parser.add_argument("--gpu", choices=GPUS, default=DEFAULT_GPU)
     parser.add_argument("--memory", type=int, default=DEFAULT_MEMORY_MIB)
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument("--run", action="store_true", help="Allocate Modal compute and execute")

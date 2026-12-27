@@ -1,4 +1,4 @@
-"""Check the spend safeguards of two Modal launchers against a stand-in for Modal."""
+"""Check the spend safeguards of our Modal launchers against a stand-in for Modal."""
 
 from argparse import Namespace
 from contextlib import nullcontext
@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import cuda_audit, modal_fsd50k
+from tools import cuda_audit, modal_cuda, modal_fsd50k, multigpu_audit
 
 ARCHIVE, MANIFEST = Path("source.tar.gz"), Path("subset.json")
 
@@ -124,3 +124,29 @@ def test_an_interrupted_run_still_terminates_the_sandbox(launcher, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         LAUNCHERS[launcher][0]()
     assert log.terminated == 1
+
+
+def test_multigpu_audit_runs_the_archived_script_and_merges_its_errors(monkeypatch, capsys):
+    log = _fake_modal(monkeypatch, ["line\n"])
+    monkeypatch.setattr(multigpu_audit, "worktree_dirty", lambda: True)
+    monkeypatch.setattr(modal_cuda, "stage", lambda *_: Path(__file__))
+    commit = "c" * 40
+    monkeypatch.setattr(sys, "argv", ["multigpu_audit.py", "--commit", commit, "--cells", "p0_3", "--run"])
+    assert multigpu_audit.main() == 7
+    assert log.terminated == 1 and log.created[0][1]["gpu"] == "L4:2" and log.created[0][1]["timeout"] == 480
+    # Nothing but the commit's archive reaches the sandbox.
+    assert [step[2] for step in log.image if step[0].startswith("add_local")] == ["/inputs/source.tar.gz"]
+    ((_, _, script, *worker),) = log.executed
+    assert script.startswith("set -eu; exec 2>&1; ")
+    assert script.endswith('exec python -u tools/multigpu_audit.py "$@"')
+    assert worker == ["worker", "--worker", "--cells", "p0_3"]
+    assert f"commit={commit} worktree_dirty=true" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flags", (["--gpu", "H100:8"], ["--gpu", "L4"], ["--timeout", "901"], ["--timeout", "0"]))
+def test_multigpu_audit_refuses_unbounded_spend(flags, monkeypatch):
+    monkeypatch.setattr(modal_cuda, "stage", lambda *_: pytest.fail("staged"))
+    monkeypatch.setattr(sys, "argv", ["multigpu_audit.py", "--commit", "0" * 40, *flags])
+    with pytest.raises(SystemExit) as refusal:
+        multigpu_audit.main()
+    assert refusal.value.code == 2
