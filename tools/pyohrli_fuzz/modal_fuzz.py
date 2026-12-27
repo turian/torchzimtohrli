@@ -639,8 +639,8 @@ def run_modal(
             app=app,
             image=image,
             gpu=gpu,
-            cpu=args.cpu,
-            memory=args.memory,
+            cpu=(args.cpu, args.cpu),  # A single number is a request without an upper limit.
+            memory=(args.memory, args.memory),
             timeout=args.timeout,
         )
         try:
@@ -714,6 +714,8 @@ def run_modal(
             return rc
         finally:
             sandbox.terminate()
+    # app.run() swallows Ctrl-C, so we get here only after one.
+    raise KeyboardInterrupt
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

@@ -1,14 +1,17 @@
 """Check the spend safeguards of our Modal launchers against a stand-in for Modal."""
 
 from argparse import Namespace
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+import shlex
+import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
 
 from tools import cuda_audit, modal_cuda, modal_fsd50k, multigpu_audit
+from tools.pyohrli_fuzz import modal_fuzz
 
 ARCHIVE, MANIFEST = Path("source.tar.gz"), Path("subset.json")
 
@@ -18,7 +21,7 @@ def _fake_modal(monkeypatch, output):
     log = SimpleNamespace(image=[], created=[], executed=[], terminated=0, apps=[])
 
     class Image:
-        def from_registry(self, name):
+        def from_registry(self, name, **_):
             log.image.append(("from_registry", name))
             return self
 
@@ -32,7 +35,7 @@ def _fake_modal(monkeypatch, output):
     class Sandbox:
         object_id = "sb"
 
-        def exec(self, *argv):
+        def exec(self, *argv, **_):
             log.executed.append(argv)
             return SimpleNamespace(stdout=output, wait=lambda: 7)
 
@@ -45,8 +48,13 @@ def _fake_modal(monkeypatch, output):
         def __init__(self, name):
             log.apps.append(name)
 
+        @contextmanager
         def run(self):
-            return nullcontext()
+            # modal 1.7.0 swallows Ctrl-C: runner.py, _run_app, `except KeyboardInterrupt`.
+            try:
+                yield
+            except KeyboardInterrupt:
+                pass
 
     def create(*args, **kwargs):
         log.created.append((args, kwargs))
@@ -114,16 +122,43 @@ def test_one_bounded_sandbox_runs_the_commit_and_is_terminated(launcher, monkeyp
         assert log.image[6][1:] == (MANIFEST, "/inputs/manifest.json")
 
 
-@pytest.mark.parametrize("launcher", LAUNCHERS)
-def test_an_interrupted_run_still_terminates_the_sandbox(launcher, monkeypatch):
+RUNS = {name: launcher[0] for name, launcher in LAUNCHERS.items()} | {
+    "modal_cuda": lambda: modal_cuda.modal_run(Namespace(gpu="T4", commit="c" * 40, exports=""), ARCHIVE, ["t"]),
+    "multigpu_audit": lambda: multigpu_audit.modal_run(
+        Namespace(gpu="L4:2", timeout=60, cells="p0_3", run_pytest=None, check_dist=False), ARCHIVE, "commit=c"),
+    "modal_fuzz": lambda: modal_fuzz.run_modal(modal_fuzz.parse_args([]), Path("staged"), "c" * 40),
+}
+
+
+@pytest.mark.parametrize("launcher", RUNS)
+def test_an_interrupted_run_terminates_the_sandbox_and_does_not_pass(launcher, monkeypatch):
     def interrupted():
         yield "line\n"
         raise KeyboardInterrupt
 
     log = _fake_modal(monkeypatch, interrupted())
     with pytest.raises(KeyboardInterrupt):
-        LAUNCHERS[launcher][0]()
+        RUNS[launcher]()
     assert log.terminated == 1
+
+
+def test_fuzz_launcher_limits_what_the_sandbox_can_use(monkeypatch):
+    log = _fake_modal(monkeypatch, ["line\n"])
+    assert RUNS["modal_fuzz"]() == 7
+    ((_, kwargs),) = log.created
+    assert (kwargs["cpu"], kwargs["memory"]) == ((16, 16), (32768, 32768))
+
+
+@pytest.mark.parametrize("tests, code", ((["skips"], 1), (["passes", "skips"], 0), (["passes", "fails"], 1), ([], 5)))
+def test_a_run_that_only_skips_does_not_pass(tests, code, tmp_path, monkeypatch):
+    bodies = {"passes": "pass", "skips": "pytest.skip('no GPU')", "fails": "assert False"}
+    path = tmp_path / "test_selected.py"
+    path.write_text("import pytest\n" + "".join(f"def test_{name}(): {bodies[name]}\n" for name in tests))
+    pytest_step = modal_cuda.WORKER.rsplit("; ", 1)[1].replace("python", shlex.quote(sys.executable), 1)
+    command = ["sh", "-c", modal_cuda.PROBES + pytest_step, "worker", str(path)]
+    assert subprocess.run(command, cwd=tmp_path, capture_output=True).returncode == code
+    monkeypatch.setattr(multigpu_audit, "_verify_two_distinct_gpus", dict)
+    assert multigpu_audit.run_worker([], run_pytest=str(path)) == bool(code)
 
 
 def test_multigpu_audit_runs_the_archived_script_and_merges_its_errors(monkeypatch, capsys):

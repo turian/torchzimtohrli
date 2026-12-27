@@ -1932,7 +1932,7 @@ def run_worker(cells: list[str], *, run_pytest: str | None = None, check_dist: b
         test_paths = shlex.split(run_pytest)
         env = dict(os.environ, TORCHZIMTOHRLI_MULTIGPU_REQUIRED="1")
         p = subprocess.run(
-            [sys.executable, "-u", "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", *test_paths],
+            [sys.executable, "-u", "-c", modal_cuda.PYTEST, "-q", "-rs", "-p", "no:cacheprovider", *test_paths],
             env=env,
             timeout=360,
         )
