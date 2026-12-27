@@ -136,6 +136,7 @@ class Cases:
         self.excused = self.interrupted = 0
         self.inputs, self.saved, self.worst, self.rank = set(), [], None, (False, -1.0)
         self.refused = set()  # Hashes of the input pairs that we withhold.
+        self.largest_spectrogram_difference = None  # Among the inputs that we may save.
         self.summary = None
 
     def __enter__(self):
@@ -192,10 +193,12 @@ class Cases:
     def _refuses(self, hashes):
         return not self.refused.isdisjoint(_pairs(**hashes))
 
-    def add(self, generator, recipe, reference, estimate, rows, *, failed, scores=(), excused=0):
+    def add(self, generator, recipe, reference, estimate, rows, *, failed, scores=(), excused=0, ranked=True,
+            spectrogram_difference=None):
         """Record [channels, samples] inputs with one result pair per backend and channel.
 
         `scores` holds every other score taken for this input, whichever call returned it.
+        An input that is not `ranked` never counts as the stage's largest difference.
         """
         hashes = {"reference": samples_sha256(reference), "estimate": samples_sha256(estimate)}
         self.compared += len(rows)
@@ -213,10 +216,14 @@ class Cases:
             "generator": generator, "recipe": recipe, "samples_sha256": hashes, "results": rows,
             "versions": versions(*self.pins),
         }
-        if (failed or excused) and len(self.saved) < FAILURES:
+        if spectrogram_difference is not None:
+            record["spectrogram_difference"] = spectrogram_difference
+            self.largest_spectrogram_difference = max(spectrogram_difference, self.largest_spectrogram_difference or 0.0)
+        # We know the clip of the near-tie check, and a replay would report the excused one as a failure.
+        if (failed or excused and self.stage != "near_tie") and len(self.saved) < FAILURES:
             self._save(record)
         # A later equal difference wins, so shortening replaces the longer case.
-        if (failed, largest) >= self.rank:
+        if ranked and (failed, largest) >= self.rank:
             self.worst, self.rank = record, (failed, largest)
 
     def _save(self, record):
@@ -235,6 +242,7 @@ class Cases:
             "failed_inputs": self.failures, "withheld": self.withheld, "interrupted": self.interrupted,
             "excused_tie_flips": self.excused,
             "largest_difference": None if self.worst is None else self.rank[1],
+            "largest_spectrogram_difference": self.largest_spectrogram_difference,
             "checked_for_ties": self.tie_checked, "tied": self.tied, "tied_with_sound_in_both": self.tied_sound,
         }
         write(COUNTED + json.dumps(self.summary, allow_nan=False))

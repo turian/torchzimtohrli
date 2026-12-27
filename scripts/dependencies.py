@@ -29,7 +29,7 @@ _COMMENT_RE = re.compile(r"(?m)(?:^|(?<=\s))#.*$")
 _WORD = r"""(?:"[^"]*"|'[^']*'|[^\s"';&|])+"""
 _UV_BUILD_RE = re.compile(rf"\buv(?:\s+-{_WORD}(?:\s+(?!-){_WORD})?)*\s+build\b")
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
-_MATRIX_EXPR_RE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}")
+_MATRIX_EXPR_RE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}", re.ASCII)
 _PINNED_SPEC_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9._+-]*)$")
 _PEP723_START_RE = re.compile(r"(?m)^" + r"# /// script$")
 _PEP723_BLOCK_RE = re.compile(r"(?ms)^" + r"# /// script\n(.*?)^# ///$")
@@ -48,7 +48,7 @@ _PIP_VALUE_FLAGS = frozenset({
 # The only files a launcher may hand to pip: a lock that inventory() audits by its
 # name, and the scorer's wheel that the launcher builds from the checkout.
 _AUDITED_PIP_REQUIREMENTS = "/tmp/pyohrli/requirements.lock"
-_BUILT_WHEEL = "/tmp/wheel/torchzimtohrli-*.whl"
+_LOCAL_PIP_TARGETS = (".", "/tmp/wheel/torchzimtohrli-*.whl")
 
 
 def require(ok, message):
@@ -57,7 +57,7 @@ def require(ok, message):
 
 
 def _resolve_matrix_rows(job, filename):
-    strategy = job.get("strategy")
+    strategy = job.get("strategy") if isinstance(job, dict) else None
     require(
         isinstance(strategy, dict),
         f"Expected a strategy matrix for setup-uv checksum in {filename}",
@@ -230,9 +230,8 @@ def _check_inline_pip_string(value, filename, *, joined=False):
                 )
             elif re.match(r"-[A-Za-z]*[er]|--(ed|requirem)", token):
                 # -r/path, -qe./dir, --requirement=path and abbreviations hide the path.
-                require(False, f"Attached or abbreviated pip-install option in {filename}: {segment!r}")
-            elif (token.startswith("-") or token in (".", _BUILT_WHEEL)
-                  or (joined and token == "{declared}")):
+                require(False, f"Un-audited pip-install argument. Attached or abbreviated option in {filename}: {segment!r}")
+            elif token.startswith("-") or token in _LOCAL_PIP_TARGETS or (joined and token == "{declared}"):
                 pass
             else:
                 require(

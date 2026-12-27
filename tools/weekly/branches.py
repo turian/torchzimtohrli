@@ -29,6 +29,8 @@ BRANCHES = ("exact tie", "exact tie with sound in both", "off-diagonal path", "r
 # Two costs so close that rounding before the alignment picks the path. We saw this about once
 # in 3,000 cases, so we do not excuse a second one in a campaign of 200.
 NEAR_TIE, NEAR_TIES_ALLOWED = "near tie", 1
+# The clip that first failed the weekly job (https://github.com/turian/torchzimtohrli/issues/598).
+NEAR_TIE_CLIP = {"shape": "onset", "samples": 5177, "gain": -6, "swap": False, "seed": 358714395}
 # Spectrogram values run from 6 to about 64. In 77,000 cases ours differed from Google's by at most 7.8e-4.
 WRONG_SPECTROGRAM, SPECTROGRAM_TOL = "wrong spectrogram", 1e-3
 
@@ -106,11 +108,11 @@ def score(ref, est):
 GENERATOR = {"name": "branch", "sha256": saved_cases.source_sha256(make, repr((HOP, LENGTHS, GAINS)))}
 
 
-def compare(google, case, cases=None):
+def compare(google, case, cases=None, near_ties=NEAR_TIES_ALLOWED):
     """Return (absolute score difference, same path, branches reached).
 
     The branches also name a spectrogram that differs by more than rounding, or else a near
-    tie that explains another path.
+    tie that explains another path. We excuse at most `near_ties` of those in one stage.
     """
     ref, est = make(case)
     # A stand-in for Google's program has no worker to check.
@@ -127,7 +129,7 @@ def compare(google, case, cases=None):
         elif not same_path and hasattr(google, "near_tie") and np.isfinite(scores).all():
             near, probed = google.near_tie(expected, value, length, path)
             scores.append(probed)
-            if near and (cases is None or cases.excused < NEAR_TIES_ALLOWED):
+            if near and (cases is None or cases.excused < near_ties):
                 hit = hit | {NEAR_TIE}
     difference, near = abs(value - expected.distance), NEAR_TIE in hit
     if cases is not None:
@@ -136,37 +138,64 @@ def compare(google, case, cases=None):
             "google": saved_cases.result(float32_to_hex(expected.distance), expected.path_len, expected.path_sha256),
             "torch": saved_cases.result(float32_to_hex(value), length, path),
         }], failed=WRONG_SPECTROGRAM in hit or not near and (not same_path or not difference <= DEFAULT_ABS_TOL),
-            scores=scores, excused=near)
+            scores=scores, excused=near, ranked=not near,
+            spectrogram_difference=getattr(expected, "spectrogram_difference", None))
     return difference, same_path, hit
 
 
-def minimize(google, case, difference, cases):
+def minimize(google, case, difference, cases, near_ties=NEAR_TIES_ALLOWED):
     """Shorten the case, then drop its gain, without reducing the difference."""
     for key, choices in (("samples", LENGTHS), ("gain", (0,))):
         for value in choices:
             if key == "samples" and value >= case["samples"]:
                 break
             smaller = {**case, key: value}
-            found, same_path, hit = compare(google, smaller, cases)
+            found, same_path, hit = compare(google, smaller, cases, near_ties)
             if NEAR_TIE in hit and not cases.withheld:
                 continue
             # A nonfinite difference also fails.
             if cases.withheld or WRONG_SPECTROGRAM in hit or not same_path or not found <= DEFAULT_ABS_TOL:
-                raise SystemExit("Branch campaign failed while shortening. Saved comparisons replay finite failures.")
+                raise SystemExit(f"Branch campaign failed while shortening{largest_spectrogram(cases)}. "
+                                 "Saved comparisons replay finite failures.")
             if found >= difference:
                 case, difference = smaller, found
                 break
     return case, difference
 
 
-def campaign(google, seed, count):
+def largest_spectrogram(cases):
+    found = cases.largest_spectrogram_difference
+    return "" if found is None else f" (largest spectrogram difference {found:.3g})"
+
+
+def start_cases(stage, google):
+    return saved_cases.Cases(stage, os.environ.get("GITHUB_SHA", "local"), GOOGLE_ZIMTOHRLI_COMMIT, HIGHWAY_COMMIT,
+                             getattr(google, "compiler", None))
+
+
+def check_near_tie(google):
+    """Check on one known clip that we excuse a near tie, whichever path this build of Google's program takes."""
+    with start_cases("near_tie", google) as cases:
+        _, same_path, hit = compare(google, NEAR_TIE_CLIP, cases)
+        if same_path and not cases.failures and not cases.withheld:
+            def another_path(ref, est):
+                given = google(ref, est)
+                given.path_sha256 = "0" * 64
+                return given
+
+            another_path.near_tie = google.near_tie
+            _, _, hit = compare(another_path, NEAR_TIE_CLIP)
+        if NEAR_TIE not in hit:
+            raise SystemExit(f"The known near tie is not excused{largest_spectrogram(cases)}")
+    print("Known near tie excused. Google's own path:", "ours" if same_path else "another", flush=True)
+
+
+def campaign(google, seed, count, near_ties=NEAR_TIES_ALLOWED):
     worst, largest, reached, failed, exact = None, -1.0, Counter(), Counter(), 0
-    pins = (os.environ.get("GITHUB_SHA", "local"), GOOGLE_ZIMTOHRLI_COMMIT, HIGHWAY_COMMIT,
-            getattr(google, "compiler", None))
-    with saved_cases.Cases("branches", *pins) as cases:
+    with start_cases("branches", google) as cases:
         for index in range(count):
             case = recipe(seed, index)
-            difference, same_path, hit = compare(google, case, cases)
+            difference, same_path, hit = compare(google, case, cases, near_ties)
             reached.update(hit)
             cases.ties("exact tie" in hit, "exact tie with sound in both" in hit)
             if NEAR_TIE in hit:
@@ -176,19 +205,20 @@ def campaign(google, seed, count):
             failed["spectrogram"] += WRONG_SPECTROGRAM in hit
             # Written so that a nonfinite difference also fails.
             failed["score"] += not difference <= DEFAULT_ABS_TOL
-            if difference > largest:
+            # The saved comparison is also the last of equal ones.
+            if difference >= largest:
                 worst, largest = case, difference
         if failed.total() or cases.withheld:
             raise SystemExit(f"Branch campaign failed ({failed['path']} paths, {failed['score']} scores, "
                              f"{failed['spectrogram']} spectrograms, "
-                             f"{cases.withheld} withheld). "
+                             f"{cases.withheld} withheld){largest_spectrogram(cases)}. "
                              "Saved comparisons replay finite failures. Investigate the rest privately.")
         missing = [name for name in BRANCHES if not reached[name]]
         if missing:
             raise SystemExit(f"Branch campaign never reached: {', '.join(missing)}")
         print("branch examples", count, "exact scores", exact, "reached", json.dumps(reached), flush=True)
         try:
-            worst, largest = minimize(google, worst, largest, cases)
+            worst, largest = minimize(google, worst, largest, cases, near_ties)
         except BaseException:
             # Only a finite failure may name the longer case that we were shortening.
             if cases.withheld or not cases.failures:

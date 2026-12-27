@@ -23,7 +23,7 @@ DRIVER = HARNESS / "fuzz_driver.py"
 LIMITS = {"all": 1380, "tied": 300, "short": 300, "long": 720}
 
 # The stages that must report comparisons, in the order main() runs them.
-STAGES = ("adversarial", "tied", "short", "long", "tied", "short", "long", "branches", "branches")
+STAGES = ("adversarial", "tied", "short", "long", "tied", "short", "long", "near_tie", "branches", "branches")
 
 
 def stop(kind, where):
@@ -174,9 +174,12 @@ def branch_campaigns(binary, directory, seeds, count=200):
     command = build_worker_command(binary, rlimit_as_mb=DEFAULT_RLIMIT_AS_MB)
     with named("branches, worker startup or shutdown"), PersistentPyohrliWorker(command) as worker:
         google = branches.native(worker, directory)
+        with named("the near-tie check", worker):
+            branches.check_near_tie(google)
         for name, seed in seeds.items():
             with named(f"branches, {name} seed", worker):
-                branches.campaign(google, seed, count)
+                # The fixed campaign has no near tie, so we excuse none there.
+                branches.campaign(google, seed, count, near_ties=0 if name == "fixed" else branches.NEAR_TIES_ALLOWED)
                 if worker.unexpected_restart_count:
                     raise SystemExit("The reference worker restarted unexpectedly")
 
