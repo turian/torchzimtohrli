@@ -5,8 +5,11 @@ from pathlib import Path
 import struct
 
 import pytest
+from torch.utils import checkpoint
 
 pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
+if not hasattr(checkpoint, "create_selective_checkpoint_contexts"):
+    pytest.skip("PyTorch 2.4 has no selective checkpoints", allow_module_level=True)
 
 
 def _observer():
