@@ -46,6 +46,7 @@ def check(record):
         if (not rows or not backends <= set(BACKENDS) or rows != {(b, c) for b in backends for c in range(channels)}
                 or not all(math.isfinite(saved_cases.number(word)) for word in words)
                 or not isinstance(record["stage"], str) or not math.isfinite(record["difference"])
+                or not math.isfinite(record.get("spectrogram_difference", 0.0))
                 or not all(isinstance(record["versions"][key], (str, type(None))) for key in PINS)
                 or any(set(row[name]) != {"score", "path_length", "path_sha256"}
                        for row in record["results"] for name in ("google", "torch"))):
@@ -80,6 +81,7 @@ def replay(record, worker=None):
     """Return an exit status and what we found, using the harness's own verdict."""
     import torch
 
+    import branches
     import fuzz_driver
 
     reference, estimate = check(record)
@@ -117,6 +119,10 @@ def replay(record, worker=None):
               f"alignment path {'matches Google' if path else 'differs from Google'}, "
               f"scorer result {'identical to' if unchanged else 'changed from'} the saved one, "
               f"changed versions: {', '.join(changed) or 'none'}")
+    apart = record.get("spectrogram_difference", 0.0)
+    if apart > branches.SPECTROGRAM_TOL:
+        detail += f", saved spectrogram difference {apart:.3g}, which only the weekly job can measure again"
+        return 1 if cases.failures else 2, detail
     return int(bool(cases.failures)), detail
 
 

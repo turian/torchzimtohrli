@@ -211,6 +211,20 @@ def test_a_replay_never_excuses_a_tie_flip(tools, tmp_path, monkeypatch, capsys)
     assert "PASS" not in capsys.readouterr().out
 
 
+def test_a_replay_does_not_pass_a_wrong_spectrogram_that_it_cannot_measure(tools, capsys):
+    case = {"shape": "gain", "samples": 600, "gain": 0, "swap": False, "seed": 3}
+    for apart, status, label in ((9e-4, 0, "PASS"), (2e-3, 2, "NOT MEASURED")):
+        def google(ref, est):
+            value, length, path, _ = tools.branches.score(ref, est)
+            return SimpleNamespace(distance=value, path_len=length, path_sha256=path, spectrogram_difference=apart)
+
+        cases = tools.saved.Cases("branches", "commit", None, None, None)
+        tools.branches.compare(google, case, cases)
+        assert tools.replay.replay_all([json.loads(json.dumps(cases.worst))]) == status
+        output = capsys.readouterr().out
+        assert output.startswith(label) and ("0.002" in output) == (status == 2)
+
+
 def test_known_tied_inputs_are_never_excused(tools, tmp_path, monkeypatch):
     excuse(tools, monkeypatch)
     monkeypatch.setattr(tools.driver, "KNOWN_TIED_SEEDS", tools.driver.KNOWN_TIED_SEEDS[:1])
@@ -267,8 +281,8 @@ log = Path({str(tmp_path / "log")!r})
 print("READY", "SSE2", "0x4000", "0x4000", "stand-in", GOOGLE_ZIMTOHRLI_COMMIT, sep="\\t", flush=True)
 for line in sys.stdin:
     command, number, *paths = line.rstrip().split("\\t")
-    if command == "SPECTRA":  # Another path than any scorer takes, so nothing counts as a near tie.
-        print("OK", number, "3f000000", "3fe0000000000000", 1, "f" * 64, 1, sep="\\t", flush=True)
+    if command == "SPECTRA":  # The answer to the last pair again.
+        print("OK", number, *answer, sep="\\t", flush=True)
         continue
     if command not in ("EVAL", "ANALYZE"):
         print({{"QUIT": "BYE", "PING": "PONG"}}[command], number, sep="\\t", flush=True)
@@ -286,7 +300,8 @@ for line in sys.stdin:
             _, stages = _api._score(*(torch.from_numpy(x)[None, None] for x in pair), diagnostics=True, backend="torch")
         for name, side in zip(paths, (stages.reference, stages.estimate)):
             side.numpy().tofile(name + ".spectrogram")
-    print("OK", number, float32_to_hex(value), struct.pack(">d", value).hex(), length, path, length, sep="\\t", flush=True)
+    answer = float32_to_hex(value), struct.pack(">d", value).hex(), length, path, length
+    print("OK", number, *answer, sep="\\t", flush=True)
     {after}
 """)
     worker.chmod(0o700)
@@ -421,12 +436,15 @@ with reference.saved_cases.published():
 
 
 @pytest.mark.parametrize("before,code,line", [
-    ("score = lambda *_: (0.5, 1, '0' * 64, None)", 1, "FAIL numerical difference in branches, fixed seed"),
-    ("if count == 2: os._exit(1)", 2, "NOT MEASURED worker error in branches, fixed seed"),
-    ("if count == 2: import time; time.sleep(60)", 2, "NOT MEASURED timeout in branches, fixed seed"),
+    # The near-tie check takes the first two comparisons, because this worker follows our path.
+    ("score = lambda *_: (0.5, 1, '0' * 64, None)", 1, "FAIL numerical difference in the near-tie check"),
+    ("if count == 2: os._exit(1)", 2, "NOT MEASURED worker error in the near-tie check"),
+    ("if count == 3: score = lambda *_: (0.5, 1, '0' * 64, None)", 1, "FAIL numerical difference in branches, fixed seed"),
+    ("if count == 4: os._exit(1)", 2, "NOT MEASURED worker error in branches, fixed seed"),
+    ("if count == 4: import time; time.sleep(60)", 2, "NOT MEASURED timeout in branches, fixed seed"),
     ("pass", 2, "NOT MEASURED incomplete coverage in branches, fixed seed"),
     (None, 2, "NOT MEASURED setup failure in branches, worker startup or shutdown"),
-], ids=["difference", "crash", "hang", "too few", "no worker"])
+], ids=["difference in the check", "crash in the check", "difference", "crash", "hang", "too few", "no worker"])
 def test_the_weekly_job_names_a_failed_branch_campaign(tools, tmp_path, monkeypatch, capsys, before, code, line):
     import reference
 

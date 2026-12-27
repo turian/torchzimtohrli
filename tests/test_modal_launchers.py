@@ -161,7 +161,11 @@ def test_both_platforms_export_the_probes_before_the_worker_uses_them(monkeypatc
     for script in (modal_script, job[job.index("-c") + 1]):
         assert script.endswith(modal_cuda.WORKER)
         assert modal_cuda.PROBES in script.removesuffix(modal_cuda.WORKER)
-    assert "export " in modal_cuda.PROBES and " PYTEST_PROBE=" in modal_cuda.PROBES
+    # The worker runs each probe by name, so an unset name would run nothing and pass.
+    show = "import os; print(os.environ['ENVIRONMENT_PROBE'] + os.environ['PYTEST_PROBE'], end='')"
+    command = ["sh", "-c", modal_cuda.PROBES + shlex.join([sys.executable, "-c", show])]
+    assert subprocess.run(command, capture_output=True, text=True).stdout == modal_cuda.ENVIRONMENT + modal_cuda.PYTEST
+    assert all(f'"${name}"' in modal_cuda.WORKER for name in ("ENVIRONMENT_PROBE", "PYTEST_PROBE"))
 
 
 def test_fuzz_launcher_limits_what_the_sandbox_can_use(monkeypatch):
