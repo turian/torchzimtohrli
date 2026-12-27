@@ -22,6 +22,7 @@ print(json.dumps(observer.observe_recipe(sys.stdin.buffer.read())))
 
 
 @pytest.mark.skipif(sys.version_info >= (3, 15), reason="torch.compile is not supported on 3.15+")
+@pytest.mark.skipif(torch.__version__ < "2.5", reason="PyTorch 2.4 cannot compile any torch.func.jacrev")
 def test_observer_reports_the_gradient_or_the_refusal():
     recipe = {
         "schema": "compiled-jacobian-recipe-v1",

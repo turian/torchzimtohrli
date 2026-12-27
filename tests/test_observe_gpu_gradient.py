@@ -29,7 +29,8 @@ def test_launches_belong_to_the_case_that_completed_them(monkeypatch):
         raise RuntimeError("launch failed")
 
     kernels = {"fir": lambda **launch: None, "bank": fails}
-    monkeypatch.setattr(cuda_utils, "_cuda_load_module", lambda binary, names: kernels)
+    # PyTorch before 2.8 has no such loader, and the stand-in can take its place.
+    monkeypatch.setattr(cuda_utils, "_cuda_load_module", lambda binary, names: kernels, raising=False)
     synchronized = []
     with watched() as (modules, counts):
         loaded = cuda_utils._cuda_load_module(CUBIN, ["fir", "bank"])
@@ -64,7 +65,7 @@ def test_a_fallback_inside_the_hand_written_node_records_no_launch(monkeypatch):
         return tuple(module[name] for name in GRADIENT)
 
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
-    monkeypatch.setattr(cuda_utils, "_cuda_load_module", lambda binary, names: stand_ins)
+    monkeypatch.setattr(cuda_utils, "_cuda_load_module", lambda binary, names: stand_ins, raising=False)
     monkeypatch.setattr(_cuda_fused, "frontend", recorded)
     monkeypatch.setattr(_cuda_fused, "_kernels", kernels)
 

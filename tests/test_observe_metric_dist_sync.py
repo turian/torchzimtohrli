@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
 import torch.distributed as dist
 
 pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
@@ -15,6 +16,7 @@ pytest.importorskip("torchmetrics", reason="requires torchzimtohrli[metrics]")
     not (dist.is_available() and dist.is_gloo_available()) or sys.platform == "win32",
     reason="POSIX torch.distributed with the gloo backend is unavailable",
 )
+@pytest.mark.skipif(torch.__version__ < "2.8", reason="PyTorch before 2.8 can hang when it closes a gloo group")
 def test_observer_reports_two_ranks():
     path = Path(__file__).resolve().parents[1] / "tools/verification/observe_metric_dist_sync.py"
     spec = importlib.util.spec_from_file_location("observe_metric_dist_sync", path)

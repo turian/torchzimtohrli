@@ -313,7 +313,8 @@ for transform in (torch.func.grad, backward):
     for f in (score, more):
         check(f"{transform.__name__} of {f.__name__}", compiled(transform(f))(preds), transform(f)(preds))
 hessian = torch.func.hessian(lambda t: more(preds * t[0] + 0.01 * torch.cos(idx * 0.11) * t[1]))
-check("hessian", compiled(hessian)(torch.tensor([1.0, 0.5])), hessian(torch.tensor([1.0, 0.5])))
+if torch.torch_version.TorchVersion(torch.__version__) >= "2.6":  # Earlier releases cannot compile any hessian.
+    check("hessian", compiled(hessian)(torch.tensor([1.0, 0.5])), hessian(torch.tensor([1.0, 0.5])))
 eager = torch.func.jacrev(more)
 uncompiled = torch.compiler.disable(eager)
 check("an uncompiled jacrev in a compiled function", compiled(lambda x: uncompiled(x) * 1)(preds), eager(preds))

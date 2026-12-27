@@ -15,6 +15,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 import torch
 import torch.distributed as dist
@@ -87,6 +88,8 @@ def run_rank(rank: int, world_size: int, *, store_path: str | None = None) -> fl
             )
         return global_mean
     finally:
+        if torch.__version__ < "2.8":
+            time.sleep(1)  # Older PyTorch can hang when it closes a gloo group right after use.
         dist.destroy_process_group()
 
 

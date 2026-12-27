@@ -26,6 +26,17 @@ import torchzimtohrli.metric as metric_module
 from torchzimtohrli.functional import zimtohrli
 
 
+def _close_group() -> None:
+    """Close this rank's process group.
+
+    Before 2.8, PyTorch waits here for a gloo thread while it holds the lock that the thread needs
+    to free a tensor. A pause lets the thread finish first.
+    """
+    if torch.__version__ < "2.8":
+        time.sleep(1)
+    dist.destroy_process_group()
+
+
 def _mono_pairs() -> tuple[torch.Tensor, torch.Tensor]:
     """Three 96-sample mono pairs with distinct, non-zero distances."""
     target = torch.linspace(-0.75, 0.75, 96)
@@ -124,7 +135,7 @@ def _dist_worker(rank: int, world_size: int, store: str) -> None:
             torch.testing.assert_close(stereo_synced, expected_stereo, rtol=1e-6, atol=1e-7)
             dist.barrier()
     finally:
-        dist.destroy_process_group()
+        _close_group()
 
 
 def test_two_rank_gloo_unequal_batches_and_stereo_reset(tmp_path):
@@ -620,7 +631,7 @@ def _uneven_ddp_worker(rank: int, world_size: int, store: str, backend: str, sam
         torch.testing.assert_close(step_metric.compute(), expected_mono, rtol=1e-6, atol=1e-6)
         dist.barrier()
     finally:
-        dist.destroy_process_group()
+        _close_group()
 
 
 def test_rank_total_can_overflow_to_a_positive_number():
@@ -772,7 +783,7 @@ def _uneven_compute_cache_worker(
                     torch.testing.assert_close(manual.compute(), both, rtol=1e-6, atol=1e-6)
         dist.barrier()
     finally:
-        dist.destroy_process_group()
+        _close_group()
 
 
 def _spawn_with_strict_timeout(
@@ -1141,7 +1152,7 @@ def _out_of_step_worker(rank: int, store: str) -> None:
         assert default.total.item() == 1
         dist.barrier()
     finally:
-        dist.destroy_process_group()
+        _close_group()
 
 
 def test_two_rank_gloo_refuses_forward_calls_out_of_step(tmp_path):
