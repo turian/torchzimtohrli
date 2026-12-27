@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
 import pickle
 import sys
@@ -290,6 +291,73 @@ def test_a_subclass_decides_how_it_is_copied(subclass, args, total, inside):
     assert (type(made[0]), made[0].total.item()) == (subclass, total)
     assert hasattr(made[0], "lock") == (subclass not in (_Tagged, _Edited))
     assert hasattr(made[0], "mark") == (subclass is _Edited)
+
+
+class _KeepsOne(dict):
+    """A state that shares the value of ``kept`` with its copies."""
+
+    def __deepcopy__(self, memo):
+        return _KeepsOne({key: value if key == "kept" else copy.deepcopy(value, memo) for key, value in self.items()})
+
+
+class _Linked(dict):
+    """A state whose attribute points back at it."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.me = self
+
+
+class _Counted(dict):
+    """A state that counts the calls of ``__copy__`` and ``clear``."""
+
+    calls = 0
+
+    def __copy__(self):
+        type(self).calls += 1
+        return _Counted(self)
+
+    def clear(self):
+        type(self).calls += 1
+        super().clear()
+
+
+class _OwnState(Zimtohrli):
+    """A metric that chooses the type of its state, and records the state it gets back."""
+
+    kind = dict
+
+    def __getstate__(self):
+        return self.kind(super().__getstate__())
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self.__dict__["got"] = state
+
+
+@pytest.mark.parametrize("transform", [None, torch.func.functionalize, torch.func.vmap, torch.func.grad])
+@pytest.mark.parametrize("make", [copy.deepcopy, copy.copy])
+@pytest.mark.parametrize("kind", [dict, OrderedDict, _KeepsOne, _Linked, _Counted])
+def test_a_state_of_another_type_is_copied_the_same_inside_a_transform(kind, make, transform):
+    metric = _OwnState()
+    metric.kind, metric.kept = kind, [1]
+    metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
+    made = []
+
+    def body(value):
+        made.append(make(metric))
+        return value.sum()
+
+    _Counted.calls = 0
+    (transform(body) if transform else body)(torch.ones(1))
+    copied, state = made[0], made[0].got
+    assert type(state) is kind
+    assert _Counted.calls == 0
+    assert kind is not _Linked or state.me is state
+    assert (copied.kept is metric.kept) == (make is copy.copy or kind is _KeepsOne)
+    assert (copied.total is metric.total) == (make is copy.copy)
+    assert (copied.sum_distance.item(), copied.total.item()) == (1.5, 2)
+    _assert_plain(copied)
 
 
 def test_copying_a_live_state_leaves_the_metric_alone():
