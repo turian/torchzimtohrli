@@ -211,6 +211,36 @@ def test_on_cuda(case):
     assert run.returncode == 0, run.stderr[-3000:]
 
 
+@pytest.mark.skipif(sys.version_info >= (3, 15), reason="torch.compile does not support Python 3.15")
+@pytest.mark.parametrize("how", ["compile", "export"])
+def test_a_full_graph_still_reads_the_mean(how):
+    """An instance's compute stays out of compiled code. The class's own function can be traced."""
+    pytest.importorskip("torchmetrics")
+    from torchzimtohrli import Zimtohrli
+
+    class Mean(torch.nn.Module):
+        def forward(self, offset):
+            return offset + Zimtohrli.compute(metric)
+
+    preds, target, _ = _pair("cpu", 600)
+    metric, offset = Zimtohrli(), torch.ones(())
+    metric.update(preds, target)
+    torch.compiler.reset()
+    if how == "compile":
+        run = torch.compile(Mean(), backend="eager", fullgraph=True)
+    else:
+        run = torch.export.export(Mean(), (offset,), strict=True).module()
+    assert torch.equal(run(offset), offset + zimtohrli(preds, target))
+
+
+def test_eager_code_during_export_refuses_wrapped_waveforms(monkeypatch):
+    # Non-strict export runs us eagerly while this returns true.
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    preds, target, _ = _pair("cpu", 600)
+    with pytest.raises(RuntimeError, match=REFUSAL):
+        functionalize(zimtohrli)(preds, target)
+
+
 def test_a_kernel_never_starts_with_a_tensor_without_memory():
     from torch.testing._internal.two_tensor import TwoTensor
 

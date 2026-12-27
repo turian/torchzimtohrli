@@ -127,6 +127,10 @@ def _outside_functionalize(fn):
 
     @wraps(fn)
     def outside(*args, **kwargs):
+        # The compiler cannot trace the next line. This answers True only in code that it traces,
+        # unlike is_compiling(), which non-strict torch.export also sets while we run eagerly.
+        if torch.compiler.is_dynamo_compiling():
+            return fn(*args, **kwargs)
         levels = _transform_levels()
         if not levels or all(level.key().name != "Functionalize" for level in levels):
             return fn(*args, **kwargs)
