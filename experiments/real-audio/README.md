@@ -263,7 +263,9 @@ uploader, and half of its damage comes from MP3, AAC and Opus.
 [`fsd50k.py`](fsd50k.py) chooses the clips and writes their credits,
 [`fsd50k_study.py`](fsd50k_study.py) holds the decision rules, and
 [`fsd50k_modal.py`](fsd50k_modal.py) runs them on Modal and lists the commands. We
-publish the protocol before we score any clip.
+publish the protocol before this study scores any clip. FSD50K is by Eduardo Fonseca,
+Xavier Favory, Jordi Pons, Frederic Font and Xavier Serra, under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Each clip keeps its own licence.
 
 ## Data and credits
 

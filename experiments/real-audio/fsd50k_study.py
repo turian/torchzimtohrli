@@ -95,10 +95,23 @@ def next_rates(rows):
     return chosen, more, stuck
 
 
+def require_apart(tuning, held_out):
+    """No clip may both choose a rate and be judged."""
+    if {r["original"] for r in tuning} & {r["original"] for r in held_out}:
+        raise RuntimeError("a tuning clip was held out")
+
+
 def held_out_arms(chosen):
     """Every arm at its own rate, the reversed control, and both 2f gradients at each other's rate."""
     runs = [*chosen.items(), (REVERSED, chosen[CONTROL]), (AID, chosen[RELEASED]), (RELEASED, chosen[AID])]
     return list(dict.fromkeys(runs))
+
+
+def raises_snr(rows, arm):
+    """Does the arm raise SNR by itself, on all damage and on codecs?"""
+    own = {name: interval(list(by_family([r for r in rows if r["arm"] == arm], SNR, part).values()), LEVEL) for name, part in PARTS.items()}
+    print(f"{arm} on its own: " + ", ".join(f"{name} SNR {show(v)} dB" for name, v in own.items()), flush=True)
+    return all(low > 0 for _, low, _ in own.values())
 
 
 def judge(rows, stuck):
@@ -108,10 +121,10 @@ def judge(rows, stuck):
         found = {name: [difference(rows, arm, base, value, part, LEVEL) for value in (SNR, BAND)] for name, part in PARTS.items()}
         for name, (gain, error) in found.items():
             print(f"{arm} minus {base}, {name}: SNR {show(gain)} dB, band error {show(error)} dB, {LEVEL:.2%} intervals", flush=True)
-        passed = all(gain[1] > 0 and gain[0] >= WORTH for gain, _ in found.values())
+        # Doing less harm than the other arm is not enough. The arm must also raise SNR itself.
+        passed = raises_snr(rows, arm) and all(gain[1] > 0 and gain[0] >= WORTH for gain, _ in found.values())
         if arm == AID:
-            own = [interval(list(by_family([r for r in rows if r["arm"] == AID], SNR, part).values()), LEVEL) for part in PARTS.values()]
-            passed &= all(low > 0 for _, low, _ in own) and all(error[1] <= 0 for _, error in found.values())
+            passed &= all(error[1] <= 0 for _, error in found.values())
         else:
             passed &= all(error[2] < 0 and error[0] <= -WORTH for _, error in found.values())
             # Without the training aid itself, there is no combination of it to offer.
@@ -121,12 +134,14 @@ def judge(rows, stuck):
             verdict = f"not shown, because {' and '.join(capped)} chose the highest rate"
         elif passed:
             verdict = "passed"
-        elif found["all damage"][0][2] < WORTH:
+        elif all(gain[2] < WORTH for gain, _ in found.values()):
             verdict = "ruled out"
         else:
             verdict = "not shown"
         verdicts[arm] = verdict
         print(f"verdict: {arm} against {base}: {verdict}", flush=True)
+    helps = raises_snr(rows, "spectral") and stuck.get("spectral") != "highest"
+    print(f"we may recommend the spectral loss alone: {'yes' if helps else 'no'}", flush=True)
     return verdicts
 
 
@@ -180,7 +195,7 @@ def check():
     kinds = ("MP3", "AAC", "Opus", *descend.SYNTHETIC)
     quiet = contextlib.redirect_stdout(io.StringIO())
 
-    def planted(effects, clips=60, codec=None):
+    def planted(effects, clips=60, codec=None, swing=0.0):
         draw, rows = random.Random(1), []
         for clip in range(clips):
             for kind in kinds:
@@ -189,6 +204,8 @@ def check():
                     if codec is not None and arm in codec and kind in kinds[:3]:
                         gain, error = codec[arm]
                     gain += {CONTROL: 3, REVERSED: -3}.get(arm, 0) if arm not in effects else 0
+                    if arm == AID:
+                        gain += swing * (-1) ** clip
                     rows.append({"original": str(clip), "family": str(clip), "arm": arm, "rate": 1e-4, "damage": kind, "zero": 0,
                                  "nonfinite": 0, "wrong steps": 1, "steps compared": 49, "path changes": 0, "2f change": 1.0,
                                  "zimtohrli change": -0.1, SNR: gain + draw.gauss(0, 0.3), BAND: error + draw.gauss(0, 0.3)})
@@ -202,6 +219,10 @@ def check():
         ({AID: (0.2, 0)}, None, {}, {}),  # real, but smaller than we would act on
         ({AID: (1, 1)}, None, {}, {AID: "not shown"}),
         ({AID: (1, 0)}, {AID: (0, 0)}, {}, {AID: "not shown"}),  # synthetic damage alone is not enough
+        ({AID: (0, 0)}, {AID: (0.4, 0)}, {}, {AID: "not shown"}),  # a gain on codecs alone stays an open question
+        # The combination harms codec audio, only less than the spectral loss does.
+        ({"spectral": (1, 0), mix: (2, -1)}, {"spectral": (-1.5, 0), mix: (-0.9, -1)}, {},
+         {arm: "not shown" for arm, base in COMPARISONS if base == "spectral"}),
         ({RELEASED: (-3, 0), AID: (-1, 0)}, None, {}, {AID: "not shown"}),
         ({mix: (1, -1)}, None, {}, {mix: "passed"}),
         ({mix: (1, -0.2)}, None, {}, {mix: "not shown"}),
@@ -218,6 +239,31 @@ def check():
         with quiet:
             got = report(planted({AID: (1, 0), **broken}), chosen, {})
         assert set(got.values()) == {"void, because a control failed"}, got
+
+    # A gain that clears zero at 95% but not at 98.75% must not pass.
+    rows = planted({AID: (0.4, 0)}, swing=1.4)
+    assert difference(rows, AID, RELEASED, SNR)[1] > 0
+    with quiet:
+        assert report(rows, chosen, {})[AID] == "not shown"
+
+    # We may recommend the spectral loss only if it helps on codecs too.
+    for codec, answer in ((None, "yes"), ({"spectral": (-1, 0)}, "no")):
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            judge(planted({"spectral": (1, 0)}, codec=codec), {})
+        assert f"spectral loss alone: {answer}" in said.getvalue()
+
+    # Each clip belongs to one side, with every kind of damage.
+    index = [{"clip": str(k), "digest": str(k), "tuning": k < 2, "processed": ["MP3"]} for k in range(5)]
+    sides = [items(index, side) for side in (True, False)]
+    assert [sorted({c["clip"] for c, _ in side}) for side in sides] == [["0", "1"], ["2", "3", "4"]]
+    assert [len(side) for side in sides] == [8, 12]
+    require_apart([{"original": "a"}], [{"original": "b"}])
+    try:
+        require_apart([{"original": "a"}], [{"original": "a"}])
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("accepted a tuning clip as held out")
 
     # The search must stop inside the range, extend past an edge, and give up at the end of the list.
     def tuned(peak, rates):
@@ -237,6 +283,7 @@ def check():
 
 def controls(device):
     """Check the descent on synthetic audio, on the device and at the batch size of the study."""
+    from torch2fmodel import two_f_model_details
     from torch2fmodel.experimental import two_f_model_details_straight_through
 
     size = 96000 if device == "cuda" else 24000
@@ -244,13 +291,28 @@ def controls(device):
     context = torch.stack([synthetic(50 + k, CONTEXT) for k in range(len(y))]).to(device)
     x = torch.stack([damage(v.cpu(), k)[descend.SYNTHETIC[k % 3]] for k, v in enumerate(y)]).to(device)
 
-    # The aid in descend.py must be the option that torch2fmodel ships.
-    grads = []
-    for score in (lambda v: -descend.scorer_loss(AID, v, y, context),
-                  lambda v: two_f_model_details_straight_through(reference=torch.cat((context, y), -1), degraded=torch.cat((context, v), -1)).raw):
+    def slope(loss):
         v = x.clone().requires_grad_()
-        grads.append(torch.autograd.grad(score(v).sum(), v)[0])
-    assert torch.equal(*grads), "the shipped straight-through gradient differs"
+        return torch.autograd.grad(loss(v).sum(), v)[0]
+
+    # Both 2f arms must follow the gradients that torch2fmodel ships, and the two must differ.
+    ours = {arm: slope(lambda v, a=arm: descend.scorer_loss(a, v, y, context)) for arm in (*SCORERS, "spectral")}
+    for arm, shipped in ((RELEASED, two_f_model_details), (AID, two_f_model_details_straight_through)):
+        public = slope(lambda v, f=shipped: -f(reference=torch.cat((context, y), -1), degraded=torch.cat((context, v), -1)).raw)
+        assert torch.equal(ours[arm], public), f"{arm} differs from the shipped gradient"
+    assert not torch.equal(ours[RELEASED], ours[AID])
+
+    # Adam's first step follows the sign of the gradient. A combination must follow both of its parts, at equal norms.
+    for arm in SCORERS:
+        own, other = ours[arm], ours["spectral"]
+        expected = own / own.norm(dim=-1, keepdim=True) + other / other.norm(dim=-1, keepdim=True)
+        step = descend.descend(f"{arm} + spectral", x, y, context, 1e-4, 1)[0] - x
+        agree, alone = ((step.sign() == -g.sign()).double().mean().item() for g in (expected, other))
+        assert agree > 0.999 > alone, (arm, agree, alone)
+
+    # Halving the error must raise SNR by 6 dB and lower the band error.
+    for r in outcome((x + y) / 2, x, y, context):
+        assert abs(r[SNR] - 20 * math.log10(2)) < 1e-6 and r[BAND] < 0, r
 
     # A clip must take the same path alone, in a batch and in a reversed batch.
     for arm in (*TUNED,):

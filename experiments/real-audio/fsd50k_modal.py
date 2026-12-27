@@ -13,7 +13,7 @@ mode that fetches FSD50K. Finished shards stay on a Modal volume, so a repeated 
 resumes. We start no new group of shards that would take the estimated spend of this command
 past --max-cost. Every worker also has a time limit.
 
-After --run, `modal volume get real-audio-fsd50k study-SHA` fetches the rows and credits.csv.
+After --run, `modal volume get real-audio-fsd50k study-SHA` fetches the rows and both credit files.
 """
 
 import argparse
@@ -95,7 +95,9 @@ def remote(task, *args):
     elif task == "report":
         import fsd50k_study
 
-        result = fsd50k_study.report(rows(data / args[0], "held out"), *args[1:])
+        held_out = rows(data / args[0], "held out")
+        fsd50k_study.require_apart(rows(data / args[0], "tuning"), held_out)
+        result = fsd50k_study.report(held_out, *args[1:])
     elif task == "timing":
         import fsd50k_study
         import torch

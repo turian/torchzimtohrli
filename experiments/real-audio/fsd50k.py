@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 from imageio_ffmpeg import get_ffmpeg_exe
-from scipy.signal import resample_poly
+from scipy.signal import fftconvolve, resample_poly
 from stage import CONTEXT, excerpt_start
 
 # https://zenodo.org/records/4060432, version 1.0: size and MD5 as the record lists them.
@@ -56,6 +56,14 @@ CODECS = {
 }
 # Freesound levels vary widely and an Adam step has a fixed size, so we play every excerpt at one level.
 LEVEL, PEAK, QUIET = 10 ** (-23 / 20), 10 ** (-1 / 20), 10 ** (-60 / 20)
+# The dataset has its own licence and authors, beside those of each clip.
+DATASET = """FSD50K 1.0 by Eduardo Fonseca, Xavier Favory, Jordi Pons, Frederic Font and Xavier Serra
+Source: https://doi.org/10.5281/zenodo.4060432
+Licence: CC BY 4.0, https://creativecommons.org/licenses/by/4.0/
+Paper: FSD50K: An Open Dataset of Human-Labeled Sound Events, https://arxiv.org/abs/2010.00475
+Changes: we selected the clips in credits.csv, which gives the author, licence and changes of each.
+The authors do not endorse this work.
+"""
 CHANGES = "converted to 48 kHz, scaled, cut to an excerpt, then degraded and altered by gradient descent"
 
 
@@ -218,6 +226,7 @@ def stage(output, fill=download, tuning=TUNING, held_out=HELD_OUT):
         rows = csv.DictWriter(out, credits[0])
         rows.writeheader()
         rows.writerows(credits)
+    (output / "dataset-credit.txt").write_text(DATASET)
     text = json.dumps(index)
     (output / "index.json").write_text(text)
     print(json.dumps({
@@ -305,7 +314,20 @@ def check():
         assert not {c["clip"] for c in credits} & {"300", "301", "302", "303", "304"}
         assert len({"305", "306", "200"} & {c["clip"] for c in credits}) == 1, "one recording was used twice"
         assert [c["tuning"] for c in index] == [True] * 3 + [False] * 11
+        assert "Fonseca" in (output / "dataset-credit.txt").read_text()
+        source = Path(tmp) / "source"
+        source.mkdir()
+        fake(source)
         for c in index:
+            # Allow the two samples by which a codec's best match can move. A late cut moves it further.
+            assert max(map(abs, c["lag"].values())) <= 2, c["lag"]
+            whole = resample_poly(read_clip((source / "FSD50K.eval_audio" / f"{c['clip']}.wav").read_bytes()), 160, 147)
+            with np.load(output / f"{c['clip']}.npz") as parts:
+                # The context and the excerpt must be one unbroken piece of the scaled clip.
+                piece = np.r_[parts["context"], parts["target"]].astype(float)
+                begin = int(np.argmax(fftconvolve(whole, piece[::-1], "valid")))
+                match = whole[begin : begin + len(piece)]
+                assert np.abs(piece - match * (piece @ match) / (match @ match)).max() < 1e-6, "the context is from another place"
             with np.load(output / f"{c['clip']}.npz") as parts:
                 assert parts["context"].shape == (CONTEXT,) and all(parts[k].shape == (SAMPLES,) for k in ("target", *CODECS))
                 rms, peak = np.sqrt(np.mean(parts["target"].astype(float) ** 2)), np.abs(parts["target"]).max()
