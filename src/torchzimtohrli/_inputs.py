@@ -116,6 +116,15 @@ def _compiler_disable(fn):
     return wrapper
 
 
+def _inside_functionalize() -> bool:
+    """Return True where ``torch.func.functionalize`` is one of the active transforms."""
+    # The compiler cannot trace the next line. This answers True only in code that it traces, unlike
+    # is_compiling(), which non-strict torch.export also sets while we run eagerly.
+    if torch.compiler.is_dynamo_compiling():
+        return False
+    return any(level.key().name == "Functionalize" for level in _transform_levels() or ())
+
+
 def _outside_functionalize(fn):
     """Give plain tensors inside torch.func.functionalize the same result as outside it.
 
@@ -127,12 +136,7 @@ def _outside_functionalize(fn):
 
     @wraps(fn)
     def outside(*args, **kwargs):
-        # The compiler cannot trace the next line. This answers True only in code that it traces,
-        # unlike is_compiling(), which non-strict torch.export also sets while we run eagerly.
-        if torch.compiler.is_dynamo_compiling():
-            return fn(*args, **kwargs)
-        levels = _transform_levels()
-        if not levels or all(level.key().name != "Functionalize" for level in levels):
+        if not _inside_functionalize():
             return fn(*args, **kwargs)
         values = (*args, *kwargs.values())
         # Once we suspend the transforms, any operation on a mapped tensor fails inside PyTorch.

@@ -266,6 +266,10 @@ for the waveform digest, device checks and comparison with Google.
 `observe_nsim_bad_lane.py` records the mapped first, second and third derivatives of the
 internal `nsim` on a batch with one bad lane, from supplied operands.
 
+`observe_metric_copies.py` copies two unusual `Zimtohrli` subclasses inside `torch.func`
+transforms. It reports each copy's totals or error, and whether a total stayed tied to the
+transform. The companion verifier's `metric-copies-claims` states what a right copy is.
+
 `observe_shared_bugs.py` tries the mistakes that the sibling package
 [torch2fmodel](https://github.com/turian/torch2fmodel) once made. It exports or checkpoints the
 first score of a fresh process, takes second and third derivatives in several orders of modes,

@@ -102,11 +102,22 @@ differences apply below 2.14.
   `destroy_process_group`, after it has its results. This is a deadlock in PyTorch, which
   we also saw without our package. Use PyTorch 2.8 or later for distributed evaluation on
   CPU, or pause for a second before that call, as our
-  [example](../examples/distributed_eval.py) does.
+  [example](../examples/distributed_eval.py) does. The pause makes the hang unlikely but
+  cannot rule it out. When output goes to a file, a rank that hangs can lose the result it
+  printed, so flush it or write it out first.
 - `torch.compiler.disable` does not accept `reason=` before PyTorch 2.8, so we
   fall back to `torch.compiler.disable(fn)`.
 - `torch.clamp(0, 1)` returns subgradient 1 at the boundary `1.0` on PyTorch
   2.4–2.13 and subgradient 0 on PyTorch 2.14+.
+
+On Python 3.11 and 3.12 a rank that uses the `gloo` backend can abort as Python exits, after
+it has its results, with "terminate called without an active exception". A `gloo` thread that
+frees a tensor while Python shuts down ends the process. PyTorch does this without our package.
+We saw it in about one run in ten on two CPUs with PyTorch 2.8 to 2.16, when
+`DistributedDataParallel.join()` had run or a reference to the process group remained. With
+Python 3.13 and PyTorch 2.10 the same thread can hang the process instead. In 200 runs each of
+Python 3.13 and 3.14 with PyTorch 2.16 we saw neither. A pause of a second before
+`destroy_process_group` prevented the abort in all 500 runs that we tried on Python 3.12.
 
 The bounds on our
 [locked environment](../pyproject.toml) apply to development and replay.

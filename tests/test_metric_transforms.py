@@ -360,6 +360,81 @@ def test_a_state_of_another_type_is_copied_the_same_inside_a_transform(kind, tra
     _assert_plain(copied)
 
 
+class _Slotted(Zimtohrli):
+    """Keep one tensor in a slot, so the state is a pair of dicts."""
+
+    __slots__ = ("extra",)
+
+    def __getstate__(self):
+        return super().__getstate__(), {"extra": self.extra}
+
+    def __setstate__(self, state):
+        super().__setstate__(state[0])
+        self.extra = state[1]["extra"]
+
+
+class _NewDict(Zimtohrli):
+    def __reduce_ex__(self, protocol):
+        make, args, state, *rest = super().__reduce_ex__(protocol)
+        return make, args, dict(state), *rest
+
+
+class _OwnReduce(Zimtohrli):
+    def __reduce_ex__(self, protocol):
+        return copyreg.__newobj__, (type(self),), self.__getstate__()
+
+
+_ONE = torch.ones(())
+_AROUND = {
+    "outside": lambda body: body(_ONE),
+    "vmap": lambda body: torch.func.vmap(body)(_ONE[None]),
+    **_TRANSFORMS,
+    "functionalize": lambda body: torch.func.functionalize(body)(_ONE),
+    "grad of functionalize": lambda body: torch.func.grad(torch.func.functionalize(body))(_ONE),
+    "functionalize of vmap": lambda body: torch.func.functionalize(torch.func.vmap(body))(_ONE[None]),
+}
+
+
+@pytest.mark.parametrize("copies", ["deepcopy", "clone", "parent-deepcopy"])
+@pytest.mark.parametrize("around", _AROUND)
+@pytest.mark.parametrize("kind", [_Slotted, _NewDict, _OwnReduce])
+def test_a_subclass_with_another_state_gets_the_totals_or_an_error(kind, around, copies):
+    metric = kind()
+    if kind is _Slotted:
+        metric.extra = torch.tensor(7)
+    metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
+    metric.compute()  # The cached mean is a tensor of the state too.
+    made = []
+
+    def body(value):
+        made.append(_COPIES[copies][0](metric))
+        return value * 2
+
+    if "functionalize" in around and kind is not _Slotted:
+        with pytest.raises(RuntimeError, match="cannot copy this metric inside torch.func.functionalize"):
+            _AROUND[around](body)
+        assert made == []
+        return
+    _AROUND[around](body)
+    copied = made[0]
+    _assert_plain(copied)
+    assert (copied.sum_distance.item(), copied.total.item(), copied.compute().item()) == (1.5, 2, 0.75)
+    if kind is _Slotted:
+        assert (copied.extra.item(), copied.extra is metric.extra) == (7, False)
+
+
+@pytest.mark.parametrize("around", _AROUND)
+def test_a_metric_unpickled_inside_a_transform_is_free_of_it(around):
+    metric = Zimtohrli()
+    metric.merge_state({"sum_distance": torch.tensor(1.5, dtype=torch.float64), "total": torch.tensor(2)})
+    metric.compute()
+    saved = pickle.dumps(metric)
+    made = []
+    _AROUND[around](lambda value: made.append(pickle.loads(saved)) or value * 2)
+    _assert_plain(made[0])
+    assert (made[0].sum_distance.item(), made[0].total.item(), made[0].compute().item()) == (1.5, 2, 0.75)
+
+
 def _reorder(state):
     state["first"] = state.pop("first")
 
@@ -368,8 +443,16 @@ def _replace(state):
     state["first"] = "new"
 
 
-@pytest.mark.parametrize("edit", [_reorder, _replace])
-def test_an_edit_that_keeps_the_keys_survives_inside_a_transform(edit):
+def _append(state):
+    state["appended"] = 1
+
+
+def _drop_last(state):
+    state.popitem()
+
+
+@pytest.mark.parametrize("edit", [_reorder, _replace, _append, _drop_last])
+def test_an_edit_of_the_state_survives_inside_a_transform(edit):
     class Edited(Zimtohrli):
         def __reduce_ex__(self, protocol):
             reduced = super().__reduce_ex__(protocol)
@@ -379,6 +462,7 @@ def test_an_edit_that_keeps_the_keys_survives_inside_a_transform(edit):
     metric = Edited()
     metric.first = "old"
     metric.last = None
+    metric.dropped = None
     made = [copy.deepcopy(metric)]
     torch.func.functionalize(lambda value: made.append(copy.deepcopy(metric)) or value)(torch.ones(()))
     outside, inside = made
@@ -386,6 +470,7 @@ def test_an_edit_that_keeps_the_keys_survives_inside_a_transform(edit):
     assert list(inside.__dict__) == list(outside.__dict__)
     order = list(inside.__dict__)
     assert (order.index("first") > order.index("last")) == (edit is _reorder)
+    assert ("appended" in order, "dropped" in order) == (edit is _append, edit is not _drop_last)
     assert metric.first == "old"
 
 

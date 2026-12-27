@@ -10,6 +10,7 @@ A hash covers the syntax tree after these rewrites, so comments, docstrings and 
 - torch2fmodel suspends torch.func transforms around a whole method (@_isolated) and we strip
   their wrappers afterwards (@_keeps_state_unwrapped) or suspend them around a few lines. Both
   decorators and `with _outside_func_transforms():` are ignored, so that handling is not compared.
+- torch2fmodel refuses MPS where it places a state. That check is ignored.
 - self._device_guard() reads as _cuda_device_guard(self.sum_score.device).
 - The fields that only name the build are ignored in an observation.
 - An observer's observe_recipe in compiled_jacobian.py is compared from its first inner function on.
@@ -23,15 +24,16 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 
+INPUTS = "src/torchzimtohrli/_inputs.py"
 METRIC = "src/torchzimtohrli/metric.py"
 AUDIT = "tools/multigpu_audit.py"
 DIST_SYNC = "tools/verification/observe_metric_dist_sync.py"
 SYNC_RESET = "tools/verification/observe_metric_sync_reset.py"
 COMPILED = "tools/verification/observe_compiled_jacobian.py"
 
-# Keyed by the file names in torch2fmodel, so that both repositories pin the same keys.
-SHARED = {
-    "metric.py": (METRIC, (
+# Each row starts with the file name in torch2fmodel, so that both repositories pin the same keys.
+SHARED = (
+    ("metric.py", METRIC, (
         "_INTEGER_STATE_DTYPES", "_INT64_MAX", "_scalar_float", "_scalar_int", "_distributed_sync_active",
         "_distributed_available", "_in_autograd_backward", "_check_state_addition", "_refuse_while_synced",
         "_ScopedKeysView", "_ScopedDefaults", "_RestoreOnError", "_run_wrapped_update",
@@ -39,13 +41,17 @@ SHARED = {
         "TwoFModel._restore_on_error", "TwoFModel._wrap_compute", "TwoFModel._wrap_update",
         "TwoFModel._check_ranks_in_step", "TwoFModel.sync", "TwoFModel.unsync", "TwoFModel.merge_state",
         "TwoFModel.load_state_dict", "_CopiedOutsideTransforms", "TwoFModel.__reduce_ex__", "TwoFModel.state_dict",
+        "_MAX_SUM_PER_EXAMPLE", "_unwrapped", "_validate_state_pair", "TwoFModel._canonicalize_state_tensor",
+        "TwoFModel._copy_state_dict", "TwoFModel._detach_state", "TwoFModel._forward_calls",
+        "TwoFModel._inside_forward", "TwoFModel._out_of_step", "TwoFModel.reset",
     )),
-    "reducers.py": (METRIC, ("_exit_inference",)),
-    "multigpu_audit.py": (AUDIT, ("_VIEW_POSITIONS", "_unrecorded_profiler_ops", "_backward_in_place_replays")),
-    "metric_dist_sync.py": (DIST_SYNC, ("_pair", "_outcome", "observe_rank", "observe", "observe_recipe")),
-    "metric_sync_reset.py": (SYNC_RESET, ("_Interrupting", "_InterruptingItems", "observe", "observe_recipe")),
-    "compiled_jacobian.py": (COMPILED, ("_compiled", "observe_recipe")),
-}
+    ("reducers.py", METRIC, ("_exit_inference",)),
+    ("reducers.py", INPUTS, ("_get_unwrapped", "_inside_functionalize", "_is_batched", "_transform_levels")),
+    ("multigpu_audit.py", AUDIT, ("_VIEW_POSITIONS", "_unrecorded_profiler_ops", "_backward_in_place_replays")),
+    ("metric_dist_sync.py", DIST_SYNC, ("_pair", "_outcome", "observe_rank", "observe", "observe_recipe")),
+    ("metric_sync_reset.py", SYNC_RESET, ("_Interrupting", "_InterruptingItems", "observe", "observe_recipe")),
+    ("compiled_jacobian.py", COMPILED, ("_compiled", "observe_recipe")),
+)
 
 FINGERPRINTS = {
     "metric.py:_INTEGER_STATE_DTYPES": "6988a13a9ed11d0cb809aacd529d1eaa3bf4703969ab2ae45937656feea952e2",
@@ -58,7 +64,7 @@ FINGERPRINTS = {
     "metric.py:_check_state_addition": "1afae1a6964d8346eebcaf84aa726f13fb0870c212cb79226dca3933b1415e4f",
     "metric.py:_refuse_while_synced": "1b01223c3424ccbc1791f24f8eb1ef811d1e935ec2606f3faf7085ae704b2ef7",
     "metric.py:_ScopedKeysView": "ed6490dd4ef9733e9814a2eba13459615ed32ebd092364d8ba9afd39474dd8d2",
-    "metric.py:_ScopedDefaults": "96e3254b14a1375b42118edc2553f5f2d148f013bb0ae5d9ed523cf8e8a85aff",
+    "metric.py:_ScopedDefaults": "9376580ed527ebe66f2e0bd5fac5f939d709d927fb1865644d49bc999995211b",
     "metric.py:_RestoreOnError": "dd613a6f887cf3c484819f678eb985c8be2aa3db16919f6291f4d8334b7edb6e",
     "metric.py:_run_wrapped_update": "7500432582bafb09232785361f824d976df8535d242d1a249d910c39449f4176",
     "metric.py:TwoFModel._canonicalize_loaded_state": "f73b29b3736b2b87c5a3ed9faf7fcb65a4c8b8ff23a45837e416f8ed3ab3598e",
@@ -72,9 +78,23 @@ FINGERPRINTS = {
     "metric.py:TwoFModel.merge_state": "edee5471765354bb7b6d19ddc84a0e33402a9f181049484087e379e9bd2fa1e9",
     "metric.py:TwoFModel.load_state_dict": "21830f54c98579e5c03a9dd4188f2fc219362141070c9c1cc8c7814896dc6ef0",
     "metric.py:_CopiedOutsideTransforms": "89df294d9c4aec4e5d6d3db06e5884f14d4e273c5a501910f4e0ba1763e2ca75",
-    "metric.py:TwoFModel.__reduce_ex__": "240da77bb9a3e58e7e44a781d35fd5bcd1ec0420fbfaf46e007d6531f7b4a93a",
+    "metric.py:TwoFModel.__reduce_ex__": "249730f247573821f9c7afaf230051bb5ae4b8868fa12050bb45b18f1e4f06b6",
     "metric.py:TwoFModel.state_dict": "1607243ab0ee13f5c4493b4ecde8a0754f3a334e7e18730a7ab7d68a3264a28c",
+    "metric.py:_MAX_SUM_PER_EXAMPLE": "02408ce9f9c1a26552f903d773ed4864cf47712361b772dfb5337fb54d36909c",
+    "metric.py:_unwrapped": "afeffd4d5f72349e12972b8721a752fdbfb938a8ba580621122921c55fbf5d89",
+    "metric.py:_validate_state_pair": "35a9fe9e8be4ed8a8740b2d1048b18b8b44ef713f45fa37c8c2dc2d3c1d3dee7",
+    "metric.py:TwoFModel._canonicalize_state_tensor": "58878f81c8ff0de0ce2d9aa2be276a320e840494cbf7603d99fd36415f3bf659",
+    "metric.py:TwoFModel._copy_state_dict": "878715baaa9edd934b3d4ced4c960c860d16872e887b828126fc024dfb076776",
+    "metric.py:TwoFModel._detach_state": "4ed8d35f1a085d22eb456857a14aee1186bcf55a1c5befb5bf9025a762d52ae1",
+    "metric.py:TwoFModel._forward_calls": "2e943a7bbe0d104629d35c0c7efab07da79ef5d1ecab514ac84a323c74fc7952",
+    "metric.py:TwoFModel._inside_forward": "82e3bfaba8570dfa47f06a92618190ae866ca17185751dbfa8c6908f04f30988",
+    "metric.py:TwoFModel._out_of_step": "9521e9ea92ae6a55e61425d1e3ef9f9fea36b3e15507286edd51c08dc4290c66",
+    "metric.py:TwoFModel.reset": "df9484659f8cbec98da1b1de0be55e5bf2c60100fcc865c2f6e68c8eef49cfec",
     "reducers.py:_exit_inference": "7906a3a8efeece2ee8aa832fd1fb6b77048af8b85e89c50bdd194732beb2720d",
+    "reducers.py:_get_unwrapped": "7309ebd1858bcf4a96076e1dd1cd1cf68ada32b85684ce9281f40c80c2cd8a5a",
+    "reducers.py:_inside_functionalize": "ec15e6bbfcbb8898b8e7f1e37866cd65f54675adc6f612adec0d25e3ad2460f7",
+    "reducers.py:_is_batched": "8546b7bbca94269d87782f6223347720ea69f0613106a074ff94232e76f9d95d",
+    "reducers.py:_transform_levels": "78833dc0f05e79777dd5002a38e2ee4f5f8aed2936e6f93cdfa2d0c583f339de",
     "multigpu_audit.py:_VIEW_POSITIONS": "abc97dc628e85aa64ff26957dff379f27b0dde1cfb15b26fcbd5122d716c9ad3",
     "multigpu_audit.py:_unrecorded_profiler_ops": "acf82c6b676055e4f576563eb71420726090bf3d8de15e614029f483cde29458",
     "multigpu_audit.py:_backward_in_place_replays": "3eaa2b2cfbef24aa4bec83549b6970411b048725836c5bd3d2e26838775cc930",
@@ -95,6 +115,7 @@ _RENAMES = (("torchzimtohrli", "torch2fmodel"), ("Zimtohrli", "TwoFModel"), ("su
             ("torch.distributed.", "dist."),
             ("zimtohrli(", "two_f_model("), ("torch2fmodel.two_f_model(", "two_f_model("))
 _TRANSFORM_DECORATORS = {"_isolated", "_keeps_state_unwrapped"}
+_MPS_CHECK = "if target_device.type != 'meta':\n    _check_supported_device(target_device)"
 _BUILD_FIELDS = {"schema", "recipe_sha256", "python", "torch", "torchmetrics", "torch2fmodel_version"}
 
 
@@ -113,6 +134,10 @@ class _Normalize(ast.NodeTransformer):
         self.generic_visit(node)
         names = [ast.unparse(item.context_expr) for item in node.items]
         return node.body if names == ["_outside_func_transforms()"] else node
+
+    def visit_If(self, node):
+        self.generic_visit(node)
+        return None if ast.unparse(node) == _MPS_CHECK else node
 
     def visit_Call(self, node):
         self.generic_visit(node)
@@ -170,7 +195,7 @@ class SharedCode(unittest.TestCase):
 
     def test_shared_definitions_have_not_drifted(self):
         actual = {}
-        for label, (path, names) in SHARED.items():
+        for label, path, names in SHARED:
             source = (ROOT / path).read_text(encoding="utf-8")
             for name in names:
                 actual[f"{label}:{name}"] = fingerprint(

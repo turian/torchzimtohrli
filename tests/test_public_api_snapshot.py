@@ -350,8 +350,10 @@ class PublicApiSnapshot(unittest.TestCase):
 
     def test_warm_import_stays_fast_and_avoids_dynamo_and_torchmetrics(self):
         script = r"""
-import sys, time, torch
+import gc, sys, time, torch
 assert "torch._dynamo" not in sys.modules
+# A collection of PyTorch's own objects can fall inside our import.
+gc.disable()
 t0 = time.perf_counter()
 import torchzimtohrli
 elapsed_ms = (time.perf_counter() - t0) * 1000.0

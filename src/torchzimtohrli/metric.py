@@ -33,6 +33,7 @@ from ._inputs import (
     _autocast_disabled,
     _cuda_device_guard,
     _get_unwrapped,
+    _inside_functionalize,
     _is_functorch_wrapped,
     _outside_functionalize,
 )
@@ -175,7 +176,8 @@ _INT64_MAX = (1 << 63) - 1
 # The scorer clamps the similarity to [0, 1], so a distance, and the mean or RMS of two, is at
 # most 1. One save in bfloat16 can round a sum up by almost 1 part in 257. The rest of the
 # margin covers the float64 rounding of 2^36 updates or merges.
-_MAX_SUM_PER_EXAMPLE = 1 + 2**-8
+_MAX_PER_EXAMPLE = 1
+_MAX_SUM_PER_EXAMPLE = _MAX_PER_EXAMPLE * (1 + 2**-8)
 
 
 def _scalar_float(value: Tensor) -> float:
@@ -219,8 +221,8 @@ def _validate_state_pair(sum_distance: Tensor, total: Tensor, *, context: str) -
         )
     if sum_val > _MAX_SUM_PER_EXAMPLE * total_val:
         raise ValueError(
-            f"Inconsistent {context} state: 'sum_distance' ({sum_val}) must be at most 1 per "
-            f"example, but 'total' is {total_val}"
+            f"Inconsistent {context} state: 'sum_distance' ({sum_val}) must be at most "
+            f"{_MAX_PER_EXAMPLE} per example, but 'total' is {total_val}"
         )
 
 
@@ -300,6 +302,15 @@ class _ScopedDefaults(dict[str, Any]):
         return _ScopedDefaults(self._scope, self)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "_ScopedDefaults":
+        # _CopiedOutsideTransforms suspends the transforms before it copies us. A subclass that
+        # returns a state of its own bypasses it, and PyTorch would copy the totals beside us to
+        # arbitrary values.
+        if _inside_functionalize():
+            raise RuntimeError(
+                "torchzimtohrli cannot copy this metric inside torch.func.functionalize, because its class "
+                "replaces the state that Zimtohrli.__reduce_ex__ returns, and PyTorch would copy the "
+                "totals to arbitrary values; edit that state in place, or copy the metric outside functionalize"
+            )
         copied = _ScopedDefaults(self._scope)
         memo[id(self)] = copied
         for key, value in self.items():
@@ -536,6 +547,8 @@ class Zimtohrli(Metric):
         scope = (type(self), *(getattr(self, name, None) for name in settings))
         self._defaults = _ScopedDefaults(scope, self._defaults)
 
+    # A subclass that builds its own state gets copies tied to an active grad or jvp.
+    @_keeps_state_unwrapped
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
         # Releases through 0.9.3 pickled no channel settings, and 0.9.0 also no
@@ -555,9 +568,14 @@ class Zimtohrli(Metric):
     def __reduce_ex__(self, protocol: Any) -> Any:
         # clone(), copy.deepcopy() and a parent's copy all take the state from here.
         reduced = super().__reduce_ex__(protocol)
-        if _transforms_active() and isinstance(reduced, tuple) and len(reduced) > 2 and isinstance(reduced[2], dict):
-            return (*reduced[:2], _CopiedOutsideTransforms(reduced[2]), *reduced[3:])
-        return reduced
+        if not (_transforms_active() and isinstance(reduced, tuple) and len(reduced) > 2):
+            return reduced
+        state = reduced[2]
+        if isinstance(state, dict):
+            state = _CopiedOutsideTransforms(state)
+        elif type(state) is tuple:  # A class with __slots__ can return (__dict__, slots).
+            state = tuple(_CopiedOutsideTransforms(part) if isinstance(part, dict) else part for part in state)
+        return (*reduced[:2], state, *reduced[3:])
 
     @_compiler_disable
     def state_dict(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -571,7 +589,7 @@ class Zimtohrli(Metric):
             return super()._copy_state_dict()
 
     def _detach_state(self) -> None:
-        with self._device_guard(), _exit_inference():
+        with _outside_selective_checkpoint(), self._device_guard(), _exit_inference():
             primal_sum = torch.autograd.forward_ad.unpack_dual(self.sum_distance).primal
             self.sum_distance = primal_sum.detach().clone()
             self.total = self.total.detach().clone()

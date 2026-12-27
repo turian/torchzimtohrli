@@ -203,11 +203,15 @@ def test_ambient_setting_leaves_the_score_bitwise_unchanged(name):
 
 def test_default_device_catches_a_factory_without_a_device(monkeypatch):
     # Negative control for default-device-meta: drop one explicit device.
-    # On PyTorch 2.8 this call imports Dynamo, which would then keep our changed arange for
+    # On PyTorch 2.7.0 and 2.8.0 this call imports Dynamo, which would then keep our changed arange for
     # every later compiled call in this process. So import it first.
     if sys.version_info < (3, 15):
         with warnings.catch_warnings():  # Dynamo imports sympy, which adds a filter.
             from torch import _dynamo  # noqa: F401
+    # The first default device of a process fixes PyTorch's list of factories. It must hold the
+    # real arange, or our changed one makes tensors on the CPU.
+    with torch.device("meta"):
+        assert torch.arange(1).is_meta
     arange = torch.arange
     monkeypatch.setattr(torch, "arange", lambda *a, device=None, **k: arange(*a, **k))
     # PyTorch <= 2.8 lazily imports sympy on first meta-device dispatch, which
