@@ -28,6 +28,8 @@ AUDIT = "tools/multigpu_audit.py"
 DIST_SYNC = "tools/verification/observe_metric_dist_sync.py"
 SYNC_RESET = "tools/verification/observe_metric_sync_reset.py"
 COMPILED = "tools/verification/observe_compiled_jacobian.py"
+DEPENDENCIES = "scripts/dependencies.py"
+CITATION = "tools/citation.py"
 
 # Keyed by the file names in torch2fmodel, so that both repositories pin the same keys.
 SHARED = {
@@ -45,6 +47,14 @@ SHARED = {
     "metric_dist_sync.py": (DIST_SYNC, ("_pair", "_outcome", "observe_rank", "observe", "observe_recipe")),
     "metric_sync_reset.py": (SYNC_RESET, ("_Interrupting", "_InterruptingItems", "observe", "observe_recipe")),
     "compiled_jacobian.py": (COMPILED, ("_compiled", "observe_recipe")),
+    "dependencies.py": (DEPENDENCIES, (
+        "_COMMENT_RE", "_WORD", "_UV_BUILD_RE", "_PINNED_SPEC_RE", "_PEP723_START_RE", "_PEP723_BLOCK_RE",
+        "_LAUNCHER_PACKAGE_NAMES", "_PACKAGE_VAR_RE", "_PIP", "_INLINE_PIP_INSTALL_RE", "_INLINE_PIP_STOP_RE",
+        "_PIP_VALUE_FLAGS", "_MATRIX_EXPR_RE", "require", "_resolve_matrix_rows", "parse_pinned_spec",
+        "_check_inline_pip_string", "_added_terms", "_command_text", "_check_pip_argv",
+        "_check_launcher_command", "_docstring_nodes", "_commands", "_cache_is_off", "audit",
+    )),
+    "citation.py": (CITATION, ("git", "check_schema", "citation")),
 }
 
 FINGERPRINTS = {
@@ -89,6 +99,34 @@ FINGERPRINTS = {
     "metric_sync_reset.py:observe_recipe": "349af4408523e9e6b0d83b7feb5651f3f611bfea658d7096d83d6faec6dba01e",
     "compiled_jacobian.py:_compiled": "9f881119569cc108dfa650f0e64097273569e2ce876048fc61e820e09890f178",
     "compiled_jacobian.py:observe_recipe": "bbb389cab45c9dc70f8a92205bafe447e172249d3189a689f81e0d6f1c998767",
+    "dependencies.py:_COMMENT_RE": "67a0bc3e743edb1dea882a77bbffc969af25c9ffa1e2463682ebb3a63b24c478",
+    "dependencies.py:_WORD": "e098aa8c30baba6a46480d4180fa57c83789adb997e527d46fbf069eea6bfe26",
+    "dependencies.py:_UV_BUILD_RE": "2a0b458953889ae622ea4acc0717f1d2c47d31f0f5d6c851a91ae3b6c22e9769",
+    "dependencies.py:_PINNED_SPEC_RE": "78d60a15d38450feaee6c263a5ce464524d8d179c2c42780f8f425f45c8025bf",
+    "dependencies.py:_PEP723_START_RE": "1015fb282dc528568efa2d2bfab11aa3f5265d44ac120ca3ba696864e08e2a69",
+    "dependencies.py:_PEP723_BLOCK_RE": "eccd28945dda82b6af699ff1edfbabcbe61b1e57ac73fc2f12b0bbc445ffb323",
+    "dependencies.py:_LAUNCHER_PACKAGE_NAMES": "3a133c656129bdd7dc81adda5640c36dc2d53d2a710190b548e9809ebaa388a7",
+    "dependencies.py:_PACKAGE_VAR_RE": "1031d3442498b24584b75930b9e5be3896446c6d10004ea8494d6006f70f874e",
+    "dependencies.py:_PIP": "b35f5b473ebd8c2272c47644d07d32aa28dafd388b66e946bff2c2ce0d5172c7",
+    "dependencies.py:_INLINE_PIP_INSTALL_RE": "55498a9f810818b7825bca368f4068f79d09385526a77073c309c2a90d5c9cfe",
+    "dependencies.py:_INLINE_PIP_STOP_RE": "23b371587eeed191e9ad12e23c1429022bf9b2e7467c46f6bc6753e125c17c08",
+    "dependencies.py:_PIP_VALUE_FLAGS": "c9f6c87168e4058ca032fad20fcabd86fa3fe244d9b2af80cfd8ba5e82a5e6df",
+    "dependencies.py:_MATRIX_EXPR_RE": "4b7bd3657ed818b9209a6a710517afc01621185ebe25540582c0919b495b868f",
+    "dependencies.py:require": "7727895b6facb862d29f84c888b9e5a5f6ea8fd0a1dd0635bc30af24f746a8dd",
+    "dependencies.py:_resolve_matrix_rows": "38f23b6c7e18fd96b81dbcef9513493c1b50a23f87e1c00e3d471eaf3d6d38fb",
+    "dependencies.py:parse_pinned_spec": "4ab375861cf603f35cb99837f331a7e40e7007bee18012bff66034bbcb431ed2",
+    "dependencies.py:_check_inline_pip_string": "b48de73f25a2b62060202f61321d0ab2ce90d7ea1a54c8ab5c90e30d700cee33",
+    "dependencies.py:_added_terms": "d9a819b0e75544eff6d9ba1134a27c27dde963fe2b407981df2b7bdf8f991ad5",
+    "dependencies.py:_command_text": "d4c5af6f68537574beba3ee73cbae543b8a479aabaf16d7f6d48ef9ea6773af5",
+    "dependencies.py:_check_pip_argv": "8b3ec3f6533f187f52d56a415cde77aaf914c0ba89117fd896d035451f2f3465",
+    "dependencies.py:_check_launcher_command": "d2ff63f85111122e64440027516481a18ed72b13153dd88290dade8931f49b95",
+    "dependencies.py:_docstring_nodes": "67b7bbfc4d1088826aed5c34f810fb50b808d149758ac3dbf87b4c5bf190af5e",
+    "dependencies.py:_commands": "a924c6f5ab0265dc051ac2ce29f911b4246e0170bad4af566dd11996bf798377",
+    "dependencies.py:_cache_is_off": "cb8df77eec12b959ca2cb05b38f634d2f60744093daeecc9b29c7c2afdea9d27",
+    "dependencies.py:audit": "0ff180678e00e8c9ceb7501281938a5fb646392ef65cd669ba0c187a3193d9ff",
+    "citation.py:git": "e457d074d7e56b473bef3fd076764839cdd33d5e9985783ea741382661233950",
+    "citation.py:check_schema": "a04a63ba27bdac0d9b8d6bbe3a23ad7a158dc9f53f986941bf154737aab899ae",
+    "citation.py:citation": "5fcd96a07cf8353ba27d5105a52cf73396e1b2d1efbc788b720460b126851089",
 }
 
 _RENAMES = (("torchzimtohrli", "torch2fmodel"), ("Zimtohrli", "TwoFModel"), ("sum_distance", "sum_score"),
