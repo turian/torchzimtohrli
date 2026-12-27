@@ -159,6 +159,41 @@ def test_the_known_near_tie_check_fails_on_a_planted_mistake(branches, tmp_path,
         branches.check_near_tie(google)
 
 
+def test_a_failed_known_clip_on_our_path_fails_the_check_and_is_saved_at_once(branches, tmp_path, monkeypatch):
+    """Google's alignment still agrees, so pretending that it took another path would excuse the clip."""
+    path = tmp_path / "cases"
+    monkeypatch.setenv(branches.saved_cases.FILE, str(path))
+    google = branches.native(Worker(branches, branches.make(branches.NEAR_TIE_CLIP), path=None, shift=2e-6), tmp_path)
+    with pytest.raises(SystemExit, match="not excused"):
+        branches.check_near_tie(google)
+    # A later crash of the process must not lose the failure, so we save it before the stage ends.
+    path.unlink()
+    branches.compare(google, branches.NEAR_TIE_CLIP, branches.start_cases("near_tie", google))
+    (record,) = branches.saved_cases.read(path.read_text())
+    assert record["failed"] and record["recipe"] == branches.NEAR_TIE_CLIP
+
+
+def test_a_withheld_known_clip_fails_the_check(branches, tmp_path):
+    """The worker answers as we do but restarts unexpectedly, so nothing else has failed."""
+    worker = Worker(branches, branches.make(branches.NEAR_TIE_CLIP), path=None)
+    worker.unexpected_restart_count = 0
+
+    def ping():
+        worker.unexpected_restart_count += 1
+
+    worker.ping = ping
+    with pytest.raises(SystemExit, match="not excused"):
+        branches.check_near_tie(branches.native(worker, tmp_path))
+
+
+def test_the_counts_keep_the_largest_spectrogram_difference(branches, tmp_path):
+    cases = branches.saved_cases.Cases("branches", *"abcd")
+    for amount in (5e-4, 9e-4, 1e-4):
+        google = branches.native(Worker(branches, branches.make(SOUND), path=None, spectrograms=move(amount)), tmp_path)
+        branches.compare(google, SOUND, cases)
+    assert cases.finish()["largest_spectrogram_difference"] == pytest.approx(9e-4, abs=1e-5)
+
+
 def judge(branches, tmp_path, **planted):
     cases = branches.saved_cases.Cases("branches", *"abcd")
     google = branches.native(Worker(branches, branches.make(SOUND), **planted), tmp_path)

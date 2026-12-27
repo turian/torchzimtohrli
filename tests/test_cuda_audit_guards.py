@@ -8,12 +8,14 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import shlex
+import sys
 import tomllib
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+import test_constants_parity
 import test_cuda_stress
 from test_constants_parity import bitwise_diff
 from tools import cuda_audit, modal_cuda, probe_gradients
@@ -92,6 +94,42 @@ write(x, stream, allow_nan=False, **options)
             cuda_audit.serialize_audit_json({"value": bad})
         with pytest.raises(ValueError):
             cuda_audit.serialize_audit_json({"nested": [{"diff": bad}]})
+
+
+PASSES = "def test_passes():\n    pass\n"
+
+
+@pytest.mark.parametrize("mismatches,body,ok", [
+    ([], PASSES, True),
+    (["planted"], PASSES, False),
+    ([], PASSES + "def test_fails():\n    assert False\n", False),
+    ([], PASSES + "import pytest\n@pytest.mark.skip\ndef test_skips():\n    pass\n", False),
+    ([], "", False),
+], ids=["passes", "mismatch", "failure", "skip", "no test"])
+def test_the_constants_section_passes_only_if_every_test_runs(tmp_path, monkeypatch, mismatches, body, ok):
+    """Run the section's own pytest command on a planted test file."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_constants_parity.py").write_text(body)
+    monkeypatch.setattr(cuda_audit, "__file__", str(tmp_path / "tools/cuda_audit.py"))
+    monkeypatch.setattr(test_constants_parity, "compare_device_constants", lambda *_: (["constant"], mismatches))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    recorded = []
+    cuda_audit._suite_sections(lambda *section: recorded.append(section))
+    ((name, passed, detail),) = recorded
+    assert (name, passed) == ("constants_parity", ok), detail
+    assert detail["mismatches"] == mismatches and detail["total_constants"] == 1
+
+
+@pytest.mark.parametrize("failed", [None, "suites", "gpu"])
+def test_the_worker_runs_every_section_and_fails_if_one_fails(monkeypatch, capsys, failed):
+    monkeypatch.setattr(sys, "path", sys.path[:])
+    monkeypatch.setattr(cuda_audit, "_print_environment", lambda args: None)
+    monkeypatch.setattr(cuda_audit, "_suite_sections", lambda record: record("suites", failed != "suites", {}))
+    monkeypatch.setattr(cuda_audit, "_gpu_sections", lambda args, record: record("gpu", failed != "gpu", {}))
+    assert cuda_audit._worker_run(None) == int(failed is not None)
+    summary = json.loads(capsys.readouterr().out.splitlines()[-1].removeprefix("CUDA_AUDIT_SUMMARY "))
+    assert summary["ok"] is (failed is None)
+    assert summary["sections"] == {name: name != failed for name in ("suites", "gpu")}
 
 
 def test_update_finite_max_rejects_nan_and_infinities():
