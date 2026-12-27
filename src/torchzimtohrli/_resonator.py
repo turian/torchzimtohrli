@@ -167,6 +167,11 @@ def _stands_alone() -> bool:
         torch._C._autograd._push_saved_tensors_default_hooks(*hooks)
 
 
+# We make these once, on the CPU. A selective checkpoint's policy would see torch.empty
+# in a score, and PyTorch would look for a saved result that does not exist.
+_SHAPES = torch.empty(1, device="cpu"), torch.empty(2, device="cpu")
+
+
 def _compares_shapes(frame: object) -> bool:
     """Whether the checkpoint compares the shapes that its two passes save.
 
@@ -175,7 +180,7 @@ def _compares_shapes(frame: object) -> bool:
     every tensor zero. We keep the recorded graph there, so that chance stays the same.
     """
     describe = frame.metadata_fn
-    return describe is not None and describe(torch.empty(1)) != describe(torch.empty(2))
+    return describe is not None and describe(_SHAPES[0]) != describe(_SHAPES[1])
 
 
 def _checkpoint_uses_adjoint() -> bool:

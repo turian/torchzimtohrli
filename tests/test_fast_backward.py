@@ -12,12 +12,14 @@ import inspect
 import math
 import subprocess
 import sys
+from types import SimpleNamespace
 import warnings
 
 import pytest
 import torch
 import torch.autograd.forward_ad as forward_ad
 from torch.utils import checkpoint as checkpointing
+from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils.checkpoint import CheckpointError, checkpoint, set_checkpoint_early_stop
 
 from tools.probe_gradients import waveform_pair
@@ -499,6 +501,61 @@ def test_an_extra_score_is_refused_in_a_checkpoint_that_keeps_the_recorded_graph
         call()
     monkeypatch.setattr(_api, "_refuse_extra_score", lambda waveforms: None)
     assert min(map(_error, *call())) > 0.1 and not calls
+
+
+def test_comparing_shapes_runs_no_operation():
+    # A selective checkpoint's policy would see it.
+    class Refuse(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            raise AssertionError(f"ran {func}")
+
+    with Refuse():
+        with pytest.raises(AssertionError, match="aten.empty"):
+            torch.empty(1)
+        for describe, compares in ((lambda t: t.shape, True), (lambda t: None, False), (None, False)):
+            assert _resonator._compares_shapes(SimpleNamespace(metadata_fn=describe)) is compares
+
+
+# From 2.13, PyTorch refuses these two programs itself.
+only_in_2_12 = pytest.mark.skipif(
+    not torch.__version__ >= "2.12" or torch.__version__ >= "2.13", reason="only PyTorch 2.12 allows this program")
+
+
+@only_in_2_12
+def test_a_selective_policy_does_not_see_the_check_for_an_extra_score():
+    # The policy saves the operation that makes an empty tensor.
+    reference, estimate = _random_pair((1, 1, 5))
+    e, tail = estimate.requires_grad_(), torch.linspace(0, 3, 32).requires_grad_()
+    saved = torch.ops.aten.empty.memory_format
+    passes = []
+
+    def region(e, tail):
+        passes.append(None)
+        if len(passes) > 1:
+            distance_batch(reference, e)
+        return tail.sin().sum()
+
+    out = _keep(region, e, tail, saved=saved)
+    with pytest.raises(CheckpointError, match="in another way than its forward pass"):
+        torch.autograd.grad(out, tail)
+
+
+@only_in_2_12
+def test_a_selective_checkpoint_may_take_a_gradient_before_its_score():
+    # That gradient recomputes the region while its forward pass is unfinished. Without
+    # early stop the recomputation reaches the score first, though both passes are the same.
+    reference, estimate = _random_pair((1, 1, 300))
+    e = estimate.requires_grad_()
+
+    def region(e):
+        gradient, = torch.autograd.grad(e.sin().sum(), e, create_graph=True)
+        return (gradient * e).sum() + distance_batch(reference, e).sum()
+
+    with set_checkpoint_early_stop(False):
+        out = _keep(region, e, saved=torch.ops.aten.empty.memory_format)
+        actual, = torch.autograd.grad(out, e)
+    expected, = torch.autograd.grad(region(e), e)
+    assert torch.equal(actual, expected) and expected.any()
 
 
 def test_an_extra_score_that_backward_does_not_need_is_allowed():
