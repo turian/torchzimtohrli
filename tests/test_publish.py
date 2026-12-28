@@ -122,7 +122,7 @@ class Promotion(unittest.TestCase):
                 check_stage(root, pin, COMMIT)
 
     def test_only_the_reviewed_pair(self):
-        self.assertEqual(dist.VERSION, "0.9.9")
+        self.assertEqual(dist.VERSION, "0.9.10")
         bundle, pin, hashes = candidate()
         self.assertEqual(verify_pair(bundle, pin, COMMIT), hashes)
         with self.assertRaisesRegex(ValueError, "manifest SHA-256"):
@@ -140,7 +140,7 @@ class Promotion(unittest.TestCase):
             *[
                 ({"archive_version": (name, wrong)}, "invalid release metadata")
                 for name in dist.ARCHIVES
-                for wrong in ("0.9.7", "0.9.8", "0.9.10")
+                for wrong in ("0.9.8", "0.9.9", "0.9.11")
             ],
         ]:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, reason):
