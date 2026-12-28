@@ -49,6 +49,20 @@ We match Google's program, its limits included, and fix only plain faults such a
 - **A very small change.** Turning a clip down by 0.1 dB can [round to 0](#training-gradient-hazards-do-not-optimize-standalone),
   as it did for a one-second tone. A score of 0 does not show that two files are equal. Compare the samples for that.
 
+## Upgrading from 0.9.9
+
+**Scores on a CPU are faster when nothing records a gradient.** Two loops over the samples now run in compiled C.
+For one mono clip of 1 to 10 seconds we measured [23 to 38 times the speed](#cpu-scores-without-gradients) of 0.9.9's loops.
+
+- **The scores do not change.** On the same machine they have the same bits as before. Names, argument order and
+  defaults stay the same too.
+- **It applies by default** on Linux (x86-64 and ARM), macOS (ARM) and Windows (x86-64). You need no compiler
+  and no new dependency.
+- **Gradients take as long as before.** They keep the PyTorch loops, as do
+  [a few other calls](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#automatic-execution). Call the scorer under
+  `torch.no_grad()` or `torch.inference_mode()` if your inputs require gradients and you need only the score.
+- **To keep the old loops,** pass `backend="torch"`.
+
 ## Upgrading from 0.9.7
 
 CPU scores, names, argument order and defaults do not change. We skipped 0.9.8 so that
@@ -537,10 +551,35 @@ operations for smaller inputs and other derivatives. See [backend selection](htt
 We keep [earlier eager timings](https://github.com/turian/torchzimtohrli/blob/main/docs/benchmark.md#measured-forward-times)
 separate from the fused CUDA runs above.
 
+### CPU scores without gradients
+
+From 0.9.10 our two loops over the samples run in compiled C on a CPU. How much time does that save? We scored
+the same generated noise with the C loops and with the PyTorch loops of earlier releases. All 12 cases agreed in every bit.
+
+| Threads | Mono pairs | Length | PyTorch loops, ms | C loops, ms | Ratio |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 1 s | 1,479 | 39 | 37.6 |
+| 1 | 1 | 5 s | 6,834 | 229 | 29.8 |
+| 1 | 1 | 10 s | 14,276 | 435 | 32.8 |
+| 1 | 16 | 1 s | 2,021 | 322 | 6.3 |
+| 1 | 64 | 1 s | 3,535 | 1,067 | 3.3 |
+| 1 | 64 | 5 s | 19,529 | 7,560 | 2.6 |
+| 8 | 1 | 1 s | 1,467 | 45 | 32.6 |
+| 8 | 1 | 5 s | 7,171 | 245 | 29.2 |
+| 8 | 1 | 10 s | 14,640 | 648 | 22.6 |
+| 8 | 16 | 1 s | 1,815 | 219 | 8.3 |
+| 8 | 64 | 1 s | 3,182 | 675 | 4.7 |
+| 8 | 64 | 5 s | 16,681 | 4,640 | 3.6 |
+
+**MEASURED** on one rented machine with eight vCPUs (AMD EPYC Genoa), PyTorch 2.14.1 and `48 kHz` clips. We give the
+[medians, ranges and script](https://github.com/turian/torchzimtohrli/issues/621#issuecomment-8165035647). The PyTorch loops spend most of
+their time starting operations for every sample, so a single clip gains most. Batches gain less, because PyTorch
+already handles many pairs in each operation.
+
 ### Speed and memory frontier
 
 We also timed the historical `torchzimtohrli==0.9.2` release on `48 kHz` mono
-input alongside pinned Google C++ `Pyohrli` (`bca3c9cd`, single-core Highway
+input, before the [C loops](#cpu-scores-without-gradients), alongside pinned Google C++ `Pyohrli` (`bca3c9cd`, single-core Highway
 dynamic SIMD and portable SSE2). We have not re-timed `0.9.3`, whose
 exact-wheel qualification is recorded in
 [verifyzimtohrli#9](https://github.com/turian/verifyzimtohrli/issues/9).
@@ -566,7 +605,7 @@ throughput `RTF = B × D / wall_s` and reported GPU memory, all `MEASURED` in
   squared (426 vs. 681 frames). The earlier run also included end-to-end host
   transfer and validation overhead on a 4-vCPU `torch 2.14.1+cu130` guest,
   where this run used the 8-vCPU `torch 2.16.0+cu132` Modal container.
-- **Single-item GPU and PyTorch CPU trail native C++:** unbatched `B = 1` L4
+- **Single-item GPU and PyTorch CPU trailed native C++ in 0.9.2:** unbatched `B = 1` L4
   CUDA (`17.9x–25.2x` RTF) is `2.8–6.2×` slower than native Highway C++
   (`69.6x–111.6x` RTF), and single-item PyTorch CPU (`0.28x` RTF) is `~326×`
   slower at `5 s` (`18,047 ms` vs. `55.3 ms`).
