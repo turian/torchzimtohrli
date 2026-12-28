@@ -39,6 +39,7 @@ CHECKPOINT = "tools/verification/observe_selective_checkpoint_metric.py"
 DEVICE_LINT = "tests/test_cuda_multigpu_audit.py"
 INTERRUPTS = "tests/test_metric_walk.py"
 CITATION = "tools/citation.py"
+COMPILE_TIMES = "benchmarks/compile_times.py"
 
 # Each row starts with the file name in torch2fmodel, so that both repositories pin the same keys.
 SHARED = (
@@ -72,6 +73,7 @@ SHARED = (
         "HEX64", "require_setup_uv_checksum", "_package_join", "github_tags", "audit_queries",
     )),
     ("citation.py", CITATION, ("git", "check_schema", "citation")),
+    ("compile_times.py", COMPILE_TIMES, ("SCORERS", "MODES", "RATE", "installed", "measure", "main")),
     ("cuda_audit.py", CUDA_AUDIT, (
         "_CUDA_REPO", "CUDA_KEYRING_SHA256", "SANITIZER_VERSION", "SANITIZER_SHA256", "_SANITIZER_DEB",
     )),
@@ -175,6 +177,12 @@ FINGERPRINTS = {
     "citation.py:git": "e457d074d7e56b473bef3fd076764839cdd33d5e9985783ea741382661233950",
     "citation.py:check_schema": "a04a63ba27bdac0d9b8d6bbe3a23ad7a158dc9f53f986941bf154737aab899ae",
     "citation.py:citation": "5fcd96a07cf8353ba27d5105a52cf73396e1b2d1efbc788b720460b126851089",
+    "compile_times.py:SCORERS": "454d45ac07d5b412d55911706fdf7c9c2f560725aee484e293acd473ae2b5d29",
+    "compile_times.py:MODES": "10943fe7239c9bdc792db568468450d75226921874075fb7d7f56946a487dd1b",
+    "compile_times.py:RATE": "f475f4adb5335f837368826ffe492e76e86fad75e1a7c76cfc965df22a815eb1",
+    "compile_times.py:installed": "3e4a4afa42cd33b1ad96d95c0b67a3f6e950f6361ba4090f37bf63f420d1abfb",
+    "compile_times.py:measure": "7b460aff8bb27a91c55d239f7ec0650a0291c99f79677e161060074aa07863cb",
+    "compile_times.py:main": "eaa88586cac3f6c223611593a03ff105e6f6a8ef39b0f73eec165398a5da0d9a",
     "multigpu_audit.py:_signature": "542a701ccc4f858771e6a224a3c26ee87276b04bd05222bd7574619dac1fcbf7",
     "multigpu_audit.py:_clone_call": "e04d55ea63baebcc165a9094b43a4d7176977fa4b9dbec8f939a72b6f2c97c02",
     "multigpu_audit.py:_free_port": "86e281982bcbdba66bc68b210cb8d49523494fa3f31b303b4b1e87d4997bbba9",

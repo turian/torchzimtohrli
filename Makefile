@@ -72,12 +72,23 @@ google-replay:
 .PHONY: maintenance-help
 help: maintenance-help
 maintenance-help:
+	@echo "make compile-times times first and later calls with and without torch.compile, on a Linux devbox with g++ and Python headers."
 	@echo "make google-replay CASE=FILE scores the saved Google comparisons in a weekly job log again."
 	@echo "make decision-margins measures on a Linux devbox how often rounding could change the alignment path."
 	@echo "make lock refreshes uv.lock with the reviewed installer."
 	@echo "make check-deps checks update rules. make audit queries GitHub and OSV for advisories."
 	@echo "make default-compiler and make compiled-limit TORCH=X TORCH_SHA256=Y each require one torch.compile test to pass, on Linux."
 	@echo "make cite prints BibTeX for this commit. make update-citation refreshes the citation."
+
+COMPILE_TIMES_THREADS ?= 1 8
+COMPILE_TIMES_ARGS ?=
+.PHONY: compile-times
+compile-times:
+	@test "$$(uname -s)" = "Linux" || { echo "BLOCKED make compile-times runs on a Linux devbox or CI worker, not $$(uname -s); run it through devbox run" >&2; exit 2; }
+	@uv sync --quiet --locked --extra metrics
+	@grep -m1 'model name' /proc/cpuinfo
+	@set -e; for threads in $(COMPILE_TIMES_THREADS); do for backward in "" --backward; do \
+		uv run --locked --offline --no-sync python -I benchmarks/compile_times.py --threads $$threads $$backward $(COMPILE_TIMES_ARGS); done; done
 
 .PHONY: cite update-citation check-deps audit check-uv
 cite update-citation check-deps audit: check-uv
