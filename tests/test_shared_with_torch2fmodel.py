@@ -34,6 +34,10 @@ DEPENDENCIES = "scripts/dependencies.py"
 CUDA_AUDIT = "tools/cuda_audit.py"
 SCORE_WAV = "examples/score_wav.py"
 DISTRIBUTED_EVAL = "examples/distributed_eval.py"
+METRIC_STATE = "tools/observe_metric_state_v2.py"
+CHECKPOINT = "tools/verification/observe_selective_checkpoint_metric.py"
+DEVICE_LINT = "tests/test_cuda_multigpu_audit.py"
+INTERRUPTS = "tests/test_metric_walk.py"
 CITATION = "tools/citation.py"
 
 # Each row starts with the file name in torch2fmodel, so that both repositories pin the same keys.
@@ -65,7 +69,7 @@ SHARED = (
         "_PIP_VALUE_FLAGS", "_MATRIX_EXPR_RE", "require", "_resolve_matrix_rows", "parse_pinned_spec",
         "_check_inline_pip_string", "_added_terms", "_command_text", "_check_pip_argv",
         "_check_launcher_command", "_docstring_nodes", "_commands", "_cache_is_off", "audit",
-        "HEX64", "require_setup_uv_checksum", "_package_join", "github_tags",
+        "HEX64", "require_setup_uv_checksum", "_package_join", "github_tags", "audit_queries",
     )),
     ("citation.py", CITATION, ("git", "check_schema", "citation")),
     ("cuda_audit.py", CUDA_AUDIT, (
@@ -76,6 +80,15 @@ SHARED = (
         "_MAX_FILE_BYTES", "_format_chunk_id", "_read_regular_bytes", "_read_pcm16_samples",
     )),
     ("distributed_eval.py", DISTRIBUTED_EVAL, ("main",)),
+    ("metric_state_v2.py", METRIC_STATE, (
+        "_DTYPES", "tensor", "state", "seeded", "snapshot", "merge", "merge_cases", "load_case", "collection",
+    )),
+    ("selective_checkpoint_metric.py", CHECKPOINT, ("_bits", "_noise", "_later", "_region", "_run")),
+    ("test_cuda_multigpu_audit.py", DEVICE_LINT, (
+        "_import_aliases", "_device_params", "_CACHE_NAMES", "_is_normalize_call", "_normalizes_before",
+        "_normalized_names", "_raw_device_key_line",
+    )),
+    ("test_metric_distributed.py", INTERRUPTS, ("_run_traced", "_losing_late_interrupts")),
 )
 
 FINGERPRINTS = {
@@ -184,6 +197,30 @@ FINGERPRINTS = {
     "score_wav.py:_read_regular_bytes": "6b4505f0ffd6906f3e6c09e33f5accbc81d4fcb011b0ec59917bee722ee53ade",
     "score_wav.py:_read_pcm16_samples": "453e8f5ea20e81413f88e6cf24973f6703ca08ef39f7d5ee31efce90ac9169c2",
     "distributed_eval.py:main": "9c4b692bd902245eb22e6affe491523da845866a5c5198dbee4ad42bc913ab4d",
+    "dependencies.py:audit_queries": "26fdec46d02e26e4826d7e1a91eb6020606cda1f3d56b688c1058930ec822f1e",
+    "metric_state_v2.py:_DTYPES": "b55e425ef8efc0922da2e77541da2dc4c56e45dda92f78c5dbb8624d87450aa4",
+    "metric_state_v2.py:tensor": "09733501e14d1b5eacee4fcabad76b7a55567667282d9ebca90827b29bd499ff",
+    "metric_state_v2.py:state": "b43fcd1e15ed807657d0be0f71c3095cd2b92f8cdbc513a18b6dbaa3e3b39fb8",
+    "metric_state_v2.py:seeded": "e5c37598217ed5bfa94235ea3cc1a82a168fb19aa6a13112ce5c04fff6b2891e",
+    "metric_state_v2.py:snapshot": "b7bde83e48568da7590181018989ff2760e296c37b491b56b8bd50059ba5128f",
+    "metric_state_v2.py:merge": "255f4bf633bb765e4db135d2d1ecca20efeb259383918be37a72033a69e5a222",
+    "metric_state_v2.py:merge_cases": "3c1c2e7a1ced3f8d09c747d872b2ef484b3f9e8d46557c219d6f1ef8e590acea",
+    "metric_state_v2.py:load_case": "65e25ab080be7b3fb64e77864432edc0303f8f14c529330d2395e2e2b1bd912f",
+    "metric_state_v2.py:collection": "f6660097735cbf5b1b9eb891dfe8b7df63c437f53258d54d515dd6d5439e917e",
+    "selective_checkpoint_metric.py:_bits": "0f25220b57bde38db3bb932b6548a87de54f8af320b6ef1e0f58276f4c011ff2",
+    "selective_checkpoint_metric.py:_noise": "3b6a20073f21190cd04c0b1a1e0a9a5524df03fa1755abf1055fc8eca8faa515",
+    "selective_checkpoint_metric.py:_later": "b31e2c5667588841eddc52f19525e83b18dc802975ef6ae421e800b991884625",
+    "selective_checkpoint_metric.py:_region": "21492c6094f66da81985160562cdae8d08d86abe12540c8d725baa8a4d7d80a7",
+    "selective_checkpoint_metric.py:_run": "5d891e11b5f3ed26b56338e96b46c2de2c26aa28a243bc8b6f5cd283e7a1a949",
+    "test_cuda_multigpu_audit.py:_import_aliases": "6d1e718e751554f70723eaf9dc0b0f7925e2d5a133c6816599bd7df20519d9c9",
+    "test_cuda_multigpu_audit.py:_device_params": "53c7e0f2ed9edba597696c4f74087734bca824c5d1ef904c8e049baf3820b905",
+    "test_cuda_multigpu_audit.py:_CACHE_NAMES": "37e00187ede81a9b4bd575a480a1d671539e01b9cca484772af01ed56ab6f8e1",
+    "test_cuda_multigpu_audit.py:_is_normalize_call": "20f2d875c18e87caa0c456b4ccd849b316baa315a6a3370236f1d6cc54f9b32d",
+    "test_cuda_multigpu_audit.py:_normalizes_before": "0dcacaeeb1c0a30eb1c8c6bb070645945cd53a41f450c79c1632f16b41d12a3e",
+    "test_cuda_multigpu_audit.py:_normalized_names": "0d8b1116e35a13531ca6500adb67694c6be8a490c1338905d8d5a58278bfa5ed",
+    "test_cuda_multigpu_audit.py:_raw_device_key_line": "38e4b2c14f0005b97ebedac51b0c53669ef5d75ad0f8267574955286662356ae",
+    "test_metric_distributed.py:_run_traced": "4396204403985e3ffc16af4a91c8081abed26205624e01e02fca21a97847a973",
+    "test_metric_distributed.py:_losing_late_interrupts": "9c5ee274a6178bc865e7ef5d0c7eb812a28e75394f593a194d21571ff856ca27",
 }
 
 _RENAMES = (("torchzimtohrli", "torch2fmodel"), ("Zimtohrli", "TwoFModel"), ("sum_distance", "sum_score"),

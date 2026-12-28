@@ -104,13 +104,23 @@ def _unwrap_cache_call(node: ast.AST, aliases: dict[str, str]) -> str | None:
     return None if target is None else target.rsplit(".", 1)[-1]
 
 
+def _is_normalize_call(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and (_dotted_name(node.func) or "").rsplit(".", 1)[-1] == "_normalize_device"
+
+
 def _normalizes_before(fn: ast.AST | None, lineno: int) -> bool:
-    return fn is not None and any(
-        isinstance(sub, ast.Call)
-        and (_dotted_name(sub.func) or "").rsplit(".", 1)[-1] == "_normalize_device"
-        and sub.lineno <= lineno
+    return fn is not None and any(_is_normalize_call(sub) and sub.lineno <= lineno for sub in ast.walk(fn))
+
+
+def _normalized_names(fn: ast.AST, lineno: int) -> set[str]:
+    """Return the names that hold a normalized device before this line."""
+    return {
+        target.id
         for sub in ast.walk(fn)
-    )
+        if isinstance(sub, ast.Assign) and _is_normalize_call(sub.value) and sub.lineno < lineno
+        for target in sub.targets
+        if isinstance(target, ast.Name)
+    }
 
 
 def _raw_device_key_line(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int | None:
@@ -119,7 +129,7 @@ def _raw_device_key_line(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int | No
 
     def is_raw(node: ast.AST) -> bool:
         if isinstance(node, ast.Name):
-            return node.id in raw
+            return node.id in raw and node.id not in _normalized_names(fn, node.lineno)
         return isinstance(node, ast.Tuple) and any(is_raw(e) for e in node.elts)
 
     for node in ast.walk(fn):
@@ -141,8 +151,7 @@ def _raw_device_key_line(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int | No
             continue
         name = (_dotted_name(table) or "").lower()
         if ("cache" in name or "locks" in name) and is_raw(key):
-            if not _normalizes_before(fn, node.lineno):
-                lines.append(node.lineno)
+            lines.append(node.lineno)
     return min(lines, default=None)
 
 
@@ -412,6 +421,13 @@ _CACHE = "unnormalized-device-cache"
                    "public = functools.cache(_probe)\n"
                    "class A:\n    def _probe(self):\n        return 1\n"),
         ([_CACHE], "_cache = {}\ndef probe(device):\n    _cache[device] = 1\n"),
+        # Normalizing into another name leaves the raw device as the key.
+        ([_CACHE], "_cache = {}\ndef probe(device):\n    fixed = _normalize_device(device)\n"
+                   "    _cache[device] = 1\n    return fixed\n"),
+        ([_CACHE], "_cache = {}\ndef probe(device):\n    key = (device, 1)\n"
+                   "    device = _normalize_device(device)\n    _cache[key] = device\n"),
+        ([], "_cache = {}\ndef probe(device):\n    device = _normalize_device(device)\n"
+             "    key = (device, 1)\n    _cache[key] = 1\n"),
         ([_CACHE], "_cache = {}\ndef probe(device, walk):\n    key = (device, walk)\n"
                    "    return _cache.get(key)\n"),
         ([_CACHE], "_cache = {}\ndef _probe(device):\n    return _cache.get(device)\n"
