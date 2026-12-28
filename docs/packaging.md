@@ -149,7 +149,7 @@ The workflow sets the thread limits and isolates the final step in a
 network namespace with no external interfaces.
 
 ```sh
-# First put the four compiled files from the CI run of this commit into src/torchzimtohrli/libs/.
+# First put the four compiled files from the CI run of this commit into src/torchzimtohrli/.
 uv sync --locked --extra metrics
 uv run --locked --offline --no-sync python -m pytest -q
 build_env="$(mktemp -d)/package-build"

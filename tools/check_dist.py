@@ -41,7 +41,7 @@ CAPABILITIES = "gpu-capabilities.json"
 GPU_CAPABILITIES = b'{"schema":"gpu-capabilities-v1","tier":"custom","kernels":["bank","bank_adjoint","fir","local_grid","repeat_sum","resonate","resonate_adjoint","trailing_sum","walk"]}\n'
 PACKAGE_DATA = {"py.typed", "_cpu_loops.c", CAPABILITIES}
 # The compiled sample loops. One CI job per system builds and tests its file from this commit.
-LIBRARIES = {"linux-aarch64.so", "linux-x86_64.so", "macos-arm64.dylib", "windows-x86_64.dll"}
+LIBRARIES = {"_cpu_loops-linux-aarch64.bin", "_cpu_loops-linux-x86_64.bin", "_cpu_loops-macos-arm64.bin", "_cpu_loops-windows-x86_64.bin"}
 # PyTorch's Linux wheels need this glibc or a newer one, so our files may too.
 GLIBC = (2, 28)
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
@@ -124,16 +124,16 @@ def check_library(name: str, data: bytes) -> None:
     """Check that a compiled file is for the system in its name, and that its glibc is old enough."""
     header = int.from_bytes(data[60:64], "little")
     system = {
-        "linux-aarch64.so": data[:4] == b"\x7fELF" and data[18:20] == b"\xb7\x00",
-        "linux-x86_64.so": data[:4] == b"\x7fELF" and data[18:20] == b"\x3e\x00",
-        "macos-arm64.dylib": data[:8] == b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01",
-        "windows-x86_64.dll": data[:2] == b"MZ" and data[header:header + 6] == b"PE\x00\x00\x64\x86",
+        "_cpu_loops-linux-aarch64.bin": data[:4] == b"\x7fELF" and data[18:20] == b"\xb7\x00",
+        "_cpu_loops-linux-x86_64.bin": data[:4] == b"\x7fELF" and data[18:20] == b"\x3e\x00",
+        "_cpu_loops-macos-arm64.bin": data[:8] == b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01",
+        "_cpu_loops-windows-x86_64.bin": data[:2] == b"MZ" and data[header:header + 6] == b"PE\x00\x00\x64\x86",
     }[name]
     if not system:
-        raise ValueError(f"libs/{name} was compiled for another system")
+        raise ValueError(f"{name} was compiled for another system")
     needs = [tuple(map(int, version)) for version in re.findall(rb"GLIBC_(\d+)\.(\d+)", data)]
     if max(needs, default=GLIBC) > GLIBC:
-        raise ValueError(f"libs/{name} needs glibc {'.'.join(map(str, max(needs)))}")
+        raise ValueError(f"{name} needs glibc {'.'.join(map(str, max(needs)))}")
 
 
 def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
@@ -163,12 +163,12 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
         embedded["README.md"] = ROOT / "README.md"
 
     prefix = NAME if wheel else f"src/{NAME}"
-    libraries = {f"{prefix}/libs/{name}" for name in LIBRARIES}
+    libraries = {f"{prefix}/{name}" for name in LIBRARIES}
     diff = files.keys() ^ (generated | embedded.keys() | libraries)
     if diff:
         raise ValueError(f"unexpected or missing distribution files: {sorted(diff)}")
     for name in sorted(LIBRARIES):
-        check_library(name, files[f"{prefix}/libs/{name}"])
+        check_library(name, files[f"{prefix}/{name}"])
     if files[f"{prefix}/{CAPABILITIES}"] != GPU_CAPABILITIES:
         raise ValueError("unexpected GPU capability manifest")
     if wheel:
@@ -256,12 +256,11 @@ def _module_hashes(files: dict[str, bytes], *, wheel: bool, capabilities: bool =
         path.removeprefix(prefix): data
         for path, data in files.items() if path.startswith(prefix)
     }
-    libraries = {f"libs/{name}" for name in LIBRARIES}
     extra = members.keys() - {f"{module}.py" for module in MODULES}
     # Retained archives may predate either data file. Only new pairs ship the
     # capability manifest, always alongside the empty PEP 561 marker.
     if capabilities:
-        if extra != PACKAGE_DATA | libraries or members[CAPABILITIES] != GPU_CAPABILITIES:
+        if extra != PACKAGE_DATA | LIBRARIES or members[CAPABILITIES] != GPU_CAPABILITIES:
             raise ValueError("unexpected GPU capability manifest")
     elif extra - {"py.typed"}:
         raise ValueError("unexpected archive module inventory")
@@ -269,7 +268,7 @@ def _module_hashes(files: dict[str, bytes], *, wheel: bool, capabilities: bool =
         raise ValueError("unexpected archive module inventory")
     hashes = {
         name: hashlib.sha256(data).hexdigest()
-        for name, data in members.items() if name not in PACKAGE_DATA | libraries
+        for name, data in members.items() if name not in PACKAGE_DATA | LIBRARIES
     }
     if hashes.keys() != {f"{module}.py" for module in MODULES}:
         raise ValueError("unexpected archive module inventory")
@@ -277,9 +276,8 @@ def _module_hashes(files: dict[str, bytes], *, wheel: bool, capabilities: bool =
 
 
 def _library_hashes(files: dict[str, bytes], *, wheel: bool) -> dict[str, str]:
-    prefix = f"{NAME}/libs/" if wheel else f"src/{NAME}/libs/"
-    return {path.removeprefix(prefix): hashlib.sha256(data).hexdigest()
-            for path, data in files.items() if path.startswith(prefix)}
+    prefix = f"{NAME}/" if wheel else f"src/{NAME}/"
+    return {name: hashlib.sha256(files[prefix + name]).hexdigest() for name in LIBRARIES if prefix + name in files}
 
 
 def _reviewed_blob(commit: str, path: str) -> bytes:

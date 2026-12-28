@@ -30,7 +30,9 @@ def _tone(lanes, samples):
 
 
 # Whole and partial frames, one sample, silence with subnormal decay, and enough
-# lanes for PyTorch to split one operation between threads.
+# lanes for PyTorch to split one operation between threads. On ARM the lanes at such a
+# split can round differently, so we compare with PyTorch on one thread. A public call
+# has at most 128 lanes, which PyTorch does not split.
 SIGNALS = {
     "noise": _noise(3, 1700), "whole frames": _noise(2, 1128, 1), "one sample": _noise(2, 1, 2),
     "click": _click(2, 3000), "tones": _tone(2, 2000), "silence": torch.zeros(2, 700),
@@ -41,13 +43,21 @@ SIGNALS = {
 @needs_loops
 @pytest.mark.parametrize("name", SIGNALS)
 def test_same_bits_as_the_pytorch_loops(name):
-    signal = SIGNALS[name]
-    drive = _resonator.drive(signal, compiled=True)
-    assert torch.equal(drive, _resonator.drive(signal))
-    # A transposed drive is not contiguous in memory.
-    for layout in (drive, drive.T.contiguous().T):
-        assert torch.equal(_filterbank.frame_energy(layout, compiled=True), _filterbank.frame_energy(drive))
-    assert torch.equal(_resonator.drive(signal, chunk_size=37, compiled=True), drive)
+    signal, threads = SIGNALS[name], torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        expected = _resonator.drive(signal)
+        energy = _filterbank.frame_energy(expected)
+        for count in (1, 3):
+            torch.set_num_threads(count)
+            drive = _resonator.drive(signal, compiled=True)
+            assert torch.equal(drive, expected)
+            # A transposed drive is not contiguous in memory.
+            for layout in (drive, drive.T.contiguous().T):
+                assert torch.equal(_filterbank.frame_energy(layout, compiled=True), energy)
+        assert torch.equal(_resonator.drive(signal, chunk_size=37, compiled=True), expected)
+    finally:
+        torch.set_num_threads(threads)
 
 
 @needs_loops
@@ -100,7 +110,7 @@ def test_the_other_rounding_is_refused():
     import sys
 
     name = _cpu_loops.LIBRARIES[sys.platform, platform.machine()]
-    library = ctypes.CDLL(str(Path(_cpu_loops.__file__).parent / "libs" / name))
+    library = ctypes.CDLL(str(Path(_cpu_loops.__file__).with_name(name)))
     fused_is_safe = platform.machine() in ("arm64", "aarch64") or torch.backends.cpu.get_cpu_capability() != "DEFAULT"
     matches = []
     for rounding in ("two_roundings", "one_rounding")[: 2 if fused_is_safe else 1]:

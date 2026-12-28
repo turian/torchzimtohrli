@@ -38,10 +38,10 @@ def _data_files(package):
 
 # The first bytes of a file for each system.
 LIBRARY_HEADERS = {
-    "linux-aarch64.so": b"\x7fELF" + bytes(14) + b"\xb7\x00",
-    "linux-x86_64.so": b"\x7fELF" + bytes(14) + b"\x3e\x00 GLIBC_2.2.5 GLIBC_2.14 ",
-    "macos-arm64.dylib": b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01",
-    "windows-x86_64.dll": b"MZ" + bytes(58) + b"\x40\x00\x00\x00PE\x00\x00\x64\x86",
+    "_cpu_loops-linux-aarch64.bin": b"\x7fELF" + bytes(14) + b"\xb7\x00",
+    "_cpu_loops-linux-x86_64.bin": b"\x7fELF" + bytes(14) + b"\x3e\x00 GLIBC_2.2.5 GLIBC_2.14 ",
+    "_cpu_loops-macos-arm64.bin": b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01",
+    "_cpu_loops-windows-x86_64.bin": b"MZ" + bytes(58) + b"\x40\x00\x00\x00PE\x00\x00\x64\x86",
 }
 
 
@@ -159,7 +159,7 @@ class DistributionChecks(unittest.TestCase):
                 for name in sources
             }
             package = NAME if wheel else f"src/{NAME}"
-            files |= {f"{package}/libs/{name}": data for name, data in LIBRARY_HEADERS.items()}
+            files |= {f"{package}/{name}": data for name, data in LIBRARY_HEADERS.items()}
             for license_file in LICENSES:
                 key = f"{INFO}/licenses/{license_file}" if wheel else license_file
                 files[key] = (ROOT / license_file).read_bytes()
@@ -305,7 +305,8 @@ class DistributionChecks(unittest.TestCase):
     def test_distribution_inventory_matches_runtime_modules(self):
         package = Path(__file__).resolve().parents[1] / "src" / NAME
         self.assertEqual({path.stem for path in package.glob("*.py")}, MODULES)
-        self.assertEqual(_data_files(package), PACKAGE_DATA)
+        # A checkout holds the compiled loops of no system, or of those we built or downloaded.
+        self.assertEqual(_data_files(package) - LIBRARIES, PACKAGE_DATA)
         self.assertEqual((package / "py.typed").read_bytes(), b"")
 
     def test_inventory_ignores_only_finder_metadata(self):
@@ -321,7 +322,7 @@ class DistributionChecks(unittest.TestCase):
         self.assertEqual(set(_cpu_loops.LIBRARIES.values()), LIBRARIES)
         self.assertEqual(LIBRARY_HEADERS.keys(), LIBRARIES)
         with self.assertRaisesRegex(ValueError, "needs glibc 2.35"):
-            check_library("linux-x86_64.so", LIBRARY_HEADERS["linux-x86_64.so"] + b"GLIBC_2.35")
+            check_library("_cpu_loops-linux-x86_64.bin", LIBRARY_HEADERS["_cpu_loops-linux-x86_64.bin"] + b"GLIBC_2.35")
         for name in LIBRARIES:
             check_library(name, LIBRARY_HEADERS[name])
             for other in LIBRARIES - {name}:
@@ -343,7 +344,7 @@ class DistributionChecks(unittest.TestCase):
             modules = {f"{prefix}{m}.py": b"" for m in MODULES}
             path = f"{prefix}gpu-capabilities.json"
             typed = modules | {f"{prefix}py.typed": b""}
-            loops = {f"{prefix}{name}": b"" for name in ("_cpu_loops.c", *(f"libs/{lib}" for lib in LIBRARIES))}
+            loops = {f"{prefix}{name}": b"" for name in ("_cpu_loops.c", *LIBRARIES)}
             complete = typed | loops | {path: data}
             with self.subTest(wheel=wheel):
                 self.assertEqual(_module_hashes(complete, wheel=wheel, capabilities=True),
@@ -369,7 +370,7 @@ class DistributionChecks(unittest.TestCase):
                 for name, marked, prefix in zip(ARCHIVES, (source, wheel), (f"src/{NAME}", NAME), strict=True):
                     files = modules | {"py.typed": b""}
                     if marked:
-                        files |= {name: b"" for name in ("_cpu_loops.c", *(f"libs/{lib}" for lib in LIBRARIES))}
+                        files |= {name: b"" for name in ("_cpu_loops.c", *LIBRARIES)}
                         files["gpu-capabilities.json"] = (ROOT / "src" / NAME / "gpu-capabilities.json").read_bytes()
                     rows.append({
                         "filename": name, "sha256": write_modules(root / name, files),

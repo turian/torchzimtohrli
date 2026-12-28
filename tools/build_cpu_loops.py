@@ -32,9 +32,8 @@ def main():
     system = {"linux": ["-fPIC", "-s", "-Wl,--build-id=none"], "win32": ["-s", "-static", "-Wl,--no-insert-timestamp"],
               "darwin": ["-mmacosx-version-min=11.0", f"-Wl,-install_name,{name}"]}[sys.platform]
     compiler = sys.argv[1] if len(sys.argv) > 1 else "cc"
-    (PACKAGE / "libs").mkdir(exist_ok=True)
-    subprocess.run([compiler, *FLAGS, *system, "_cpu_loops.c", "-o", f"libs/{name}", "-lm"], cwd=PACKAGE, check=True)
-    print(PACKAGE / "libs" / name)
+    subprocess.run([compiler, *FLAGS, *system, "_cpu_loops.c", "-o", name, "-lm"], cwd=PACKAGE, check=True)
+    print(PACKAGE / name)
 
 
 if __name__ == "__main__":

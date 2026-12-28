@@ -16,12 +16,12 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
-# Beside each other in libs/, where Python does not take them for extension modules.
+# With this ending, Python does not take them for extension modules.
 LIBRARIES = {
-    ("linux", "x86_64"): "linux-x86_64.so",
-    ("linux", "aarch64"): "linux-aarch64.so",
-    ("darwin", "arm64"): "macos-arm64.dylib",
-    ("win32", "AMD64"): "windows-x86_64.dll",
+    ("linux", "x86_64"): "_cpu_loops-linux-x86_64.bin",
+    ("linux", "aarch64"): "_cpu_loops-linux-aarch64.bin",
+    ("darwin", "arm64"): "_cpu_loops-macos-arm64.bin",
+    ("win32", "AMD64"): "_cpu_loops-windows-x86_64.bin",
 }
 
 
@@ -68,7 +68,7 @@ def _load() -> _Loops | None:
     if name is None:
         return None
     try:
-        library = ctypes.CDLL(str(Path(__file__).parent / "libs" / name))
+        library = ctypes.CDLL(str(Path(__file__).with_name(name)))
     except OSError:
         return None
     pointer, count = ctypes.c_void_p, ctypes.c_longlong
