@@ -7,6 +7,42 @@ See the [0.9.7 hardware and dependency matrix](https://github.com/turian/torchzi
 for the tested CPU, CUDA and multi-GPU configurations.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
+## The good, the bad and the ugly
+
+We match Google's program, its limits included, and fix only plain faults such as crashes.
+
+**Good**
+
+- **It matches the original program.** On [210 ODAQ trials](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-8089339804)
+  no channel score differed from Google's by more than 2⁻²⁴, on CPU or CUDA.
+- **It scores batches on a GPU.** One L4 scored 32 stereo pairs [1.65 times as fast](#how-fast-is-scoring) as four CPU
+  workers running Google's program. Small batches are faster on Google's CPU program.
+- **It gives gradients** through ordinary PyTorch, up to ten seconds of one stereo pair.
+
+**Bad**
+
+- **The end of a recording can go unscored.** The alignment stops at the first end it reaches, so a small distance does
+  not show that everything was compared. To notice, pass `return_alignment=True` and look for
+  [time windows without steps](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md#does-every-time-window-have-an-aligned-step).
+- **Inaudible sound can count more than audible sound.** Added to silence, a constant offset or a 24 kHz tone scored
+  [many times higher](#psychoacoustic-blind-spots-and-cross-corpus-summary) than a 6 dB change of a 1 kHz tone. Filter
+  both signals first if such content should not count.
+- **Level and argument order change the score.** The same pair played 36 dB quieter scored 17 times lower, and swapping
+  the two arguments [changed 0.01363 to 0.00958](https://github.com/turian/torchzimtohrli/issues/180). Pass the estimate
+  first, and compare scores only at one level.
+- **An optimizer can be led away from the reference,** because a small step can change the alignment. Track a waveform
+  or spectral error as well, and [do not train on this score alone](#training-gradient-hazards-do-not-optimize-standalone).
+
+**Ugly: each of these can score 0, as if the recordings were identical**
+
+- **Reversed polarity,** of a whole recording or of one stereo channel. To notice, check the sign of the correlation, or
+  compare the mono mixes.
+- **A sound that the alignment skips.** Removing a one-sample click at a quarter of full scale
+  [scored exactly 0](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502). To notice, look at the
+  alignment and at the mean squared difference of the samples.
+- **A very small change.** Turning a short clip down by 0.1 dB can [round to 0](#training-gradient-hazards-do-not-optimize-standalone).
+  A score of 0 does not show that two files are equal. Compare the samples for that.
+
 ## Upgrading from 0.9.6
 
 Scores, names, argument order and defaults do not change.
@@ -116,8 +152,6 @@ Internal modules can change in any release.
   `zimtohrli_to_mos` maps scores to an approximate scale. We measure no
   listener ratings with this conversion.
 
-**During inference, a valid score can leave the end of a recording unvisited.**
-Even equal-length inputs can have [empty time windows](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md#does-every-time-window-have-an-aligned-step).
 From 0.9.6, we accept `return_alignment=True` in
 `zimtohrli_details` and return `(details, alignment)` in one call.
 This option is not yet part of the interface we plan to keep stable in 1.x.
@@ -125,11 +159,9 @@ We use `alignment.windows(16, clock="reference")` for reference-time
 questions. We report `step_counts` and treat empty windows as missing.
 
 > [!CAUTION]
-> **[Training remains experimental](#what-changes-for-training).** Alignment
-> can skip a changed tail entirely. Both skipped samples and exactly
-> silent estimates can give zero gradients. A local step can also change the path
-> and increase dissimilarity. We limit ordinary gradient calls to 960,000
-> samples per input across all channels and pairs, and avoid this score as the sole loss.
+> **[Training remains experimental](#what-changes-for-training).** Skipped samples and exactly
+> silent estimates can give zero gradients. We limit ordinary gradient calls to 960,000
+> samples per input across all channels and pairs.
 
 ## Background
 
