@@ -28,16 +28,18 @@ _COMMENT_RE = re.compile(r"(?m)(?:^|(?<=\s))#.*$")
 # A word can hold quoted spaces. A global option can take the next word as its value.
 _WORD = r"""(?:"[^"]*"|'[^']*'|[^\s"';&|])+"""
 _UV_BUILD_RE = re.compile(rf"\buv(?:\s+-{_WORD}(?:\s+(?!-){_WORD})?)*\s+build\b")
-_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _MATRIX_EXPR_RE = re.compile(r"\$\{\{\s*matrix\.([A-Za-z_][A-Za-z0-9_-]*)\s*\}\}", re.ASCII)
 _PINNED_SPEC_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9._+-]*)$")
 _PEP723_START_RE = re.compile(r"(?m)^" + r"# /// script$")
 _PEP723_BLOCK_RE = re.compile(r"(?ms)^" + r"# /// script\n(.*?)^# ///$")
 _LAUNCHER_PACKAGE_NAMES = frozenset({"PACKAGES", "PIP_PACKAGES"})
 _PACKAGE_VAR_RE = re.compile(r"^[A-Z0-9_]*PACKAGES$")
-# Installers also ship as pip3, pip3.12 and pip-3.12.
-_PIP = r"pip(?:-?\d+(?:\.\d+)*)?"
-_INLINE_PIP_INSTALL_RE = re.compile(rf"\b{_PIP}\s+install\b")
+# Installers also ship as pip3, pip3.12, pip-3.12, pip3.13t and pip.exe.
+_PIP = r"pip(?:-?\d+(?:\.\d+)*t?)?(?:\.exe)?"
+# Options, or a part that we cannot read, may stand between pip and install.
+_INLINE_PIP_INSTALL_RE = re.compile(
+    rf"\b{_PIP}(?:\s+(?:-|[^\s;&|]*\{{dynamic\}})[^;&|\n]*?)?\s+install\b")
 _INLINE_PIP_STOP_RE = re.compile(r"(?:&&|\|\||[;\n])")
 _PIP_VALUE_FLAGS = frozenset({
     "-i", "--index-url", "--extra-index-url", "--python",
@@ -110,36 +112,36 @@ def _resolve_matrix_rows(job, filename):
     return resolved, include
 
 
-def _check_setup_uv_checksum(step, job, filename):
-    inputs = step.get("with")
-    require(isinstance(inputs, dict), f"Missing setup-uv inputs in {filename}")
-    checksum = inputs.get("checksum")
+def require_setup_uv_checksum(step, job, filename):
+    with_map = step.get("with")
+    require(isinstance(with_map, dict), f"Missing with mapping for setup-uv in {filename}")
+    raw = with_map.get("checksum")
+    require(isinstance(raw, str) and bool(raw), f"Missing setup-uv checksum in {filename}")
+    if HEX64.fullmatch(raw):
+        return (raw,)
+    match = _MATRIX_EXPR_RE.fullmatch(raw)
     require(
-        isinstance(checksum, str) and bool(checksum),
-        f"Expected a 64-lowercase-hex setup-uv checksum in {filename}",
+        match,
+        f"Expected 64-lowercase-hex setup-uv checksum in {filename}: {raw!r}",
     )
-    if _HEX64_RE.fullmatch(checksum):
-        return
-    matrix_match = _MATRIX_EXPR_RE.fullmatch(checksum)
-    require(
-        matrix_match,
-        f"Expected a 64-lowercase-hex setup-uv checksum in {filename}, got {checksum!r}",
-    )
-    key = matrix_match.group(1)
+    key = match.group(1)
     rows, include = _resolve_matrix_rows(job, filename)
     for inc in include:
         if key in inc:
             inc_val = inc[key]
             require(
-                isinstance(inc_val, str) and bool(_HEX64_RE.fullmatch(inc_val)),
-                f"Expected a 64-lowercase-hex matrix.{key} value in matrix.include in {filename}",
+                isinstance(inc_val, str) and bool(HEX64.fullmatch(inc_val)),
+                f"Expected 64-lowercase-hex matrix.{key} value in matrix.include in {filename}: {inc_val!r}",
             )
+    resolved = []
     for row in rows:
         value = row.get(key)
         require(
-            isinstance(value, str) and bool(_HEX64_RE.fullmatch(value)),
-            f"Expected a 64-lowercase-hex matrix.{key} value for every matrix row in {filename}",
+            isinstance(value, str) and bool(HEX64.fullmatch(value)),
+            f"Expected 64-lowercase-hex matrix.{key} value for every matrix row in {filename}: {value!r}",
         )
+        resolved.append(value)
+    return tuple(resolved)
 
 
 def check_workflow(workflow, filename):
@@ -162,7 +164,7 @@ def check_workflow(workflow, filename):
             repo_lower = repo.lower()
             actions.add((repo_lower, sha))
             if repo_lower == "astral-sh/setup-uv":
-                _check_setup_uv_checksum(step, container, filename)
+                require_setup_uv_checksum(step, container, filename)
                 version = step["with"].get("version")
                 require(
                     isinstance(version, str) and bool(version),
@@ -277,7 +279,7 @@ def _check_pip_argv(items, filename):
     words = [item.value if isinstance(item, ast.Constant) and isinstance(item.value, str)
              else None for item in items]
     for i, word in enumerate(words):
-        if word and re.fullmatch(_PIP, word.rsplit("/", 1)[-1]):
+        if word and re.fullmatch(_PIP, re.split(r"[/\\]", word)[-1]):
             require("install" not in words[i+1:], f"Un-audited pip-install argv in {filename}")
 
 
@@ -558,37 +560,30 @@ def inventory(root):
     return packages, actions
 
 
-def _next_link(header):
-    if not header:
-        return None
-    for match in re.finditer(r"<([^>]+)>([^,]*)", header):
-        if re.search(r';\s*rel=(?:"next"|next)(?:\s*;|\s*$)', match.group(2)):
-            return match.group(1)
-    return None
-
-
-def _github_tags(name):
+def github_tags(name):
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "torchzimtohrli-dependencies-audit",
+        "User-Agent": "torchzimtohrli-dependencies",
     }
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    url = f"https://api.github.com/repos/{name}/tags?per_page=100"
     tags = []
     seen = set()
-    while url is not None:
-        require(url.startswith("https://api.github.com/"), f"Unexpected GitHub pagination URL: {url}")
-        require(url not in seen, f"Repeated GitHub pagination URL: {url}")
+    url = f"https://api.github.com/repos/{name}/tags?per_page=100"
+    while url:
+        require(url.startswith("https://api.github.com/"), f"Unexpected pagination URL: {url}")
+        require(url not in seen, f"Pagination loop for {name}")
         seen.add(url)
-        req = Request(url, headers=headers)
+        request = Request(url, headers=headers)
         if token:
             # urllib copies ordinary headers to wherever a redirect points.
-            req.add_unredirected_header("Authorization", f"Bearer {token}")
-        with urlopen(req, timeout=30) as response:
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
+        with urlopen(request, timeout=30) as response:
             page = json.load(response)
             require(isinstance(page, list), f"Unexpected GitHub tags response for {name}")
             tags.extend(page)
-            url = _next_link(response.headers.get("Link"))
+            links = ", ".join(response.headers.get_all("Link", []))
+            match = re.search(r'<([^>]+)>;\s*rel="next"', links)
+            url = match.group(1) if match else None
     return tags
 
 
@@ -598,7 +593,7 @@ def audit_queries(packages, actions):
         if name == "turian/verify2fmodel":
             packages.add(("Git commit", name, sha))
             continue
-        tags = _github_tags(name)
+        tags = github_tags(name)
         versions = {t["name"][1:] for t in tags if t["commit"]["sha"] == sha
                     and re.fullmatch(r"v\d+\.\d+\.\d+", t["name"])}
         require(len(versions) == 1, f"Check the release tag for {name}@{sha}")

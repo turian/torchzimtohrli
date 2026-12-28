@@ -476,6 +476,46 @@ def test_replay_clone_keeps_layout_and_shared_storage():
     assert b[3].item() == 0 and base[3].item() == 3
 
 
+def test_replay_keys_separate_a_bare_device_and_undefined_gradients():
+    audit = _load_audit()
+
+    def key(device):
+        return audit._signature("aten.zeros.default", ([2],), {"device": device})
+
+    # A bare "cuda" means the current device, so an indexed call must not stand in for it.
+    assert key(torch.device("cuda")) != key(torch.device("cuda", 1))
+    assert key(torch.device("cuda", 0)) == key(torch.device("cuda", 1))
+
+    # Double backward passes a tensor without storage for an undefined gradient.
+    zero = torch._efficientzerotensor((2, 3), dtype=torch.float64)
+    ones = torch.ones(2, 3, dtype=torch.float64)
+    assert audit._signature("aten.neg.default", (zero,), {}) != audit._signature("aten.neg.default", (ones,), {})
+    (copy,), _ = audit._clone_call((zero,), {})
+    assert torch.equal(copy, torch.zeros_like(ones)) and not copy._is_zerotensor()
+
+
+def test_profiler_ops_accept_helpers_but_only_the_engine_may_write_in_place():
+    audit = _load_audit()
+    engine = SimpleNamespace(name="autograd::engine::evaluate_function: SomeBackward0", cpu_parent=None)
+    node = SimpleNamespace(name="SomeBackward0", cpu_parent=engine)
+    caller = SimpleNamespace(name="caller", cpu_parent=None)
+
+    def missed(name, parent):
+        event = SimpleNamespace(name=name, cpu_parent=parent)
+        return audit._unrecorded_profiler_ops([event], set(audit._BACKWARD_IN_PLACE))
+
+    for name in audit._IDLE_PROFILER_OPS:
+        assert missed(name, None) == [], name
+    for name, _ in audit._BACKWARD_IN_PLACE.values():
+        assert missed(f"aten::{name}", node) == [], name
+        for parent in (None, caller):
+            assert missed(f"aten::{name}", parent) == [f"aten::{name}"], name
+    # The engine accumulates gradients itself, so an add_ inside a backward node is ordinary.
+    assert missed("aten::add_", engine) == []
+    for parent in (None, caller, node):
+        assert missed("aten::add_", parent) == ["aten::add_"]
+
+
 def test_profiler_ops_are_all_recorded_by_the_dispatch_census():
     """Calibrate the census diff on the eager CPU VJP, then plant unrecorded ops."""
     from torch.profiler import ProfilerActivity, profile

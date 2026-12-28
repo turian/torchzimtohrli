@@ -652,6 +652,8 @@ def _signature(op_name: str, args: Any, kwargs: Any) -> tuple[Any, ...]:
 
     def item(x: Any) -> Any:
         if isinstance(x, torch.Tensor):
+            if x._is_zerotensor():  # an undefined gradient in double backward; no storage
+                return ("Z", str(x.dtype), x.device.type, tuple(x.shape))
             storage = x.untyped_storage()
             key = (str(x.device), storage.data_ptr() if storage.nbytes() else -id(x))
             return (
@@ -666,7 +668,7 @@ def _signature(op_name: str, args: Any, kwargs: Any) -> tuple[Any, ...]:
         if isinstance(x, (list, tuple)):
             return (type(x).__name__, tuple(item(i) for i in x))
         if isinstance(x, torch.device):
-            return ("D", x.type)
+            return ("D", x.type, x.index is None)  # without an index it means the current device
         if isinstance(
             x, (bool, int, float, str, type(None), torch.dtype, torch.layout, torch.memory_format)
         ):
@@ -694,6 +696,8 @@ def _clone_call(args: Any, kwargs: Any) -> tuple[Any, Any]:
     def clone(x: Any) -> Any:
         if not isinstance(x, torch.Tensor):
             return x
+        if x._is_zerotensor():
+            return torch.zeros(x.shape, dtype=x.dtype, device=x.device)
         if x.layout != torch.strided or not x.untyped_storage().nbytes():
             return x.detach().clone()
         storage = x.untyped_storage()

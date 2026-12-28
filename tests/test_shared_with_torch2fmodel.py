@@ -31,6 +31,9 @@ DIST_SYNC = "tools/verification/observe_metric_dist_sync.py"
 SYNC_RESET = "tools/verification/observe_metric_sync_reset.py"
 COMPILED = "tools/verification/observe_compiled_jacobian.py"
 DEPENDENCIES = "scripts/dependencies.py"
+CUDA_AUDIT = "tools/cuda_audit.py"
+SCORE_WAV = "examples/score_wav.py"
+DISTRIBUTED_EVAL = "examples/distributed_eval.py"
 CITATION = "tools/citation.py"
 
 # Each row starts with the file name in torch2fmodel, so that both repositories pin the same keys.
@@ -49,7 +52,10 @@ SHARED = (
     )),
     ("reducers.py", METRIC, ("_exit_inference",)),
     ("reducers.py", INPUTS, ("_get_unwrapped", "_inside_functionalize", "_is_batched", "_transform_levels")),
-    ("multigpu_audit.py", AUDIT, ("_VIEW_POSITIONS", "_unrecorded_profiler_ops", "_backward_in_place_replays")),
+    ("multigpu_audit.py", AUDIT, (
+        "_VIEW_POSITIONS", "_unrecorded_profiler_ops", "_backward_in_place_replays",
+        "_signature", "_clone_call", "_free_port",
+    )),
     ("metric_dist_sync.py", DIST_SYNC, ("_pair", "_outcome", "observe_rank", "observe", "observe_recipe")),
     ("metric_sync_reset.py", SYNC_RESET, ("_Interrupting", "_InterruptingItems", "observe", "observe_recipe")),
     ("compiled_jacobian.py", COMPILED, ("_compiled", "observe_recipe")),
@@ -59,8 +65,17 @@ SHARED = (
         "_PIP_VALUE_FLAGS", "_MATRIX_EXPR_RE", "require", "_resolve_matrix_rows", "parse_pinned_spec",
         "_check_inline_pip_string", "_added_terms", "_command_text", "_check_pip_argv",
         "_check_launcher_command", "_docstring_nodes", "_commands", "_cache_is_off", "audit",
+        "HEX64", "require_setup_uv_checksum", "_package_join", "github_tags",
     )),
     ("citation.py", CITATION, ("git", "check_schema", "citation")),
+    ("cuda_audit.py", CUDA_AUDIT, (
+        "_CUDA_REPO", "CUDA_KEYRING_SHA256", "SANITIZER_VERSION", "SANITIZER_SHA256", "_SANITIZER_DEB",
+    )),
+    ("score_wav.py", SCORE_WAV, (
+        "_SENTINEL_SIZE", "_WAVE_FORMAT_PCM", "_WAVE_FORMAT_EXTENSIBLE", "_PCM_SUBFORMAT", "_SAMPLE_RATE",
+        "_MAX_FILE_BYTES", "_format_chunk_id", "_read_regular_bytes", "_read_pcm16_samples",
+    )),
+    ("distributed_eval.py", DISTRIBUTED_EVAL, ("main",)),
 )
 
 FINGERPRINTS = {
@@ -127,8 +142,8 @@ FINGERPRINTS = {
     "dependencies.py:_PEP723_BLOCK_RE": "eccd28945dda82b6af699ff1edfbabcbe61b1e57ac73fc2f12b0bbc445ffb323",
     "dependencies.py:_LAUNCHER_PACKAGE_NAMES": "3a133c656129bdd7dc81adda5640c36dc2d53d2a710190b548e9809ebaa388a7",
     "dependencies.py:_PACKAGE_VAR_RE": "1031d3442498b24584b75930b9e5be3896446c6d10004ea8494d6006f70f874e",
-    "dependencies.py:_PIP": "b35f5b473ebd8c2272c47644d07d32aa28dafd388b66e946bff2c2ce0d5172c7",
-    "dependencies.py:_INLINE_PIP_INSTALL_RE": "55498a9f810818b7825bca368f4068f79d09385526a77073c309c2a90d5c9cfe",
+    "dependencies.py:_PIP": "0f8a959ca6528a090b7b26ddc0472f9065c99dc5e190cd48f98233c96cf40a64",
+    "dependencies.py:_INLINE_PIP_INSTALL_RE": "da5e3c205cd99b6537e0fa5dfa7b7e98c3bf771ff244fabf275395b74f279d00",
     "dependencies.py:_INLINE_PIP_STOP_RE": "23b371587eeed191e9ad12e23c1429022bf9b2e7467c46f6bc6753e125c17c08",
     "dependencies.py:_PIP_VALUE_FLAGS": "c9f6c87168e4058ca032fad20fcabd86fa3fe244d9b2af80cfd8ba5e82a5e6df",
     "dependencies.py:_MATRIX_EXPR_RE": "4b7bd3657ed818b9209a6a710517afc01621185ebe25540582c0919b495b868f",
@@ -138,7 +153,7 @@ FINGERPRINTS = {
     "dependencies.py:_check_inline_pip_string": "b48de73f25a2b62060202f61321d0ab2ce90d7ea1a54c8ab5c90e30d700cee33",
     "dependencies.py:_added_terms": "d9a819b0e75544eff6d9ba1134a27c27dde963fe2b407981df2b7bdf8f991ad5",
     "dependencies.py:_command_text": "d4c5af6f68537574beba3ee73cbae543b8a479aabaf16d7f6d48ef9ea6773af5",
-    "dependencies.py:_check_pip_argv": "8b3ec3f6533f187f52d56a415cde77aaf914c0ba89117fd896d035451f2f3465",
+    "dependencies.py:_check_pip_argv": "0061604c356837377f3a2757a0544702c889a7d3f421d5287adda15e95c1bf36",
     "dependencies.py:_check_launcher_command": "d2ff63f85111122e64440027516481a18ed72b13153dd88290dade8931f49b95",
     "dependencies.py:_docstring_nodes": "67b7bbfc4d1088826aed5c34f810fb50b808d149758ac3dbf87b4c5bf190af5e",
     "dependencies.py:_commands": "a924c6f5ab0265dc051ac2ce29f911b4246e0170bad4af566dd11996bf798377",
@@ -147,6 +162,28 @@ FINGERPRINTS = {
     "citation.py:git": "e457d074d7e56b473bef3fd076764839cdd33d5e9985783ea741382661233950",
     "citation.py:check_schema": "a04a63ba27bdac0d9b8d6bbe3a23ad7a158dc9f53f986941bf154737aab899ae",
     "citation.py:citation": "5fcd96a07cf8353ba27d5105a52cf73396e1b2d1efbc788b720460b126851089",
+    "multigpu_audit.py:_signature": "542a701ccc4f858771e6a224a3c26ee87276b04bd05222bd7574619dac1fcbf7",
+    "multigpu_audit.py:_clone_call": "e04d55ea63baebcc165a9094b43a4d7176977fa4b9dbec8f939a72b6f2c97c02",
+    "multigpu_audit.py:_free_port": "86e281982bcbdba66bc68b210cb8d49523494fa3f31b303b4b1e87d4997bbba9",
+    "dependencies.py:HEX64": "4897304be47fb6ca6bbb110dd3a722e351b7de142d1b7bc102952a4d5e1a80b9",
+    "dependencies.py:require_setup_uv_checksum": "0320de4433a99238ffe47188850e000d61eed1ed791a8b204384ccab955329f0",
+    "dependencies.py:_package_join": "50c0ecc584df8e58dec3faa12f42cd3f9eb13ab68ba2d97e58a3bb7fd5313977",
+    "dependencies.py:github_tags": "9829007e5a598b227c25637923bcef2375511088e03806fadf3ff8361e42dd25",
+    "cuda_audit.py:_CUDA_REPO": "a8a66f903288efbfa804748bf108ddf1ac6dcd0019ff706e442d2af9c0aecc17",
+    "cuda_audit.py:CUDA_KEYRING_SHA256": "e8ae78493422dd111bc6de12d269fa52c353da413a9f506b42da33472443e120",
+    "cuda_audit.py:SANITIZER_VERSION": "0064930c1b022055baf8c8b878fb5ab18168e4c0ae54529711721f6769438123",
+    "cuda_audit.py:SANITIZER_SHA256": "fdfaa195e2fe189c8aee8acc52b65e840bf428ded2fbd18cc316b45fcebda62f",
+    "cuda_audit.py:_SANITIZER_DEB": "eb847c1b0390aa312a77d6d2b44b15f9cc174fb9498b21a7a4a2765a1267416b",
+    "score_wav.py:_SENTINEL_SIZE": "f51debd5759268590db30f03025a6300c1bd2510ff79cf29da86ac4f8ef852e4",
+    "score_wav.py:_WAVE_FORMAT_PCM": "62fcd507b55c6ae9ad0efaf6e05477ef258e25b6846908ffbae84b7e5b679ff3",
+    "score_wav.py:_WAVE_FORMAT_EXTENSIBLE": "9ef36dfbaf7fba3ce3643de24f86ff069ed6e331d76c84d7952eef59e1c19cff",
+    "score_wav.py:_PCM_SUBFORMAT": "9426303ee7defb5a2c9cf31c32fd52fa6b0a1ac20355669945d30b2833f937db",
+    "score_wav.py:_SAMPLE_RATE": "f6ae003f3004ee231423aff581e530a615ef762869ea4211b3e2bf3a2d3b45b3",
+    "score_wav.py:_MAX_FILE_BYTES": "daa2d9ccd99340f506a82735b510d3abb0fd55ea6e80af2529f52876a063f777",
+    "score_wav.py:_format_chunk_id": "0d2876b755c5bbfd797b3108b1e817fc6fd3fd1211a92abd9c974cceaa521d35",
+    "score_wav.py:_read_regular_bytes": "6b4505f0ffd6906f3e6c09e33f5accbc81d4fcb011b0ec59917bee722ee53ade",
+    "score_wav.py:_read_pcm16_samples": "453e8f5ea20e81413f88e6cf24973f6703ca08ef39f7d5ee31efce90ac9169c2",
+    "distributed_eval.py:main": "9c4b692bd902245eb22e6affe491523da845866a5c5198dbee4ad42bc913ab4d",
 }
 
 _RENAMES = (("torchzimtohrli", "torch2fmodel"), ("Zimtohrli", "TwoFModel"), ("sum_distance", "sum_score"),
