@@ -292,9 +292,10 @@ jobs:
             UV_CACHE_DIR="$(uv cache dir)" UV_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             uv run --locked --offline --no-sync python -I tools/check_dist.py 2>&1 | tee "$RUNNER_TEMP/installed.log"
           echo "manifest=$(sha256sum dist/manifest.json | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
-      # A release publishes these bytes, because no single machine can build every system's file.
-      - name: Keep the tested archives of a main commit for a release
-        if: matrix.python == '3.13.18' && github.event_name == 'push'
+      # Keep the tested archives of a main commit. A release publishes these bytes, because
+      # no single machine can build every system's file. The step has no name, so that
+      # scripts/release.py does not require it of a run. It checks nothing.
+      - if: matrix.python == '3.13.18' && github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: candidate-${{ github.run_attempt }}

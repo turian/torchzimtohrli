@@ -429,7 +429,7 @@ def _mutant_install(archive: Path, env: dict, deps: tuple, run: tuple) -> dict[s
             data = _change_tie(data)
         (package / name).write_bytes(data)
         expected[name] = hashlib.sha256(data).hexdigest()
-    for name in PACKAGE_DATA:
+    for name in PACKAGE_DATA | LIBRARIES:
         (package / name).write_bytes(original[f"{NAME}/{name}"])
 
     mutant_env = dict(env, UV_PROJECT_ENVIRONMENT=str(root / ".venv"))
