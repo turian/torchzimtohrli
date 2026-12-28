@@ -773,7 +773,7 @@ from the clean checkout used in the study.
 @software{turian_torchzimtohrli,
   author = {Turian, Joseph},
   title = {{torchzimtohrli}},
-  version = {0.9.9},
+  version = {0.9.10},
   note = {Development snapshot},
   url = {https://github.com/turian/torchzimtohrli}
 }

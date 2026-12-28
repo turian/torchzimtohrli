@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-EXPECTED_VERSION = "0.9.9"
+EXPECTED_VERSION = "0.9.10"
 
 
 def _sha(data):
@@ -142,8 +142,8 @@ def test_reject_altered_tie_observations():
         (EXPECTED_VERSION, "0.9.7", f"torchzimtohrli-{EXPECTED_VERSION}-py3-none-any.whl"),
         # Simultaneous tamper of observed metadata, env var, and archive name still fails against EXPECTED_VERSION.
         ("0.9.7", "0.9.7", "torchzimtohrli-0.9.7-py3-none-any.whl"),
-        ("0.9.8", "0.9.8", "torchzimtohrli-0.9.8-py3-none-any.whl"),
-        (EXPECTED_VERSION, EXPECTED_VERSION, "torchzimtohrli-0.9.10-py3-none-any.whl"),
+        ("0.9.9", "0.9.9", "torchzimtohrli-0.9.9-py3-none-any.whl"),
+        (EXPECTED_VERSION, EXPECTED_VERSION, "torchzimtohrli-0.9.11-py3-none-any.whl"),
     ):
         with pytest.raises(AssertionError):
             _check_version(bad_observed, bad_env, bad_archive)
