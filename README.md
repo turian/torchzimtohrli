@@ -7,6 +7,27 @@ See the [0.9.7 hardware and dependency matrix](https://github.com/turian/torchzi
 for the tested CPU, CUDA and multi-GPU configurations.
 [verifyzimtohrli](https://github.com/turian/verifyzimtohrli) tests the scorer and proves properties of a discrete alignment model in [Lean](https://github.com/turian/verifyzimtohrli/blob/main/docs/lean.md).
 
+## Upgrading from 0.9.7
+
+CPU scores, names, argument order and defaults do not change.
+
+- **Loading a metric in compiled code.** `load_state_dict()` of a `Zimtohrli` metric inside
+  `torch.compile` now works on PyTorch 2.4 to 2.9. There it raised an internal
+  compiler error on every PyTorch release we tried.
+- **Metrics in `torch.func.functionalize`.** [Copies and state dictionaries](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#recovering-the-running-mean)
+  made there now hold the right totals. In 0.9.7 they held arbitrary ones, usually without
+  an error. We refuse the copy of a subclass that replaces our state.
+- **Constant scores in `torch.func` transforms.** Plain waveforms now
+  [score inside `functionalize`](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#automatic-execution) on CPU and CUDA, and
+  inside `grad`, `jvp` and similar transforms on CUDA. In 0.9.7 most of these calls raised
+  an error, and one in `functionalize` could end all CUDA work in the process.
+- **CPU checkpoints.** On PyTorch 2.12 or later, most non-reentrant checkpoints use our
+  faster gradient and accept 960,000 samples instead of 16,384. If the recomputation
+  treats a score differently from the forward pass, we [raise a `CheckpointError`](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md#checkpoints)
+  where PyTorch could return a wrong gradient.
+- **Damaged states.** `load_state_dict()` and `merge_state()` now refuse a sum above 1 per
+  example. No update can produce one.
+
 ## Upgrading from 0.9.6
 
 Scores, names, argument order and defaults do not change.
@@ -225,7 +246,7 @@ separately from the training limits below.
   In ordinary reverse mode we accept
   [at most 960,000 primal samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits),
   or ten seconds of one stereo pair. Non-reentrant checkpoints, `torch.func`, forward mode and
-  `create_graph=True` stop at 16,384. After 0.9.7, on PyTorch 2.12 or later,
+  `create_graph=True` stop at 16,384. From 0.9.8, on PyTorch 2.12 or later,
   [most CPU checkpoints](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits)
   accept the full 960,000. Windows of up to 564 samples
   emit only a single frame with zero DTW decisions (see the
@@ -711,7 +732,7 @@ from the clean checkout used in the study.
 @software{turian_torchzimtohrli,
   author = {Turian, Joseph},
   title = {{torchzimtohrli}},
-  version = {0.9.7},
+  version = {0.9.8},
   note = {Development snapshot},
   url = {https://github.com/turian/torchzimtohrli}
 }
