@@ -223,7 +223,7 @@ def planted_calls(branches, calls, **answer):
             vars(given).update(answer)
         return given
 
-    planted.near_tie = lambda expected, value, *_: (True, value)
+    planted.near_tie = lambda expected, *_: (True, expected)
     return planted
 
 
@@ -270,7 +270,7 @@ def test_the_worst_case_is_the_saved_one_even_if_an_excused_case_differs_more(br
             given.distance, given.path_sha256 = given.distance + 1e-4, "0" * 64
         return given
 
-    planted.near_tie = lambda expected, value, *_: (True, value)
+    planted.near_tie = lambda expected, *_: (True, expected)
     worst, largest = branches.campaign(planted, 20261224, 60)
     excused, record = branches.saved_cases.read(path.read_text())
     (summary,) = branches.saved_cases.counts(path.read_text())

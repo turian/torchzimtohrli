@@ -38,7 +38,7 @@ class Google:
     `flips` says for which reference clips Google takes another path. We may then plant a false proof:
     `apart` moves Google's spectrogram, and `aligned` changes its score and path on ours.
     """
-    ready_info = SimpleNamespace(compiler_version="stand-in")
+    ready_info, unexpected_restart_count = SimpleNamespace(compiler_version="stand-in"), 0
 
     def __init__(self, shrink, change=0.0, flips=None, apart=0.0, aligned=(0.0, None), again=0.0):
         self.shrink, self.change, self.flips, self.apart = shrink, change, flips, apart
@@ -105,11 +105,16 @@ def everywhere(clip):
 def test_a_proven_near_tie_is_set_aside_with_its_proof(tools, tmp_path, surface):
     observer, record, saved = observe(tools, tmp_path, surface, flips=everywhere, change=3e-4, apart=5e-4)
     assert not tools.shrink.differs(record, 1e-6)
-    assert saved == [] and observer.cases == 0 and observer.near_ties == [record]
+    assert saved == [] and observer.cases == 0
+    # The last line is the only record of it, and holds what the verifier needs to judge the proof.
+    observer.finish()
+    footer = json.loads(observer.out.getvalue())
+    assert footer == {"complete": True, "cases": 0, "near_ties": [record], "worker_restarts": 0}
     assert [proof["channel"] for proof in record["near_ties"]] == list(range(record["shapes"][0][0]))
-    for proof, row in zip(record["near_ties"], record["torch"]["cpu/torch"]):
-        ours = tools.shrink.saved_cases.number(row["score"])
-        assert proof["google_from_our_spectrograms"] == ours and proof["google"] == pytest.approx(ours + 3e-4, abs=1e-6)
+    assert len(record["channels_sha256"]) == record["shapes"][0][0]
+    for proof, row, google in zip(record["near_ties"], record["torch"]["cpu/torch"], record["google"], strict=True):
+        assert proof["google_again"] == google and google["path_sha256"] == "0" * 64
+        assert proof["google_from_our_spectrograms"] == {key: row[key] for key in google}
         assert proof["spectrogram_difference"] == pytest.approx(5e-4, rel=0.01)
 
 
@@ -119,18 +124,33 @@ def test_a_false_proof_leaves_a_difference(tools, tmp_path, planted):
     assert tools.shrink.differs(record, 1e-6) and saved == [record] and not observer.near_ties
 
 
-def test_a_near_tie_hides_no_other_difference(tools, tmp_path, monkeypatch):
+def test_a_near_tie_hides_no_other_difference(tools, tmp_path):
     first = torch.from_numpy(tools.shrink.waveforms(RECIPES["channels"])[0][0].copy())
     # The other channels keep our path but not our score.
     observer, record, saved = observe(tools, tmp_path, "channels", flips=lambda clip: torch.equal(clip, first), change=1e-4)
     assert [proof["channel"] for proof in record["near_ties"]] == [0]
     assert tools.shrink.differs(record, 1e-6) and saved == [record] and not observer.near_ties
-    # An input beyond those we allow fails too, but an earlier one may come back, also with fewer channels.
-    monkeypatch.setattr(tools.shrink, "NEAR_TIES_ALLOWED", 1)
+    # A looser threshold continues the search but still saves the difference.
+    assert not tools.shrink.differs(observer.compare("channels", RECIPES["channels"], threshold=1e-3), 1e-3)
+    assert observer.cases == 2 and not observer.near_ties
+
+
+def test_each_kind_sets_aside_near_ties_on_three_inputs(tools, tmp_path):
     observer, _, _ = observe(tools, tmp_path, "channels", flips=everywhere)
-    assert tools.shrink.differs(observer.compare("channels", RECIPES["channels"] | {"seed": 6}), 1e-6) and observer.cases == 1
-    fewer = RECIPES["channels"] | {"channels": 2}
-    assert not tools.shrink.differs(observer.compare("channels", fewer), 1e-6) and observer.cases == 1
+
+    def aside(surface, **changes):
+        before = observer.cases, len(observer.near_ties)
+        record = observer.compare(surface, RECIPES[surface] | changes)
+        near = len(observer.near_ties) > before[1]
+        assert near == (observer.cases == before[0]) == (not tools.shrink.differs(record, 1e-6))
+        return near
+
+    assert aside("channels", seed=6) and aside("channels", seed=7)
+    assert not aside("channels", seed=8)
+    # An earlier input may come back, also with fewer channels. A new channel beside its own makes a new input.
+    assert aside("channels", channels=2) and aside("channels", seed=5 + 7919, channels=2)
+    assert not aside("channels", seed=5 + 7919)
+    assert all(aside("boundary", seed=seed) for seed in (5, 6, 7)) and not aside("boundary", seed=8)
 
 
 def test_a_near_tie_is_saved_if_our_two_public_calls_differ(tools, tmp_path, monkeypatch):

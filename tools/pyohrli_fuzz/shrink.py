@@ -1,12 +1,13 @@
 """Search for, and shorten, inputs on which the scorer and pinned Google C++ differ.
 
-We only observe. Every comparison goes to a private file, one JSON object per line, in the
-order it ran, so the first differing input and its shortened form both stay in it. The
-verdict belongs to verifyzimtohrli's `differential-fuzz check`. Our own threshold decides
-only what Hypothesis shortens. We exit 0 when the search completed, whatever it found.
+We only observe. Comparisons go to a private file, one JSON object per line, in the order
+they ran, so the first differing input and its shortened form both stay in it. The verdict
+belongs to verifyzimtohrli's `differential-fuzz check`. Our own threshold decides only what
+Hypothesis shortens. We exit 0 when the search completed, whatever it found.
 
-A near tie that `fuzz_driver.NearTies` proves does not end the search. We list it with its
-proof in the last line instead, for at most ten distinct inputs of each kind.
+A near tie that `fuzz_driver.NearTies` proves does not end the search, for at most three
+distinct inputs of each kind. We keep it in memory and write it with its proof only in the
+last line, so a search that stops early loses it. The verifier judges each proof again.
 
 Inputs may be security-relevant, so we print counts only.
 """
@@ -30,8 +31,8 @@ SCHEMA = 1
 BANDS = 128
 LAYOUTS = ("interleaved", "every_other_sample", "every_other_channel", "repeated_channel")
 SURFACES = ("short", "boundary", "unequal", "channels", "views", "spectra")
-# One search met two unrelated near ties among 200 inputs. More than ten would suggest a mistake in our spectrograms.
-NEAR_TIES_ALLOWED = 10
+# Among 200 inputs of one kind we met at most two unrelated near ties. verifyzimtohrli has its own limit.
+NEAR_TIES_ALLOWED = 3
 
 
 class Difference(AssertionError):
@@ -155,12 +156,16 @@ class Observer:
     def __init__(self, worker, directory, backends, out):
         self.worker, self.directory, self.backends, self.out = worker, directory, backends, out
         self.cases = 0
-        self.near_ties = []  # The records that near ties explain entirely.
+        self.near_ties = []  # The records that near ties explain entirely, for the last line.
         self.excuses = {surface: driver.NearTies(worker, directory, NEAR_TIES_ALLOWED) for surface in SURFACES}
 
     def write(self, line):
         self.out.write(json.dumps(line, allow_nan=False) + "\n")
         self.out.flush()
+
+    def finish(self):
+        self.write({"complete": True, "cases": self.cases, "near_ties": self.near_ties,
+                    "worker_restarts": self.worker.unexpected_restart_count})
 
     def google(self, reference, estimate, *, spectrogram=False):
         paths = [self.directory / name for name in ("reference.f32", "estimate.f32")]
@@ -175,7 +180,7 @@ class Observer:
 
     @torch.no_grad()
     def compare(self, surface, recipe, threshold=driver.DEFAULT_ABS_TOL):
-        """Score one input everywhere, save what we saw and return it."""
+        """Score one input everywhere, save what we saw or set it aside, and return it."""
         record = {"surface": surface, "recipe": recipe}
         pair = spectra(recipe) if surface == "spectra" else waveforms(recipe)
         if recipe.get("layout") == "repeated_channel":
@@ -206,6 +211,8 @@ class Observer:
                 record |= margins(*(torch.from_numpy(x.copy())[None] for x in pair))
             elif proofs := self.prove(surface, pair, record):
                 record["near_ties"] = proofs
+                # An input may come back with fewer channels, so the verifier counts inputs by their channels.
+                record["channels_sha256"] = [driver._pair_sha256(*channel) for channel in zip(*pair)]
         except Exception as error:
             # The type alone: a message could quote the input.
             record["error"] = type(error).__name__
@@ -372,8 +379,7 @@ def main():
             print(f"{args.output.stem}: observed {surface}, {observer.cases - before} inputs, "
                   f"{'found a difference' if found else 'no difference'}, "
                   f"{len(observer.near_ties) - near} proven near ties", flush=True)
-        observer.write({"complete": True, "cases": observer.cases, "near_ties": observer.near_ties,
-                        "worker_restarts": worker.unexpected_restart_count})
+        observer.finish()
 
 
 if __name__ == "__main__":
