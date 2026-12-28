@@ -18,9 +18,9 @@ import argparse
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
-import os
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -273,6 +273,8 @@ def check_staged_links(tree: Path) -> None:
                 f"Cannot stage link {path.relative_to(tree).as_posix()!r}: it points outside "
                 "the hashed files of its staged tree"
             )
+        if not target.exists():
+            raise ValueError(f"Cannot stage link {path.relative_to(tree).as_posix()!r}: its target is missing")
 
 
 def compute_tree_sha256(root: Path) -> str:
@@ -462,6 +464,9 @@ def stage_inputs(
         for rel in dirty_paths:
             src = repo_root / rel
             dst = repo_dir / rel
+            # The commit may hold a link where the working tree now has a folder.
+            if not Path(os.path.realpath(dst.parent)).is_relative_to(os.path.realpath(repo_dir)):
+                raise ValueError(f"Cannot stage {rel!r}: its folder is a link out of the staged tree")
             if src.is_symlink() or src.is_file():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 # Never write through a link, and never copy what a link points to.

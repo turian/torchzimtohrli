@@ -48,6 +48,7 @@ def test_records_loaded_files_and_scores_unclipped_pairs_in_call_order(tmp_path)
 
 def test_stops_before_a_nonfinite_pair(tmp_path):
     for bad in (float("nan"), float("inf")):
-        _, out = run(tmp_path, {"a": ([0.0], [0.5]), "b": ([0.0], [bad])}, ["a", "b"])
-        assert out.returncode != 0 and "b: nonfinite waveform sample" in out.stderr
-        assert out.stdout.splitlines()[2:] == ["score a 0.5"]
+        for pair in (([0.0], [bad]), ([bad], [0.0])):
+            _, out = run(tmp_path, {"a": ([0.0], [0.5]), "b": pair}, ["a", "b"])
+            assert out.returncode != 0 and "b: nonfinite waveform sample" in out.stderr
+            assert out.stdout.splitlines()[2:] == ["score a 0.5"]

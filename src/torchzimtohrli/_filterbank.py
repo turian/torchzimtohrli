@@ -178,7 +178,8 @@ def _adjoint(
     """Map [lane, frame, band] energy cotangents to [lane, sample] drive cotangents.
 
     We run the transposed recurrence backward in time, in autograd's order of
-    operations, so that rounding agrees with the recorded graph as well.
+    operations, so that rounding agrees with the recorded graph as well. One probe
+    still found a difference, of 4.8e-35.
     """
     samples = len(thirds)
     decay = coeff.decay

@@ -30,7 +30,7 @@ BATCHES_BY_HARNESS = {
 }
 WRAPPER = "60e5b898692db1a81c3167b8f79fc83dd1493d71638571beec390f8d3cc57c27"
 CHALLENGE = "12ff9334b8ea5685fd058411a198263cfad5c7220ff56eb7e35646f955e27dfd"
-# Every field measure.py can write in a Google run, plus the optional mode.
+# Every field measure.py can write in a completed Google run, plus the optional mode.
 # An allowed list also rejects Torch fields that the harness gains later.
 GOOGLE_FIELDS = frozenset("""
     affinity audio_seconds_per_second case cgroup_peak_bytes channel_distances device dtype

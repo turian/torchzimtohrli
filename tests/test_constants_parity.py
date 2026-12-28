@@ -290,9 +290,9 @@ def test_cuda_constants_and_buffers_match_cpu_bitwise():
 
 
 def _walk_literals(source: str) -> set[str]:
-    """Hex words of every floating literal in the CUDA walk source."""
-    literals = re.findall(r"(?<![\w.])\d+\.\d+(?:[eE][+-]?\d+)?", source)
-    return {float(text).hex() for text in literals}
+    """Hex words of every floating literal in the CUDA walk source. An f suffix rounds to float32."""
+    literals = re.findall(r"(?<![\w.])(\d+\.\d+(?:[eE][+-]?\d+)?)([fF]?)", source)
+    return {(torch.tensor(float(text)).item() if suffix else float(text)).hex() for text, suffix in literals}
 
 
 def test_cuda_walk_literals_match_independent_authorities():
@@ -306,7 +306,8 @@ def test_cuda_walk_literals_match_independent_authorities():
         "0x1.ced24112664ecp-1",
     }
     assert _walk_literals(_alignment._WALK_SOURCE) == expected
-    # One changed digit of the discount must not pass.
-    planted = _alignment._WALK_SOURCE.replace("0.90394786214451761", "0.90394786214451772")
-    assert planted != _alignment._WALK_SOURCE
-    assert _walk_literals(planted) != expected
+    # One changed digit of the discount must not pass, nor one rounded to float32.
+    for changed in ("0.90394786214451772", "0.90394786214451761f"):
+        planted = _alignment._WALK_SOURCE.replace("0.90394786214451761", changed)
+        assert planted != _alignment._WALK_SOURCE
+        assert _walk_literals(planted) != expected

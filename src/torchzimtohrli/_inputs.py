@@ -234,15 +234,6 @@ def _needs_grad(signal: Tensor) -> bool:
     )
 
 
-def _records_operations(*signals: Tensor) -> bool:
-    """Whether hooks, transforms or tangents rule out the hand-derived adjoints."""
-    from ._resonator import _context_allows_adjoint
-
-    return not _context_allows_adjoint() or any(
-        torch.autograd.forward_ad.unpack_dual(signal).tangent is not None for signal in signals
-    )
-
-
 def check_recorded(lane_samples: int) -> None:
     """Refuse a long derivative before PyTorch records every operation of it."""
     if lane_samples > _MAX_RECORDED_LANE_SAMPLES:
@@ -286,6 +277,8 @@ def _check_pair(reference: Tensor, estimate: Tensor) -> tuple[int, int]:
     if _needs_grad(reference) or _needs_grad(estimate):
         if reference.numel() > _MAX_GRAD_LANE_SAMPLES:
             raise ValueError(f"autograd requires B*C*T <= {_MAX_GRAD_LANE_SAMPLES}")
+        from ._resonator import _records_operations
+
         # Refuse here what the inputs already show. _score checks the backend that it selects.
         if _records_operations(reference, estimate):
             check_recorded(reference.numel())

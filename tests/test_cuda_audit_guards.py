@@ -123,13 +123,39 @@ def test_the_constants_section_passes_only_if_every_test_runs(tmp_path, monkeypa
 @pytest.mark.parametrize("failed", [None, "suites", "gpu"])
 def test_the_worker_runs_every_section_and_fails_if_one_fails(monkeypatch, capsys, failed):
     monkeypatch.setattr(sys, "path", sys.path[:])
-    monkeypatch.setattr(cuda_audit, "_print_environment", lambda args: None)
+    monkeypatch.setattr(cuda_audit, "_print_environment", lambda args: print("environment", args))
     monkeypatch.setattr(cuda_audit, "_suite_sections", lambda record: record("suites", failed != "suites", {}))
     monkeypatch.setattr(cuda_audit, "_gpu_sections", lambda args, record: record("gpu", failed != "gpu", {}))
     assert cuda_audit._worker_run(None) == int(failed is not None)
-    summary = json.loads(capsys.readouterr().out.splitlines()[-1].removeprefix("CUDA_AUDIT_SUMMARY "))
+    first, *_, last = capsys.readouterr().out.splitlines()
+    assert first == "environment None"
+    summary = json.loads(last.removeprefix("CUDA_AUDIT_SUMMARY "))
     assert summary["ok"] is (failed is None)
     assert summary["sections"] == {name: name != failed for name in ("suites", "gpu")}
+
+
+def test_the_environment_needs_a_gpu(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(SystemExit, match="BLOCKED: CUDA device unavailable"):
+        cuda_audit._print_environment(None)
+
+
+def test_no_gpu_section_has_disappeared():
+    # These sections need a GPU, so here we only read which ones the source records.
+    source = ast.parse(CUDA_AUDIT_PATH.read_text())
+    (sections,) = (node for node in source.body if getattr(node, "name", None) == "_gpu_sections")
+
+    def recorded(statements):
+        return [ast.literal_eval(node.value.args[0]) for node in statements
+                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                and ast.unparse(node.value.func) == "record"]
+
+    # A definite call stands in the function itself, not under a condition.
+    assert recorded(sections.body) == [
+        "planted_sanitizer_controls", "sanitizer_workloads", "planted_kernel_controls", "fused_vs_unfused_cuda",
+        "cpu_vs_cuda_differential", "non_contiguous_views", "heterogeneous_8lane_isolation", "backward_finiteness"]
+    (optional,) = (node for node in sections.body if isinstance(node, ast.If) and recorded(node.body))
+    assert ast.unparse(optional.test) == "not args.skip_cpp" and recorded(optional.body) == ["google_cpp_crosscheck"]
 
 
 def test_update_finite_max_rejects_nan_and_infinities():

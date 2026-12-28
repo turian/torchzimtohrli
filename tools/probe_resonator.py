@@ -1033,8 +1033,8 @@ def main(argv=None):
         # A broken installation must block here rather than read as a scoring failure.
         import torch  # noqa: F401
         from torchzimtohrli import _filterbank, _resonator  # noqa: F401
-    # A too deeply nested file raises RecursionError before Python 3.14 and
-    # parses into a wrong stage later. Either way the stage is invalid.
+    # A too deeply nested file raises RecursionError or parses into a wrong stage,
+    # depending on the Python version and the stack limit. Either way it is invalid.
     except (ValueError, TypeError, KeyError, IndexError, RecursionError, struct.error):
         print("BLOCKED: invalid native filter stage or operands")
         return 2

@@ -13,6 +13,7 @@ import functools
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import math
 import os
@@ -1105,16 +1106,17 @@ class ModalStagingProvenanceAndCliValidationTests(unittest.TestCase):
                 mock.patch("sys.stdout", new_callable=io.StringIO),
                 mock.patch("sys.stderr", new_callable=io.StringIO),
             ):
-                for target, code in (
+                for flag, (target, code) in itertools.product(("--local-harness", "--local-repo"), (
                     ("worker.cc", 0),
                     (outside, 2),
                     ("../../../outside", 2),
                     ("__pycache__/cached", 2),
-                ):
-                    with self.subTest(target=str(target)):
+                    ("missing", 2),
+                )):
+                    with self.subTest(flag=flag, target=str(target)):
                         link.unlink(missing_ok=True)
                         link.symlink_to(target)
-                        self.assertEqual(modal_fuzz.main(["--local-harness"]), code)
+                        self.assertEqual(modal_fuzz.main([flag]), code)
 
                 # A committed link reaches the stage through git archive.
                 link.unlink()
@@ -1122,6 +1124,28 @@ class ModalStagingProvenanceAndCliValidationTests(unittest.TestCase):
                 subprocess.run(["git", "add", "src/link"], cwd=repo, check=True)
                 subprocess.run(["git", "commit", "-q", "-m", "link"], cwd=repo, check=True)
                 self.assertEqual(modal_fuzz.main([]), 2)
+
+    def test_staging_never_writes_through_a_linked_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, outside = base / "repo", base / "outside"
+            repo.mkdir()
+            self._init_temp_git_repo(repo)
+            outside.mkdir()
+            (outside / "changed").write_text("private\n", encoding="utf-8")
+            folder = repo / "tools" / "pyohrli_fuzz" / "folder"
+            folder.symlink_to(outside)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "link"], cwd=repo, check=True)
+            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
+                                  text=True).stdout.strip()
+            folder.unlink()
+            folder.mkdir()
+            (folder / "changed").write_text("ours\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "its folder is a link out of the staged tree"):
+                modal_fuzz.stage_inputs(base / "stage", scorer_commit=head, local_harness=False, local_repo=True,
+                                        verify_repo=False, repo_root=repo)
+            self.assertEqual((outside / "changed").read_text(), "private\n")
 
     def test_stage_inputs_binds_to_scorer_commit_and_records_deterministic_digest(self):
         with tempfile.TemporaryDirectory() as tmp:

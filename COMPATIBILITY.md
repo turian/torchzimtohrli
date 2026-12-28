@@ -103,7 +103,8 @@ never overwrites a caller's `__version__`):
 
 Without the `metrics` extra, `from torchzimtohrli import *`,
 `hasattr(torchzimtohrli, "Zimtohrli")` and `inspect.getmembers(torchzimtohrli)`
-raise `ModuleNotFoundError`, because `Zimtohrli` stays in `__all__`. We import
+raise `ModuleNotFoundError`, because `Zimtohrli` stays in `__all__` and the module
+imports it on first access. We import
 the functional names explicitly in Torch-only installations.
 
 ### Alignment results from 0.9.6
