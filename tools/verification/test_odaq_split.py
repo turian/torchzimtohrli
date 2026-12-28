@@ -4,12 +4,17 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from random import Random
 import runpy
 import stat
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+
+import torch
+from torchzimtohrli import _api
 
 HERE = Path(__file__).resolve().parent
 launcher_fixture = runpy.run_path(str(HERE / "test_odaq_device.py"))["launcher_fixture"]
@@ -17,14 +22,102 @@ SCORER = os.environ.get("ZIMT_ODAQ_SCRIPT", "/odaq.py")
 EXACT = ("", ".installed.json", ".calls.json", ".paths", ".peaks")
 
 
-def split(root, pin, output, *options, **env):
+def split(root, pin, output, *options, scorer=SCORER, **env):
     return subprocess.run(
-        [sys.executable, "-IB", HERE / "odaq_split.py", SCORER, root, pin, output, *options],
+        [sys.executable, "-IB", HERE / "odaq_split.py", scorer, root, pin, output, *options],
         env=dict(os.environ, **env), capture_output=True, text=True,
     )
 
 
+def lengthen(root, pairs):
+    """Give two trials enough noise for real alignment paths, and seal the stage again."""
+    samples, random = 4_800, Random(1)
+
+    def store(shift, gain):
+        channels = [noise[shift + c * 97:][:samples] for c in (0, 1)]
+        raw = struct.pack(f"<{2 * samples}f", *(gain * x for channel in channels for x in channel))
+        digest = hashlib.sha256(raw).hexdigest()
+        (root / f"{digest}.f32le").write_bytes(raw)
+        return digest
+
+    # Loud and quiet stretches, so that a delayed copy takes another path.
+    noise = [random.uniform(-0.5, 0.5) * (0.02 if i // 900 % 2 else 1) for i in range(9_000)]
+    for i, pair in enumerate(pairs[:14]):
+        pair.update(samples_per_channel=samples, reference_sha256=store(1_500 * (i // 7), 1),
+                    estimate_sha256=store(1_500 * (i // 7) + 400 * (i % 7), 0.6 + 0.2 * (i % 5)))
+    raw = json.dumps(dict(version="odaq-v1-bsu", sample_rate=48000, pairs=pairs)).encode()
+    (root / "manifest.json").write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+@torch.inference_mode()
+def score_alone(root, pairs):
+    """Diagnose each pair alone, and hash its paths and find its peaks in plain Python."""
+    lengths = list(dict.fromkeys(pair["samples_per_channel"] for pair in pairs))
+    paths, peaks, padded = [], [], False
+    for samples in lengths:
+        steps = set()
+        for pair in (pair for pair in pairs if pair["samples_per_channel"] == samples):
+            pcm = [torch.frombuffer(bytearray((root / f"{pair[f'{role}_sha256']}.f32le").read_bytes()),
+                                    dtype=torch.float32).reshape(1, 2, samples)
+                   for role in ("reference", "estimate")]
+            seen = _api._diagnose(*pcm)
+            for lane in (0, 1):
+                path = seen.paths[lane].tolist()[:int(seen.lengths[lane])]
+                steps.add(len(path))
+                paths.append(hashlib.sha256(
+                    struct.pack(f"<{2 * len(path)}q", *(i for step in path for i in step))).hexdigest())
+                shapes, indices, tops = [], [], []
+                for spectrogram in (seen.reference[lane], seen.estimate[lane]):
+                    values = [abs(x) for frame in spectrogram.tolist() for x in frame]
+                    shapes.append(list(spectrogram.shape))
+                    tops.append(max(values))
+                    indices.append(values.index(tops[-1]))
+                branch = (tops[0] > tops[1]) - (tops[0] < tops[1]) if min(tops) > 0 else 0
+                peaks.append([*shapes, indices, branch, [top > 0 for top in tops]])
+        # A shorter path is padded when it shares a call with a longer one.
+        padded = padded or len(steps) > 1
+    return paths, peaks, padded
+
+
 class SplitTest(unittest.TestCase):
+    def test_paths_and_peaks_equal_those_of_each_pair_alone(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            _, _, pairs = launcher_fixture(root, distinct=True)
+            pin = lengthen(root, pairs)
+            done = split(root, pin, root / "split", "--parts", "2")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            paths, peaks, padded = score_alone(root, pairs)
+            self.assertTrue(padded and len(set(paths)) > 10)
+            self.assertEqual({peak[3] for peak in peaks} | {0}, {-1, 0, 1})
+            for repeat in (1, 2):
+                for suffix, wanted in ((".paths", paths), (".peaks", peaks)):
+                    found = json.loads((root / f"split/{repeat}.json{suffix}").read_bytes())
+                    self.assertEqual(found, wanted, suffix)
+
+    def test_command_refuses_a_scorer_that_changes_between_repeats(self):
+        # The file that a part writes starts with the number of its repeat.
+        change = """if Path(sys.argv[3]).name.startswith("REPEAT-"):
+    from torchzimtohrli import _api
+    real = _api.scale_pair
+    _api.scale_pair = lambda a, b: tuple(x * y for x, y in zip(real(a, b), (1.01, 1)))
+"""
+        main = 'if __name__ == "__main__":\n'
+        source = Path(SCORER).read_text()
+        self.assertEqual(source.count(main), 1)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            _, pin, _ = launcher_fixture(root, distinct=True)
+            for repeat, code in (("9", 0), ("2", 2)):
+                scorer = root / f"scorer{repeat}.py"
+                planted = change.replace("REPEAT", repeat).replace("\n", "\n    ").rstrip(" ")
+                scorer.write_text(source.replace(main, f"{main}    {planted}"))
+                done = split(root, pin, root / repeat, "--parts", "1", scorer=scorer)
+                self.assertEqual(done.returncode, code, done.stderr)
+                self.assertEqual("repeats differ in scores" in done.stderr, code == 2, done.stderr)
+                self.assertEqual((root / repeat).exists(), code == 0)
+
     def test_split_equals_one_process_and_refuses_bad_input(self):
         with TemporaryDirectory() as folder:
             folder = Path(folder)
@@ -78,7 +171,7 @@ class SplitTest(unittest.TestCase):
             self.assertEqual(corrupt.returncode, 2, corrupt.stderr)
             self.assertIn("SHA-256 mismatch", corrupt.stderr)
             for name in ("wheel", "capability", "corrupt"):
-                self.assertEqual(list((folder / name).iterdir()), [])
+                self.assertFalse((folder / name).exists())
             self.assertNotEqual(hashlib.sha256(changed.read_bytes()).hexdigest(),
                                 pairs[-1]["estimate_sha256"])
 

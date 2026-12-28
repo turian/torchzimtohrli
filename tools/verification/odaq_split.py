@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -81,18 +82,19 @@ def _limits(root=Path("/sys/fs/cgroup")):
     affinity = getattr(os, "sched_getaffinity", None)
     cpus = [len(affinity(0)) if affinity else os.cpu_count() or 1]
     memory = [os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")]
-    quotas = [("cpu/cpu.cfs_quota_us", "cpu/cpu.cfs_period_us")]
     for folder in _cgroup_folders(root):
         with suppress(OSError, ValueError):
             quota, period = (folder / "cpu.max").read_text().split()
             cpus.append(max(1, int(quota) // int(period)))
         with suppress(OSError, ValueError):
             memory.append(int((folder / "memory.max").read_text()))
-    for quota, period in quotas:
-        with suppress(OSError, ValueError):
-            quota = int((root / quota).read_text())
-            if quota > 0:
-                cpus.append(max(1, quota // int((root / period).read_text())))
+    # The files of cgroup v1.
+    with suppress(OSError, ValueError):
+        memory.append(int((root / "memory/memory.limit_in_bytes").read_text()))
+    with suppress(OSError, ValueError):
+        quota = int((root / "cpu/cpu.cfs_quota_us").read_text())
+        if quota > 0:
+            cpus.append(max(1, quota // int((root / "cpu/cpu.cfs_period_us").read_text())))
     return min(cpus), min(memory)
 
 
@@ -401,11 +403,26 @@ def run(args):
         "run": common["run"], "manifest_sha256": args.manifest_sha256, "wheel_sha256": wheel,
         "capability": args.capability, "files": sources(args.scorer),
     }
-    args.output.mkdir(mode=0o700)
+    try:
+        args.output.mkdir(mode=0o700)
+    except OSError:
+        raise Refused("cannot create a new output directory") from None
+    try:
+        return _run_parts(args, plan, at_once, cpus, batches, pairs, common, expected)
+    except BaseException:
+        # We made this directory, and it holds no complete result.
+        shutil.rmtree(args.output, ignore_errors=True)
+        raise
+
+
+def _run_parts(args, plan, at_once, cpus, batches, pairs, common, expected):
+    count = len(plan)
     # The parts hold private distances. We delete them on success and on failure.
     with TemporaryDirectory(dir=args.output, prefix="parts-") as folder:
         jobs = {}
-        by_length = sorted(range(count), key=lambda i: -sum(lengths[n - 1] for n in plan[i]))
+        by_length = sorted(
+            range(count),
+            key=lambda i: -sum(batches[n - 1][0]["samples_per_channel"] for n in plan[i]))
         for i in by_length:
             for repeat in range(1, args.repeats + 1):
                 spec = dict(common, repeat=repeat, part=i + 1, batches=plan[i])
@@ -419,6 +436,8 @@ def run(args):
         repeats, settings = [], None
         for repeat in range(1, args.repeats + 1):
             keys = [(repeat, i + 1) for i in range(count)]
+            for r, i in keys:
+                require((Path(folder) / f"{r}-{i}").is_file(), f"part {i} of repeat {r} wrote no record")
             parts = [((Path(folder) / f"{r}-{i}").read_bytes(), printed[r, i]) for r, i in keys]
             files, details, used = merge(batches, pairs, parts, dict(expected, repeat=repeat))
             settings = settings or used
@@ -467,8 +486,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.cpus is not None and args.cpus < 1:
         parser.error("--cpus must be at least 1")
-    # Python would leave the other processes running if SIGTERM ended this one.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    if args.parts is not None and args.parts < 1:
+        parser.error("--parts must be at least 1")
+    # Python would leave the other processes running if one of these signals ended this one.
+    # nohup ignores SIGHUP, and we leave that as it is.
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, lambda number, _: sys.exit(128 + number))
     try:
         print(json.dumps(run(args)))
     except (ValueError, KeyError) as error:

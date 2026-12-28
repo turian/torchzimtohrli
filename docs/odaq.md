@@ -196,7 +196,9 @@ export VIRTUAL_ENV ZIMT_WHEEL_SHA256
   channel. The longest batch sets the shortest possible run. We use the fewest parts that reach the best
   balance, at most 16 for each repeat.
 - **We count the CPUs and the memory that this process may use**, including the limits of its
-  container, and start no more processes than fit. We allow 2 GiB for each process.
+  container (cgroup v1 or v2), and start no more processes than fit. We allow 2 GiB for each process.
   `--cpus` and `--parts` set the numbers by hand.
+- **A failure leaves nothing behind.** The first failed part, SIGTERM or SIGHUP stops the other parts,
+  and we delete the output directory that we made.
 
 We split only CPU scoring. On a GPU the samples run in compiled kernels.

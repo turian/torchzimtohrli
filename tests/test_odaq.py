@@ -192,6 +192,21 @@ def test_parts_of_the_plan_add_up_to_the_complete_run(tmp_path, pairs, capsys):
         assert "ODAQ blocked: expected increasing batch numbers from 1 to 16" in capsys.readouterr().err
 
 
+def test_a_part_checks_the_range_of_its_recordings_before_scoring(tmp_path, pairs, monkeypatch, capsys):
+    # The last row belongs to the last batch only.
+    n = pairs[-1]["samples_per_channel"]
+    raw = struct.pack(f"<{2 * n}f", 1.5, *[0.0] * (2 * n - 1))
+    pairs[-1]["estimate_sha256"] = hashlib.sha256(raw).hexdigest()
+    (tmp_path / f"{pairs[-1]['estimate_sha256']}.f32le").write_bytes(raw)
+    digest = seal(tmp_path, pairs)
+    odaq.main([str(tmp_path), digest, str(tmp_path / "first"), "--batches", "1"])
+    monkeypatch.setattr(odaq, "score", lambda *_, **__: pytest.fail("scored before the check"))
+    with pytest.raises(SystemExit) as exc:
+        odaq.main([str(tmp_path), digest, str(tmp_path / "last"), "--batches", "1,16"])
+    assert exc.value.code == 2 and not (tmp_path / "last").exists()
+    assert "samples must be finite and in [-1, 1] at row 210" in capsys.readouterr().err
+
+
 def test_long_plan_rejects_last_extent_before_reading_any_pcm(tmp_path, pairs, monkeypatch, capsys):
     from torchzimtohrli import _inputs
     from torchzimtohrli._perceptual import spectrogram_steps
