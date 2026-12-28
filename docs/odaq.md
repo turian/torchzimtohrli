@@ -165,3 +165,40 @@ for PyTorch’s CUDA allocator peak including the resident input tensors
 (`null` on CPU). We keep the whole-trial results separate from
 [eight-second timings](benchmark.md) and
 [independent CPU qualification](https://github.com/turian/torchzimtohrli/issues/21).
+
+## Score in parts that run side by side
+
+The CPU scorer steps through the samples in Python, so one process is slow and more threads
+do not help. We can score different batches in different processes instead. The option
+`--batches 2,5` scores only those batches of the plan, numbered from 1. The plan itself stays the
+same: we group by exact length, with at most 14 pairs in a call. We still check the complete
+manifest first. The scores of a part carry a `batches` field, so a reader of complete results
+refuses them.
+
+[`odaq_split.py`](../tools/verification/odaq_split.py) starts the parts, checks them and joins them.
+It imports neither PyTorch nor the wheel. It writes two complete repeats, which must agree bit for bit:
+
+```sh
+export VIRTUAL_ENV ZIMT_WHEEL_SHA256
+"$VIRTUAL_ENV/bin/python" -I -B tools/verification/odaq_split.py benchmarks/odaq.py \
+  "$STAGE" "$MANIFEST_SHA256" "$NEW_DIRECTORY"
+```
+
+- **Every part is a fresh process with one thread.** It checks the installed wheel, scores its
+  batches, and records the alignment paths and the peak scaling. No two parts share a process,
+  and neither do the two repeats.
+- **Joining refuses anything that is not exactly the plan.** We refuse a part that is missing,
+  repeated, altered or left over from another run, and one that used another wheel, manifest, repeat,
+  device or settings. We require every batch once, and 210 pairs and 420 channels in each repeat.
+- **The joined files are the ones that a single process writes**, byte for byte: the scores, the
+  installation receipt, the calls, the paths and the peak scaling. Readers therefore need no change.
+- **We balance the parts by audio length**, because the time of a batch follows its samples per
+  channel. The longest batch sets the shortest possible run. We use the fewest parts that reach the best
+  balance, at most 16 for each repeat.
+- **We count the CPUs and the memory that this process may use**, including the limits of its
+  container (cgroup v1 or v2), and start no more processes than fit. We allow 2 GiB for each process.
+  `--cpus` and `--parts` set the numbers by hand.
+- **A failure leaves nothing behind.** The first failed part, SIGTERM or SIGHUP stops the other parts,
+  and we delete the output directory that we made.
+
+We split only CPU scoring. On a GPU the samples run in compiled kernels.

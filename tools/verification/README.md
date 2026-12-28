@@ -78,6 +78,14 @@ We use `observe_jit_trace.py` with `verify_wheel.py` to record what eager calls
 and `torch.jit.trace` programs return for the valid and invalid estimates that
 the recipe describes, or what tracing itself raises.
 
+## Listening trials in parts
+
+`odaq_split.py` scores the private listening trials on CPU in several processes and joins the
+results into the files that one process writes. We describe it in
+[the listening study](../../docs/odaq.md#score-in-parts-that-run-side-by-side). For each part, the
+launcher reads the batches from `ZIMT_ODAQ_BATCHES` and writes a receipt with the schema
+`installed-odaq-part-v1`, which names them. A reader of `installed-odaq-v1` refuses that receipt.
+
 ## Real audio that may be shared
 
 We use `observe_fsd50k.py` to record Torch and pinned Google on the
