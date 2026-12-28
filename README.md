@@ -598,8 +598,9 @@ row.
 
 **MEASURED** with `48 kHz` mono clips and PyTorch 2.14.1. The CPU rows come from one rented AMD EPYC (Genoa)
 machine and include the C loops that 0.9.10 adds for scores without gradients. The NVIDIA L4 ran 0.9.9 in
-Modal containers with four CPU threads. 0.9.10 does not change our CUDA kernels. Each row is one run. In an
-earlier run on other L4 hosts, some calls took about a quarter less time. We have no `backward()` row for eight clips, because that batch exceeds our
+Modal containers with four CPU threads. 0.9.10 does not change our CUDA kernels. Each row is one run. In
+three earlier runs on other L4 hosts, first calls took between about half and twice as long, not counting the time to
+load the compiler. We have no `backward()` row for eight clips, because that batch exceeds our
 [gradient limit](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
 
 - **First call:** the first in a new process, without the time to import PyTorch and move the clips. On CUDA it
