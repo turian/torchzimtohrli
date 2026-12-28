@@ -1,4 +1,4 @@
-"""Read the four hosted package receipts for a release main commit."""
+"""Read the hosted package receipt of each Python version for a release main commit."""
 
 import argparse
 import hashlib
@@ -25,6 +25,12 @@ PYTHONS = {
     "CPU on Python 3.12.16": "3.12.16",
     "CPU on Python 3.14.10": "3.14.10",
     "CPU on Python 3.15.2": "3.15.2",
+}
+# The job that builds and installs the archives, for each job above that tests the source.
+# Before the split one job did both under the names above.
+INSTALLED = {
+    name: name.replace("CPU compatibility", "Installed package").replace("CPU on", "Installed package on")
+    for name in PYTHONS
 }
 BUILD = "Build source archive, then wheel from that archive"
 TORCH_215 = "Exercise the installed wheel on Torch 2.15 CPU"
@@ -348,8 +354,8 @@ def _unquote_yaml_value(raw):
     return re.sub(r"\s+#.*$", "", value).strip()
 
 
-def _parse_ci_steps(workflow_text):
-    """Extract ordered (name, if_condition) entries for jobs.cpu.steps from ci.yml."""
+def _parse_ci_steps(workflow_text, job="cpu"):
+    """Extract ordered (name, if_condition) entries for the steps of one job from ci.yml."""
     lines = workflow_text.splitlines()
     state = "root"
     job_indent = None
@@ -393,9 +399,9 @@ def _parse_ci_steps(workflow_text):
                 break
             if job_indent is None:
                 job_indent = indent
-            if indent == job_indent and re.fullmatch(r"cpu:\s*(?:#.*)?", stripped):
-                state = "cpu"
-        elif state == "cpu":
+            if indent == job_indent and re.fullmatch(rf"{job}:\s*(?:#.*)?", stripped):
+                state = "job"
+        elif state == "job":
             if indent <= job_indent:
                 break
             if re.fullmatch(r"steps:\s*(?:#.*)?", stripped):
@@ -406,7 +412,7 @@ def _parse_ci_steps(workflow_text):
                 break
             if step_indent is None:
                 if not stripped.startswith("- "):
-                    raise ValueError("malformed jobs.cpu.steps in ci.yml")
+                    raise ValueError(f"malformed jobs.{job}.steps in ci.yml")
                 step_indent = indent
             if indent == step_indent and stripped.startswith("- "):
                 current = {}
@@ -420,7 +426,7 @@ def _parse_ci_steps(workflow_text):
                 raise ValueError("unexpected indentation in ci.yml steps")
 
     if state != "steps" or not steps:
-        raise ValueError("missing jobs.cpu.steps in ci.yml")
+        raise ValueError(f"missing jobs.{job}.steps in ci.yml")
     named = []
     seen = set()
     for step in steps:
@@ -467,32 +473,37 @@ def _predates_baseline(ref):
 
 
 def workflow_required_steps(workflow_text, *, ref=None):
-    """Derive the exact required qualification steps per Python job from ci.yml."""
-    named_steps = _parse_ci_steps(workflow_text)
+    """Derive the exact required qualification steps per job from ci.yml."""
+    source_steps = _parse_ci_steps(workflow_text)
+    split = re.search(r"^  installed:", workflow_text, re.MULTILINE)
+    package_steps = _parse_ci_steps(workflow_text, "installed") if split else source_steps
     historical = ref is not None and _predates_baseline(ref)
     required = {}
     for job_name, python in PYTHONS.items():
-        steps = tuple(
-            step_name for step_name, cond in named_steps if _step_applies_to_python(cond, python)
+        source, steps = (
+            tuple(step_name for step_name, cond in named if _step_applies_to_python(cond, python))
+            for named in (source_steps, package_steps)
         )
         if BUILD not in steps:
             raise ValueError(f"{job_name}: ci.yml missing required build step {BUILD!r}")
-        if sum(step in INSTALL for step in steps) != 1:
+        if sum(step in INSTALL for step in steps) != 1 or (split and INSTALL.intersection(source)):
             raise ValueError(f"{job_name}: ci.yml must define exactly one installation step")
         if not historical:
             minimum = PRIMARY_MINIMUM if job_name == "CPU compatibility" else ALL_JOBS_MINIMUM
-            missing = minimum.difference(steps)
+            missing = minimum.difference(source, steps)
             if missing:
                 raise ValueError(f"{job_name}: missing qualification steps: {sorted(missing)}")
-        required[job_name] = steps
+        required[job_name] = source
+        if split:
+            required[INSTALLED[job_name]] = steps
     return required
 
 
-def installation_log(job, *, required_steps):
+def check_steps(job, required_steps):
     """Require one successful step per applicable check from the reviewed ci.yml."""
     name = job["name"]
     if job["conclusion"] != "success":
-        raise ValueError(f"{name}: completed installation job required")
+        raise ValueError(f"{name}: completed job required")
 
     def passed(choices):
         matches = [step for step in job["steps"] if step["name"] in choices]
@@ -505,13 +516,19 @@ def installation_log(job, *, required_steps):
 
     if not required_steps or len(set(required_steps)) != len(required_steps):
         raise ValueError(f"{name}: invalid required_steps list")
-    if len(INSTALL.intersection(required_steps)) != 1:
-        raise ValueError(f"{name}: expected exactly one installation step in required_steps")
     for label in required_steps:
         passed({label})
     if CPU_CONTROLS.intersection(required_steps):
         passed(CPU_CONTROLS)
-    install = passed(INSTALL)
+    return passed
+
+
+def installation_log(job, *, required_steps):
+    """Check the steps of a job that installs the archives, and name the log of that step."""
+    name = job["name"]
+    if len(INSTALL.intersection(required_steps)) != 1:
+        raise ValueError(f"{name}: expected exactly one installation step in required_steps")
+    install = check_steps(job, required_steps)(INSTALL)
     return f"{name}/{install['number']}_{install['name']}.txt"
 
 
@@ -544,23 +561,30 @@ def check_run(run, ref):
         raise ValueError(f"{run['html_url']} concluded {run['conclusion']}")
     attempt = f"runs/{run['id']}/attempts/{run['run_attempt']}"
     jobs = json.loads(github(attempt + "/jobs"))
-    if jobs["total_count"] != len(PYTHONS) or sorted(j["name"] for j in jobs["jobs"]) != sorted(PYTHONS):
+    names = sorted(j["name"] for j in jobs["jobs"])
+    if jobs["total_count"] != len(names) or names not in (sorted(PYTHONS), sorted([*PYTHONS, *INSTALLED.values()])):
         raise ValueError("incomplete or unexpected Python job matrix")
     receipts = {}
     lock = source_blob(ref, "uv.lock")
     lock_sha256 = hashlib.sha256(lock).hexdigest()
     required_by_job = workflow_required_steps(source_blob(ref, ".github/workflows/ci.yml").decode(), ref=ref)
+    if names != sorted(required_by_job):
+        raise ValueError("incomplete or unexpected Python job matrix")
     gradient_replay = requires_installed_gradient(ref)
-    torch_215 = TORCH_215 in required_by_job["CPU compatibility"]
+    torch_215 = any(TORCH_215 in steps for steps in required_by_job.values())
+    pythons = PYTHONS | {INSTALLED[name]: python for name, python in PYTHONS.items()}
     with zipfile.ZipFile(io.BytesIO(github(attempt + "/logs"))) as logs:
         for job in jobs["jobs"]:
             name = job["name"]
+            if not INSTALL.intersection(required_by_job[name]):
+                check_steps(job, required_by_job[name])
+                continue
             entry = installation_log(job, required_steps=required_by_job[name])
             receipts[name] = check_manifest(
-                step_log(logs, entry), ref, PYTHONS[name], tie_replay=entry.endswith(f"_{TIE_INSTALL}.txt"),
+                step_log(logs, entry), ref, pythons[name], tie_replay=entry.endswith(f"_{TIE_INSTALL}.txt"),
                 expected_lock_sha256=lock_sha256, gradient_replay=gradient_replay,
             )
-            if name == "CPU compatibility" and torch_215 and ref != TORCH_215_STEP_ONLY:
+            if TORCH_215 in required_by_job[name] and ref != TORCH_215_STEP_ONLY:
                 step, = (s for s in job["steps"] if s["name"] == TORCH_215)
                 log = step_log(logs, f"{name}/{step['number']}_{TORCH_215}.txt")
                 receipts[name]["torch_215"] = check_compatibility(log, ref, receipts[name], lock)

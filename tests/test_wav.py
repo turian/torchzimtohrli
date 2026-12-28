@@ -205,7 +205,7 @@ def test_zero_frame_wav_is_rejected_but_one_silent_frame_scores(tmp_path):
             target.setparams((1, 2, 48_000, 0, "NONE", "not compressed"))
             target.writeframes(bytes(2 * frames))
 
-    with pytest.raises(ValueError, match="expected 1 to 816000 frames"):
+    with pytest.raises(ValueError, match="empty WAV data chunk"):
         score(empty, empty)
     assert 0 <= score(silent, silent).item() <= 1e-6
 
@@ -348,8 +348,8 @@ def test_malformed_and_unsupported_riff_containers_fail_closed(tmp_path):
         ("inconsistent_byte_rate", _build_wav(_pcm16_bytes([0, 0]), channels=1, byte_rate=12_345), r"inconsistent fmt byte_rate"),
         ("odd_bytes_pcm16", _build_wav(b"\x01\x02\x03\x04\x05", channels=2), r"incomplete PCM16 frame"),
         ("even_partial_frame_stereo", _build_wav(b"\x00" * 6, channels=2), r"incomplete PCM16 frame"),
-        ("header_only_0samples", _build_wav(b"", channels=2), r"expected 1 to 816000 frames"),
-        ("over_max_frames", over_max_frames, r"expected 1 to 816000 frames"),
+        ("header_only_0samples", _build_wav(b"", channels=2), r"empty WAV data chunk"),
+        ("over_max_frames", over_max_frames, r"expected at most 816000 frames, got 816001"),
         ("fact_mismatch", _build_wav(_pcm16_bytes([0, 0]), channels=1, fact_samples=99), r"fact chunk declares 99 frames"),
         ("fact_too_low", _build_wav(_pcm16_bytes([0, 0]), channels=1, fact_samples=1), r"fact chunk declares 1 frames"),
     ]
@@ -362,6 +362,10 @@ def test_malformed_and_unsupported_riff_containers_fail_closed(tmp_path):
         bad_path.write_bytes(payload)
         with pytest.raises(ValueError, match=pattern):
             read_pcm16(bad_path)
+
+    longest_path = tmp_path / "longest.wav"
+    longest_path.write_bytes(_build_wav(bytes(816_000 * 2), channels=1))
+    assert read_pcm16(longest_path).shape[-1] == 816_000
 
     # Exercise the CLI __main__ entrypoint on a corrupt witness without spawning a subprocess.
     sentinel_path = tmp_path / "riff_sentinel_u32max.wav"

@@ -104,12 +104,36 @@ def _unwrap_cache_call(node: ast.AST, aliases: dict[str, str]) -> str | None:
     return None if target is None else target.rsplit(".", 1)[-1]
 
 
-def _normalizes_before(fn: ast.AST | None, lineno: int) -> bool:
-    return fn is not None and any(
-        isinstance(sub, ast.Call)
-        and (_dotted_name(sub.func) or "").rsplit(".", 1)[-1] == "_normalize_device"
-        and sub.lineno <= lineno
-        for sub in ast.walk(fn)
+def _is_normalize_call(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and (_dotted_name(node.func) or "").rsplit(".", 1)[-1] == "_normalize_device"
+
+
+def _normalized_names(fn: ast.AST, lineno: int) -> set[str]:
+    """Return the names that hold a normalized device, or a key made from one, before this line."""
+    raw = _device_params(fn)
+    found: set[str] = set()
+    assigned = [n for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.lineno < lineno]
+    for node in sorted(assigned, key=lambda n: n.lineno):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        names = {t.id for t in targets if isinstance(t, ast.Name)}
+        parts = {e.id for e in getattr(node.value, "elts", ()) if isinstance(e, ast.Name)}
+        clean = _is_normalize_call(node.value) or (parts & found and not parts & (raw - found))
+        found = found | names if clean else found - names
+    return found
+
+
+def _device_index(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
+    params = [arg.arg for arg in (*fn.args.posonlyargs, *fn.args.args)]
+    devices = _device_params(fn)
+    return next((i for i, name in enumerate(params) if name in devices), len(params))
+
+
+def _passes_normalized(call: ast.Call, index: int, fn: ast.AST | None) -> bool:
+    """Whether a call to a private cache passes a name that holds a normalized device."""
+    passed = call.args[index:index + 1] or [kw.value for kw in call.keywords if kw.arg == "device"]
+    return (
+        fn is not None and bool(passed) and isinstance(passed[0], ast.Name)
+        and passed[0].id in _normalized_names(fn, call.lineno)
     )
 
 
@@ -119,7 +143,7 @@ def _raw_device_key_line(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int | No
 
     def is_raw(node: ast.AST) -> bool:
         if isinstance(node, ast.Name):
-            return node.id in raw
+            return node.id in raw and node.id not in _normalized_names(fn, node.lineno)
         return isinstance(node, ast.Tuple) and any(is_raw(e) for e in node.elts)
 
     for node in ast.walk(fn):
@@ -141,8 +165,7 @@ def _raw_device_key_line(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int | No
             continue
         name = (_dotted_name(table) or "").lower()
         if ("cache" in name or "locks" in name) and is_raw(key):
-            if not _normalizes_before(fn, node.lineno):
-                lines.append(node.lineno)
+            lines.append(node.lineno)
     return min(lines, default=None)
 
 
@@ -159,7 +182,7 @@ def scan_source_for_multigpu_hazards(source: str, filename: str = "<string>") ->
     fns = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
 
     # Private caches keyed by a raw device: callers must normalize the device first.
-    private_device_caches: set[str] = set()
+    private_device_caches: dict[str, int] = {}  # name -> position of the device argument
 
     # Dict caches keyed by a device parameter.
     for fn in fns:
@@ -168,7 +191,7 @@ def scan_source_for_multigpu_hazards(source: str, filename: str = "<string>") ->
         if lineno is None:
             continue
         if name.startswith("_"):
-            private_device_caches.add(name)
+            private_device_caches[name] = _device_index(fn)
         else:
             report("unnormalized-device-cache", lineno,
                    f"{name!r} keys a dict cache by an un-normalized torch.device")
@@ -182,10 +205,11 @@ def scan_source_for_multigpu_hazards(source: str, filename: str = "<string>") ->
                 stored[node.value] = target.rsplit(".", 1)[-1]
     for node in ast.walk(tree):
         wrapped = _unwrap_cache_call(node, aliases)
-        if not any(f.name == wrapped and _device_params(f) for f in fns):
+        takes_device = [f for f in fns if f.name == wrapped and _device_params(f)]
+        if not takes_device:
             continue
         if stored.get(node, "").startswith("_"):
-            private_device_caches.add(stored[node])
+            private_device_caches[stored[node]] = _device_index(takes_device[0])
         else:
             report("unnormalized-device-cache", node.lineno,
                    f"public or unnamed cache wraps device-taking {wrapped!r} "
@@ -280,14 +304,14 @@ def scan_source_for_multigpu_hazards(source: str, filename: str = "<string>") ->
                     report("hard-coded-device", node.lineno,
                            f"torch.cuda.device({index.value}) pins one GPU")
 
-            # Rule 5: Calls to a private device cache must normalize first, or pass the
+            # Rule 5: Calls to a private device cache must pass a normalized device, or pass the
             # obligation on to their own callers by being such a cache themselves.
             if last in private_device_caches and not (
                 enclosing is not None and enclosing.name in private_device_caches
             ):
-                if not _normalizes_before(enclosing, node.lineno):
+                if not _passes_normalized(node, private_device_caches[last], enclosing):
                     report("unnormalized-device-cache", node.lineno,
-                           f"call to device cache {last!r} without prior _normalize_device()")
+                           f"call to device cache {last!r} passes an un-normalized device")
 
             self.generic_visit(node)
 
@@ -412,6 +436,27 @@ _CACHE = "unnormalized-device-cache"
                    "public = functools.cache(_probe)\n"
                    "class A:\n    def _probe(self):\n        return 1\n"),
         ([_CACHE], "_cache = {}\ndef probe(device):\n    _cache[device] = 1\n"),
+        # Normalizing into another name leaves the raw device as the key.
+        ([_CACHE], "_cache = {}\ndef probe(device):\n    fixed = _normalize_device(device)\n"
+                   "    _cache[device] = 1\n    return fixed\n"),
+        ([_CACHE], "_cache = {}\ndef probe(device):\n    key = (device, 1)\n"
+                   "    device = _normalize_device(device)\n    _cache[key] = device\n"),
+        ([], "_cache = {}\ndef probe(device):\n    device = _normalize_device(device)\n"
+             "    key = (device, 1)\n    _cache[key] = 1\n"),
+        ([_CACHE], "_cache = {}\ndef probe(device, raw_device):\n    device = _normalize_device(device)\n"
+                   "    device = raw_device\n    _cache[device] = 1\n"),
+        # So does passing the raw device to a private cache, or normalizing it too late.
+        ([_CACHE], "_cache = {}\ndef _probe(size, device):\n    return _cache.get(device)\n"
+                   "def f(device):\n    fixed = _normalize_device(device)\n    return _probe(fixed, device)\n"),
+        ([_CACHE], "_cache = {}\ndef _probe(device):\n    return _cache.get(device)\n"
+                   "def f(device):\n    found = _probe(device)\n    device = _normalize_device(device)\n"
+                   "    return found, device\n"),
+        ([_CACHE], "_cache = {}\ndef _probe(key: tuple[torch.device, int]):\n    return _cache.get(key)\n"
+                   "def f(device, other):\n    fixed = _normalize_device(other)\n"
+                   "    key = (fixed, device)\n    return _probe(key)\n"),
+        ([], "_cache = {}\ndef _probe(key: tuple[torch.device, int]):\n    return _cache.get(key)\n"
+             "def f(device):\n    fixed = _normalize_device(device)\n    key = (fixed, 1)\n"
+             "    return _probe(key)\n"),
         ([_CACHE], "_cache = {}\ndef probe(device, walk):\n    key = (device, walk)\n"
                    "    return _cache.get(key)\n"),
         ([_CACHE], "_cache = {}\ndef _probe(device):\n    return _cache.get(device)\n"
@@ -474,6 +519,50 @@ def test_replay_clone_keeps_layout_and_shared_storage():
     assert len(shared) == 1 and base.untyped_storage().data_ptr() not in shared
     a.zero_()
     assert b[3].item() == 0 and base[3].item() == 3
+
+
+def test_replay_keys_separate_a_bare_device_and_undefined_gradients():
+    audit = _load_audit()
+
+    def key(device):
+        return audit._signature("aten.zeros.default", ([2],), {"device": device})
+
+    # A bare "cuda" means the current device, so an indexed call must not stand in for it.
+    assert key(torch.device("cuda")) != key(torch.device("cuda", 1))
+    assert key(torch.device("cuda", 0)) == key(torch.device("cuda", 1))
+
+    # Double backward passes a tensor without storage for an undefined gradient.
+    zero = torch._efficientzerotensor((2, 3), dtype=torch.float64)
+    ones = torch.ones(2, 3, dtype=torch.float64)
+    assert audit._signature("aten.neg.default", (zero,), {}) != audit._signature("aten.neg.default", (ones,), {})
+    wide = torch._efficientzerotensor((3, 2), dtype=torch.float64)
+    assert audit._signature("aten.neg.default", (zero,), {}) != audit._signature("aten.neg.default", (wide,), {})
+    (copy,), _ = audit._clone_call((zero,), {})
+    assert torch.equal(copy, torch.zeros_like(ones)) and not copy._is_zerotensor()
+    assert copy.dtype == torch.float64
+
+
+def test_profiler_ops_accept_helpers_but_only_the_engine_may_write_in_place():
+    audit = _load_audit()
+    engine = SimpleNamespace(name="autograd::engine::evaluate_function: SomeBackward0", cpu_parent=None)
+    node = SimpleNamespace(name="SomeBackward0", cpu_parent=engine)
+    caller = SimpleNamespace(name="caller", cpu_parent=None)
+
+    def missed(name, parent):
+        event = SimpleNamespace(name=name, cpu_parent=parent)
+        return audit._unrecorded_profiler_ops([event], set(audit._BACKWARD_IN_PLACE))
+
+    for name in ("as_strided", "empty", "to", "detach_", "reshape", "_reshape_alias"):
+        assert missed(f"aten::{name}", None) == [], name
+    assert missed("aten::gather", None) == ["aten::gather"]
+    for name, _ in audit._BACKWARD_IN_PLACE.values():
+        assert missed(f"aten::{name}", node) == [], name
+        for parent in (None, caller):
+            assert missed(f"aten::{name}", parent) == [f"aten::{name}"], name
+    # The engine accumulates gradients itself, so an add_ inside a backward node is ordinary.
+    assert missed("aten::add_", engine) == []
+    for parent in (None, caller, node):
+        assert missed("aten::add_", parent) == ["aten::add_"]
 
 
 def test_profiler_ops_are_all_recorded_by_the_dispatch_census():
