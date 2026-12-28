@@ -28,7 +28,7 @@ def _format_chunk_id(chunk_id: bytes) -> str:
     return "0x" + chunk_id.hex()
 
 
-def _read_regular_bytes(path: Path) -> bytes:
+def _read_regular_bytes(path: Path | str) -> bytes:
     """Read raw bytes from a regular, non-symlink file without following a final symlink.
 
     Windows lacks O_NOFOLLOW, so only os.lstat rejects a symlink there.
@@ -70,25 +70,25 @@ def _read_regular_bytes(path: Path) -> bytes:
     return raw
 
 
-def read_pcm16(path: Path | str) -> torch.Tensor:
-    wav_path = Path(path)
-    raw = _read_regular_bytes(wav_path)
+def _read_pcm16_samples(path: Path | str) -> tuple[array, int]:
+    """Return the interleaved samples and the channel count, or refuse the file."""
+    raw = _read_regular_bytes(path)
     size = len(raw)
     if size == 0:
-        raise ValueError(f"{wav_path}: empty WAV file")
+        raise ValueError(f"{path}: empty WAV file")
     if size < 12:
-        raise ValueError(f"{wav_path}: truncated RIFF/WAVE header ({size} bytes < 12)")
+        raise ValueError(f"{path}: truncated RIFF/WAVE header ({size} bytes < 12)")
     if raw[0:4] != b"RIFF":
-        raise ValueError(f"{wav_path}: invalid RIFF header")
+        raise ValueError(f"{path}: invalid RIFF header")
     (riff_size,) = struct.unpack_from("<I", raw, 4)
     if riff_size == _SENTINEL_SIZE:
-        raise ValueError(f"{wav_path}: 0xFFFFFFFF sentinel size in RIFF header")
+        raise ValueError(f"{path}: 0xFFFFFFFF sentinel size in RIFF header")
     if raw[8:12] != b"WAVE":
-        raise ValueError(f"{wav_path}: invalid WAVE header")
+        raise ValueError(f"{path}: invalid WAVE header")
     declared_total = riff_size + 8
     if declared_total != size:
         raise ValueError(
-            f"{wav_path}: RIFF size mismatch (header declares {declared_total} bytes, file has {size})"
+            f"{path}: RIFF size mismatch (header declares {declared_total} bytes, file has {size})"
         )
 
     view = memoryview(raw)
@@ -98,17 +98,17 @@ def read_pcm16(path: Path | str) -> torch.Tensor:
     fact_samples: int | None = None
     while offset < size:
         if size - offset < 8:
-            raise ValueError(f"{wav_path}: truncated chunk header at byte {offset}")
+            raise ValueError(f"{path}: truncated chunk header at byte {offset}")
         chunk_id = raw[offset : offset + 4]
         chunk_name = _format_chunk_id(chunk_id)
         (chunk_size,) = struct.unpack_from("<I", raw, offset + 4)
         if chunk_size == _SENTINEL_SIZE:
-            raise ValueError(f"{wav_path}: 0xFFFFFFFF sentinel size in {chunk_name} chunk")
+            raise ValueError(f"{path}: 0xFFFFFFFF sentinel size in {chunk_name} chunk")
         payload_start = offset + 8
         available = size - payload_start
         if chunk_size > available:
             raise ValueError(
-                f"{wav_path}: truncated {chunk_name} chunk (declares {chunk_size} bytes, {available} available)"
+                f"{path}: truncated {chunk_name} chunk (declares {chunk_size} bytes, {available} available)"
             )
         payload_end = payload_start + chunk_size
         payload = view[payload_start:payload_end]
@@ -116,12 +116,12 @@ def read_pcm16(path: Path | str) -> torch.Tensor:
         if chunk_size % 2 == 1:
             if payload_end >= size:
                 raise ValueError(
-                    f"{wav_path}: missing RIFF pad byte after odd-sized {chunk_name} chunk"
+                    f"{path}: missing RIFF pad byte after odd-sized {chunk_name} chunk"
                 )
             pad = raw[payload_end]
             if pad != 0:
                 raise ValueError(
-                    f"{wav_path}: non-zero RIFF pad byte 0x{pad:02x} after odd-sized {chunk_name} chunk"
+                    f"{path}: non-zero RIFF pad byte 0x{pad:02x} after odd-sized {chunk_name} chunk"
                 )
             offset = payload_end + 1
         else:
@@ -129,9 +129,9 @@ def read_pcm16(path: Path | str) -> torch.Tensor:
 
         if chunk_id == b"fmt ":
             if fmt is not None:
-                raise ValueError(f"{wav_path}: duplicate fmt chunk")
+                raise ValueError(f"{path}: duplicate fmt chunk")
             if chunk_size < 16:
-                raise ValueError(f"{wav_path}: invalid fmt chunk size {chunk_size}")
+                raise ValueError(f"{path}: invalid fmt chunk size {chunk_size}")
             format_tag, channels, sample_rate, byte_rate, block_align, bits_per_sample = (
                 struct.unpack_from("<HHIIHH", payload, 0)
             )
@@ -139,66 +139,74 @@ def read_pcm16(path: Path | str) -> torch.Tensor:
                 # The channel mask (bytes 20 to 24) only assigns speaker positions. It changes
                 # neither the samples nor their order, so any value is accepted.
                 if chunk_size != 40 or struct.unpack_from("<H", payload, 16)[0] != 22:
-                    raise ValueError(f"{wav_path}: invalid extensible fmt chunk")
+                    raise ValueError(f"{path}: invalid extensible fmt chunk")
                 if payload[24:40] == _PCM_SUBFORMAT:
                     if struct.unpack_from("<H", payload, 18)[0] != bits_per_sample:
-                        raise ValueError(f"{wav_path}: valid bits differ from the sample size")
+                        raise ValueError(f"{path}: valid bits differ from the sample size")
                     format_tag = _WAVE_FORMAT_PCM
             elif format_tag == _WAVE_FORMAT_PCM and chunk_size not in (16, 18):
-                raise ValueError(f"{wav_path}: invalid fmt chunk size {chunk_size}")
+                raise ValueError(f"{path}: invalid fmt chunk size {chunk_size}")
             if format_tag != _WAVE_FORMAT_PCM or channels not in (1, 2) or bits_per_sample != 16:
-                raise ValueError(f"{wav_path}: expected uncompressed mono or stereo PCM16")
+                raise ValueError(f"{path}: expected uncompressed mono or stereo PCM16")
             if sample_rate != _SAMPLE_RATE:
-                raise ValueError(f"{wav_path}: expected 48000 Hz")
+                raise ValueError(f"{path}: expected {_SAMPLE_RATE} Hz")
             if chunk_size == 18 and struct.unpack_from("<H", payload, 16)[0] != 0:
-                raise ValueError(f"{wav_path}: non-zero cbSize in PCM fmt chunk")
+                raise ValueError(f"{path}: non-zero cbSize in PCM fmt chunk")
             expected_block_align = channels * 2
             if block_align != expected_block_align:
                 raise ValueError(
-                    f"{wav_path}: inconsistent fmt block_align {block_align} (expected {expected_block_align})"
+                    f"{path}: inconsistent fmt block_align {block_align} (expected {expected_block_align})"
                 )
             expected_byte_rate = sample_rate * expected_block_align
             if byte_rate != expected_byte_rate:
                 raise ValueError(
-                    f"{wav_path}: inconsistent fmt byte_rate {byte_rate} (expected {expected_byte_rate})"
+                    f"{path}: inconsistent fmt byte_rate {byte_rate} (expected {expected_byte_rate})"
                 )
             fmt = (channels, block_align)
         elif chunk_id == b"data":
             if fmt is None:
-                raise ValueError(f"{wav_path}: data chunk appeared before fmt chunk")
+                raise ValueError(f"{path}: data chunk appeared before fmt chunk")
             if data is not None:
-                raise ValueError(f"{wav_path}: duplicate data chunk")
+                raise ValueError(f"{path}: duplicate data chunk")
             data = payload
         elif chunk_id == b"fact":
             if fact_samples is not None:
-                raise ValueError(f"{wav_path}: duplicate fact chunk")
+                raise ValueError(f"{path}: duplicate fact chunk")
             if chunk_size < 4:
                 raise ValueError(
-                    f"{wav_path}: truncated fact chunk (declares {chunk_size} bytes, need 4)"
+                    f"{path}: truncated fact chunk (declares {chunk_size} bytes, need 4)"
                 )
             (fact_samples,) = struct.unpack_from("<I", payload, 0)
 
     if fmt is None:
-        raise ValueError(f"{wav_path}: missing fmt chunk")
+        raise ValueError(f"{path}: missing fmt chunk")
     if data is None:
-        raise ValueError(f"{wav_path}: missing data chunk")
+        raise ValueError(f"{path}: missing data chunk")
     channels, block_align = fmt
     if len(data) % block_align != 0:
         raise ValueError(
-            f"{wav_path}: incomplete PCM16 frame (data length {len(data)} not divisible by block_align {block_align})"
+            f"{path}: incomplete PCM16 frame (data length {len(data)} not divisible by block_align {block_align})"
         )
     frames = len(data) // block_align
-    if not 1 <= frames <= _MAX_FRAMES:
-        raise ValueError(f"{wav_path}: expected 1 to {_MAX_FRAMES} frames, got {frames}")
+    if frames == 0:
+        raise ValueError(f"{path}: empty WAV data chunk (0 samples)")
     if fact_samples is not None and fact_samples != frames:
         raise ValueError(
-            f"{wav_path}: fact chunk declares {fact_samples} frames, data chunk has {frames}"
+            f"{path}: fact chunk declares {fact_samples} frames, data chunk has {frames}"
         )
 
     samples = array("h")
     samples.frombytes(data)
     if sys.byteorder != "little":
         samples.byteswap()
+    return samples, channels
+
+
+def read_pcm16(path: Path | str) -> torch.Tensor:
+    samples, channels = _read_pcm16_samples(path)
+    frames = len(samples) // channels
+    if frames > _MAX_FRAMES:
+        raise ValueError(f"{path}: expected at most {_MAX_FRAMES} frames, got {frames}")
     return torch.tensor(samples, dtype=torch.float32).reshape(frames, channels).T / 32768
 
 

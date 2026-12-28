@@ -86,7 +86,9 @@ python3 scripts/release.py --ref "$SHA"
 ```
 
 We require one successful installation step and one successful 31-sample
-CPU control step per job. We recognize the recorded names before and after
+CPU control step per Python version. The first runs in the job that installs
+the package and the second in the job that tests the source. Older commits ran
+both in one job, and we read either layout. We recognize the recorded names before and after
 the [cosine sensitivity check](cpu-witness.md) was added. An earlier run
 provides evidence only for the controls it executed. We derive the applicable
 steps from the reviewed workflow and require the [minimum set](../scripts/release.py)

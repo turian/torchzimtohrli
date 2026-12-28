@@ -584,6 +584,19 @@ def test_inventory_enforces_setup_uv_checksum_and_case_insensitive_pin_alignment
     with pytest.raises(SystemExit, match="checksum"):
         dependencies.inventory(missing_checksum_repo)
 
+    for version in ({}, {"version": 0.13}):
+        repo = build_repo(
+            {
+                "ci.yml": ci_workflow(
+                    SETUP_UV_REF,
+                    {"checksum": VALID_CHECKSUM_A, **version},
+                    f"actions/checkout@{checkout_sha_a}",
+                )
+            }
+        )
+        with pytest.raises(SystemExit, match="Missing setup-uv version"):
+            dependencies.inventory(repo)
+
     # Planted uppercase action name controls through inventory().
     upper_good_repo = build_repo(
         {
@@ -1033,6 +1046,9 @@ def test_package_build_without_the_locked_backend_fails():
         with pytest.raises(SystemExit, match="enable-cache: false"):
             dependencies.check_package_build(workflow(good, before=before))
             pytest.fail(case)
+    for extra, before in (({"source": {"steps": [{"uses": setup}]}}, (off,)), ({"source": {"steps": [off]}}, ())):
+        with pytest.raises(SystemExit, match="enable-cache: false"):
+            dependencies.check_package_build(workflow(good, extra, before=before))
 
 
 def _fake_github(monkeypatch, pages):
@@ -1064,7 +1080,7 @@ def test_redirected_requests_do_not_carry_the_token(monkeypatch, target):
         FIRST_TAGS: (302, [("Location", target)], b""),
         target: (200, [], b"[]"),
     })
-    assert dependencies._github_tags("org/action") == []
+    assert dependencies.github_tags("org/action") == []
     assert [url for url, _ in sent] == [FIRST_TAGS, target]
     assert sent[0][1]["Authorization"] == "Bearer placeholder"
     assert "Authorization" not in sent[1][1]
@@ -1079,19 +1095,19 @@ def test_tag_pages_are_followed_with_the_token(monkeypatch):
     second = "https://api.github.com/repositories/1/tags?per_page=100&page=2"
     monkeypatch.setenv("GH_TOKEN", "placeholder")
     sent = _fake_github(monkeypatch, {FIRST_TAGS: _tags_page("v2", second), second: _tags_page("v1")})
-    assert dependencies._github_tags("org/action") == [{"name": "v2"}, {"name": "v1"}]
+    assert dependencies.github_tags("org/action") == [{"name": "v2"}, {"name": "v1"}]
     assert [(url, headers["Authorization"]) for url, headers in sent] == [
         (FIRST_TAGS, "Bearer placeholder"), (second, "Bearer placeholder")]
 
 
 @pytest.mark.parametrize("link,message", [
-    ("https://elsewhere.invalid/tags", "Unexpected GitHub pagination URL"),
-    (FIRST_TAGS, "Repeated GitHub pagination URL"),
+    ("https://elsewhere.invalid/tags", "Unexpected pagination URL"),
+    (FIRST_TAGS, "Pagination loop"),
 ])
 def test_tag_pagination_rejects_other_hosts_and_loops(monkeypatch, link, message):
     sent = _fake_github(monkeypatch, {FIRST_TAGS: _tags_page("v2", link)})
     with pytest.raises(SystemExit, match=message):
-        dependencies._github_tags("org/action")
+        dependencies.github_tags("org/action")
     assert [url for url, _ in sent] == [FIRST_TAGS]
 
 
@@ -1101,6 +1117,7 @@ _LAUNCHER = '# /// script\n# dependencies = ["modal==1.7.0"]\n# ///\nimport moda
 @pytest.mark.parametrize("command", [
     """cmd = "pip3.12 --version; " + "pip-3.12 install " + " ".join(PACKAGES) + "; echo " + state""",
     """cmd = ["/usr/bin/pip3.12"] + ["--version"]""",
+    'cmd = "pip " + verb + "; echo install " + extra',
     'cmd = "pip install --require-hashes -r /tmp/pyohrli/requirements.lock"',
     'cmd = "pip install --no-deps /tmp/wheel/torchzimtohrli-*.whl"',
 ])
@@ -1124,6 +1141,15 @@ def test_declared_versioned_and_concatenated_pip_commands_pass(command):
     ('cmd = f"pip install " + extra', "inline pip-install package"),
     ('cmd = "pip install " + " ".join(PACKAGES) + " extra"', "inline pip-install package"),
     ('cmd = "pip install " + " ".join(PACKAGES) + extra', "inline pip-install package"),
+    ('cmd = "pip " + verb + " install " + extra', "inline pip-install package"),
+    ('cmd = f"pip {options} install {extra}"', "inline pip-install package"),
+    ('cmd = "pip --quiet install extra==2"', "inline pip-install package"),
+    ('cmd = "pip3.13t install extra==2"', "inline pip-install package"),
+    ('cmd = "pip.exe install extra==2"', "inline pip-install package"),
+    ('cmd = f"pip install{flag} {package}  # install"', "inline pip-install package"),
+    ('cmd = "pip install " + other.join(PACKAGES)', "pip-install expression"),
+    ('cmd = ["pip3.13t", "install", extra]', "pip-install argv"),
+    (r'cmd = ["C:\\Python\\Scripts\\pip.exe", "install", extra]', "pip-install argv"),
 ])
 def test_versioned_and_concatenated_pip_commands_fail(command, message):
     with pytest.raises(SystemExit, match=message):

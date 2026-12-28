@@ -48,7 +48,9 @@ We pin the uv installer to 0.13.10 and the
 We pin Torch separately for Python 3.15. The [lock](../uv.lock) holds
 TorchMetrics at 1.9.0.
 We run the same source suite, package build and offline installation checks
-for both formats in every job on GitHub-hosted Ubuntu 24.04 x86-64.
+for both formats on every listed version on GitHub-hosted Ubuntu 24.04 x86-64.
+One job tests the source. A second job builds and installs the archives at the
+same time.
 
 | CPython | Pull request | Merged main |
 | --- | --- | --- |
@@ -57,8 +59,8 @@ for both formats in every job on GitHub-hosted Ubuntu 24.04 x86-64.
 | 3.14.10 | | Yes |
 | 3.15.2 | Yes | Yes |
 
-We keep the primary job name `CPU compatibility` stable across patch
-updates. We check and print the actual interpreter, Torch and TorchMetrics
+We keep the primary job names `CPU compatibility` for the source and
+`Installed package` for the archives stable across patch updates. We check and print the actual interpreter, Torch and TorchMetrics
 versions before testing.
 
 The [lock](../uv.lock) covers Linux x86-64 and macOS arm64 on CPython `>=3.12`

@@ -116,9 +116,9 @@ jobs:
           PYTHON
           # A rank test in any other file would run beside the other suite.
           # tests/test_dist.py only names the example, as one the archives do not run.
-          # tests/test_shared_with_torch2fmodel.py only names the observer, to hash its code.
+          # tests/test_shared_with_torch2fmodel.py only names the example and the observer, to hash their code.
           found="$({ grep -lE 'init_process_group|torch\.multiprocessing|mp\.spawn|observe_metric_dist_sync' tests/test_*.py | grep -vx tests/test_shared_with_torch2fmodel.py
-                     grep -l 'distributed_eval\.py' tests/test_*.py | grep -vx tests/test_dist.py
+                     grep -l 'distributed_eval\.py' tests/test_*.py | grep -vxE 'tests/test_(dist|shared_with_torch2fmodel)\.py'
                    } | sort -u | paste -sd' ')"
           if [[ "$found" != "$RANK_FILE $RANK_OBSERVER ${RANK_TEST%%::*}" ]]; then
             echo "Run the tests that start ranks alone; files that mention ranks: $found" >&2
@@ -164,6 +164,59 @@ jobs:
         run: |
           uv run --locked --offline --no-sync python -m pytest -q -s \
             tests/test_recurrence.py::test_supplied_drive_records_drift_without_a_release_tolerance
+      - name: Check that the tests left the checkout clean
+        run: test -z "$(git status --porcelain)"
+      - name: Record the two public 31-sample CPU controls and cosine sensitivity
+        env:
+          TORCHZIMTOHRLI_CPU_WITNESS: "1"
+        run: |
+          uv run --locked --offline --no-sync python -m pytest -q -s \
+            tests/test_cpu_witness.py::test_cpu_witness \
+            tests/test_coefficient_sensitivity.py::test_one_ulp_cosine_sensitivity
+      - name: Record the saved-for-backward storage of the stereo batch
+        run: |
+          uv run --locked --offline --no-sync python -m pytest -q -s tests/test_memory_budget.py
+
+  # The archives, built and installed. The job above tests the source at the same time.
+  installed:
+    name: ${{ startsWith(matrix.python, '3.13.') && 'Installed package' || format('Installed package on Python {0}', matrix.python) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(github.event_name == 'push' && '["3.13.18","3.12.16","3.14.10","3.15.2"]' || '["3.13.18","3.15.2"]') }}
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.10"
+          checksum: bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
+          # This job builds the package, and uv does not recheck a backend unpacked in a restored cache.
+          enable-cache: false
+      - name: Stage pinned Python and dependencies
+        run: |
+          uv python install "$UV_PYTHON"
+          uv sync --locked --extra metrics
+          uv run --locked --offline --no-sync python -I - <<'PYTHON'
+          import os
+          import platform
+          from importlib.metadata import version
+
+          actual = platform.python_version(), version("torch"), version("torchmetrics")
+          python = os.environ["UV_PYTHON"]
+          expected = python, "2.15.0+cpu" if python == "3.15.2" else "2.14.1+cpu", "1.9.0"
+          print("Python, Torch, TorchMetrics", actual)
+          if actual != expected:
+              raise SystemExit(f"Expected {expected}")
+          PYTHON
       - name: Build source archive, then wheel from that archive
         run: |
           test -z "$(git status --porcelain)"
@@ -182,16 +235,6 @@ jobs:
             UV_CACHE_DIR="$(uv cache dir)" UV_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
             uv run --locked --offline --no-sync python -I tools/check_dist.py 2>&1 | tee "$RUNNER_TEMP/installed.log"
           echo "manifest=$(sha256sum dist/manifest.json | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
-      - name: Record the two public 31-sample CPU controls and cosine sensitivity
-        env:
-          TORCHZIMTOHRLI_CPU_WITNESS: "1"
-        run: |
-          uv run --locked --offline --no-sync python -m pytest -q -s \
-            tests/test_cpu_witness.py::test_cpu_witness \
-            tests/test_coefficient_sensitivity.py::test_one_ulp_cosine_sensitivity
-      - name: Record the saved-for-backward storage of the stereo batch
-        run: |
-          uv run --locked --offline --no-sync python -m pytest -q -s tests/test_memory_budget.py
       - name: Exercise the installed wheel on Torch 2.15 CPU
         if: matrix.python == '3.13.18'
         env:

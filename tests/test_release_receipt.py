@@ -73,13 +73,13 @@ class ReleaseReceiptTest(unittest.TestCase):
     def test_required_steps_match_the_checked_in_workflow(self):
         path = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
         # Use the workflow's literal step labels so an unhandled rename fails in CI.
-        steps = [
-            {"name": line.strip().removeprefix("- name: "), "number": number, "conclusion": "success"}
-            for number, line in enumerate(path.read_text().splitlines(), 1)
-            if line.strip().startswith("- name: ")
-        ]
+        # Read both jobs as one, so the step that stages Python counts once.
+        labels = dict.fromkeys(line.strip().removeprefix("- name: ") for line in path.read_text().splitlines()
+                               if line.strip().startswith("- name: "))
+        steps = [{"name": name, "number": number, "conclusion": "success"} for number, name in enumerate(labels, 1)]
         job = {"name": "CPU compatibility", "conclusion": "success", "steps": steps}
-        required = release.workflow_required_steps(path.read_text())[job["name"]]
+        required_by_job = release.workflow_required_steps(path.read_text())
+        required = tuple(dict.fromkeys(required_by_job[job["name"]] + required_by_job["Installed package"]))
 
         def check(entries):
             return release.installation_log(job | {"steps": entries}, required_steps=required)
