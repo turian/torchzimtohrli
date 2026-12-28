@@ -53,8 +53,20 @@ def measure(args):
     estimate = 0.75 * target + 0.05 * torch.rand(shape, generator=make)
     target, estimate = target.to(args.device), estimate.to(args.device)
 
+    given = []
+
+    def keep(changed):
+        given[:] = [changed]
+        if changed.requires_grad:
+            changed.retain_grad()
+
+    if args.mode == "loss":
+        keep = torch.compiler.disable(keep)
+
     def loss(estimate, target):
-        return scorer(preds=torch.tanh(1.1 * estimate), target=target).mean()
+        changed = torch.tanh(1.1 * estimate)
+        keep(changed)
+        return scorer(preds=changed, target=target).mean()
 
     def plain(estimate, target):
         return scorer(preds=estimate, target=target).mean()
@@ -79,7 +91,7 @@ def measure(args):
             torch.cuda.synchronize()
         return time.perf_counter() - start, value.detach(), x.grad
 
-    first, value, grad = step(call)
+    first = step(call)[0]
     later = [step(call)[0] for _ in range(args.repeats)]
     graphs = 0
     if "torch._dynamo" in sys.modules:
@@ -87,15 +99,25 @@ def measure(args):
     # torch.compile must compile our caller's code, and only that.
     if bool(graphs) != (args.mode == "loss"):
         raise SystemExit(f"FAIL {args.mode} compiled {graphs} graphs")
-    _, expected, expected_grad = step(loss if args.mode == "loss" else plain)
+    # Compiled code may round its own tanh differently. Our score of that estimate must not change.
+    _, value, grad = step(call)
+    same_input = estimate
+    if args.mode == "loss":
+        same_input, grad = given[0].detach().clone(), given[0].grad
+    x = same_input.clone().requires_grad_(args.backward)
+    expected = plain(x, target)
+    if args.backward:
+        expected.backward()
+    if not torch.equal(value, expected) or (args.backward and not torch.equal(grad, x.grad)):
+        raise SystemExit(f"FAIL {args.mode} changed our score or its gradient")
+    eager = step(loss if args.mode == "loss" else plain)[1]
     return dict(
         package=package, version=importlib.metadata.version(package), mode=args.mode,
         device=torch.cuda.get_device_name() if args.device == "cuda" else "cpu",
         threads=args.threads, batch=args.batch, seconds=args.seconds, backward=args.backward,
         backend=args.backend, first_ms=1e3 * first, later_ms=1e3 * statistics.median(later),
         later_range_ms=[1e3 * min(later), 1e3 * max(later)], compiled_graphs=graphs,
-        value_difference=(value - expected).abs().item(),
-        same_gradient=torch.equal(grad, expected_grad) if args.backward else None,
+        difference_from_eager_loss=(value - eager).abs().item(),
         torch=torch.__version__, python=platform.python_version(),
     )
 

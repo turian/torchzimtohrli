@@ -17,5 +17,5 @@ def test_each_mode_reports_a_first_and_a_later_call():
         ("plain", "empty cache"), ("scorer", "empty cache"), ("loss", "empty cache"), ("loss", "kept cache")]
     for row in rows:
         assert row["first_ms"] > 0 and row["later_ms"] > 0
-        assert row["value_difference"] == 0 and row["same_gradient"] is True
+        assert row["difference_from_eager_loss"] == 0
         assert bool(row["compiled_graphs"]) == (row["mode"] == "loss")
