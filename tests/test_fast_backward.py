@@ -902,6 +902,23 @@ def test_both_passes_of_a_cuda_checkpoint_would_record(context_fn):
     assert chosen == [(False, False)] * 2
 
 
+def test_only_first_order_reverse_mode_takes_an_adjoint():
+    from torchzimtohrli import _cuda_fused
+
+    def routes(x):
+        return _resonator._records_operations(x), _resonator._plain_reverse(x), _cuda_fused.reverse_only(x)
+
+    x = torch.ones(3, requires_grad=True)
+    assert routes(x) == (False, True, True)
+    others = []
+    with torch.autograd.forward_ad.dual_level():
+        others.append(routes(torch.autograd.forward_ad.make_dual(x, torch.ones(3))))
+    torch.func.grad(lambda y: others.append(routes(x)) or y.sum())(torch.ones(3))
+    with torch.autograd.graph.save_on_cpu():
+        others.append(routes(x))
+    assert others == [(True, False, False)] * 3
+
+
 def _graph_nodes(tensor):
     seen, todo = set(), [tensor.grad_fn]
     while todo:
