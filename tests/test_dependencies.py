@@ -1046,6 +1046,9 @@ def test_package_build_without_the_locked_backend_fails():
         with pytest.raises(SystemExit, match="enable-cache: false"):
             dependencies.check_package_build(workflow(good, before=before))
             pytest.fail(case)
+    for extra, before in (({"source": {"steps": [{"uses": setup}]}}, (off,)), ({"source": {"steps": [off]}}, ())):
+        with pytest.raises(SystemExit, match="enable-cache: false"):
+            dependencies.check_package_build(workflow(good, extra, before=before))
 
 
 def _fake_github(monkeypatch, pages):

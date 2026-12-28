@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_BUILD = ".github/workflows/ci.yml"
-PACKAGE_JOB = "cpu"
+PACKAGE_JOB = "installed"
 # CI builds with the backend that uv sync installs from uv.lock, which checks its hash.
 PACKAGE_COMMANDS = [
     'UV_PROJECT_ENVIRONMENT="$build_env" uv sync --locked --offline --only-group build',
@@ -480,9 +480,11 @@ def check_package_build(workflow):
     require(sum(len(_UV_BUILD_RE.findall(line)) for line in every) == 2,
             f"Expected only the two hash-checked uv build commands in {PACKAGE_BUILD}")
     # uv does not recheck a backend that is already unpacked in a restored cache.
-    setups = [step for step in job["steps"] if step.get("uses", "").lower().startswith("astral-sh/setup-uv@")]
-    require(setups and all(_cache_is_off((step.get("with") or {}).get("enable-cache")) for step in setups),
-            f"Expected enable-cache: false for setup-uv in the {PACKAGE_JOB} job of {PACKAGE_BUILD}")
+    setups = [(name, step) for name, each in jobs.items() for step in each.get("steps", [])
+              if step.get("uses", "").lower().startswith("astral-sh/setup-uv@")]
+    require(PACKAGE_JOB in dict(setups)
+            and all(_cache_is_off((step.get("with") or {}).get("enable-cache")) for _, step in setups),
+            f"Expected setup-uv in the {PACKAGE_JOB} job of {PACKAGE_BUILD}, and enable-cache: false in every job")
 
 
 def inventory(root):
