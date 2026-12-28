@@ -19,7 +19,7 @@ from ._inputs import (
 )
 from ._nsim import nsim, reduce_channels
 from ._perceptual import perceptual, scale_pair
-from ._resonator import _adjoint_operands, drive
+from ._resonator import _adjoint_operands, _refuse_extra_score, drive
 
 
 @dataclass(frozen=True)
@@ -132,6 +132,7 @@ def _score(
         if backend == "torch":
             if _needs_grad(combined) and _adjoint_operands(combined) is None:
                 check_recorded(reference.numel())
+            _refuse_extra_score(combined)
             signal = drive(combined, chunk_size=chunk_size)
             del combined
             energy = frame_energy(signal, chunk_size=chunk_size)

@@ -120,7 +120,7 @@ def _reads_frames() -> bool:
         torch._C._autograd._push_saved_tensors_default_hooks
         torch._C._autograd._pop_saved_tensors_default_hooks
         torch.autograd.forward_ad._current_level
-        # _checkpoint_uses_adjoint and _compare_passes need these.
+        # _checkpoint_uses_adjoint, _compare_passes and _refuse_extra_score need these.
         frame._torchzimtohrli_saves = []
         frame.weak_holders[frame.recomp_counter[0]:]
         frame.metadata_fn
@@ -167,6 +167,11 @@ def _stands_alone() -> bool:
         torch._C._autograd._push_saved_tensors_default_hooks(*hooks)
 
 
+# We make these once, on the CPU. A selective checkpoint's policy would see torch.empty
+# in a score, and PyTorch would look for a saved result that does not exist.
+_SHAPES = torch.empty(1, device="cpu"), torch.empty(2, device="cpu")
+
+
 def _compares_shapes(frame: object) -> bool:
     """Whether the checkpoint compares the shapes that its two passes save.
 
@@ -175,7 +180,7 @@ def _compares_shapes(frame: object) -> bool:
     every tensor zero. We keep the recorded graph there, so that chance stays the same.
     """
     describe = frame.metadata_fn
-    return describe is not None and describe(torch.empty(1)) != describe(torch.empty(2))
+    return describe is not None and describe(_SHAPES[0]) != describe(_SHAPES[1])
 
 
 def _checkpoint_uses_adjoint() -> bool:
@@ -196,14 +201,30 @@ def _checkpoint_uses_adjoint() -> bool:
     return getattr(frame, "_torchzimtohrli_saves", None) is not None
 
 
+def _refuse_if_needed(pack: Callable, frame: object) -> None:
+    """Raise if backward still needs a tensor that a recomputation saves from here on.
+
+    After a difference, PyTorch would pair the wrong tensors, often silently. That
+    is harmless only if backward no longer needs any of them.
+    """
+    position = frame.recomp_counter[_cells(pack)["gid"].cell_contents]
+    if any(holder() is not None for holder in frame.weak_holders[position:]):
+        from torch.utils.checkpoint import CheckpointError
+
+        raise CheckpointError(
+            "this checkpoint's recomputation runs or differentiates a torchzimtohrli score in "
+            "another way than its forward pass, so PyTorch could return a wrong gradient. Run the "
+            "same operations in both passes. Take the gradient without torch.func.jvp, "
+            "torch.func.jacfwd or forward mode, or do not checkpoint this score"
+        )
+
+
 def _compare_passes(saves: int) -> None:
     """Refuse a recomputation that saves a filter's tensors otherwise than the forward pass.
 
     We count the filterbank adjoint's saved tensors, and 0 for the recorded graph.
     The forward pass lists the count of each call that needs a gradient, and each
-    recomputation reads the list in order. After a difference, PyTorch would pair
-    the wrong tensors, often silently. That is harmless only if backward no longer
-    needs any tensor saved from here on, and we let such a call pass.
+    recomputation reads the list in order.
     """
     pack = inspect.unwrap(_top_pack())
     frame, forward = _frame_of(pack)
@@ -216,17 +237,39 @@ def _compare_passes(saves: int) -> None:
     # Each recomputation has its own hook, so we count its calls there.
     index = getattr(pack, "_torchzimtohrli_calls", 0)
     pack._torchzimtohrli_calls = index + 1
-    if index >= len(listed) or listed[index] == saves:
-        return
-    position = frame.recomp_counter[_cells(pack)["gid"].cell_contents]
-    if any(holder() is not None for holder in frame.weak_holders[position:]):
-        from torch.utils.checkpoint import CheckpointError
+    if index >= len(listed) or listed[index] != saves:
+        _refuse_if_needed(pack, frame)
 
-        raise CheckpointError(
-            "this checkpoint's recomputation differentiates a torchzimtohrli score in another way "
-            "than its forward pass, so PyTorch could return a wrong gradient. Take the gradient "
-            "without torch.func.jvp, torch.func.jacfwd or forward mode, or do not checkpoint this score"
-        )
+
+def _refuse_extra_score(waveforms: Tensor) -> None:
+    """Refuse a score that only the recomputation runs, before it saves any tensor.
+
+    Its tensors would take the place of later ones. PyTorch stops a recomputation
+    once it has replaced every tensor, often before the score reaches a filter,
+    where _compare_passes looks. We count scores, so we see an extra one only when
+    the recomputation starts more of them than the forward pass did. This does not
+    depend on how a score is differentiated, so we also look in recorded checkpoints.
+    """
+    if not (
+        torch.is_grad_enabled()
+        and _CHECKPOINT_ADJOINT
+        and _saved_tensors_hooks_active()
+        and _gradient_levels(waveforms)
+    ):
+        return
+    pack = inspect.unwrap(_top_pack())
+    frame, forward = _frame_of(pack)
+    if frame is None or not _reads_frames():
+        return
+    counter = frame if forward else pack
+    index = getattr(counter, "_torchzimtohrli_scores", 0)
+    counter._torchzimtohrli_scores = index + 1
+    if (
+        not forward
+        and index >= getattr(frame, "_torchzimtohrli_scores", 0)
+        and _compares_shapes(frame)
+    ):
+        _refuse_if_needed(pack, frame)
 
 
 class DriveTrace(NamedTuple):
