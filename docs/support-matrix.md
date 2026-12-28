@@ -1,16 +1,17 @@
-# Where did we test torchzimtohrli 0.9.7?
+# Where did we test torchzimtohrli 0.9.9?
 
 **We compared scores on an AVX512 CPU with one thread per process and
 on an A100-SXM4-40GB.** Only these two environments have the
-[full 210-trial ODAQ comparison](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-8089339804)
+[full 210-trial ODAQ comparison](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-8144659809)
 for this release. On both, no stereo RMS score changed rank against Google, and no
 tie appeared or split. The other devices have narrower checks.
 
-We used [verifyzimtohrli 0.9.7](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.7)
-for the ODAQ comparison on [torchzimtohrli 0.9.7](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.7).
+We used [verifyzimtohrli 0.9.9](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.9)
+for the ODAQ comparison on [torchzimtohrli 0.9.9](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.9).
 We report the separate GPU audits below.
-The wheel SHA-256 was `cbe9ffe0d3a02781f2e226022a6a08eaa4aa5f28831eb0162704c963d03f337d`.
-The [published metadata](https://github.com/turian/torchzimtohrli/blob/v0.9.7/pyproject.toml)
+The wheel SHA-256 was `cdb29624c662ac855965aa4637c3a97806c1bd08f94a3136cf6ce3dc3f96185e`.
+The [0.9.7 results](https://github.com/turian/torchzimtohrli/blob/v0.9.9/docs/support-matrix.md) stay with the 0.9.9 tag.
+The [published metadata](https://github.com/turian/torchzimtohrli/blob/v0.9.9/pyproject.toml)
 allows Python `>=3.11,<3.16` and optional TorchMetrics ≥1.9. It requires
 Torch ≥2.4.0 on Python 3.11–3.14 and Torch ≥2.15 on Python 3.15.
 Torch wheel availability depends on the interpreter and platform.
@@ -24,35 +25,60 @@ Earlier releases accept the affected version.
 
 | Evidence | CPython | Torch | Result |
 | --- | --- | --- | --- |
-| [Retained wheel, ODAQ comparison](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-8089339804) | 3.13.18 | 2.14.1+cpu | One AVX512 thread per process. Two processes agreed exactly. |
-| [Retained wheel, clean Linux installs](https://github.com/turian/torchzimtohrli/issues/25#issuecomment-8089358283) | 3.13.18 and 3.11.18 | 2.14.1 and 2.4.0 | Both gave the same example scores. We tried 3.13.18 with and without TorchMetrics. |
-| [Release commit, Ubuntu x86-64](https://github.com/turian/torchzimtohrli/actions/runs/51921302238) | 3.12.16, 3.13.18, 3.14.10 | 2.14.1+cpu | CPU suite and archive checks passed |
+| [Retained wheel, ODAQ comparison](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-8144659809) | 3.13.18 | 2.14.1+cpu | One AVX512 thread per process. Two processes agreed exactly. |
+| [Retained wheel, clean Linux installs](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8144551013) | 3.13.18 and 3.11.18 | 2.14.1 and 2.4.0 | Both gave the same example scores. We tried 3.13.18 with and without TorchMetrics. |
+| [Release commit, Ubuntu x86-64](https://github.com/turian/torchzimtohrli/actions/runs/52247844882) | 3.12.16, 3.13.18, 3.14.10 | 2.14.1+cpu | CPU suite and archive checks passed |
 | Same run | 3.15.2 | 2.15.0+cpu | CPU suite and archive checks passed |
-| [Release commit, macOS arm64, Windows x86-64 and Linux arm64](https://github.com/turian/torchzimtohrli/actions/runs/51921302266) | 3.13 | 2.14.1 | CPU smoke checks passed. The same workflow checked Linux x86-64 with Python 3.11 and Torch 2.4.0. |
-| [Both files from PyPI, Linux](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8089464833) | 3.13.18 | Not recorded there | The tensor and WAV examples gave the same distances from the wheel and the source archive. |
+| [0.9.7 release commit, macOS arm64, Windows x86-64 and Linux arm64](https://github.com/turian/torchzimtohrli/actions/runs/51921302266) | 3.13 | 2.14.1 | CPU smoke checks passed. We run them on every change to `main`, and link here the last release run that we recorded. The same workflow checked Linux x86-64 with Python 3.11 and Torch 2.4.0. |
+| [Both files from PyPI, Linux](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8152651920) | 3.13.18 | 2.16.0+cpu | The tensor and WAV examples gave the same distances from the wheel and the source archive. |
 
 The release commit rows used CI builds. An
-[independent build on 3.13.18](https://github.com/turian/torchzimtohrli/issues/25#issuecomment-8088726608)
-[matched the hosted archives](https://github.com/turian/torchzimtohrli/issues/25#issuecomment-8089358283) byte for byte, and we published those files.
+[independent build](https://github.com/turian/torchzimtohrli/issues/25#issuecomment-8144270879) gave a wheel and a source archive
+with the hashes of the hosted archives, and we published those files.
 
-A [search over 1,200 generated inputs](https://github.com/turian/torchzimtohrli/issues/229#issuecomment-8088877029)
-on CUDA compared 4,890 scores with Google's. The largest difference was 2.98 × 10⁻⁷.
-The seed is fixed, so these are the inputs we used for 0.9.6, not new ones.
+A [search over 1,200 generated inputs](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8144551013)
+on an L4 compared 4,918 CPU and CUDA scores with Google's. The largest difference was 2.98 × 10⁻⁷.
+Most of these inputs were also in the 0.9.7 search. The
+[weekly comparison](https://github.com/turian/torchzimtohrli/actions/runs/52247987782) of 573 inputs on the release commit found
+the same largest difference, apart from one near tie that we excused with a proof.
 
 ## CUDA
 
 | Device | Evidence and limits |
 | --- | --- |
-| A100-SXM4-40GB | [Installed wheel, ODAQ comparison](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-8089339804), Python 3.12.3, Torch 2.14.1+cu130 (CUDA 13.0 build). Both ODAQ replays agreed exactly with each other. |
-| T4 (7.5), A100-SXM4-40GB (8.0), A10 (8.6), L40S (8.9), H200 (9.0), B200 (10.0), RTX PRO 6000 (12.0) | [Seven installed wheel runs](https://github.com/turian/torchzimtohrli/issues/229#issuecomment-8088785834) with Torch 2.16.0+cu132. The scoring, alignment and gradient kernels loaded and ran, and the quiet-band scores passed. The largest gradient error was 0.25 of what we allow, and 16 identical gradient calls returned the same bits on each GPU. Parentheses give compute capability. We used NVIDIA driver 620.70.10. |
-| The same seven | [The GPU test suite from source](https://github.com/turian/torchzimtohrli/issues/229#issuecomment-8088785834) with Torch 2.14.1+cu130. Each GPU passed 290 tests and failed none. Each skipped four: three longer cases that we run on request, and one that needs a disassembler. |
-| Two L40S GPUs | [The two-device run](https://github.com/turian/torchzimtohrli/issues/229#issuecomment-8088785834) passed all 10 tests. |
-| L4 | [The sanitizer audit](https://github.com/turian/torchzimtohrli/issues/229#issuecomment-8088785834) passed all ten sections. |
-| H200, driver 595.112.13 | [An older driver](https://github.com/turian/torchzimtohrli/issues/229#issuecomment-8088785834), CUDA 13.2, with NVRTC 13.5 and Torch 2.15.0+cu132. The four native binaries loaded, and 126 tests passed. This driver cannot load PTX from that NVRTC, and we refused PTX. |
+| A100-SXM4-40GB | [Installed wheel, ODAQ comparison](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-8144659809), Python 3.12.3, Torch 2.14.1+cu130 (CUDA 13.0 build). Both ODAQ replays agreed exactly with each other. |
+| T4 (7.5), A100-SXM4-40GB (8.0), A10 (8.6), L40S (8.9), H200 (9.0), B200 (10.0), RTX PRO 6000 (12.0) | [Seven installed wheel runs](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8144551013) with Torch 2.16.0+cu132. The scoring, alignment and gradient kernels loaded and ran, and the quiet-band scores passed. The largest gradient error was 0.25 of what we allow, and 16 identical gradient calls returned the same bits on each GPU. A constant score inside `functionalize`, `grad`, `vjp`, `jvp`, `jacrev`, `jacfwd` and `hessian` equaled the score outside them. Parentheses give compute capability. We used NVIDIA driver 620.70.10. |
+| The same seven | [The GPU test suite from source](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8144551013) with Torch 2.14.1+cu130. Each GPU passed 302 tests and failed none. Each skipped four: three longer cases that we run on request, and one that needs a disassembler. |
+| Two L40S GPUs | [The two-device run](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8144551013) passed all 10 tests. |
+| L4 | [The sanitizer audit](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8144551013) passed all ten sections. |
+| H200, driver 595.112.13 | [An older driver](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8144551013), CUDA 13.2, with NVRTC 13.5 and Torch 2.15.0+cu132. The four native binaries loaded, and 138 tests passed. This driver cannot load PTX from that NVRTC, and we refused PTX. |
 
 We last tested driver 580 [with 0.9.4](https://github.com/turian/torchzimtohrli/issues/229#issuecomment-7877733829).
 We have no general minimum-driver result. We claim no training accuracy from
 these gradient checks.
+
+## What did 0.9.7 get wrong?
+
+0.9.9 corrects these faults. Earlier releases can have them too.
+
+- **Copied metrics.** `copy.deepcopy(metric)`, `metric.clone()` and `metric.state_dict()` inside
+  `torch.func.functionalize` [hold arbitrary totals](https://github.com/turian/torchzimtohrli/issues/575),
+  usually without an error. Copy the metric outside it. 0.9.9 refuses the copy of
+  [a subclass that replaces our state](api.md#recovering-the-running-mean).
+- **Damaged states.** `load_state_dict()` and `merge_state()` [accept a state](https://github.com/turian/torchzimtohrli/issues/576)
+  whose sum is above 1 per example, so the mean can exceed 1. No update produces one.
+- **An extra score in a checkpoint's recomputation.** If a region runs a score only when PyTorch
+  recomputes it, a gradient [can be silently wrong](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#torchzimtohrli-accepts-an-extra-score-in-a-checkpoints-recomputation).
+  We measured this on 0.9.6 and 0.9.7. 0.9.9 raises a `CheckpointError` on PyTorch 2.12 or later,
+  in [most such programs but not all](filterbank.md#checkpoints).
+- **Constant scores in `torch.func` transforms, CUDA.** Scoring plain waveforms inside `grad`, `jvp`
+  and similar transforms [raises an error](https://github.com/turian/torchzimtohrli/issues/567). Inside `functionalize` it
+  [ends all CUDA work in the process](https://github.com/turian/torchzimtohrli/issues/571). We measured both on 0.9.7.
+- **Forward mode over a recorded backward pass, CPU.** `torch.func.jvp` over a backward pass with
+  `create_graph=True` [raises an error](https://github.com/turian/verifyzimtohrli/blob/main/docs/reference-bugs.md#torchzimtohrli-raises-when-forward-mode-runs-over-a-recorded-backward-pass)
+  in 0.9.6 and 0.9.7.
+- **Loading a metric in compiled code.** `load_state_dict()` inside `torch.compile`
+  [raises an internal compiler error](https://github.com/turian/torchzimtohrli/pull/604) on PyTorch 2.4 to 2.9.
 
 ## What did 0.9.6 get wrong?
 
@@ -72,14 +98,6 @@ These gaps remain in 0.9.6 and later:
   can still be zero.
 - With `dist_sync_on_step=True`, a batch that one rank skips before `forward()`
   [can go unnoticed](api.md#mixed-precision-collections-and-distributed-training).
-
-0.9.9 corrects two more faults that 0.9.7 and earlier have:
-
-- `copy.deepcopy(metric)`, `metric.clone()` and `metric.state_dict()` inside
-  `torch.func.functionalize` [hold arbitrary totals](https://github.com/turian/torchzimtohrli/issues/575),
-  usually without an error. Copy the metric outside it.
-- `load_state_dict()` and `merge_state()` [accept a damaged state](https://github.com/turian/torchzimtohrli/issues/576)
-  whose sum is above 1 per example, so the mean can exceed 1.
 
 We list the known differences from Google [below](#how-do-scores-differ-from-google).
 
@@ -146,7 +164,7 @@ No row above qualifies a new artifact.
 2. **After separately approved publication**, download both files from PyPI,
    match the reviewed digests and install the wheel in a clean environment.
    Repeat the dependency, tensor, WAV and optional metric checks. The
-   [0.9.7 PyPI reinstall](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8089464833)
+   [0.9.9 PyPI reinstall](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8152651920)
    passed the dependency, tensor and WAV checks on Linux.
    Fresh PyPI GPU installs on T4, L40S, RTX PRO 6000 and H200 with driver
    580 remain proposed coverage.

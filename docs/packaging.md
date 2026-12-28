@@ -2,12 +2,12 @@
 
 We identify each tested archive by its SHA-256 and keep the source commit and
 lock digest alongside it, because a version string alone can refer to many
-builds. The latest release is [0.9.7](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.7)
-([PyPI files](https://pypi.org/project/torchzimtohrli/0.9.7/#files)), and the
-[citation](../CITATION.cff) names 0.9.9, which we are preparing. Main can contain
+builds. The latest release is [0.9.9](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.9)
+([PyPI files](https://pypi.org/project/torchzimtohrli/0.9.9/#files)), which the
+[citation](../CITATION.cff) names too. Main can contain
 later changes under the same version string until the next version bump.
 Each published tag retains its own build backend and archive hashes.
-The [0.9.7 results](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.7)
+The [0.9.9 results](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.9)
 apply only to those archives. The
 [installed-distribution checks](https://github.com/turian/torchzimtohrli/issues/10)
 cover the Python package. The
