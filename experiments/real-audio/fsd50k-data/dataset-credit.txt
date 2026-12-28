@@ -1,0 +1,6 @@
+FSD50K 1.0 by Eduardo Fonseca, Xavier Favory, Jordi Pons, Frederic Font and Xavier Serra
+Source: https://doi.org/10.5281/zenodo.4060432
+Licence: CC BY 4.0, https://creativecommons.org/licenses/by/4.0/
+Paper: FSD50K: An Open Dataset of Human-Labeled Sound Events, https://arxiv.org/abs/2010.00475
+Changes: we selected the clips in credits.csv, which gives the author, licence and changes of each.
+The authors do not endorse this work.

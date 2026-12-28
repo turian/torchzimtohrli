@@ -544,8 +544,9 @@ and the [higher-order transform memory caveat](https://github.com/turian/torchzi
 > and phase/spatial losses, and do not optimize it standalone. Pairing may not
 > help: when we [optimized real recordings directly](https://github.com/turian/torchzimtohrli/issues/426),
 > adding it to an STFT loss gave worse SNR and band error than the STFT loss alone, on
-> average over mostly synthetic damage. The effect was inconclusive on ODAQ's own
-> processing. We have not
+> average over mostly synthetic damage. In [a larger study](https://github.com/turian/torchzimtohrli/blob/f64866ea97ef90e7efebc46aac51130a22448380/experiments/real-audio/fsd50k.md)
+> on 400 FSD50K recordings, adding it gained less than 0.3 dB SNR: -0.11 dB on all damage
+> and +0.07 dB on MP3, AAC and Opus. Band error got worse, by 0.95 and 1.31 dB. We have not
 > measured training benefit or conducted listener studies on models trained
 > with torchzimtohrli.
 
