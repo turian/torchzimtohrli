@@ -73,7 +73,7 @@ These gaps remain in 0.9.6 and later:
 - With `dist_sync_on_step=True`, a batch that one rank skips before `forward()`
   [can go unnoticed](api.md#mixed-precision-collections-and-distributed-training).
 
-`main` corrects two more faults that 0.9.7 and earlier have:
+0.9.9 corrects two more faults that 0.9.7 and earlier have:
 
 - `copy.deepcopy(metric)`, `metric.clone()` and `metric.state_dict()` inside
   `torch.func.functionalize` [hold arbitrary totals](https://github.com/turian/torchzimtohrli/issues/575),

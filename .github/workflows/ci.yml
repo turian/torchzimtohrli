@@ -292,7 +292,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: turian/verifyzimtohrli
-          ref: 68345d5922c0a6c29f8a4c3335293da8824b1ed0
+          ref: 2480167c6aae12e433f6aa62c2c1e7df8d19e10c
           path: verifier
           persist-credentials: false
       - name: Compare the installed wheel, wrong move and restoration with Rust

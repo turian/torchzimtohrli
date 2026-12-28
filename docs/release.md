@@ -30,10 +30,13 @@ We bump the version in three steps so the installed-tie cross-check stays green.
    `candidate.rs` and to `VERSIONS` in `scripts/gpu_sweep/capabilities.rs`, or we
    would stop opening its published archives. We update the version cases in
    `tests/tie.rs`, `tests/candidate.rs`, `tests/permissions.rs` and
-   `tests/application.rs`.
+   `tests/application.rs`. We remove `date-released` from `CITATION.cff` and run
+   `make update-citation`. The tag needs a dated citation, so once we know the
+   release day we add the date and run it again.
 2. **torchzimtohrli second.** We pin the merged verifyzimtohrli commit in
-   [the CI workflow](../.github/workflows/ci.yml) and bump these places in the
-   same change.
+   [the CI workflow](../.github/workflows/ci.yml) and in
+   [`compare_tie.py`](../scripts/compare_tie.py), which must agree, and bump these
+   places in the same change.
    - `pyproject.toml`, then `uv.lock` with `make lock`.
    - `version` in `CITATION.cff`, then the README citation with
      `make update-citation`.
@@ -51,9 +54,10 @@ We bump the version in three steps so the installed-tie cross-check stays green.
    downloads that wheel from PyPI, [their lanes](https://github.com/turian/verifyzimtohrli/blob/main/.github/wheel-claims.mk)
    name its file, and the [checkpoint claim](https://github.com/turian/verifyzimtohrli/blob/main/.github/workflows/metric-subclass.yml)
    downloads it too. We move them all to the new wheel and keep the older wheels that must
-   show a known failure. We add the new digests to `PUBLISHED` in `check_permissions.rs`
-   and extend the download loop in `candidate.yml`. We then
-   update the [support matrix](support-matrix.md), README, `docs/omnibus.md`
+   show a known failure. `FIXED_VERSION` and `FIXED_WHEEL` in
+   `src/claim_provenance.rs` move with the workflow. We add the new digests to
+   `PUBLISHED` in `check_permissions.rs` and extend the download loop in
+   `candidate.yml`. We then update the [support matrix](support-matrix.md), README, `docs/omnibus.md`
    and `docs/packaging.md` with the published links and results.
 
 Before each step we search both repositories for the outgoing version with
@@ -83,9 +87,11 @@ python3 scripts/release.py --ref "$SHA"
 
 We require one successful installation step and one successful 31-sample
 CPU control step per Python version. The first runs in the job that installs
-the package and the second in the job that tests the source. Older commits ran
-both in one job, and we read either layout. We recognize the recorded names before and after
-the [cosine sensitivity check](cpu-witness.md) was added. An earlier run
+the package and the second in the job that tests the source. A commit with
+these two kinds of job needs all eight to pass, two for each of the four Python
+versions. Older commits ran both in one job, and we read either layout. We
+recognize the recorded names before and after the
+[cosine sensitivity check](cpu-witness.md) was added. An earlier run
 provides evidence only for the controls it executed. We derive the applicable
 steps from the reviewed workflow and require the [minimum set](../scripts/release.py)
 from [the workflow qualification change](https://github.com/turian/torchzimtohrli/pull/365)
@@ -198,13 +204,13 @@ for the Lake and Cargo consumer checks. Only the Torch package goes to PyPI.
 ## Publish and verify
 
 We keep `make deploy` blocked. The [manual workflow](../.github/workflows/publish.yml)
-can publish **only 0.9.7** from `refs/tags/v0.9.7`, paired with the
+can publish **only 0.9.9** from `refs/tags/v0.9.9`, paired with the
 [staging workflow](../.github/workflows/stage.yml) for approved release assets.
 Before dispatch we need a frozen pair, the independent
 [artifact qualification pass](https://github.com/turian/verifyzimtohrli/issues/9),
 [release authorization](https://github.com/turian/torchzimtohrli/issues/12),
 the GitHub `pypi` environment deployment-branch policy rotated
-from `tag: v0.9.6` to `tag: v0.9.7`, and the
+from `tag: v0.9.7` to `tag: v0.9.9`, and the
 [PyPI Trusted Publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
 for `turian/torchzimtohrli`, workflow `publish.yml`, environment `pypi`.
 

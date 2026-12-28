@@ -27,21 +27,49 @@ We match Google's program, its limits included, and fix only plain faults such a
 - **Inaudible sound can count more than audible sound.** Added to silence, a constant offset or a 24 kHz tone scored
   [many times higher](#psychoacoustic-blind-spots-and-cross-corpus-summary) than a 6 dB change of a 1 kHz tone. Filter
   both signals first if such content should not count.
-- **Level and argument order change the score.** The same pair played 36 dB quieter scored 17 times lower, and swapping
-  the two arguments [changed 0.01363 to 0.00958](https://github.com/turian/torchzimtohrli/issues/180). Pass the estimate
-  first, and compare scores only at one level.
+- **Level and argument order change the score.** One pair scored [17 times lower](#psychoacoustic-blind-spots-and-cross-corpus-summary)
+  when we played it 36 dB quieter, and swapping the two arguments of another
+  [changed 0.01363 to 0.00958](https://github.com/turian/torchzimtohrli/issues/180). Pass the estimate first, and
+  compare scores only at one level.
 - **An optimizer can be led away from the reference,** because a small step can change the alignment. Track a waveform
   or spectral error as well, and [do not train on this score alone](#training-gradient-hazards-do-not-optimize-standalone).
 
 **Ugly: each of these can score 0, as if the recordings were identical**
 
-- **Reversed polarity,** of a whole recording or of one stereo channel. To notice, check the sign of the correlation, or
-  compare the mono mixes.
+- **Reversed polarity,** of a whole recording or of one stereo channel. Both
+  [scored exactly 0](#psychoacoustic-blind-spots-and-cross-corpus-summary). To notice, check the sign of the correlation,
+  or compare the mono mixes.
 - **A sound that the alignment skips.** Removing a one-sample click at a quarter of full scale
   [scored exactly 0](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502). To notice, look at the
   alignment and at the mean squared difference of the samples.
-- **A very small change.** Turning a short clip down by 0.1 dB can [round to 0](#training-gradient-hazards-do-not-optimize-standalone).
-  A score of 0 does not show that two files are equal. Compare the samples for that.
+- **Very quiet audio.** We took a one-second 440 Hz tone that already held some noise, and added more noise 20 dB below it.
+  The pair scored 0.002042 with its peak at -9 dBFS, 0.000000 (six decimals) when we played both signals 72 dB quieter,
+  and exactly 0 at 84 dB quieter. To notice, check the level of both signals. Raise both by the same gain if they are too
+  quiet.
+- **A very small change.** Turning a clip down by 0.1 dB can [round to 0](#training-gradient-hazards-do-not-optimize-standalone),
+  as it did for a one-second tone. A score of 0 does not show that two files are equal. Compare the samples for that.
+
+## Upgrading from 0.9.7
+
+CPU scores, names, argument order and defaults do not change. We skipped 0.9.8 so that
+torchzimtohrli, verifyzimtohrli, torch2fmodel and verify2fmodel share one version.
+
+- **Loading a metric in compiled code.** `load_state_dict()` of a `Zimtohrli` metric inside
+  `torch.compile` now works on PyTorch 2.4 to 2.9. There it raised an internal
+  compiler error on every PyTorch release we tried.
+- **Metrics in `torch.func.functionalize`.** [Copies and state dictionaries](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#recovering-the-running-mean)
+  made there now hold the right totals. In 0.9.7 they held arbitrary ones, usually without
+  an error. We refuse the copy of a subclass that replaces our state.
+- **Constant scores in `torch.func` transforms.** Plain waveforms now
+  [score inside `functionalize`](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#automatic-execution) on CPU and CUDA, and
+  inside `grad`, `jvp` and similar transforms on CUDA. In 0.9.7 most of these calls raised
+  an error, and one in `functionalize` could end all CUDA work in the process.
+- **CPU checkpoints.** On PyTorch 2.12 or later, most non-reentrant checkpoints use our
+  faster gradient and accept 960,000 samples instead of 16,384. If the recomputation
+  treats a score differently from the forward pass, we [raise a `CheckpointError`](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md#checkpoints)
+  where PyTorch could return a wrong gradient.
+- **Damaged states.** `load_state_dict()` and `merge_state()` now refuse a sum above 1 per
+  example. No update can produce one.
 
 ## Upgrading from 0.9.6
 
@@ -257,7 +285,7 @@ separately from the training limits below.
   In ordinary reverse mode we accept
   [at most 960,000 primal samples per input tensor](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits),
   or ten seconds of one stereo pair. Non-reentrant checkpoints, `torch.func`, forward mode and
-  `create_graph=True` stop at 16,384. After 0.9.7, on PyTorch 2.12 or later,
+  `create_graph=True` stop at 16,384. From 0.9.9, on PyTorch 2.12 or later,
   [most CPU checkpoints](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits)
   accept the full 960,000. Windows of up to 564 samples
   emit only a single frame with zero DTW decisions (see the
@@ -743,7 +771,7 @@ from the clean checkout used in the study.
 @software{turian_torchzimtohrli,
   author = {Turian, Joseph},
   title = {{torchzimtohrli}},
-  version = {0.9.7},
+  version = {0.9.9},
   note = {Development snapshot},
   url = {https://github.com/turian/torchzimtohrli}
 }
