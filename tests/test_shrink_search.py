@@ -151,7 +151,8 @@ def test_each_kind_sets_aside_near_ties_on_three_inputs(tools, tmp_path):
     # An earlier input may come back, also with fewer channels. A new channel beside its own makes a new input.
     assert aside("channels", channels=2) and aside("channels", seed=5 + 7919, channels=2)
     assert not aside("channels", seed=5 + 7919)
-    assert all(aside("boundary", seed=seed) for seed in (5, 6, 7)) and not aside("boundary", seed=8)
+    # Another kind has its own limit. Its clips have another length, so none of them came before.
+    assert all(aside("short", seed=seed) for seed in (5, 6, 7)) and not aside("short", seed=8)
 
 
 def test_a_near_tie_is_saved_if_our_two_public_calls_differ(tools, tmp_path, monkeypatch):
