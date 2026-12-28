@@ -30,10 +30,13 @@ We bump the version in three steps so the installed-tie cross-check stays green.
    `candidate.rs` and to `VERSIONS` in `scripts/gpu_sweep/capabilities.rs`, or we
    would stop opening its published archives. We update the version cases in
    `tests/tie.rs`, `tests/candidate.rs`, `tests/permissions.rs` and
-   `tests/application.rs`.
+   `tests/application.rs`. We remove `date-released` from `CITATION.cff` and run
+   `make update-citation`. The tag needs a dated citation, so once we know the
+   release day we add the date and run it again.
 2. **torchzimtohrli second.** We pin the merged verifyzimtohrli commit in
-   [the CI workflow](../.github/workflows/ci.yml) and bump these places in the
-   same change.
+   [the CI workflow](../.github/workflows/ci.yml) and in
+   [`compare_tie.py`](../scripts/compare_tie.py), which must agree, and bump these
+   places in the same change.
    - `pyproject.toml`, then `uv.lock` with `make lock`.
    - `version` in `CITATION.cff`, then the README citation with
      `make update-citation`.
@@ -51,9 +54,10 @@ We bump the version in three steps so the installed-tie cross-check stays green.
    downloads that wheel from PyPI, [their lanes](https://github.com/turian/verifyzimtohrli/blob/main/.github/wheel-claims.mk)
    name its file, and the [checkpoint claim](https://github.com/turian/verifyzimtohrli/blob/main/.github/workflows/metric-subclass.yml)
    downloads it too. We move them all to the new wheel and keep the older wheels that must
-   show a known failure. We add the new digests to `PUBLISHED` in `check_permissions.rs`
-   and extend the download loop in `candidate.yml`. We then
-   update the [support matrix](support-matrix.md), README, `docs/omnibus.md`
+   show a known failure. `FIXED_VERSION` and `FIXED_WHEEL` in
+   `src/claim_provenance.rs` move with the workflow. We add the new digests to
+   `PUBLISHED` in `check_permissions.rs` and extend the download loop in
+   `candidate.yml`. We then update the [support matrix](support-matrix.md), README, `docs/omnibus.md`
    and `docs/packaging.md` with the published links and results.
 
 Before each step we search both repositories for the outgoing version with
