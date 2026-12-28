@@ -323,7 +323,8 @@ def test_autograd_ceiling_on_public_entry_points():
 
         # The long route of distance costs seconds per transform, and every
         # entry point shares one ceiling check, so the short routes of the other
-        # two carry the remaining transforms.
+        # two carry the remaining transforms. Those never complete a frame:
+        # test_fast_backward.py checks the transforms on longer inputs.
         if name != "distance":
             total = lambda r, e: call(r, e).sum()  # noqa: E731
             grad_fn = torch.func.grad(total, argnums=(0, 1))(ref, est)

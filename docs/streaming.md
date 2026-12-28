@@ -168,7 +168,8 @@ We cut both signals at the same samples and leave the audio unmodified.
 Segments start every `hop` samples, half a segment by default. We move the
 last one back to end at the last sample, so only a recording shorter than
 one segment gives a short segment. Periodic Hann windows at half overlap
-sum to one wherever two segments cover a sample. Each sample splits one
+sum to one wherever two regularly spaced segments cover a sample, but not
+under the last segment once we have moved it. Each sample splits one
 unit of weight between its covering segments in proportion to their windows,
 which also settles both ends. A segment's weight is the sum of its shares.
 

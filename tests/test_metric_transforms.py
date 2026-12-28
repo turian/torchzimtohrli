@@ -42,6 +42,11 @@ _OPERATIONS = {
     "reset": lambda metric, source: (metric.reset(), metric.update(*_pair())),
     "merge": lambda metric, source: metric.merge_state(source),
     "cast": lambda metric, source: metric.to(torch.float32),
+    "clone each state": lambda metric, source: metric._apply(torch.clone),
+    "load": lambda metric, source: metric.load_state_dict(source.state_dict()),
+    "load through a parent": lambda metric, source: _parent(metric).load_state_dict(_parent(source).state_dict()),
+    "sync": lambda metric, source: metric.sync(
+        dist_sync_fn=lambda value, group=None: [value.clone()], distributed_available=lambda: True),
 }
 
 _TRANSFORMS = {
@@ -72,6 +77,8 @@ def test_state_written_inside_a_transform_holds_no_wrappers(transform, operation
     metric = Zimtohrli()
     metric.update(*_pair())
     source = _source()  # Built outside, so the merge itself runs in the transform.
+    source.persistent(True)
+    metric.persistent(True)
     made = []
 
     def body(value):
@@ -82,7 +89,13 @@ def test_state_written_inside_a_transform_holds_no_wrappers(transform, operation
     if operation == "construct":
         metric = made[0]
         metric.update(*_pair())
+    if operation == "sync":
+        # A synchronized metric also keeps its own totals, which unsync() puts back.
+        for state in (metric.sum_distance, metric.total, *metric._cache.values()):
+            assert not torch._C._functorch.is_functorch_wrapped_tensor(state)
+        metric.unsync()
     _assert_plain(metric)
+    assert metric.total.item() == (2 if operation in ("update", "forward", "merge") else 1)
 
 
 def test_forward_keeps_its_derivative_inside_transforms():
@@ -416,11 +429,6 @@ class _NewDict(Zimtohrli):
     def __reduce_ex__(self, protocol):
         make, args, state, *rest = super().__reduce_ex__(protocol)
         return make, args, dict(state), *rest
-
-
-class _OwnReduce(Zimtohrli):
-    def __reduce_ex__(self, protocol):
-        return copyreg.__newobj__, (type(self),), self.__getstate__()
 
 
 _ONE = torch.ones(())

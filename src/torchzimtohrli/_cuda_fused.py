@@ -893,8 +893,7 @@ def reverse_only(pcm: Tensor) -> bool:
         torch.is_grad_enabled()
         and pcm.requires_grad
         and not _resonator._saved_tensors_hooks_active()
-        and not _resonator._transforms_active()
-        and torch.autograd.forward_ad.unpack_dual(pcm).tangent is None
+        and not _resonator._records_operations(pcm)
     )
 
 

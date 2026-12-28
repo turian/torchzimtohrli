@@ -2,7 +2,7 @@
 
 Both paths run the same forward operations, so energies and scores must agree
 bitwise. The adjoints also repeat autograd's order of operations, so first
-derivatives must agree bitwise too. We plant each mistake in the source of the
+derivatives must agree bitwise on these inputs too. We plant each mistake in the source of the
 adjoint itself and require the comparison to reject it. Hessian products sum
 in a different order and agree within a stated rounding bound.
 """
@@ -900,6 +900,23 @@ def test_both_passes_of_a_cuda_checkpoint_would_record(context_fn):
     kwargs = {"context_fn": lambda: checkpointing.create_selective_checkpoint_contexts(save)} if context_fn else {}
     checkpoint(region, x, use_reentrant=False, **kwargs).sum().backward()
     assert chosen == [(False, False)] * 2
+
+
+def test_only_first_order_reverse_mode_takes_an_adjoint():
+    from torchzimtohrli import _cuda_fused
+
+    def routes(x):
+        return _resonator._records_operations(x), _resonator._plain_reverse(x), _cuda_fused.reverse_only(x)
+
+    x = torch.ones(3, requires_grad=True)
+    assert routes(x) == (False, True, True)
+    others = []
+    with torch.autograd.forward_ad.dual_level():
+        others.append(routes(torch.autograd.forward_ad.make_dual(x, torch.ones(3))))
+    torch.func.grad(lambda y: others.append(routes(x)) or y.sum())(torch.ones(3))
+    with torch.autograd.graph.save_on_cpu():
+        others.append(routes(x))
+    assert others == [(True, False, False)] * 3
 
 
 def _graph_nodes(tensor):
