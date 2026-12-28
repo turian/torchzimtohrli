@@ -74,7 +74,7 @@ def test_allocation_when_rejecting_expanded_views():
     assert _allocated_bytes(plain.contiguous) >= full
     assert rejected(grad, plain, ValueError, "autograd requires") < _REJECTION_BYTES
     assert rejected(wide, wide, TypeError, "dtype torch.float32") < _REJECTION_BYTES
-    assert rejected(plain, plain[:1], ValueError, "same shape") < _REJECTION_BYTES
+    assert rejected(plain, plain[:1], RuntimeError, "same shape") < _REJECTION_BYTES
     # Reading sample values copies an expanded view (measured: two copies on torch's
     # CPU aminmax). Only the metadata rejections above allocate next to nothing.
     assert rejected(nan, plain, ValueError, "finite samples") <= 2 * full + _REJECTION_BYTES

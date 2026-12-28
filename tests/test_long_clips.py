@@ -69,7 +69,7 @@ def test_gradient_accumulates_one_segment_at_a_time(monkeypatch):
     def released():
         # Backward frees a graph, so a second pass over it fails. A kept graph would allow one.
         with pytest.raises(RuntimeError, match="backward through the graph a second time"):
-            torch.autograd.grad(held[-1].sum(), split)
+            held[-1].sum().backward()
 
     def observe(preds, target, **kwargs):
         if held:

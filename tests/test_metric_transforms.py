@@ -89,10 +89,12 @@ def test_state_written_inside_a_transform_holds_no_wrappers(transform, operation
     if operation == "construct":
         metric = made[0]
         metric.update(*_pair())
-    _assert_plain(metric)
     if operation == "sync":
+        # A synchronized metric also keeps its own totals, which unsync() puts back.
+        for state in (metric.sum_distance, metric.total, *metric._cache.values()):
+            assert not torch._C._functorch.is_functorch_wrapped_tensor(state)
         metric.unsync()
-        _assert_plain(metric)
+    _assert_plain(metric)
     assert metric.total.item() == (2 if operation in ("update", "forward", "merge") else 1)
 
 
