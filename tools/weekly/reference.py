@@ -114,7 +114,7 @@ def watch(child, saved, before, mode):
     return child.returncode
 
 
-def campaign(directory, binary, mode, seed, short, long):
+def campaign(directory, binary, mode, seed, short, long, *, fresh=False):
     report, log = directory / f"{mode}.json", directory / f"{mode}.log"
     saved = Path(os.environ[saved_cases.FILE])
     before = len(saved.read_text())
@@ -123,6 +123,8 @@ def campaign(directory, binary, mode, seed, short, long):
         "--worker-bin", str(binary), "--scorer-commit", os.environ["GITHUB_SHA"],
         "--mode", mode, "--seed", str(seed), "--short-examples", str(short),
         "--long-examples", str(long), "--path-check-stride", "1",
+        # A fixed seed gives known inputs, so we excuse none of those.
+        *["--excuse-near-tie"] * fresh,
         "--output-json", str(report),
     ]
     print("Checking", mode, "on CPU", flush=True)
@@ -163,6 +165,7 @@ def campaign(directory, binary, mode, seed, short, long):
                 stop("incomplete coverage", f"{mode}, stage {kind}")
             print(kind, "examples", stage["cases"], "stereo", stage["stereo_cases"],
                   "paths", stage["paths_checked"], "matched", stage["paths_matched"],
+                  "excused near ties", sum(row["near_ties"] for row in stage["by_backend"].values()),
                   "non-bit-exact", stage["non_bit_exact_count"])
     print("Total evaluated channels", data["total_channel_evals"], flush=True)
 
@@ -200,8 +203,8 @@ def main():
         # Never derive the worker seed from a public run identifier. Only a
         # completed pair of successful campaigns may publish its replay seed.
         rotating = secrets.randbits(63)
-        campaign(directory, binary, "short", rotating, 32, 3)
-        campaign(directory, binary, "long", rotating, 32, 3)
+        campaign(directory, binary, "short", rotating, 32, 3, fresh=True)
+        campaign(directory, binary, "long", rotating, 32, 3, fresh=True)
         branch_campaigns(binary, directory, {"fixed": 20261224, "rotating": rotating})
         # The control uses only public inputs.
         with named("the replay control", public=True):

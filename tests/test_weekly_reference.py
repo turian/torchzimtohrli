@@ -60,7 +60,7 @@ def interrupt():
 
 
 class WeeklyReference(unittest.TestCase):
-    def run_driver(self, body, mode="short"):
+    def run_driver(self, body, mode="short", **options):
         with tempfile.TemporaryDirectory() as tmp:
             driver = Path(tmp) / "driver.py"
             driver.write_text("import json, os, sys, time\nprint(sys.argv, flush=True)\n" + body)
@@ -75,7 +75,7 @@ class WeeklyReference(unittest.TestCase):
                   redirect_stdout(output), redirect_stderr(output)):
                 code = 0
                 try:
-                    reference.campaign(Path(tmp), Path("worker"), mode, SEED, 32, 3)
+                    reference.campaign(Path(tmp), Path("worker"), mode, SEED, 32, 3, **options)
                 except SystemExit as stopped:
                     code = stopped.code
         return code, output.getvalue()
@@ -87,6 +87,18 @@ class WeeklyReference(unittest.TestCase):
                 self.assertEqual(code, expected, output)
                 self.assertIn(f"{kind} in ", output)
                 self.assertNotIn(str(SEED), output)
+
+    def test_excuses_a_near_tie_only_in_campaigns_with_a_fresh_seed(self):
+        for fresh in (False, True):
+            body = STAGE + f"assert ('--excuse-near-tie' in sys.argv) == {fresh}\nraise KeyError"
+            code, output = self.run_driver(body, fresh=fresh)
+            self.assertIn("NOT MEASURED driver error in short", output)
+        build = mock.Mock(WORKER_BIN="worker")
+        build.build_cpp_stage_command.return_value = build.build_worker_link_command.return_value = "true"
+        with mock.patch.object(reference, "campaign", side_effect=[None, None, SystemExit("stop")]) as campaign:
+            self.run_steps(reference.main, modal_fuzz=build, replay=mock.Mock())
+        self.assertEqual([(call.args[2], call.kwargs) for call in campaign.call_args_list],
+                         [("all", {}), ("short", {"fresh": True}), ("long", {"fresh": True})])
 
     def test_restarted_worker_is_not_a_difference(self):
         # The driver finishes its later stages after a restart or a withheld input.
