@@ -588,32 +588,33 @@ row.
 
 | Device | Clips | Call | First call | Later calls | First call, compiled loss | Same, second start | Later calls, compiled loss |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| CPU, 1 thread | 1 × 1 s | Score | 1,710 ms | 1,671 ms | 11,940 ms | 2,496 ms | 1,663 ms |
-| CPU, 1 thread | 1 × 1 s | Score and `backward()` | 3,967 ms | 3,843 ms | 15,636 ms | 5,030 ms | 4,006 ms |
-| CPU, 8 threads | 1 × 1 s | Score | 1,890 ms | 1,671 ms | 12,264 ms | 2,469 ms | 1,801 ms |
-| CPU, 8 threads | 1 × 1 s | Score and `backward()` | 4,031 ms | 3,742 ms | 14,509 ms | 5,455 ms | 4,217 ms |
-| NVIDIA L4 | 1 × 1 s | Score | 667 ms | 10.9 ms | 2,859 ms | 1,672 ms | 11.1 ms |
-| NVIDIA L4 | 1 × 1 s | Score and `backward()` | 857 ms | 48 ms | 3,849 ms | 1,698 ms | 45 ms |
-| NVIDIA L4 | 8 × 5 s | Score | 806 ms | 107 ms | 3,001 ms | 1,871 ms | 107 ms |
+| CPU, 1 thread | 1 × 1 s | Score | 42 ms | 40 ms | 14,907 ms | 2,178 ms | 40 ms |
+| CPU, 1 thread | 1 × 1 s | Score and `backward()` | 3,252 ms | 3,126 ms | 19,546 ms | 5,617 ms | 3,465 ms |
+| CPU, 8 threads | 1 × 1 s | Score | 58 ms | 49 ms | 14,631 ms | 2,326 ms | 51 ms |
+| CPU, 8 threads | 1 × 1 s | Score and `backward()` | 3,227 ms | 3,030 ms | 18,551 ms | 5,537 ms | 3,351 ms |
+| NVIDIA L4 | 1 × 1 s | Score | 881 ms | 13.6 ms | 8,894 ms | 6,571 ms | 14.5 ms |
+| NVIDIA L4 | 1 × 1 s | Score and `backward()` | 1,125 ms | 50 ms | 8,958 ms | 6,776 ms | 53 ms |
+| NVIDIA L4 | 8 × 5 s | Score | 716 ms | 107 ms | 5,464 ms | 4,400 ms | 107 ms |
 
-**MEASURED** for torchzimtohrli 0.9.9 with `48 kHz` mono clips. The NVIDIA L4 ran in Modal containers
-with four CPU threads and PyTorch 2.14.1. The CPU rows come from one rented AMD EPYC (Genoa) machine with
-PyTorch 2.14.1. Each row is one run. In an earlier run on other L4 hosts, the later calls took up to 1.4 times
-as long. We have no `backward()` row for eight clips, because that batch exceeds our
+**MEASURED** with `48 kHz` mono clips and PyTorch 2.14.1. The CPU rows come from one rented AMD EPYC (Genoa)
+machine and include the C loops that 0.9.10 adds for scores without gradients. The NVIDIA L4 ran 0.9.9 in
+Modal containers with four CPU threads. 0.9.10 does not change our CUDA kernels. Each row is one run. In an
+earlier run on other L4 hosts, some calls took about a quarter less time. We have no `backward()` row for eight clips, because that batch exceeds our
 [gradient limit](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
 
 - **First call:** the first in a new process, without the time to import PyTorch and move the clips. On CUDA it
-  includes building our kernels.
+  includes building our kernels. With `torch.compile` it includes that call itself, which spent 1.3 to 3.7 s
+  loading the compiler.
 - **Later calls:** the median of the next five.
 - **Compiled loss:** a small function that changes the estimate and calls our scorer, passed to
   `torch.compile` with its default compiler. A larger model takes longer to compile.
 - **Second start:** a new process that finds what PyTorch compiled and saved in the first one.
 
-Passing the scorer itself to `torch.compile` compiles nothing. Its first and later calls took about as long as
-without it. On a CPU the default compiler needs `g++` and Python's header files (`python3-dev` on Debian).
+Passing the scorer itself to `torch.compile` compiles nothing, so its later calls took about as long as
+without it. Its first call still waited for the compiler to load. On a CPU the default compiler needs `g++` and Python's header files (`python3-dev` on Debian).
 `make compile-times` repeats the CPU rows. For the L4 rows we ran
-[the same script](https://github.com/turian/torchzimtohrli/blob/e489e0f7bb6b8798344081cf111c33bb09ad3998/benchmarks/compile_times.py) with
-`--device cuda --threads 4`.
+[the same script](https://github.com/turian/torchzimtohrli/blob/d8215252826d081dabf264ce6ee9a899fc9972de/benchmarks/compile_times.py) with
+`--device cuda --threads 4`, and `--batch 8 --seconds 5` for eight clips.
 
 ### What changes for training?
 
