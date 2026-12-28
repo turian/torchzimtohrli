@@ -975,9 +975,12 @@ class PersistentPyohrliWorker:
         """Scale, align and compare two supplied [steps, 128] perceptual spectrograms."""
         return self._evaluate("SPECTRA", ref_path, est_path, [ref_steps, est_steps])
 
-    def analyze_f32_files(self, ref_path: Path, est_path: Path, num_samples: int) -> CppEvalResult:
+    def analyze_f32_files(
+        self, ref_path: Path, est_path: Path, num_samples: int, est_samples: int | None = None
+    ) -> CppEvalResult:
         """Evaluate, and write each clip's [steps, 128] perceptual spectrogram to PATH.spectrogram."""
-        return self._evaluate("ANALYZE", ref_path, est_path, [num_samples])
+        counts = [num_samples] if est_samples is None else [num_samples, est_samples]
+        return self._evaluate("ANALYZE", ref_path, est_path, counts)
 
     def _evaluate(
         self, cmd: str, ref_path: Path, est_path: Path, counts: Sequence[int]

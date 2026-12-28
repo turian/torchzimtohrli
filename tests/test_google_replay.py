@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 from test_branch_campaign import keep_short
+import test_shrink_search
 
 # CI runs the suite with and without TorchMetrics. These checks need only one of the two runs.
 pytest.importorskip("torchmetrics")
@@ -29,9 +30,10 @@ def tools():
         import fuzz_driver
         import replay
         import saved_cases
+        import shrink
 
         keep_short(patch, branches)
-        yield SimpleNamespace(branches=branches, driver=fuzz_driver, replay=replay, saved=saved_cases)
+        yield SimpleNamespace(branches=branches, driver=fuzz_driver, replay=replay, saved=saved_cases, shrink=shrink)
 
 
 STEREO = dict(family="repeated_segments", samples=2256, channels=2, seed=11, amp=0.8, freq_hz=1000.1, shift=3,
@@ -161,6 +163,46 @@ def test_a_failure_while_shortening_reports_counts_and_hides_the_longer_case(
     assert calls == 61 and summary["compared"] == 60 + (distance is not None) and summary["withheld"] == withheld
     records = tools.saved.read(path.read_text())
     assert len(records) == saved and all(record["failed"] for record in records)
+
+
+def judge(tools, tmp_path, monkeypatch, recipes=(dict(STEREO, channels=1),), excuse=True, **planted):
+    """Compare each recipe in one stage, while Google takes another path on every input."""
+    path = tmp_path / "cases"
+    path.unlink(missing_ok=True)
+    monkeypatch.setenv(tools.saved.FILE, str(path))
+    google = test_shrink_search.Google(tools.shrink, flips=test_shrink_search.everywhere, **planted)
+    with tools.driver._start_cases("short", google, "commit") as cases:
+        stats, near_ties = tools.driver._new_stats(cases), tools.driver.NearTies(google, tmp_path)
+        for recipe in recipes:
+            tools.driver._evaluate_pair(
+                google, tmp_path, *tools.driver._make_waveform_pair(**recipe), case_label="short_0", family="", has_cuda=False,
+                run_eager=True, abs_tol=1e-6, stats=stats, recipe=recipe, near_ties=near_ties if excuse else None)
+    summary = cases.summary
+    return tools.saved.read(path.read_text()), (summary["failed_inputs"], summary["excused_tie_flips"], summary["withheld"]), summary
+
+
+# A near tie may change the score by more than the threshold, or not at all.
+@pytest.mark.parametrize("change", [0.0, 3e-4])
+def test_a_campaign_excuses_only_one_proven_near_tie(tools, tmp_path, monkeypatch, capsys, change):
+    mono = dict(STEREO, channels=1)
+    (record,), counted, summary = judge(tools, tmp_path, monkeypatch, change=change)
+    assert counted == (0, 1, 0) and not record["failed"] and record["recipe"] == mono
+    # It is no measure of the stage's largest difference, and a replay still reports it.
+    assert summary["largest_difference"] is None
+    assert tools.replay.replay_all([record]) == 1
+    capsys.readouterr()
+    # A stereo input counts once.
+    assert judge(tools, tmp_path, monkeypatch, [STEREO], change=change)[1] == (0, 2, 0)
+    # Hypothesis may repeat an input. Another input fails, and so does the first one if we excuse none.
+    assert judge(tools, tmp_path, monkeypatch, [mono, mono], change=change)[1] == (0, 2, 0)
+    assert judge(tools, tmp_path, monkeypatch, [mono, dict(mono, seed=12, freq_hz=700.0)], change=change)[1] == (1, 1, 0)
+    assert judge(tools, tmp_path, monkeypatch, excuse=False, change=change)[1] == (1, 0, 0)
+
+
+@pytest.mark.parametrize("planted", test_shrink_search.FALSE_PROOFS.values(), ids=test_shrink_search.FALSE_PROOFS)
+def test_a_campaign_refuses_a_false_proof(tools, tmp_path, monkeypatch, planted):
+    failed, excused, withheld = judge(tools, tmp_path, monkeypatch, **planted)[1]
+    assert (failed, excused) == (1, 0) and withheld == (planted.get("apart") not in (None, 2e-3))
 
 
 @pytest.mark.parametrize("suite", ["adversarial", "tied", "short"])
@@ -334,6 +376,24 @@ def test_the_short_stage_withholds_an_input_whose_comparison_ends_abnormally(too
     saved = [pair for record in tools.saved.read(text) for pair in zip(*record["samples_sha256"].values())]
     # With one example, the refused previous input is the only one that the tied stage saved.
     assert bool(saved) == (when == "before") and stopped not in saved
+
+
+@pytest.mark.parametrize("option,failed", [([], 1), (["--excuse-near-tie"], 0)], ids=["not asked", "asked"])
+def test_the_short_stage_excuses_a_proven_near_tie_only_if_asked(tools, tmp_path, option, failed):
+    """Google takes another path on the one short input, but our path from our spectrograms."""
+    pytest.importorskip("hypothesis")
+    # The tied stage takes the first 12 comparisons.
+    worker = stand_in_worker(
+        tmp_path, before="ours = score; score = lambda *p: (*ours(*p)[:2], '0' * 64 if count > 12 else ours(*p)[2], None)",
+        after="score = ours; answer = *answer[:3], score(*pair)[2], answer[4]")
+    cases = tmp_path / "cases"
+    run = subprocess.run(
+        [sys.executable, "-I", str(TOOLS / "pyohrli_fuzz/fuzz_driver.py"), "--worker-bin", str(worker), "--mode", "short",
+         "--seed", "99", "--short-examples", "1", "--path-check-stride", "1", *option],
+        env={**os.environ, tools.saved.FILE: str(cases)}, capture_output=True, text=True)
+    assert run.returncode == failed, run.stderr
+    short = tools.saved.counts(cases.read_text())[-1]
+    assert (short["failed_inputs"], short["excused_tie_flips"], short["withheld"]) == (failed, 1 - failed, 0)
 
 
 @pytest.mark.parametrize("generator", ["waveform", "branch"])

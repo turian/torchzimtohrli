@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, Sequence
 
 HERE = Path(__file__).resolve().parent
@@ -270,6 +272,97 @@ def _classify_channel_divergence(
         classify_divergence(baseline_cpp, baseline_torch, outcomes, abs_tol=abs_tol),
         baseline_torch,
     )
+
+
+# ---------------------------------------------------------------------------
+# Near ties: rounding in the spectrograms picks another alignment path
+# ---------------------------------------------------------------------------
+
+# We saw a near tie about once in 3,000 branch cases, so we do not excuse a second one in a campaign.
+NEAR_TIES_ALLOWED = 1
+# Spectrogram values run from 6 to about 64. In 77,000 cases ours differed from Google's by at most 7.8e-4.
+SPECTROGRAM_TOL = 1e-3
+
+
+def _spectrograms(ref_1d, est_1d, *, device: str = "cpu", backend: str = "torch"):
+    """Return the scorer's own [steps, 128] spectrograms of two clips of equal length."""
+    import torch
+    from torchzimtohrli import _api
+
+    with torch.no_grad():
+        pair = (torch.from_numpy(x).to(device)[None, None] for x in (ref_1d, est_1d))
+        _, stages = _api._score(*pair, diagnostics=True, backend=backend)
+    return [side[0].cpu().numpy() for side in (stages.reference, stages.estimate)]
+
+
+def native(worker, directory):
+    """Return a call of Google's program that also compares spectrograms and can prove a near tie."""
+    import numpy as np
+
+    directory = Path(directory)
+
+    def write(pair):
+        files = directory / "native_ref.f32", directory / "native_est.f32"
+        for file, values in zip(files, pair):
+            _write_f32(file, values.ravel())
+        return files
+
+    def google(ref, est, spectrograms=_spectrograms):
+        """Return Google's result, our spectrograms and their largest difference from Google's."""
+        files = write((ref, est))
+        given = worker.analyze_f32_files(*files, len(ref), len(est))
+        ours = spectrograms(ref, est)
+        theirs = [np.fromfile(f"{file}.spectrogram", dtype="<f4").reshape(-1, side.shape[1]) for file, side in zip(files, ours)]
+        # np.max keeps a NaN from either side.
+        apart = np.max([np.abs(a - b).max() if a.shape == b.shape else np.inf for a, b in zip(ours, theirs)])
+        return SimpleNamespace(distance=given.distance, path_len=given.path_len, path_sha256=given.path_sha256,
+                               spectrograms=ours, spectrogram_difference=float(apart))
+
+    def near_tie(expected, value, length, path):
+        """Return whether Google's alignment takes our path from our spectrograms, and its score.
+
+        A mistake in our scaling, alignment or final score would prevent that. A mistake in our
+        spectrograms would move them from Google's by more than rounding does.
+        """
+        given = worker.eval_spectra_files(*write(expected.spectrograms), *map(len, expected.spectrograms))
+        same = (given.path_len, given.path_sha256) == (length, path) and abs(given.distance - value) <= DEFAULT_ABS_TOL
+        return same and expected.spectrogram_difference <= SPECTROGRAM_TOL, given.distance
+
+    google.near_tie = near_tie
+    google.compiler, google.worker = worker.ready_info.compiler_version, worker
+    return google
+
+
+class NearTies:
+    """Excuse another path only with a proof, and only on the first few distinct inputs."""
+
+    def __init__(self, worker, directory, allowed: int = NEAR_TIES_ALLOWED) -> None:
+        self.worker, self.directory, self.allowed = worker, directory, allowed
+        # Hypothesis may repeat an input under another recipe, so we compare the samples of its channels.
+        self.excused: set[frozenset[str]] = set()
+
+    def excuse(
+        self, reference, estimate, channel: int, theirs, ours, spectrograms=_spectrograms
+    ) -> tuple[bool, dict[str, float]]:
+        """Return whether a near tie explains our other path on one channel of an input, and what we measured."""
+        pairs = frozenset(map(_pair_sha256, reference, estimate))
+        known = any(pairs <= excused for excused in self.excused)
+        if not (math.isfinite(theirs.distance) and math.isfinite(ours.distance)) or (
+            not known and len(self.excused) >= self.allowed
+        ):
+            return False, {}
+        ref, est = reference[channel], estimate[channel]
+        google = native(self.worker, self.directory)
+        again = google(ref, est, spectrograms)
+        near, distance = google.near_tie(again, ours.distance, ours.path_len, ours.path_sha256)
+        measured = {"google": again.distance, "google_from_our_spectrograms": distance,
+                    "spectrogram_difference": again.spectrogram_difference}
+        # Google must also repeat the result that we are explaining.
+        near = near and (again.distance, again.path_len, again.path_sha256) == (
+            theirs.distance, theirs.path_len, theirs.path_sha256)
+        if near:
+            self.excused.add(pairs)
+        return near, measured
 
 
 # ---------------------------------------------------------------------------
@@ -1222,6 +1315,7 @@ def _new_backend_stats() -> dict[str, Any]:
         "within_tol_path_mismatches": 0,
         "paths_skipped": 0,
         "dtw_tie_flips": 0,
+        "near_ties": 0,
         "same_path_divergences": 0,
         "path_divergences": 0,
         "unresolved_path_sensitive": 0,
@@ -1252,6 +1346,7 @@ def _evaluate_channel_comparison(
     input_hashes_fn: Callable[[], tuple[str, str, str]],
     bstat: dict[str, Any],
     stats: dict[str, Any],
+    near_tie_fn: Callable[[EvalSnapshot], bool] = lambda snap: False,
 ) -> None:
     """Compare one channel's Torch result vs C++ with path coverage and stereo-mono checks."""
     bstat["channel_evals"] += 1
@@ -1355,6 +1450,11 @@ def _evaluate_channel_comparison(
                 ),
             }
         )
+
+    if not same_path and near_tie_fn(torch_snap):
+        bstat["near_ties"] += 1
+        bstat["max_tie_flip_abs_diff"] = max(bstat["max_tie_flip_abs_diff"], abs_diff)
+        return
 
     if abs_diff <= abs_tol:
         bstat["within_tol"] += 1
@@ -1477,6 +1577,7 @@ def _score_pair(
     verify_paths_enabled: bool = True,
     has_cuda_fused: bool | None = None,
     excuse_tie_flips: bool = True,
+    near_ties: NearTies | None = None,
 ) -> tuple[list[dict[str, Any]], list[float]]:
     """Return a result row per backend and channel, and every score taken for this input."""
     import torch
@@ -1601,6 +1702,21 @@ def _score_pair(
                     result = replace(result, classification="path_divergence")
                 return result, snap
 
+            def _near_tie(
+                snap: EvalSnapshot,
+                c: int = ch,
+                d: str = dev,
+                b: str = bkn,
+                cr: CppEvalResult = cpp_r,
+            ) -> bool:
+                if near_ties is None:
+                    return False
+                near, measured = near_ties.excuse(
+                    ref_ct, est_ct, c, cr, snap, partial(_spectrograms, device=d, backend=b)
+                )
+                scores.extend(measured.values())
+                return near
+
             def _hashes(c: int = ch) -> tuple[str, str, str]:
                 return (
                     _pair_sha256(ref_ct[c], est_ct[c]),
@@ -1625,6 +1741,7 @@ def _score_pair(
                 input_hashes_fn=_hashes,
                 bstat=bstat,
                 stats=stats,
+                near_tie_fn=_near_tie,
             )
 
     return rows, scores
@@ -1643,6 +1760,7 @@ def _evaluate_pair(
     """Compare one input with Google and record it only if every comparison ended normally."""
     cases = stats["cases_log"]
     failures_before, excused_before = _count_stage_failures(stats), _count_tie_flips(stats)
+    near_before = _count_near_ties(stats)
     with nullcontext() if cases is None else cases.scoring(worker, ref_ct, est_ct):
         rows, scores = _score_pair(worker, tmp_dir, ref_ct, est_ct, stats=stats, **options)
     if cases is not None:
@@ -1655,6 +1773,7 @@ def _evaluate_pair(
             failed=_count_stage_failures(stats) > failures_before,
             scores=scores,
             excused=_count_tie_flips(stats) - excused_before,
+            ranked=_count_near_ties(stats) == near_before,
         )
 
 
@@ -1871,11 +1990,13 @@ def run_hypothesis_campaign(
     eager_stride: int,
     path_check_stride: int = DEFAULT_PATH_CHECK_STRIDE,
     scorer_commit: str = "local",
+    excuse_near_tie: bool = False,
 ) -> dict[str, Any]:
     import hypothesis
     from hypothesis import HealthCheck, Phase, Verbosity, given, settings, strategies as st
 
     stats = _new_stats(_start_cases(tier, worker, scorer_commit))
+    near_ties = NearTies(worker, tmp_dir) if excuse_near_tie else None
     t0 = time.perf_counter()
 
     if tier == "short":
@@ -1965,6 +2086,7 @@ def run_hypothesis_campaign(
             verify_path=verify_path,
             verify_paths_enabled=True,
             recipe=recipe,
+            near_ties=near_ties,
         )
         if (idx + 1) % (250 if tier == "short" else 20) == 0:
             elapsed = time.perf_counter() - t0
@@ -2026,8 +2148,14 @@ def collect_environment(worker_bin: Path) -> dict[str, Any]:
     return env
 
 
+def _count_near_ties(stage_data: dict[str, Any]) -> int:
+    return sum(int(b.get("near_ties", 0)) for b in stage_data.get("by_backend", {}).values())
+
+
 def _count_tie_flips(stage_data: dict[str, Any]) -> int:
-    return sum(int(b.get("dtw_tie_flips", 0)) for b in stage_data.get("by_backend", {}).values())
+    """Count every excused comparison, whichever rule excused it."""
+    flips = sum(int(b.get("dtw_tie_flips", 0)) for b in stage_data.get("by_backend", {}).values())
+    return flips + _count_near_ties(stage_data)
 
 
 def _count_stage_failures(stage_data: dict[str, Any]) -> int:
@@ -2201,6 +2329,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Verify DTW paths on every Nth bit-exact Hypothesis case (1=every case, 0=non-bit-exact & boundaries only)",
     )
     parser.add_argument(
+        "--excuse-near-tie",
+        action="store_true",
+        help="Excuse one proven near tie in each of the short and long stages",
+    )
+    parser.add_argument(
         "--output-json",
         type=Path,
         default=None,
@@ -2325,6 +2458,7 @@ def main(argv: list[str] | None = None) -> int:
                     eager_stride=args.eager_stride,
                     path_check_stride=args.path_check_stride,
                     scorer_commit=args.scorer_commit,
+                    excuse_near_tie=args.excuse_near_tie,
                 )
                 print(
                     "STAGE_DONE short",
@@ -2351,6 +2485,7 @@ def main(argv: list[str] | None = None) -> int:
                     eager_stride=0,
                     path_check_stride=1 if args.path_check_stride > 0 else 0,
                     scorer_commit=args.scorer_commit,
+                    excuse_near_tie=args.excuse_near_tie,
                 )
                 print(
                     "STAGE_DONE long",

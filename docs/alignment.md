@@ -36,7 +36,12 @@ use the same order, AVX2 keeps eight totals and AVX-512 keeps sixteen. CUDA
 adds in the same order: a small kernel on the fused route and ordinary Torch
 additions elsewhere. The CUDA power can still differ from the CPU power in the
 last bit of an equal sum, so CPU and CUDA can take different paths through a
-[tie](https://github.com/turian/torchzimtohrli/issues/491).
+[tie](https://github.com/turian/torchzimtohrli/issues/491). That can change the
+score too. When we supplied spectrograms made of repeated frames, an L4 took
+another path than the CPU on 28 of 10,159 pairs and the score moved by up to
+8.85 × 10⁻³. The CPU agreed with Google on all 28. We know of no waveform whose
+score changes for this reason, and none of the 1,296 that we compared on both
+devices in the same search did.
 
 For example, take one-bin frames $a=(0,0,8)$ and $b=(0,0,0)$, already
 scaled. From $(1,1)$ we choose $(1,2)$ at zero cost and stop. Tracing back
