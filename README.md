@@ -579,6 +579,44 @@ throughput `RTF = B × D / wall_s` and reported GPU memory, all `MEASURED` in
   the [gradient kernels](https://github.com/turian/torchzimtohrli/blob/main/docs/filterbank.md)
   the same shape now takes `46 ms` and `7 MiB`.
 
+### First and later calls, with and without `torch.compile`
+
+How long does the first call take, and does `torch.compile` change that? It compiles the code around our
+scorer. The scorer itself always runs eagerly, so compiling makes the first call slower and leaves the later
+calls about as fast as before. For the same estimate, our score and its gradient kept the same bits in every
+row.
+
+| Device | Clips | Call | First call | Later calls | First call, compiled loss | Same, second start | Later calls, compiled loss |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| CPU, 1 thread | 1 × 1 s | Score | 42 ms | 40 ms | 14,907 ms | 2,178 ms | 40 ms |
+| CPU, 1 thread | 1 × 1 s | Score and `backward()` | 3,252 ms | 3,126 ms | 19,546 ms | 5,617 ms | 3,465 ms |
+| CPU, 8 threads | 1 × 1 s | Score | 58 ms | 49 ms | 14,631 ms | 2,326 ms | 51 ms |
+| CPU, 8 threads | 1 × 1 s | Score and `backward()` | 3,227 ms | 3,030 ms | 18,551 ms | 5,537 ms | 3,351 ms |
+| NVIDIA L4 | 1 × 1 s | Score | 881 ms | 13.6 ms | 8,894 ms | 6,571 ms | 14.5 ms |
+| NVIDIA L4 | 1 × 1 s | Score and `backward()` | 1,125 ms | 50 ms | 8,958 ms | 6,776 ms | 53 ms |
+| NVIDIA L4 | 8 × 5 s | Score | 716 ms | 107 ms | 5,464 ms | 4,400 ms | 107 ms |
+
+**MEASURED** with `48 kHz` mono clips and PyTorch 2.14.1. The CPU rows come from one rented AMD EPYC (Genoa)
+machine and include the C loops that 0.9.10 adds for scores without gradients. The NVIDIA L4 ran 0.9.9 in
+Modal containers with four CPU threads. 0.9.10 does not change our CUDA kernels. Each row is one run. In
+three earlier runs on other L4 hosts, first calls took between about half and twice as long, not counting the time to
+load the compiler. We have no `backward()` row for eight clips, because that batch exceeds our
+[gradient limit](https://github.com/turian/torchzimtohrli/blob/main/docs/api.md#errors-and-development-limits).
+
+- **First call:** the first in a new process, without the time to import PyTorch and move the clips. On CUDA it
+  includes building our kernels. With `torch.compile` it includes that call itself, which spent 1.3 to 3.7 s
+  loading the compiler.
+- **Later calls:** the median of the next five.
+- **Compiled loss:** a small function that changes the estimate and calls our scorer, passed to
+  `torch.compile` with its default compiler. A larger model takes longer to compile.
+- **Second start:** a new process that finds what PyTorch compiled and saved in the first one.
+
+Passing the scorer itself to `torch.compile` compiles nothing, so its later calls took about as long as
+without it. Its first call still waited for the compiler to load. On a CPU the default compiler needs `g++` and Python's header files (`python3-dev` on Debian).
+`make compile-times` repeats the CPU rows. For the L4 rows we ran
+[the same script](https://github.com/turian/torchzimtohrli/blob/d8215252826d081dabf264ce6ee9a899fc9972de/benchmarks/compile_times.py) with
+`--device cuda --threads 4`, and `--batch 8 --seconds 5` for eight clips.
+
 ### What changes for training?
 
 We parallelize the [filter states](https://github.com/turian/torchzimtohrli/blob/main/docs/recurrence.md) across channels and
