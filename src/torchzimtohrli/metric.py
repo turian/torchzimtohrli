@@ -586,7 +586,7 @@ class Zimtohrli(Metric):
     def _copy_state_dict(self) -> dict[str, Any]:
         # A recomputation must copy the current totals, not receive the copies that
         # selective checkpointing saved in the forward pass.
-        # PyTorch 2.8 and 2.9 cannot compile a load if the device guard comes first.
+        # PyTorch 2.4.0 to 2.9.0 cannot compile a load if the device guard comes first.
         with _outside_selective_checkpoint(), _exit_inference(), self._device_guard():
             return super()._copy_state_dict()
 
