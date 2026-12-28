@@ -149,6 +149,8 @@ The workflow sets the thread limits and isolates the final step in a
 network namespace with no external interfaces.
 
 ```sh
+# First put the four compiled files into src/torchzimtohrli/. The CI run of this commit keeps them for a day.
+# After that we take them from its candidate archives.
 uv sync --locked --extra metrics
 uv run --locked --offline --no-sync python -m pytest -q
 build_env="$(mktemp -d)/package-build"
@@ -198,9 +200,17 @@ We then add the locked test group and check the
 against both installations. We require executed public API, TorchMetrics and
 WAV decoding tests in each environment.
 
-The workflow prints `dist/manifest.json` to the job log. CI discards the
-development archives with the worker. We upload no package, source audio
-or native reference binaries. The
+Both archives hold one compiled file per system for the sample loops. In each run, one job per system
+compiles [the C source](../src/torchzimtohrli/_cpu_loops.c) with
+[our build script](../tools/build_cpu_loops.py), compares its scores with the PyTorch loops and hands
+that file to the package jobs. The audit checks that each file is for the system in its name and that
+the Linux files need no newer glibc than 2.28. The manifest records their SHA-256 digests. No single
+machine can build all four, so a release uses the archives of its main commit's CI run. We keep them
+for seven days as the `candidate` artifact. `make cpu-loops` builds only the file for
+the machine it runs on.
+
+The workflow prints `dist/manifest.json` to the job log. CI discards the archives of a pull
+request with the worker. We upload no source audio or native reference binaries. The
 [candidate freeze](https://github.com/turian/torchzimtohrli/issues/25)
 requires separately retained, reviewed bytes and a retrieval check. A rebuild
 requires fresh qualification.

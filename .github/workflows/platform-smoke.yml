@@ -47,6 +47,7 @@ jobs:
       MKL_NUM_THREADS: "1"
       SMOKE_PYTHON: ${{ matrix.python }}
       SMOKE_TORCH: ${{ matrix.torch }}
+      TORCHZIMTOHRLI_REQUIRE_CPU_LOOPS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,6 +73,7 @@ jobs:
           uv --no-config pip install --python "$py" \
             --extra-index-url https://download.pytorch.org/whl/cpu \
             "torch==${SMOKE_TORCH}"
+          "$py" -I tools/build_cpu_loops.py gcc
           uv --no-config pip install --python "$py" ".[metrics]" pytest numpy packaging
           uv --no-config pip check --python "$py"
       - name: Verify runtime versions, lazy import speed, and core CPU smoke tests
@@ -147,6 +149,7 @@ jobs:
             tests/test_optional_metrics.py \
             tests/test_runtime_compat.py \
             tests/test_batch.py \
+            tests/test_cpu_loops.py \
             tests/test_wav.py \
             tests/test_resonator_backward.py \
             tests/test_missing_torch_helpers.py \

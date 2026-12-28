@@ -90,9 +90,10 @@ def replay(host, device, *, progress=False):
     a, b = timed("validation", functional._prepare_waveforms, estimate, reference, measure.RATE)
     with torch.autocast(device_type=device, enabled=False):
         combined = timed("combine", lambda: torch.cat((a.flatten(0, 1), b.flatten(0, 1))))
-        signal = timed("drive", _api.drive, combined)
+        # As in a public call, where a CPU runs the C loops if the package has them.
+        signal = timed("drive", lambda: _api.drive(combined, compiled=True))
         del combined
-        energy = timed("filterbank", _api.frame_energy, signal)
+        energy = timed("filterbank", lambda: _api.frame_energy(signal, compiled=True))
         left, right = timed("perceptual", lambda: _api.perceptual(energy, a.shape[-1]).chunk(2))
         x, y = timed("scaling", _api.scale_pair, left, right)
         with torch.no_grad():

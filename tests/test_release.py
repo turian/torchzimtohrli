@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import re
 import zipfile
 from pathlib import Path
 
@@ -412,17 +413,19 @@ def test_workflow_cannot_remove_qualification_by_changing_the_source():
 
 def _with_one_job(workflow_text):
     """Return the workflow as it was before a second job checked the archives."""
-    head, _, tail = workflow_text.partition("\n  # The archives, built and installed.")
+    head, _, tail = workflow_text.partition("\n  # Each system compiles the C sample loops")
     return head + tail[tail.index("      - name: " + release.BUILD):]
 
 
 def test_workflow_splits_the_source_and_package_checks():
     text = (release.ROOT / ".github/workflows/ci.yml").read_text()
     split, single = release.workflow_required_steps(text), release.workflow_required_steps(_with_one_job(text))
-    assert sorted(split) == sorted([*release.PYTHONS, *release.INSTALLED.values()])
+    assert sorted(split) == sorted([*release.PYTHONS, *release.INSTALLED.values(), *release.LOOPS])
+    systems = re.findall(r"^          - os: (.+)$", text, re.MULTILINE)
+    assert [f"C loops for {system}" for system in systems] == list(release.LOOPS)
     assert sorted(single) == sorted(release.PYTHONS)
     for source, package in release.INSTALLED.items():
-        assert set(split[source]) | set(split[package]) == set(single[source])
+        assert set(split[source]) | set(split[package]) == {*single[source], release.COLLECT}
         assert release.TIE_INSTALL in split[package] and release.TIE_INSTALL not in split[source]
     matrices = [line for line in text.splitlines() if line.startswith("        python: ")]
     assert len(matrices) == 2 and len(set(matrices)) == 1
@@ -437,6 +440,11 @@ def test_workflow_splits_the_source_and_package_checks():
         release.workflow_required_steps(head + "\n  installed:\n" + tail.replace("    steps:\n", "    other:\n"))
     with pytest.raises(ValueError, match="missing required build step"):
         release.workflow_required_steps(head + "\n  renamed:\n" + tail)
+    # So are package jobs that do not collect the C loops, and C loops that nobody tests.
+    with pytest.raises(ValueError, match="or do neither"):
+        release.workflow_required_steps(text.replace(release.COLLECT, "Collect nothing"))
+    with pytest.raises(ValueError, match="missing required step"):
+        release.workflow_required_steps(text.replace(release.COMPILE, "Compile this system's file"))
 
 
 def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch):
@@ -454,11 +462,14 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
                       required_by_job=required_by_job, mutate_jobs=None):
         jobs_list = []
         pythons = release.PYTHONS | {release.INSTALLED[name]: python for name, python in release.PYTHONS.items()}
+        pythons |= dict.fromkeys(release.LOOPS)
         logs_buf = io.BytesIO()
         with zipfile.ZipFile(logs_buf, "w") as logs:
             for job_name, req in required_by_job.items():
                 python = pythons[job_name]
                 primary = "Installed package" if job_name.startswith("Installed package") else "CPU compatibility"
+                if job_name in release.LOOPS:
+                    primary = job_name
                 steps = []
                 for idx, step_name in enumerate(required_by_job[primary], 1):
                     if omit_torch_215_in_jobs and step_name == release.TORCH_215:
