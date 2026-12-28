@@ -25,6 +25,7 @@ box-test:
 	@command -v uv >/dev/null || { echo "BLOCKED install uv before running make box-test" >&2; exit 2; }
 	@# A caller that sets UV_PYTHON, such as CI or a devbox, has chosen the interpreter.
 	test -n "$${UV_PYTHON:-}" || uv python install
+	@if command -v $(CC) >/dev/null; then $(MAKE) cpu-loops; else echo "No C compiler, so we skip the tests of the C loops"; fi
 	uv sync --locked --extra metrics
 	@uv run --locked --offline --no-sync python -I -c 'import platform, torch; print("Python", platform.python_version(), "(.python-version $(shell cat .python-version)) Torch", torch.__version__)'
 	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest -n $(PYTEST_WORKERS) $(PYTEST_ARGS) || { echo "FAIL make box-test: pytest exit $$?" >&2; exit 1; }
@@ -73,6 +74,7 @@ google-replay:
 help: maintenance-help
 maintenance-help:
 	@echo "make compile-times times first and later calls with and without torch.compile, on a Linux devbox with g++ and Python headers."
+	@echo "make cpu-loops compiles the C sample loops of this system into the source tree."
 	@echo "make google-replay CASE=FILE scores the saved Google comparisons in a weekly job log again."
 	@echo "make decision-margins measures on a Linux devbox how often rounding could change the alignment path."
 	@echo "make lock refreshes uv.lock with the reviewed installer."
@@ -85,10 +87,15 @@ COMPILE_TIMES_ARGS ?=
 .PHONY: compile-times
 compile-times:
 	@test "$$(uname -s)" = "Linux" || { echo "BLOCKED make compile-times runs on a Linux devbox or CI worker, not $$(uname -s); run it through devbox run" >&2; exit 2; }
+	@$(MAKE) cpu-loops
 	@uv sync --quiet --locked --extra metrics
 	@grep -m1 'model name' /proc/cpuinfo
 	@set -e; for threads in $(COMPILE_TIMES_THREADS); do for backward in "" --backward; do \
 		uv run --locked --offline --no-sync python -I benchmarks/compile_times.py --threads $$threads $$backward $(COMPILE_TIMES_ARGS); done; done
+
+.PHONY: cpu-loops
+cpu-loops:
+	@python3 -I tools/build_cpu_loops.py $(CC)
 
 .PHONY: cite update-citation check-deps audit check-uv
 cite update-citation check-deps audit: check-uv

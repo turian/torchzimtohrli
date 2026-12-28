@@ -133,9 +133,11 @@ def _score(
             if _needs_grad(combined) and _adjoint_operands(combined) is None:
                 check_recorded(reference.numel())
             _refuse_extra_score(combined)
-            signal = drive(combined, chunk_size=chunk_size)
+            # An explicit backend or chunk size keeps the PyTorch operations.
+            compiled = auto and chunk_size is None
+            signal = drive(combined, chunk_size=chunk_size, compiled=compiled)
             del combined
-            energy = frame_energy(signal, chunk_size=chunk_size)
+            energy = frame_energy(signal, chunk_size=chunk_size, compiled=compiled)
         elif backend != "cuda_fused":
             raise ValueError("backend must be 'auto', 'torch' or 'cuda_fused'")
         a, b = perceptual(energy, samples).chunk(2)

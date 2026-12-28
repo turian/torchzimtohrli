@@ -41,6 +41,8 @@ jobs:
         id: wheel
         run: |
           uv sync --locked --extra metrics --no-install-project
+          # Only this system's file, so the checks below score with the C loops.
+          make cpu-loops
           uv build --wheel --no-sources --no-create-gitignore
           sha256sum dist/*.whl
           uv pip install --no-deps --no-index --python .venv/bin/python dist/*.whl

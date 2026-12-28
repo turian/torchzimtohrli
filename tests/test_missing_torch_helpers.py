@@ -1,4 +1,4 @@
-"""Scoring without the private PyTorch helpers that detect torch.func transforms.
+"""Scoring without the private PyTorch helpers that detect torch.func transforms and modes.
 
 A fresh process hides them before it imports the package, because the package
 looks them up once. We compare its results with those of this process.
@@ -18,7 +18,7 @@ from torch.utils.checkpoint import checkpoint
 import test_fast_backward as transforms
 from tools.probe_gradients import waveform_pair
 import torchzimtohrli
-from torchzimtohrli import _filterbank, _nsim, _resonator, zimtohrli, zimtohrli_details, zimtohrli_to_mos
+from torchzimtohrli import _cpu_loops, _filterbank, _nsim, _resonator, zimtohrli, zimtohrli_details, zimtohrli_to_mos
 from torchzimtohrli._api import distance, distance_batch
 
 ACTIVE = "_are_functorch_transforms_active"
@@ -26,6 +26,8 @@ WRAPPED = "is_functorch_wrapped_tensor"
 BATCHED = "is_batchedtensor"
 UNWRAP = "get_unwrapped"
 HELPERS = (ACTIVE, WRAPPED, BATCHED, UNWRAP)
+# These two count the active modes. Without one of them we do not run the C loops.
+MODES = ("_len_torch_dispatch_stack", "_len_torch_function_stack")
 SAMPLES = _filterbank._BLOCK + 40
 OUR_REFUSAL = "torch.func.vmap is not supported"
 PYTORCH_REFUSAL = "data-dependent control flow|_local_scalar_dense"
@@ -81,6 +83,7 @@ def _observe(derivatives):
     a, x = waveform_pair(SAMPLES)
     v = torch.where(torch.arange(SAMPLES) % 3 == 0, 1.0, -1.0)
     results = {name: tuple(call(a, x, v)) for name, call in derivatives.items()}
+    results |= {f"{name}, no gradient": (score(a, x),) for name, score in SCORERS.items()}
     results["_hessian_product"] = transforms._hessian_product(a, x, v)
     results["zimtohrli_to_mos"] = (zimtohrli_to_mos(torch.tensor([0.0, 0.1, 2.0])),)
     return results
@@ -170,20 +173,22 @@ import sys
 sys.path[:0] = {[str(Path(__file__).parent), str(Path(__file__).parents[1]), *sys.path]!r}
 import torch
 
-def guarded(original):
-    # PyTorch itself still needs these. The package must not call them.
+def guarded(name, original):
+    # PyTorch itself still needs these. The package must not call them. It may look for a count
+    # of modes inside a checkpoint, if it handles the error that a missing name raises.
     def call(*args):
-        assert not sys._getframe(1).f_globals["__name__"].startswith("torchzimtohrli")
+        if sys._getframe(1).f_globals["__name__"].startswith("torchzimtohrli"):
+            raise (AttributeError if name in {MODES!r} else AssertionError)(name)
         return original(*args)
     return call
 
-homes = {{name: torch._C if name == {ACTIVE!r} else torch._C._functorch for name in {missing!r}}}
+homes = {{name: torch._C if name in {(ACTIVE, *MODES)!r} else torch._C._functorch for name in {missing!r}}}
 originals = {{name: getattr(home, name) for name, home in homes.items()}}
 for name, home in homes.items():
     delattr(home, name)
 import torchzimtohrli.functional
 for name, home in homes.items():
-    setattr(home, name, guarded(originals[name]))
+    setattr(home, name, guarded(name, originals[name]))
 import test_missing_torch_helpers as checks
 checks._check_without({missing!r}, {expected!r})
 """
@@ -212,7 +217,7 @@ def processes(request, expected):
         run.communicate()
 
 
-@pytest.mark.parametrize("missing", [*((name,) for name in HELPERS), HELPERS], ids="+".join)
+@pytest.mark.parametrize("missing", [*((name,) for name in (*HELPERS, *MODES)), HELPERS], ids="+".join)
 def test_scores_and_gradients_match_without_the_helpers(processes, missing):
     run = processes(missing)
     stdout, stderr = run.communicate()
@@ -225,6 +230,8 @@ def _check_without(missing, expected):
     # Only these two helpers choose the gradient path. Without either we record it.
     recorded = bool({ACTIVE, WRAPPED} & set(missing))
     assert _resonator._plain_reverse(x) == (not recorded)
+    if {ACTIVE, *MODES} & set(missing):
+        assert _cpu_loops.loops_for(x.detach()) is None
     expected = torch.load(expected)
     observed = _observe(DERIVATIVES)
     for name, actual in observed.items():

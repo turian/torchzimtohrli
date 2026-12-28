@@ -4,7 +4,8 @@
 
 [0.9.9](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.9) is published, along with its
 [paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.9). We follow this guide for the next release.
-CI discards its archives. Public release needs a retained wheel and sdist, independent [artifact qualification](https://github.com/turian/verifyzimtohrli/issues/9) and owner approval on [the release tracking issue](https://github.com/turian/torchzimtohrli/issues/12).
+CI keeps the archives of a main commit for seven days and discards those of a pull request. A release publishes
+the kept archives. Public release needs a retained wheel and sdist, independent [artifact qualification](https://github.com/turian/verifyzimtohrli/issues/9) and owner approval on [the release tracking issue](https://github.com/turian/torchzimtohrli/issues/12).
 
 ## Which CUDA kernels do we ship?
 
@@ -89,7 +90,8 @@ We require one successful installation step and one successful 31-sample
 CPU control step per Python version. The first runs in the job that installs
 the package and the second in the job that tests the source. A commit with
 these two kinds of job needs all eight to pass, two for each of the four Python
-versions. Older commits ran both in one job, and we read either layout. We
+versions. If it ships the C loops, the four jobs that compile them must pass too. Older
+commits ran both in one job, and we read either layout. We
 recognize the recorded names before and after the
 [cosine sensitivity check](cpu-witness.md) was added. An earlier run
 provides evidence only for the controls it executed. We derive the applicable
@@ -119,6 +121,14 @@ primary manifest. It cannot recover any discarded package bytes.
 The read-only check prints the run, attempt and digests per interpreter. Exit 0 means the hosted package rehearsal passed, 1 means a check failed, 2 means blocked and 3 means pending. We [reject private classifiers](../tools/check_dist.py) in both archives. We keep the files private until separate publication approval. Follow the [sdist → wheel build and offline examples](packaging.md). We [retain and restore](retain.md) one reviewed manifest, sdist and wheel.
 We record the three digests and suite and policy pins on
 [the release-candidate issue](https://github.com/turian/torchzimtohrli/issues/25).
+
+We fetch the archives that the job `Installed package` tested, within seven days of the run. We
+cannot build them again, because each system compiles its own file. We compare the manifest's digest with the
+one that the job printed in its log.
+
+```sh
+gh run download "$RUN_ID" --repo turian/torchzimtohrli --pattern 'candidate-*' --dir "$(mktemp -d)"
+```
 
 On the approved build worker we follow the [retention procedure](retain.md)
 with independent private destinations. We check each digest from the freeze

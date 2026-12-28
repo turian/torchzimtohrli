@@ -5,7 +5,8 @@ reviewed SHA-256 of its exact manifest. We record the source, lock, run
 and attempt, manifest and both archive hashes with the
 [candidate freeze](https://github.com/turian/torchzimtohrli/issues/25).
 We keep the trusted pin separate from the files and the authorized
-retrieval instructions private. CI discards its rehearsal copies.
+retrieval instructions private. CI keeps its copy for
+[only seven days](release.md#prepare).
 
 We use private POSIX staging with exclusive control of the directory
 trees throughout each operation. We set `RETAINED` and `RESTORED` to

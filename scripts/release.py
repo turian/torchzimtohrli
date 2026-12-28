@@ -33,6 +33,11 @@ INSTALLED = {
     for name in PYTHONS
 }
 BUILD = "Build source archive, then wheel from that archive"
+# One job per system compiles and tests the C loops, and the package jobs collect the files.
+LOOPS = tuple(f"C loops for {system}" for system in
+              ("ubuntu-24.04", "ubuntu-24.04-arm", "macos-latest", "windows-latest"))
+COMPILE = "Compile this system's file and compare its scores with the PyTorch loops"
+COLLECT = "Collect the compiled loops of every system"
 TORCH_215 = "Exercise the installed wheel on Torch 2.15 CPU"
 # The only main revision with the Torch 2.15 step before it logged INSTALLED_WHEEL.
 TORCH_215_STEP_ONLY = "2e3c6877d30f416f13edb465ca9b5ca0592b4a1c"
@@ -496,6 +501,13 @@ def workflow_required_steps(workflow_text, *, ref=None):
         required[job_name] = source
         if split:
             required[INSTALLED[job_name]] = steps
+    if (COLLECT in required.get("Installed package", ())) != bool(re.search(r"^  loops:", workflow_text, re.MULTILINE)):
+        raise ValueError("ci.yml must compile the C loops and collect them, or do neither")
+    if COLLECT in required.get("Installed package", ()):
+        steps = _parse_ci_steps(workflow_text, "loops")
+        if (COMPILE, None) not in steps:
+            raise ValueError(f"ci.yml missing required step {COMPILE!r}")
+        required |= dict.fromkeys(LOOPS, tuple(name for name, _ in steps))
     return required
 
 
@@ -562,7 +574,8 @@ def check_run(run, ref):
     attempt = f"runs/{run['id']}/attempts/{run['run_attempt']}"
     jobs = json.loads(github(attempt + "/jobs"))
     names = sorted(j["name"] for j in jobs["jobs"])
-    if jobs["total_count"] != len(names) or names not in (sorted(PYTHONS), sorted([*PYTHONS, *INSTALLED.values()])):
+    split = [*PYTHONS, *INSTALLED.values()]
+    if jobs["total_count"] != len(names) or names not in (sorted(PYTHONS), sorted(split), sorted([*split, *LOOPS])):
         raise ValueError("incomplete or unexpected Python job matrix")
     receipts = {}
     lock = source_blob(ref, "uv.lock")
