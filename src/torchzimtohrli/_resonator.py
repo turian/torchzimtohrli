@@ -308,7 +308,7 @@ def _saved_tensors_hooks_active() -> bool:
 
 
 def _only_reverse(*tensors: Tensor) -> bool:
-    """Whether these are CPU tensors that need a gradient and that only reverse mode can reach.
+    """Whether these are CPU tensors that need a gradient, in reverse mode unless one has a tangent.
 
     Outside a checkpoint no transform may wrap them. Inside one, _adjoint_operands
     leaves a wrapper only where the transform's own level needs the gradient.
@@ -322,7 +322,6 @@ def _only_reverse(*tensors: Tensor) -> bool:
                 not _is_functorch_wrapped(t)
                 or (_saved_tensors_hooks_active() and not _is_batched(t))
             )
-            and torch.autograd.forward_ad.unpack_dual(t).tangent is None
             for t in tensors
         )
     )
@@ -341,12 +340,19 @@ def _context_allows_adjoint() -> bool:
     return not _transforms_active()
 
 
+def _records_operations(*tensors: Tensor) -> bool:
+    """Whether hooks, transforms or tangents rule out the hand-derived adjoints."""
+    return not _context_allows_adjoint() or any(
+        torch.autograd.forward_ad.unpack_dual(t).tangent is not None for t in tensors
+    )
+
+
 def _plain_reverse(*tensors: Tensor) -> bool:
     """Whether only CPU reverse mode can differentiate this call.
 
     Forward-mode duals and torch.func transforms keep the recorded operations.
     """
-    return _context_allows_adjoint() and _only_reverse(*tensors)
+    return not _records_operations(*tensors) and _only_reverse(*tensors)
 
 
 def _without_wrappers(tensor: Tensor) -> Tensor:

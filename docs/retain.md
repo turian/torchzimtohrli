@@ -35,8 +35,8 @@ sidecar. Copy mode rejects existing destinations and symbolic links.
 We proceed to [qualification](release.md#qualify-the-exact-artifacts)
 only after exit 0. Exit 1 means the input or the copy failed a check, such
 as a digest mismatch or a link in place of a file. Exit 2 means the copy was
-blocked, for example by a missing file, denied access, an existing
-destination or a bad command line. The message names only the error type.
+blocked, for example by a missing file, denied access, a symbolic link in
+place of a directory, an existing destination or a bad command line. The message names only the error type.
 On failure or interruption we inspect the inputs and use a fresh destination.
 
 Before reporting success we call `fsync` on each copied file, on the new

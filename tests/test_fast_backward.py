@@ -2,7 +2,7 @@
 
 Both paths run the same forward operations, so energies and scores must agree
 bitwise. The adjoints also repeat autograd's order of operations, so first
-derivatives must agree bitwise too. We plant each mistake in the source of the
+derivatives must agree bitwise on these inputs too. We plant each mistake in the source of the
 adjoint itself and require the comparison to reject it. Hessian products sum
 in a different order and agree within a stated rounding bound.
 """

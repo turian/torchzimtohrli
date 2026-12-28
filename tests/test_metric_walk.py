@@ -531,8 +531,8 @@ def test_interrupt_sweep_preserves_grad_mode_and_state(mode, caller, monkeypatch
     # set_grad_enabled and no_grad transitions as well as the restore path.
     # https://github.com/turian/torchzimtohrli/issues/224
     # An inference-mode caller also reaches every exit from inference mode.
-    # The interrupt is caught outside the caller's block, where a guard that the
-    # traceback kept alive would switch the thread back into inference mode.
+    # We hold the interrupt until the caller's block has ended, because a guard that
+    # its traceback kept alive would then switch the thread back into inference mode.
     # https://github.com/turian/torchzimtohrli/issues/257
     grad_enabled = caller != "no_grad"  # The mode around the caller's block.
     context = torch.inference_mode if caller == "inference" else contextlib.nullcontext

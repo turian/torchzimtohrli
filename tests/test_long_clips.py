@@ -64,15 +64,24 @@ def test_gradient_accumulates_one_segment_at_a_time(monkeypatch):
     scores = (weights[:, None] * values).sum(0)
     scores.mean().backward()
 
-    lengths = []
+    lengths, held = [], []
+
+    def released():
+        # Backward frees a graph, so a second pass over it fails. A kept graph would allow one.
+        with pytest.raises(RuntimeError, match="backward through the graph a second time"):
+            torch.autograd.grad(held[-1].sum(), split)
 
     def observe(preds, target, **kwargs):
+        if held:
+            released()
         lengths.append(preds.shape[-1])
-        return zimtohrli(preds, target, **kwargs)
+        held.append(zimtohrli(preds, target, **kwargs))
+        return held[-1]
 
     monkeypatch.setattr(long_clips, "zimtohrli", observe)
     split = preds.clone().requires_grad_()
     observed = long_clips.segment_average(split, target, segment=SEGMENT)
+    released()
     assert lengths == [SEGMENT] * len(starts)
     assert not observed.requires_grad
     assert torch.allclose(observed.double(), scores.detach(), rtol=0, atol=1e-7)

@@ -245,6 +245,7 @@ def test_rejected_batches_preserve_count_mean_and_recovery(use_forward):
         (ValueError, "nonempty", preds[:0], target[:0]),
         (ValueError, "nonempty", no_channels, no_channels),
         (TypeError, "dtype", preds, target.double()),
+        (TypeError, "dtype", empty.double(), empty.double()),
         (ValueError, "finite samples", preds * float("nan"), target),
         (ValueError, "samples must lie", preds, target + 2),
         (ValueError, "same device", preds, target.to("meta")),
@@ -260,7 +261,8 @@ def test_rejected_batches_preserve_count_mean_and_recovery(use_forward):
     # A one-sample clip counts even when its score is zero.
     call(sample, torch.zeros_like(sample))
     assert metric.update_count == 3 and metric.total.item() == 4
-    torch.testing.assert_close(metric.compute(), (previous_sum / 4).float(), rtol=0, atol=1e-6)
+    whole = zimtohrli(preds, target).double().sum()
+    torch.testing.assert_close(metric.compute(), (whole / 4).float(), rtol=0, atol=1e-6)
 
 
 def test_rejected_gradient_budget_preserves_state_even_inside_no_grad():
@@ -647,7 +649,8 @@ _HAS_CHECKPOINT_EARLY_STOP = (
         "reentrant-direct",
         "nonreentrant-square",
         "nonreentrant-square-debug",
-        # The two direct cases are controls: nothing later saves the metric output.
+        # Nothing later saves the metric output here. The first is a control. The second runs the
+        # whole recomputation, so it also fails without our guard.
         "nonreentrant-direct",
         "nonreentrant-direct-no-early-stop",
     ],

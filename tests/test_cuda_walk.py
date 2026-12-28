@@ -1,5 +1,9 @@
 """Check the shipped CUDA walk against eager and scalar alignment."""
 
+import contextlib
+import runpy
+import sys
+
 import pytest
 import torch
 
@@ -56,6 +60,25 @@ def test_walk_caps_grid_before_materializing_any_broadcast_view():
     for shape in [(65, 2, 2), (64, 681, 682), (15, 1447, 1447)]:
         with pytest.raises(ValueError, match="bounded walk"):
             cuda_walk(torch.zeros(1, dtype=torch.float64).expand(shape))
+
+
+def test_benchmark_is_blocked_where_the_kernel_does_not_compile(monkeypatch, capsys):
+    def broken(device, walk):
+        raise RuntimeError("planted compile error")
+
+    # The benchmark reaches the kernels before it needs a real device.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(torch.Tensor, "cuda", lambda tensor: tensor[:1, :3])
+    monkeypatch.setattr(_cuda_fused, "_kernels", broken)
+    monkeypatch.setattr(sys, "argv", ["cuda_walk", "--batch", "16"])
+    monkeypatch.delitem(sys.modules, "benchmarks.cuda_walk")
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_module("benchmarks.cuda_walk", run_name="__main__")
+    out, err = capsys.readouterr()
+    assert (stopped.value.code, out) == (2, "")
+    assert err == "BLOCKED: cannot compile the CUDA walk here: planted compile error\n"
 
 
 @cuda

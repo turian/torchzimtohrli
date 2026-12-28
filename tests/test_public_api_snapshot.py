@@ -352,8 +352,10 @@ class PublicApiSnapshot(unittest.TestCase):
         script = r"""
 import gc, sys, time, torch
 assert "torch._dynamo" not in sys.modules
-# A collection of PyTorch's own objects can fall inside our import.
-gc.disable()
+# A collection of PyTorch's own objects can fall inside our import. We leave them out and
+# still count what the collector spends on ours.
+gc.collect()
+gc.freeze()
 t0 = time.perf_counter()
 import torchzimtohrli
 elapsed_ms = (time.perf_counter() - t0) * 1000.0

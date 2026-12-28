@@ -120,7 +120,7 @@ def replay(record, worker=None):
               f"scorer result {'identical to' if unchanged else 'changed from'} the saved one, "
               f"changed versions: {', '.join(changed) or 'none'}")
     if record["generator"]["name"] == "branch" and "spectrogram_difference" not in record:
-        detail += ", saved before we compared spectrograms, which only the weekly job can measure"
+        detail += ", saved without a spectrogram difference, which only the weekly job can measure"
         return 1 if cases.failures else 2, detail
     apart = record.get("spectrogram_difference", 0.0)
     if apart > branches.SPECTROGRAM_TOL:

@@ -271,7 +271,7 @@ def test_a_replay_does_not_pass_a_spectrogram_that_it_cannot_measure(tools, caps
     assert tools.replay.replay_all([record]) == status
     output = capsys.readouterr().out
     assert output.startswith(label) and ("0.002" in output) == (apart == 2e-3)
-    assert ("saved before we compared spectrograms" in output) == (apart is None)
+    assert ("saved without a spectrogram difference" in output) == (apart is None)
 
 
 def test_known_tied_inputs_are_never_excused(tools, tmp_path, monkeypatch):
