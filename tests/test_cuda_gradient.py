@@ -10,9 +10,9 @@ import math
 
 import pytest
 import torch
-from torch.utils.checkpoint import checkpoint
+from torch.utils.checkpoint import CheckpointError, checkpoint
 
-from torchzimtohrli import _cuda_fused, _nsim
+from torchzimtohrli import _api, _cuda_fused, _nsim
 from torchzimtohrli._api import _diagnose
 from torchzimtohrli.functional import zimtohrli
 
@@ -340,6 +340,31 @@ def test_other_uses_match_and_take_the_expected_path(adjoints, transform, kernel
         assert e.any()
         print(f"CUDA_GRADIENT {transform.__qualname__} relative={_error(a, e):.2e}")
         assert _error(a, e) < RELATIVE
+
+
+@pytest.mark.skipif(torch.__version__ < "2.12", reason="we compare the two passes from PyTorch 2.12")
+def test_an_extra_score_in_a_recomputation_is_refused(monkeypatch):
+    # An extra score first saves the two filters. The later terms have the same shapes.
+    preds, target, _ = _inputs()
+    x = preds.clone().requires_grad_()
+    tails = [torch.linspace(0, 3, 32, device="cuda").requires_grad_() for _ in range(2)]
+
+    def gradients():
+        passes = []
+
+        def region(x, *tails):
+            passes.append(None)
+            out = zimtohrli(x, target).sum()
+            if len(passes) > 1:
+                zimtohrli(x, target)
+            return out + sum(tail.sin().sum() for tail in tails)
+
+        return torch.autograd.grad(checkpoint(region, x, *tails, use_reentrant=False), tails)
+
+    with pytest.raises(CheckpointError, match="in another way than its forward pass"):
+        gradients()
+    monkeypatch.setattr(_api, "_refuse_extra_score", lambda waveforms: None)
+    assert all(_error(wrong[None], tail.detach().cos()[None]) > 0.1 for wrong, tail in zip(gradients(), tails))
 
 
 def _constant_pair():

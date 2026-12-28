@@ -682,7 +682,8 @@ we reproduced wrong values from 2.5 to 2.16. Neither `determinism_check` nor
 `set_checkpoint_early_stop(False)` guards against every case. Our [CPU checkpoints](filterbank.md#checkpoints) do not
 change this: both examples return the same wrong values with the adjoint as with the recorded
 graph. We raise a `CheckpointError` where we see that the two passes of such a checkpoint
-differentiate a score differently and backward still needs its tensors. Plain backward gave
+differentiate a score differently, or that the recomputation runs an extra score, and backward
+still needs its tensors. We [cannot see every such region](filterbank.md#checkpoints). Plain backward gave
 the right gradient in every case we tried. So did
 `torch.autograd.forward_ad.dual_level` around the backward pass, with the
 gradient taken by `torch.autograd.grad`; do not use `.backward()` there. One case can still be

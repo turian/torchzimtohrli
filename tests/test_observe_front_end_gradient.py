@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -24,7 +25,7 @@ def test_observer_returns_both_gradients_and_the_hand_derived_nodes():
         "energy": [[0.0] * 128],
     }
     report = mod.observe(json.dumps({"cases": [case]}).encode(), "cpu")
-    ((plain, checkpointed, own_leaf),) = [case.values() for case in report["cases"]]
+    ((plain, checkpointed, own_leaf, extra_score),) = [case.values() for case in report["cases"]]
     # The first drive sample adds one tap of each filter per input sample.
     taps = zip(mod._resonator._RESONATOR, mod._resonator._LINEAR)
     expected = [a + b for (a, b), _ in zip(taps, range(3))]
@@ -37,6 +38,13 @@ def test_observer_returns_both_gradients_and_the_hand_derived_nodes():
         del through_jvp[1:]
     for derivative in through_jvp:
         assert derivative["gradient"] == pytest.approx(expected, rel=1e-6)
+    for terms, record in enumerate(extra_score["same_passes"], 1):
+        ramps = [i / 64 for i in range(32 * terms)]
+        assert record["ramps"] == ramps
+        assert record["gradient"] == pytest.approx([math.cos(x) for x in ramps], abs=1e-6)
+    errors = [record.get("error") for record in extra_score["extra_in_recomputation"]]
+    # Before PyTorch 2.12 we do not compare the passes.
+    assert errors == ["CheckpointError" if torch.__version__ >= "2.12" else None] * 2
 
 
 def test_observer_sends_pairs_only_where_the_front_end_needs_them(monkeypatch):

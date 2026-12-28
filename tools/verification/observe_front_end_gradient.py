@@ -17,6 +17,10 @@ there without create_graph and returns its sum under a set of weights. The deriv
 that sum in the weights is the gradient. We read it with torch.func.jvp over the backward
 pass, which wraps the leaf in the recomputation but not in the forward pass.
 
+On CPU we also checkpoint a public score of the waveform, followed by the sines of one or
+two ramps. We return the ramps and their gradient, or the name of the error, first with the
+same operations in both passes and then with an extra score in the recomputation only.
+
 The CUDA front end takes lanes in pairs. On CUDA we send each case as the first of
 two lanes and report only that lane. On CPU we send the case alone.
 """
@@ -28,6 +32,7 @@ import sys
 import torch
 from torch.utils.checkpoint import checkpoint
 from torchzimtohrli import _filterbank, _resonator
+from torchzimtohrli.functional import zimtohrli
 
 
 def _tensor(values, device):
@@ -112,6 +117,28 @@ def _gradient_at_own_leaf(case):
     return _by_jvp(lambda c: torch.autograd.grad(total, weights, c)[0])
 
 
+def _gradient_after_an_extra_score(case, terms, extra):
+    waveform = _lanes(case["waveform"], "cpu").requires_grad_()
+    # An extra score first saves the 32 taps of each FIR, so the ramps have that shape.
+    ramps = [(torch.arange(32.0) + 32 * i).div(64).requires_grad_() for i in range(terms)]
+    passes = []
+
+    def region(x, *ramps):
+        passes.append(None)
+        total = zimtohrli(x, x.detach() / 2).sum()
+        if extra and len(passes) > 1:
+            zimtohrli(x, x.detach() / 2)
+        return total + sum(ramp.sin().sum() for ramp in ramps)
+
+    record = {"ramps": torch.cat(ramps).tolist()}
+    try:
+        total = checkpoint(region, waveform, *ramps, use_reentrant=False)
+        record["gradient"] = torch.cat(torch.autograd.grad(total, ramps)).tolist()
+    except RuntimeError as error:
+        record["error"] = type(error).__name__
+    return record
+
+
 def _derivative_of_backward(run, case):
     leaf = _lanes(case["waveform"], "cpu").requires_grad_()
     outputs = run(leaf)
@@ -129,6 +156,10 @@ def _case(case, device):
         for name, run in ROUTES.items():
             observed[name]["derivative_of_backward"] = _derivative_of_backward(run, case)
         observed["own_leaf"] = _gradient_at_own_leaf(case)
+        observed["extra_score"] = {
+            name: [_gradient_after_an_extra_score(case, terms, extra) for terms in (1, 2)]
+            for name, extra in (("same_passes", False), ("extra_in_recomputation", True))
+        }
     return observed
 
 
