@@ -20,10 +20,10 @@ from unittest.mock import patch
 
 from metrics_requirement_cases import ACCEPTED, REJECTED
 from tools.check_dist import (
-    ARCHIVES, BATCH_EXAMPLE, INFO, LICENSES, METRIC_EXAMPLES, MODULES, NAME, PACKAGE_DATA, PREFIX, PROBE, ROOT,
+    ARCHIVES, BATCH_EXAMPLE, INFO, LIBRARIES, LICENSES, METRIC_EXAMPLES, MODULES, NAME, PACKAGE_DATA, PREFIX, PROBE, ROOT,
     SCHEMA, TORCH_EXAMPLES, VERSION,
     _change_tie, _check_reviewed_modules, _direction_receipt, _executed_tests, _module_hashes, _probe_reason,
-    _package_fields, _reviewed_blob, _stage_archive, _stage_installed_tests, _wheel_files, check_retrieval,
+    _package_fields, _reviewed_blob, _stage_archive, _stage_installed_tests, _wheel_files, check_library, check_retrieval,
     validate, validate_wheel, verify_manifest,
 )
 
@@ -34,6 +34,15 @@ def _data_files(package):
         path.name for path in package.iterdir()
         if path.is_file() and path.suffix != ".py" and path.name != ".DS_Store"
     }
+
+
+# The first bytes of a file for each system.
+LIBRARY_HEADERS = {
+    "linux-aarch64.so": b"\x7fELF" + bytes(14) + b"\xb7\x00",
+    "linux-x86_64.so": b"\x7fELF" + bytes(14) + b"\x3e\x00 GLIBC_2.2.5 GLIBC_2.14 ",
+    "macos-arm64.dylib": b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01",
+    "windows-x86_64.dll": b"MZ" + bytes(58) + b"\x40\x00\x00\x00PE\x00\x00\x64\x86",
+}
 
 
 def write_modules(path, modules):
@@ -149,6 +158,8 @@ class DistributionChecks(unittest.TestCase):
                 (name if wheel else f"src/{name}"): (ROOT / "src" / name).read_bytes()
                 for name in sources
             }
+            package = NAME if wheel else f"src/{NAME}"
+            files |= {f"{package}/libs/{name}": data for name, data in LIBRARY_HEADERS.items()}
             for license_file in LICENSES:
                 key = f"{INFO}/licenses/{license_file}" if wheel else license_file
                 files[key] = (ROOT / license_file).read_bytes()
@@ -304,6 +315,19 @@ class DistributionChecks(unittest.TestCase):
                 (package / name).write_bytes(b"")
             self.assertEqual(_data_files(package), {"py.typed", "stray.wav"})
 
+    def test_compiled_files_match_the_loader_their_system_and_an_old_glibc(self):
+        from torchzimtohrli import _cpu_loops
+
+        self.assertEqual(set(_cpu_loops.LIBRARIES.values()), LIBRARIES)
+        self.assertEqual(LIBRARY_HEADERS.keys(), LIBRARIES)
+        with self.assertRaisesRegex(ValueError, "needs glibc 2.35"):
+            check_library("linux-x86_64.so", LIBRARY_HEADERS["linux-x86_64.so"] + b"GLIBC_2.35")
+        for name in LIBRARIES:
+            check_library(name, LIBRARY_HEADERS[name])
+            for other in LIBRARIES - {name}:
+                with self.subTest(name=name, other=other), self.assertRaisesRegex(ValueError, "another system"):
+                    check_library(name, LIBRARY_HEADERS[other])
+
     def test_gpu_capabilities_declare_every_shipped_kernel(self):
         package = ROOT / "src" / NAME
         source = "".join(path.read_text() for path in package.glob("*.py"))
@@ -319,7 +343,7 @@ class DistributionChecks(unittest.TestCase):
             modules = {f"{prefix}{m}.py": b"" for m in MODULES}
             path = f"{prefix}gpu-capabilities.json"
             typed = modules | {f"{prefix}py.typed": b""}
-            loops = {f"{prefix}_cpu_loops.c": b""}
+            loops = {f"{prefix}{name}": b"" for name in ("_cpu_loops.c", *(f"libs/{lib}" for lib in LIBRARIES))}
             complete = typed | loops | {path: data}
             with self.subTest(wheel=wheel):
                 self.assertEqual(_module_hashes(complete, wheel=wheel, capabilities=True),
@@ -345,12 +369,13 @@ class DistributionChecks(unittest.TestCase):
                 for name, marked, prefix in zip(ARCHIVES, (source, wheel), (f"src/{NAME}", NAME), strict=True):
                     files = modules | {"py.typed": b""}
                     if marked:
-                        files["_cpu_loops.c"] = b""
+                        files |= {name: b"" for name in ("_cpu_loops.c", *(f"libs/{lib}" for lib in LIBRARIES))}
                         files["gpu-capabilities.json"] = (ROOT / "src" / NAME / "gpu-capabilities.json").read_bytes()
                     rows.append({
                         "filename": name, "sha256": write_modules(root / name, files),
                         "metadata": {"name": NAME, "version": VERSION}, "module_sha256": digests,
                         "files": [f"{prefix}/{path}" for path in files],
+                        "library_sha256": dict.fromkeys(LIBRARIES if marked else (), hashlib.sha256(b"").hexdigest()),
                     })
                 data = json.dumps({"schema": SCHEMA, "artifacts": rows}).encode()
                 manifest.write_bytes(data)

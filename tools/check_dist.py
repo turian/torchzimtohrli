@@ -9,6 +9,7 @@ import io
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -39,6 +40,10 @@ MODULES = {
 CAPABILITIES = "gpu-capabilities.json"
 GPU_CAPABILITIES = b'{"schema":"gpu-capabilities-v1","tier":"custom","kernels":["bank","bank_adjoint","fir","local_grid","repeat_sum","resonate","resonate_adjoint","trailing_sum","walk"]}\n'
 PACKAGE_DATA = {"py.typed", "_cpu_loops.c", CAPABILITIES}
+# The compiled sample loops. One CI job per system builds and tests its file from this commit.
+LIBRARIES = {"linux-aarch64.so", "linux-x86_64.so", "macos-arm64.dylib", "windows-x86_64.dll"}
+# PyTorch's Linux wheels need this glibc or a newer one, so our files may too.
+GLIBC = (2, 28)
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
 PUBLIC_SUITES = ("test_api", "test_metric", "test_wav")
 # Runnable without arguments, before and after installing the metrics extra.
@@ -115,6 +120,22 @@ def _package_fields(files: dict[str, bytes], *, wheel: bool):
     return fields
 
 
+def check_library(name: str, data: bytes) -> None:
+    """Check that a compiled file is for the system in its name, and that its glibc is old enough."""
+    header = int.from_bytes(data[60:64], "little")
+    system = {
+        "linux-aarch64.so": data[:4] == b"\x7fELF" and data[18:20] == b"\xb7\x00",
+        "linux-x86_64.so": data[:4] == b"\x7fELF" and data[18:20] == b"\x3e\x00",
+        "macos-arm64.dylib": data[:8] == b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01",
+        "windows-x86_64.dll": data[:2] == b"MZ" and data[header:header + 6] == b"PE\x00\x00\x64\x86",
+    }[name]
+    if not system:
+        raise ValueError(f"libs/{name} was compiled for another system")
+    needs = [tuple(map(int, version)) for version in re.findall(rb"GLIBC_(\d+)\.(\d+)", data)]
+    if max(needs, default=GLIBC) > GLIBC:
+        raise ValueError(f"libs/{name} needs glibc {'.'.join(map(str, max(needs)))}")
+
+
 def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
     """Require an explicit inventory, including the original adapted source bytes."""
     # Detached digest verification needs only the Python standard library.
@@ -141,10 +162,13 @@ def validate(files: dict[str, bytes], *, wheel: bool, citation: str) -> dict:
         embedded["pyproject.toml.orig"] = ROOT / "pyproject.toml"
         embedded["README.md"] = ROOT / "README.md"
 
-    diff = files.keys() ^ (generated | embedded.keys())
+    prefix = NAME if wheel else f"src/{NAME}"
+    libraries = {f"{prefix}/libs/{name}" for name in LIBRARIES}
+    diff = files.keys() ^ (generated | embedded.keys() | libraries)
     if diff:
         raise ValueError(f"unexpected or missing distribution files: {sorted(diff)}")
-    prefix = NAME if wheel else f"src/{NAME}"
+    for name in sorted(LIBRARIES):
+        check_library(name, files[f"{prefix}/libs/{name}"])
     if files[f"{prefix}/{CAPABILITIES}"] != GPU_CAPABILITIES:
         raise ValueError("unexpected GPU capability manifest")
     if wheel:
@@ -232,11 +256,12 @@ def _module_hashes(files: dict[str, bytes], *, wheel: bool, capabilities: bool =
         path.removeprefix(prefix): data
         for path, data in files.items() if path.startswith(prefix)
     }
+    libraries = {f"libs/{name}" for name in LIBRARIES}
     extra = members.keys() - {f"{module}.py" for module in MODULES}
     # Retained archives may predate either data file. Only new pairs ship the
     # capability manifest, always alongside the empty PEP 561 marker.
     if capabilities:
-        if extra != PACKAGE_DATA or members[CAPABILITIES] != GPU_CAPABILITIES:
+        if extra != PACKAGE_DATA | libraries or members[CAPABILITIES] != GPU_CAPABILITIES:
             raise ValueError("unexpected GPU capability manifest")
     elif extra - {"py.typed"}:
         raise ValueError("unexpected archive module inventory")
@@ -244,11 +269,17 @@ def _module_hashes(files: dict[str, bytes], *, wheel: bool, capabilities: bool =
         raise ValueError("unexpected archive module inventory")
     hashes = {
         name: hashlib.sha256(data).hexdigest()
-        for name, data in members.items() if name not in PACKAGE_DATA
+        for name, data in members.items() if name not in PACKAGE_DATA | libraries
     }
     if hashes.keys() != {f"{module}.py" for module in MODULES}:
         raise ValueError("unexpected archive module inventory")
     return hashes
+
+
+def _library_hashes(files: dict[str, bytes], *, wheel: bool) -> dict[str, str]:
+    prefix = f"{NAME}/libs/" if wheel else f"src/{NAME}/libs/"
+    return {path.removeprefix(prefix): hashlib.sha256(data).hexdigest()
+            for path, data in files.items() if path.startswith(prefix)}
 
 
 def _reviewed_blob(commit: str, path: str) -> bytes:
@@ -296,6 +327,7 @@ def audit(archive: Path) -> dict:
         "sha256": hashlib.sha256(payload).hexdigest(),
         "files": sorted(files),
         "module_sha256": _module_hashes(files, wheel=wheel, capabilities=True),
+        "library_sha256": _library_hashes(files, wheel=wheel),
     }
 
 
@@ -542,6 +574,8 @@ def installed(archive: Path, work: Path, receipt: dict, commit: str) -> dict[str
     uv("pip", "check", "--python", python)
     run = ("run", "--locked", "--project", ROOT, "--no-sync", "python", "-I")
     _check_installed_modules(work, ("uv", *run), receipt["module_sha256"], env, expect_metrics=False)
+    # The installed tests below must score with the compiled loops.
+    uv(*run, "-c", "from torchzimtohrli._cpu_loops import _load; raise SystemExit(_load() is None)")
 
     # Exercise the functional examples with Torch alone before installing [metrics].
     _stage_installed_tests(work, commit, standalone=False)
@@ -643,6 +677,8 @@ def verify_manifest(path: Path, expected_sha256: str) -> dict:
     capabilities = f"{NAME}/{CAPABILITIES}" in wheel.get("files", [])
     if capabilities != (f"src/{NAME}/{CAPABILITIES}" in source.get("files", [])):
         raise ValueError("sdist and wheel differ in GPU capability inventory")
+    if source.get("library_sha256") != wheel.get("library_sha256"):
+        raise ValueError("sdist and wheel differ in their compiled files")
     for name, row in zip(ARCHIVES, rows, strict=True):
         with _regular_file(path.parent / name, "archive") as stream:
             payload = stream.read()
@@ -654,6 +690,8 @@ def verify_manifest(path: Path, expected_sha256: str) -> dict:
         for module, actual in _module_hashes(files, wheel=is_wheel, capabilities=capabilities).items():
             if row["module_sha256"][module] != actual:
                 raise ValueError(f"module SHA-256 mismatch: {name} {module}")
+        if row.get("library_sha256", {}) != _library_hashes(files, wheel=is_wheel):
+            raise ValueError(f"compiled file SHA-256 mismatch: {name}")
     return manifest
 
 

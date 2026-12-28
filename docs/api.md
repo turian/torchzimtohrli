@@ -104,9 +104,17 @@ loader support them. The stateful metric and reference-first helpers
 share this selection. For ordinary reverse mode we select the forward
 kernels and [two gradient kernels](filterbank.md#cuda-backward) from 256
 samples. Both cases also take the [window sum kernel](nsim.md).
-We use ordinary PyTorch on CPU, for smaller clips, for explicit
+On CUDA we use ordinary PyTorch for smaller clips, for explicit
 chunking, inside saved-tensor hooks and transforms, and for forward-mode
 derivatives.
+
+On a CPU, `backend="auto"` runs the two loops over the samples in
+[compiled C](../src/torchzimtohrli/_cpu_loops.c) when nothing records a gradient. The wheel holds a small file each for Linux on
+x86-64 and ARM, macOS on ARM and Windows on x86-64. The scores have the same bits as with
+`backend="torch"`, which keeps the PyTorch loops. We also keep them for gradients, for tensor
+subclasses, inside transforms and modes, and on other systems. PyTorch rounds
+`addcmul` once on some processors and twice on others, so we compare our C code with it once per
+process and use the version that agrees. If neither does, we keep the PyTorch loops.
 We never move a waveform to the CPU to select an implementation.
 
 Inside six transforms, `torch.func.grad`, `vjp`, `jvp`, `jacrev`, `jacfwd` and `hessian`, ordinary
