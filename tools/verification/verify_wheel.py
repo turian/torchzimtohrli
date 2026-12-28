@@ -184,7 +184,11 @@ def main():
         if hashlib.sha256(manifest).hexdigest() != sys.argv[2]:
             reject("wrong ODAQ manifest digest")
         guard = runpy.run_path(str(Path(__file__).with_name("odaq_device.py")))["guard"]
-        observation = guard(device, json.loads(manifest)["pairs"])
+        # One part of a split run scores only these batches of the plan (odaq_split.py).
+        selected = os.environ.get("ZIMT_ODAQ_BATCHES")
+        if selected is not None:
+            selected = [int(number) for number in selected.split(",")]
+        observation = guard(device, json.loads(manifest)["pairs"], selected)
         manifest_pin, predictions = sys.argv[2], Path(sys.argv[3])
     with observation as call_records:
         try:
@@ -205,7 +209,8 @@ def main():
     if device is not None:
         raw = predictions.read_bytes()
         scores = json.loads(raw)
-        if scores["device"] != device or scores["manifest_sha256"] != manifest_pin:
+        if (scores["device"] != device or scores["manifest_sha256"] != manifest_pin
+                or scores.get("batches") != selected):
             reject("wrong ODAQ prediction identity")
         if call_records is not None:
             try:
@@ -215,12 +220,17 @@ def main():
                     output.write(payload)
             except (OSError, TypeError, ValueError):
                 reject("cannot write private ODAQ calls")
+        receipt = {
+            "schema": "installed-odaq-v1", "qualification": "UNMEASURED",
+            "manifest_sha256": manifest_pin, "wheel_sha256": pin, "device": device,
+            "channels": 420, "predictions_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+        if selected is not None:
+            # The guard has counted these channels. No reader of a complete run accepts this schema.
+            receipt.update(schema="installed-odaq-part-v1", channels=2 * len(scores["rows"]),
+                           batches=selected)
         with open(str(predictions) + ".installed.json", "x") as output:
-            json.dump({
-                "schema": "installed-odaq-v1", "qualification": "UNMEASURED",
-                "manifest_sha256": manifest_pin, "wheel_sha256": pin, "device": device,
-                "channels": 420, "predictions_sha256": hashlib.sha256(raw).hexdigest(),
-            }, output)
+            json.dump(receipt, output)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,8 @@ def _stereo_hashes(batch):
 
 
 @contextmanager
-def guard(device, pairs):
+def guard(device, pairs, selected=None):
+    """Observe the whole plan, or only the selected batches of it, numbered from one."""
     if device not in ("cpu", "cuda"):
         raise ValueError("invalid ODAQ device")
     if len(pairs) != 210 or any(p["channels"] != 2 for p in pairs):
@@ -34,6 +35,12 @@ def guard(device, pairs):
         (min(14, count - start), 2, samples)
         for samples, count in counts.items() for start in range(0, count, 14)
     ]
+    if selected is not None:
+        if (not selected or selected != sorted(set(selected))
+                or selected[0] < 1 or selected[-1] > len(batches)):
+            raise ValueError("invalid ODAQ batch numbers")
+        batches = [batches[number - 1] for number in selected]
+    lanes_expected = 2 * sum(rows for rows, _, _ in batches)
     forward, nsim = functional.zimtohrli, _api.nsim
     calls = channels = 0
     records = [] if os.environ.get("ZIMT_OBSERVE_CALLS") == "1" else None
@@ -83,5 +90,5 @@ def guard(device, pairs):
 
     with patch.object(functional, "zimtohrli", checked_forward):
         yield records
-    if calls != len(batches) or channels != 420:
+    if calls != len(batches) or channels != lanes_expected:
         raise ValueError("incomplete ODAQ forward coverage")

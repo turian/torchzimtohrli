@@ -485,8 +485,8 @@ def _probe_reason(output: bytes | None) -> str:
 def _exercise_observers(work: Path, commit: str, wheel_sha256: str, env: dict) -> None:
     """Run the CPU observers on synthetic inputs before imports create bytecode."""
     for name in (
-        "verify_wheel", "observe_walk", "odaq_device", "test_odaq_device", "observe_ranks",
-        "gpu_loader", "test_gpu_loader_install",
+        "verify_wheel", "observe_walk", "odaq_device", "test_odaq_device", "odaq_split",
+        "test_odaq_split", "observe_ranks", "gpu_loader", "test_gpu_loader_install",
     ):
         (work / f"{name}.py").write_bytes(_reviewed_blob(commit, f"tools/verification/{name}.py"))
     # The launcher tests use the verifier's names for the launcher and its scorer.
@@ -504,11 +504,12 @@ def _exercise_observers(work: Path, commit: str, wheel_sha256: str, env: dict) -
         [python, "-IB", "test_gpu_loader_install.py", venv / ARCHIVES[1], wheel_sha256],
         cwd=work, check=True, env=env,
     )
-    subprocess.run(
-        [python, "-IB", "test_odaq_device.py"], cwd=work, check=True,
-        env=dict(env, VIRTUAL_ENV=str(venv), ZIMT_WHEEL_SHA256=wheel_sha256,
-                 ZIMT_ODAQ_SCRIPT=str(work / "odaq.py")),
-    )
+    for test in ("test_odaq_device.py", "test_odaq_split.py"):
+        subprocess.run(
+            [python, "-IB", test], cwd=work, check=True,
+            env=dict(env, VIRTUAL_ENV=str(venv), ZIMT_WHEEL_SHA256=wheel_sha256,
+                     ZIMT_ODAQ_SCRIPT=str(work / "odaq.py")),
+        )
     # SciPy belongs to the locked development environment only.
     ranks = subprocess.check_output([sys.executable, "-IB", "observe_ranks.py"], cwd=work,
                                     input=b"[[1,2,3],[3,1,2]]")
