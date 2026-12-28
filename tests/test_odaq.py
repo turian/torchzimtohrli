@@ -164,6 +164,34 @@ def test_exact_length_buckets(tmp_path, pairs):
     assert all(len({p["samples_per_channel"] for p in group}) == 1 for group in groups)
 
 
+def test_parts_of_the_plan_add_up_to_the_complete_run(tmp_path, pairs, capsys):
+    digest = seal(tmp_path, pairs)
+    whole, first, second = (tmp_path / name for name in ("whole", "first", "second"))
+    odaq.main([str(tmp_path), digest, str(whole)])
+    report = tmp_path / "report"
+    odaq.main([str(tmp_path), digest, str(first), "--batches", "1,3,16", "--resource-report", str(report)])
+    others = ",".join(str(n) for n in range(1, 17) if n not in (1, 3, 16))
+    odaq.main([str(tmp_path), digest, str(second), "--batches", others])
+    parts = [json.loads(path.read_bytes()) for path in (first, second)]
+    assert parts[0].pop("batches") == [1, 3, 16] and len(parts[1].pop("batches")) == 13
+    rows = {row["id"]: row for part in parts for row in part.pop("rows")}
+    assert sum(len(batch) for i, batch in enumerate(odaq.batches(pairs), 1) if i in (1, 3, 16)) == 35
+    record = json.loads(whole.read_bytes())
+    assert record.pop("rows") == [rows[pair["id"]] for pair in pairs] and len(rows) == 210
+    assert parts == [record, record]
+    resources = json.loads(report.read_bytes())["resources"]
+    assert resources["trial_rows"] == 210 and resources["scored_channels"] == 70
+    assert [batch["pairs"] for batch in resources["batches"]] == [14, 14, 7]
+    assert all(batch["forward_ns"] > 0 for batch in resources["batches"])
+    capsys.readouterr()
+
+    for numbers in ("0", "17", "2,1", "1,1", "-1"):
+        with pytest.raises(SystemExit) as exc:
+            odaq.main([str(tmp_path), digest, str(tmp_path / "bad"), f"--batches={numbers}"])
+        assert exc.value.code == 2 and not (tmp_path / "bad").exists()
+        assert "ODAQ blocked: expected increasing batch numbers from 1 to 16" in capsys.readouterr().err
+
+
 def test_long_plan_rejects_last_extent_before_reading_any_pcm(tmp_path, pairs, monkeypatch, capsys):
     from torchzimtohrli import _inputs
     from torchzimtohrli._perceptual import spectrogram_steps

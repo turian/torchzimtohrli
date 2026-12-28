@@ -137,13 +137,18 @@ def _pcm(stage, pair, role, index, phase):
         raise _Blocked(f"{phase}: {role} PCM at row {index}: {error}") from None
 
 
-def preflight(stage, pairs):
-    """Validate each distinct payload before the first expensive forward call."""
+def preflight(stage, pairs, chosen=None):
+    """Validate each distinct payload before the first expensive forward call.
+
+    chosen limits the check to these pair IDs and keeps their manifest row numbers.
+    """
     if sys.byteorder != "little":
         raise _Blocked("this reader requires a little-endian host")
     range_scan_ns = 0
     lengths = {}
     for index, pair in enumerate(pairs, 1):
+        if chosen is not None and pair["id"] not in chosen:
+            continue
         n = pair["samples_per_channel"]
         for role in ("reference", "estimate"):
             digest = pair[f"{role}_sha256"]
@@ -168,6 +173,16 @@ def batches(pairs):
         groups[pair["samples_per_channel"]].append(pair)
     for group in groups.values():
         yield from batched(group, 14)
+
+
+def _selected(groups, only):
+    """The chosen (number, batch) pairs of the full plan. We number batches from one."""
+    numbered = list(enumerate(groups, 1))
+    if only is None:
+        return numbered
+    if not only or list(only) != sorted(set(only)) or only[0] < 1 or only[-1] > len(groups):
+        raise _Blocked(f"expected increasing batch numbers from 1 to {len(groups)}")
+    return [numbered[number - 1] for number in only]
 
 
 def workload(pairs):
@@ -275,13 +290,13 @@ def _progress(pairs):
             show("")
 
 
-def score(stage, pairs, device, *, timings=None, resources=None, advance=None):
+def score(stage, pairs, device, *, timings=None, resources=None, advance=None, only=None):
     import torch
     from torchzimtohrli._perceptual import spectrogram_steps
     from torchzimtohrli.functional import zimtohrli
 
     # Direct callers can bypass the study preflight. Recheck the actual plan.
-    groups = _checked_batches(pairs, device)
+    groups = _selected(_checked_batches(pairs, device), only)
     row_numbers = {pair["id"]: i for i, pair in enumerate(pairs, 1)}
 
     def waveforms(batch, role):
@@ -291,14 +306,13 @@ def score(stage, pairs, device, *, timings=None, resources=None, advance=None):
 
     results = {}
     with torch.inference_mode():
-        for index, batch in enumerate(groups):
+        for number, batch in groups:
             preds = waveforms(batch, "estimate")
             target = waveforms(batch, "reference")
             if resources is not None:
-                if index == 0:
-                    resources["device"] = str(preds.device)
-                    resources["torch_version"] = torch.__version__
-                item = resources["batches"][index]
+                resources.setdefault("device", str(preds.device))
+                resources.setdefault("torch_version", torch.__version__)
+                item = resources["batches"][number - 1]
                 frames = spectrogram_steps(preds.shape[-1])
                 item["frames"] = frames
                 item["alignment_cells"] = 2 * len(batch) * (frames - 1) ** 2
@@ -332,18 +346,20 @@ def score(stage, pairs, device, *, timings=None, resources=None, advance=None):
             del preds, target, values
             if advance is not None:
                 advance(len(batch), batch[0]["samples_per_channel"])
-    return [{"id": p["id"], "distances": results[p["id"]]} for p in pairs]
+    chosen = {pair["id"] for _, batch in groups for pair in batch}
+    return [{"id": p["id"], "distances": results[p["id"]]} for p in pairs if p["id"] in chosen]
 
 
-def _replay(stage, manifest_sha256, device, *, timings, measure, progress):
+def _replay(stage, manifest_sha256, device, *, timings, measure, progress, only=None):
     start = perf_counter_ns()
     pairs = inventory(stage, manifest_sha256)
     # A first import can dominate preflight, so report it separately.
     import_start = perf_counter_ns()
     import torchzimtohrli.functional  # noqa: F401
     import_ns = perf_counter_ns() - import_start
-    _checked_batches(pairs, device)
-    scan_ns = preflight(stage, pairs)
+    groups = _selected(_checked_batches(pairs, device), only)
+    chosen = {pair["id"] for _, batch in groups for pair in batch}
+    scan_ns = preflight(stage, pairs) if only is None else preflight(stage, pairs, chosen)
     report = None
     if timings:
         report = {
@@ -353,9 +369,12 @@ def _replay(stage, manifest_sha256, device, *, timings, measure, progress):
             "forward_ns": 0,
         }
     measurements = workload(pairs) if measure else None
-    with _progress(pairs) if progress else nullcontext() as advance:
-        rows = score(stage, pairs, device, timings=report, resources=measurements, advance=advance)
+    shown = [pair for pair in pairs if pair["id"] in chosen]
+    with _progress(shown) if progress else nullcontext() as advance:
+        rows = score(stage, pairs, device, timings=report, resources=measurements, advance=advance,
+                     only=only)
     if measurements is not None:
+        measurements["batches"] = [measurements["batches"][number - 1] for number, _ in groups]
         measurements["scored_rows"] = len(rows)
         measurements["scored_channels"] = sum(len(row["distances"]) for row in rows)
     result = {
@@ -365,6 +384,9 @@ def _replay(stage, manifest_sha256, device, *, timings, measure, progress):
         "device": device,
         "rows": rows,
     }
+    if only is not None:
+        # A reader of complete results must not take a part for one.
+        result["batches"] = list(only)
     return result, report, measurements
 
 
@@ -383,7 +405,8 @@ def _publish(files):
         rollback.pop_all()
 
 
-def run(stage, manifest_sha256, output, device, *, timings=False, resource_report=None, progress=False):
+def run(stage, manifest_sha256, output, device, *, timings=False, resource_report=None, progress=False,
+        only=None):
     # Open private scratch files in the actual destination directories before
     # reading recordings. Keep the final names absent until the replay succeeds.
     with ExitStack() as stack:
@@ -409,6 +432,7 @@ def run(stage, manifest_sha256, output, device, *, timings=False, resource_repor
             timings=timings or resource_report is not None,
             measure=resource_report is not None,
             progress=progress and not timings and resource_report is None,
+            only=only,
         )
         records = [result]
         if resource_report is not None:
@@ -433,12 +457,17 @@ def main(argv=None):
     )
     parser.add_argument("--timings", action="store_true", help="emit aggregate timings on stderr")
     parser.add_argument("--resource-report", type=Path, help="new private timing and workload file")
+    parser.add_argument(
+        "--batches", type=lambda text: [int(number) for number in text.split(",")], metavar="N,N",
+        help="score only these batches of the full plan, numbered from 1 (tools/verification/odaq_split.py)",
+    )
     args = parser.parse_args(argv)
     try:
         report = run(
             args.stage, args.manifest_sha256, args.output, args.device, timings=args.timings,
             resource_report=args.resource_report,
             progress=args.progress or sys.stderr.isatty(),
+            only=args.batches,
         )
     except _Blocked as exc:
         parser.exit(2, f"ODAQ blocked: {exc}\n")
