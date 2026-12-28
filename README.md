@@ -42,8 +42,11 @@ We match Google's program, its limits included, and fix only plain faults such a
 - **A sound that the alignment skips.** Removing a one-sample click at a quarter of full scale
   [scored exactly 0](https://github.com/turian/verifyzimtohrli/issues/187#issuecomment-7749223502). To notice, look at the
   alignment and at the mean squared difference of the samples.
-- **A very small change.** Turning a short clip down by 0.1 dB can [round to 0](#training-gradient-hazards-do-not-optimize-standalone).
-  A score of 0 does not show that two files are equal. Compare the samples for that.
+- **Very quiet audio.** We added noise 20 dB below a one-second tone. The pair scored 0.002042 with its peak at -9 dBFS,
+  0.000000 (six decimals) when we played both signals 72 dB quieter, and exactly 0 at 84 dB quieter. To notice, check
+  the level of both signals. Raise both by the same gain if they are too quiet.
+- **A very small change.** Turning a clip down by 0.1 dB can [round to 0](#training-gradient-hazards-do-not-optimize-standalone),
+  as it did for a one-second tone. A score of 0 does not show that two files are equal. Compare the samples for that.
 
 ## Upgrading from 0.9.7
 
