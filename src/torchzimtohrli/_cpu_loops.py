@@ -16,6 +16,10 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+# Private PyTorch helpers that count active modes. If a release drops one, we keep the PyTorch loops.
+_dispatch_modes = getattr(torch._C, "_len_torch_dispatch_stack", lambda: 1)
+_function_modes = getattr(torch._C, "_len_torch_function_stack", lambda: 1)
+
 # With this ending, Python does not take them for extension modules.
 LIBRARIES = {
     ("linux", "x86_64"): "_cpu_loops-linux-x86_64.bin",
@@ -100,8 +104,8 @@ def loops_for(tensor: Tensor) -> _Loops | None:
 
     if (
         _transforms_active()
-        or torch._C._len_torch_dispatch_stack()
-        or torch._C._len_torch_function_stack()
+        or _dispatch_modes()
+        or _function_modes()
         or torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
     ):
         return None

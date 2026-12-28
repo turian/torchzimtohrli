@@ -13,7 +13,8 @@ We translated the FIR filters, resonator, rotators, loudness and scaling,
 alignment and similarity into batched PyTorch operations.
 Our changes include explicit lane dimensions, a rolling cost grid and
 masked path padding. We also adapted the FIR, resonator, rotator and
-alignment-walk stages into forward CUDA kernels. We include no Google binary
+alignment-walk stages into forward CUDA kernels, and the resonator and rotator
+loops into C for the CPU. We include no Google binary
 or third-party recording.
 
 ## Interfaces and dependencies

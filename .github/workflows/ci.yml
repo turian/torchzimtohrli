@@ -220,6 +220,8 @@ jobs:
             torch==2.14.1 pytest==9.2.0 numpy==2.5.5
           "$py" -I tools/build_cpu_loops.py gcc
           PYTHONPATH=src "$py" -m pytest -q -p no:cacheprovider tests/test_cpu_loops.py
+          # On x86-64 PyTorch then rounds addcmul twice, so our other loop runs.
+          ATEN_CPU_CAPABILITY=default PYTHONPATH=src "$py" -m pytest -q -p no:cacheprovider tests/test_cpu_loops.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: loops-${{ matrix.os }}-${{ github.run_attempt }}

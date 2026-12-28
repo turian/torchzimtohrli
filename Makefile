@@ -25,8 +25,7 @@ box-test:
 	@command -v uv >/dev/null || { echo "BLOCKED install uv before running make box-test" >&2; exit 2; }
 	@# A caller that sets UV_PYTHON, such as CI or a devbox, has chosen the interpreter.
 	test -n "$${UV_PYTHON:-}" || uv python install
-	@# CI compiles the C loops before it starts two suites side by side.
-	@if ls src/torchzimtohrli/_cpu_loops-*.bin >/dev/null 2>&1; then :; elif command -v $(CC) >/dev/null; then $(MAKE) cpu-loops; else echo "No C compiler, so we skip the tests of the C loops"; fi
+	@if command -v $(CC) >/dev/null; then $(MAKE) cpu-loops; else echo "No C compiler, so we skip the tests of the C loops"; fi
 	uv sync --locked --extra metrics
 	@uv run --locked --offline --no-sync python -I -c 'import platform, torch; print("Python", platform.python_version(), "(.python-version $(shell cat .python-version)) Torch", torch.__version__)'
 	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest -n $(PYTEST_WORKERS) $(PYTEST_ARGS) || { echo "FAIL make box-test: pytest exit $$?" >&2; exit 1; }

@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """The C sample loops must give the bits of the PyTorch loops, and run only where nothing can notice."""
 
+from collections import Counter
 import os
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from torchzimtohrli import _cpu_loops, _filterbank, _resonator, zimtohrli
 
@@ -40,35 +42,53 @@ SIGNALS = {
 }
 
 
+@pytest.fixture
+def calls(monkeypatch):
+    """Count the calls of both C functions. A long drive takes several resonator calls per lane."""
+    calls = Counter()
+
+    def counted(name):
+        def run(*args):
+            calls[name] += 1
+            getattr(LOOPS, name)(*args)
+        return run
+
+    counting = _cpu_loops._Loops(counted("resonator"), counted("filterbank"))
+    monkeypatch.setattr(_cpu_loops, "_load", lambda: counting)
+    return calls
+
+
 @needs_loops
 @pytest.mark.parametrize("name", SIGNALS)
-def test_same_bits_as_the_pytorch_loops(name):
+def test_same_bits_as_the_pytorch_loops(name, calls):
     signal, threads = SIGNALS[name], torch.get_num_threads()
     try:
         torch.set_num_threads(1)
         expected = _resonator.drive(signal)
         energy = _filterbank.frame_energy(expected)
+        assert not calls
         for count in (1, 3):
             torch.set_num_threads(count)
             drive = _resonator.drive(signal, compiled=True)
             assert torch.equal(drive, expected)
+            assert calls["resonator"] >= len(signal) and not calls["filterbank"]
+            calls.clear()
             # A transposed drive is not contiguous in memory.
             for layout in (drive, drive.T.contiguous().T):
                 assert torch.equal(_filterbank.frame_energy(layout, compiled=True), energy)
+                assert calls == {"filterbank": len(signal)}
+                calls.clear()
         assert torch.equal(_resonator.drive(signal, chunk_size=37, compiled=True), expected)
     finally:
         torch.set_num_threads(threads)
 
 
 @needs_loops
-def test_the_public_score_runs_the_c_loops_only_with_auto_and_without_gradients(monkeypatch):
-    calls = []
-    # A named tuple has no settable methods, so we count at the loader.
-    monkeypatch.setattr(_cpu_loops, "_load", lambda: calls.append(1) or LOOPS)
+def test_the_public_score_runs_the_c_loops_only_with_auto_and_without_gradients(calls):
     target = _noise(2, 1500)
     preds = target * 0.8
     plain = zimtohrli(preds, target)
-    assert len(calls) >= 2
+    assert calls["resonator"] >= 4 and calls["filterbank"] == 4
     calls.clear()
     assert torch.equal(zimtohrli(preds, target, backend="torch"), plain) and not calls
     recorded = zimtohrli(preds.clone().requires_grad_(), target)
@@ -85,6 +105,10 @@ def test_transforms_modes_and_other_tensors_keep_pytorch_operations():
         def __torch_function__(self, func, types, args=(), kwargs=None):
             return func(*args, **(kwargs or {}))
 
+    class DispatchMode(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            return func(*args, **(kwargs or {}))
+
     x = _noise(1, 8)
     assert _cpu_loops.loops_for(x) is not None
     assert _cpu_loops.loops_for(x.as_subclass(Subclass)) is None
@@ -93,8 +117,9 @@ def test_transforms_modes_and_other_tensors_keep_pytorch_operations():
     assert _cpu_loops.loops_for(x.clone().requires_grad_()) is None
     with torch.no_grad():
         assert _cpu_loops.loops_for(x.clone().requires_grad_()) is not None
-    with Mode():
-        assert _cpu_loops.loops_for(x) is None
+    for mode in (Mode, DispatchMode):
+        with mode():
+            assert _cpu_loops.loops_for(x) is None
     with torch.autograd.forward_ad.dual_level():
         assert _cpu_loops.loops_for(torch.autograd.forward_ad.make_dual(x, x)) is None
     seen = []

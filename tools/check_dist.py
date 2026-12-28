@@ -42,7 +42,7 @@ GPU_CAPABILITIES = b'{"schema":"gpu-capabilities-v1","tier":"custom","kernels":[
 PACKAGE_DATA = {"py.typed", "_cpu_loops.c", CAPABILITIES}
 # The compiled sample loops. One CI job per system builds and tests its file from this commit.
 LIBRARIES = {"_cpu_loops-linux-aarch64.bin", "_cpu_loops-linux-x86_64.bin", "_cpu_loops-macos-arm64.bin", "_cpu_loops-windows-x86_64.bin"}
-# PyTorch's Linux wheels need this glibc or a newer one, so our files may too.
+# Current PyTorch wheels for Linux need this glibc. On an older system our file may not load, and we keep the PyTorch loops.
 GLIBC = (2, 28)
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
 PUBLIC_SUITES = ("test_api", "test_metric", "test_wav")

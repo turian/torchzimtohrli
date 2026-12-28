@@ -168,8 +168,8 @@ for PyTorch’s CUDA allocator peak including the resident input tensors
 
 ## Score in parts that run side by side
 
-The CPU scorer steps through the samples in Python, so one process is slow and more threads
-do not help. We can score different batches in different processes instead. The option
+The CPU scorer steps through the samples one by one, in C where the wheel holds a file for the system and in Python
+elsewhere. More threads hardly help. We can score different batches in different processes instead. The option
 `--batches 2,5` scores only those batches of the plan, numbered from 1. The plan itself stays the
 same: we group by exact length, with at most 14 pairs in a call. We still check the complete
 manifest first. The scores of a part carry a `batches` field, so a reader of complete results

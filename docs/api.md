@@ -112,8 +112,8 @@ On a CPU, `backend="auto"` runs the two loops over the samples in
 [compiled C](../src/torchzimtohrli/_cpu_loops.c) when nothing records a gradient. The wheel holds a small file each for Linux on
 x86-64 and ARM, macOS on ARM and Windows on x86-64. The scores have the same bits as with
 `backend="torch"`, which keeps the PyTorch loops. We also keep them for gradients, for tensor
-subclasses, inside transforms and modes, and on other systems. PyTorch rounds
-`addcmul` once on some processors and twice on others, so we compare our C code with it once per
+subclasses, inside transforms and modes, and on other systems. `torch.set_default_device` counts as a mode. PyTorch
+rounds `addcmul` once on some processors and twice on others, so we compare our C code with it once per
 process and use the version that agrees. If neither does, we keep the PyTorch loops.
 We never move a waveform to the CPU to select an implementation.
 

@@ -181,11 +181,12 @@ def cuda_runtime_version(torch):
 
 
 def scorer_digest(directory):
-    """Bind the record to the actual installed Python sources, without their local paths."""
+    """Bind the record to the installed Python sources and C loops, without their local paths."""
     digest = hashlib.sha256()
     sources = sorted(directory.glob("*.py"))
     if not sources:
         raise ValueError("could not identify the installed scorer sources")
+    sources += sorted(directory.glob("_cpu_loops-*.bin"))
     for source in sources:
         digest.update(source.name.encode() + b"\0")
         digest.update(hashlib.sha256(source.read_bytes()).digest())

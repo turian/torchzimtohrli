@@ -354,6 +354,7 @@ class DistributionChecks(unittest.TestCase):
                 for bad in (
                     typed, complete | {path: data.replace(b"custom", b"base")}, modules | loops | {path: data},
                     complete | {path: data.replace(b"\n", b"\r\n")}, typed | {path: data},
+                    *({name: file for name, file in complete.items() if name != loop} for loop in loops),
                 ):
                     with self.assertRaisesRegex(ValueError, "GPU capability manifest"):
                         _module_hashes(bad, wheel=wheel, capabilities=True)
@@ -365,7 +366,7 @@ class DistributionChecks(unittest.TestCase):
             root = Path(directory)
             manifest = root / "manifest.json"
 
-            def check(source, wheel):
+            def check(source, wheel, library=b""):
                 rows = []
                 for name, marked, prefix in zip(ARCHIVES, (source, wheel), (f"src/{NAME}", NAME), strict=True):
                     files = modules | {"py.typed": b""}
@@ -376,7 +377,7 @@ class DistributionChecks(unittest.TestCase):
                         "filename": name, "sha256": write_modules(root / name, files),
                         "metadata": {"name": NAME, "version": VERSION}, "module_sha256": digests,
                         "files": [f"{prefix}/{path}" for path in files],
-                        "library_sha256": dict.fromkeys(LIBRARIES if marked else (), hashlib.sha256(b"").hexdigest()),
+                        "library_sha256": dict.fromkeys(LIBRARIES if marked else (), hashlib.sha256(library).hexdigest()),
                     })
                 data = json.dumps({"schema": SCHEMA, "artifacts": rows}).encode()
                 manifest.write_bytes(data)
@@ -386,6 +387,8 @@ class DistributionChecks(unittest.TestCase):
             for source in (False, True):
                 with self.subTest(source=source), self.assertRaisesRegex(ValueError, "differ in GPU capability inventory"):
                     check(source, not source)
+            with self.assertRaisesRegex(ValueError, "compiled file SHA-256 mismatch"):
+                check(True, True, library=b"another file")
             check(True, True)
 
     def test_legacy_module_hashes_allow_only_empty_package_data(self):

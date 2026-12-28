@@ -21,6 +21,9 @@ lengths and prefix costs in `observe_walk.py`. The separate `observe_ranks.py`
 process runs SciPy on numeric vectors in the development environment.
 It receives neither trial identifiers nor expected correlations.
 
+`observe_cpu_loops.py` scores waveforms with the installed C loops and with the PyTorch loops. It
+counts the calls of each C function and returns the digest of every frame energy.
+
 For [live autograd replay](https://github.com/turian/verifyzimtohrli/issues/411)
 we pass the verifier's recipe on stdin to [the observer](../autograd_edges.py)
 through `verify_wheel.py` in an isolated interpreter. We record each binary64
