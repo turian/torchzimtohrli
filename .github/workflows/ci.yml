@@ -33,6 +33,8 @@ jobs:
       OMP_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
       UV_PYTHON: ${{ matrix.python }}
+      # Fail instead of testing only the PyTorch loops.
+      TORCHZIMTOHRLI_REQUIRE_CPU_LOOPS: "1"
       # These start distributed ranks, so they run with no other test process beside them.
       RANK_FILE: tests/test_metric_distributed.py
       RANK_OBSERVER: tests/test_observe_metric_dist_sync.py
@@ -54,6 +56,7 @@ jobs:
           enable-cache: false
       - name: Stage pinned Python and dependencies
         run: |
+          make cpu-loops
           uv python install "$UV_PYTHON"
           uv sync --locked --extra metrics
           uv run --locked --offline --no-sync python -I - <<'PYTHON'

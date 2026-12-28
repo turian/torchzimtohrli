@@ -25,6 +25,8 @@ box-test:
 	@command -v uv >/dev/null || { echo "BLOCKED install uv before running make box-test" >&2; exit 2; }
 	@# A caller that sets UV_PYTHON, such as CI or a devbox, has chosen the interpreter.
 	test -n "$${UV_PYTHON:-}" || uv python install
+	@# CI compiles the C loops before it starts two suites side by side.
+	@if ls src/torchzimtohrli/_cpu_loops-* >/dev/null 2>&1; then :; elif command -v $(CC) >/dev/null; then $(MAKE) cpu-loops; else echo "No C compiler, so we test only the PyTorch loops"; fi
 	uv sync --locked --extra metrics
 	@uv run --locked --offline --no-sync python -I -c 'import platform, torch; print("Python", platform.python_version(), "(.python-version $(shell cat .python-version)) Torch", torch.__version__)'
 	OMP_NUM_THREADS="$(OMP_NUM_THREADS)" MKL_NUM_THREADS="$(MKL_NUM_THREADS)" uv run --locked --offline --no-sync python -m pytest -n $(PYTEST_WORKERS) $(PYTEST_ARGS) || { echo "FAIL make box-test: pytest exit $$?" >&2; exit 1; }
@@ -72,12 +74,17 @@ google-replay:
 .PHONY: maintenance-help
 help: maintenance-help
 maintenance-help:
+	@echo "make cpu-loops compiles the C sample loops of this system into the source tree."
 	@echo "make google-replay CASE=FILE scores the saved Google comparisons in a weekly job log again."
 	@echo "make decision-margins measures on a Linux devbox how often rounding could change the alignment path."
 	@echo "make lock refreshes uv.lock with the reviewed installer."
 	@echo "make check-deps checks update rules. make audit queries GitHub and OSV for advisories."
 	@echo "make default-compiler and make compiled-limit TORCH=X TORCH_SHA256=Y each require one torch.compile test to pass, on Linux."
 	@echo "make cite prints BibTeX for this commit. make update-citation refreshes the citation."
+
+.PHONY: cpu-loops
+cpu-loops:
+	@python3 -I tools/build_cpu_loops.py $(CC)
 
 .PHONY: cite update-citation check-deps audit check-uv
 cite update-citation check-deps audit: check-uv

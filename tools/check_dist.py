@@ -33,12 +33,12 @@ PREFIX = f"{NAME}-{VERSION}"
 INFO = f"{PREFIX}.dist-info"
 ARCHIVES = (f"{PREFIX}.tar.gz", f"{PREFIX}-py3-none-any.whl")
 MODULES = {
-    "__init__", "_alignment", "_api", "_cuda_fused", "_filterbank", "_inputs", "_nsim",
+    "__init__", "_alignment", "_api", "_cpu_loops", "_cuda_fused", "_filterbank", "_inputs", "_nsim",
     "_perceptual", "_resonator", "functional", "metric",
 }
 CAPABILITIES = "gpu-capabilities.json"
 GPU_CAPABILITIES = b'{"schema":"gpu-capabilities-v1","tier":"custom","kernels":["bank","bank_adjoint","fir","local_grid","repeat_sum","resonate","resonate_adjoint","trailing_sum","walk"]}\n'
-PACKAGE_DATA = {"py.typed", CAPABILITIES}
+PACKAGE_DATA = {"py.typed", "_cpu_loops.c", CAPABILITIES}
 LICENSES = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
 PUBLIC_SUITES = ("test_api", "test_metric", "test_wav")
 # Runnable without arguments, before and after installing the metrics extra.

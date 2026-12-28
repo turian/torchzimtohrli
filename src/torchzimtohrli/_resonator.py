@@ -16,6 +16,7 @@ from typing import NamedTuple
 import torch
 from torch import Tensor
 
+from ._cpu_loops import loops_for
 from ._inputs import _compiler_disable
 
 _MUL0 = 0.97018703367139569
@@ -493,13 +494,17 @@ def _run(
         excitation = _dot32(windows, kernels[0])
         linear = _dot32(windows, kernels[1])
 
-        resonated = []
+        loops = loops_for(excitation) if traces is None else None
         second = []
-        for x, y in _resonate(excitation, x, y):
-            resonated.append(x)
-            if traces is not None:
-                second.append(y)
-        acc0 = torch.stack(resonated, dim=1)
+        if loops is not None:
+            acc0, x, y = loops.resonate(excitation, (_MUL0, _MUL1), x, y)
+        else:
+            resonated = []
+            for x, y in _resonate(excitation, x, y):
+                resonated.append(x)
+                if traces is not None:
+                    second.append(y)
+            acc0 = torch.stack(resonated, dim=1)
         combined = acc0 + linear
         outputs.append(combined)
         if traces is not None:
