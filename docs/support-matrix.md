@@ -29,7 +29,7 @@ Earlier releases accept the affected version.
 | [Retained wheel, clean Linux installs](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8144551013) | 3.13.18 and 3.11.18 | 2.14.1 and 2.4.0 | Both gave the same example scores. We tried 3.13.18 with and without TorchMetrics. |
 | [Release commit, Ubuntu x86-64](https://github.com/turian/torchzimtohrli/actions/runs/52247844882) | 3.12.16, 3.13.18, 3.14.10 | 2.14.1+cpu | CPU suite and archive checks passed |
 | Same run | 3.15.2 | 2.15.0+cpu | CPU suite and archive checks passed |
-| [0.9.7 release commit, macOS arm64, Windows x86-64 and Linux arm64](https://github.com/turian/torchzimtohrli/actions/runs/51921302266) | 3.13 | 2.14.1 | CPU smoke checks passed. We run them on every change to `main`, and link here the last release run that we recorded. The same workflow checked Linux x86-64 with Python 3.11 and Torch 2.4.0. |
+| [Release commit, macOS arm64, Windows x86-64 and Linux arm64](https://github.com/turian/torchzimtohrli/actions/runs/52247844935) | 3.13 | 2.14.1 | CPU smoke checks passed. We run them on every change to `main`. The same workflow checked Linux x86-64 with Python 3.11 and Torch 2.4.0. |
 | [Both files from PyPI, Linux](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8152651920) | 3.13.18 | 2.16.0+cpu | The tensor and WAV examples gave the same distances from the wheel and the source archive. |
 
 The release commit rows used CI builds. An
