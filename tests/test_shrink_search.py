@@ -33,25 +33,46 @@ def tools():
 
 
 class Google:
-    """Return the scorer's own stages, with an optional planted change of the score."""
+    """Return the scorer's own stages, with optional planted changes.
 
-    def __init__(self, shrink, change=0.0):
-        self.shrink, self.change = shrink, change
+    `flips` says for which reference clips Google takes another path. We may then plant a false proof:
+    `apart` moves Google's spectrogram, and `aligned` changes its score and path on ours.
+    """
+    ready_info = SimpleNamespace(compiler_version="stand-in")
 
-    def answer(self, reference, estimate):
+    def __init__(self, shrink, change=0.0, flips=None, apart=0.0, aligned=(0.0, None), again=0.0):
+        self.shrink, self.change, self.flips, self.apart = shrink, change, flips, apart
+        self.aligned, self.again = aligned, again
+
+    def answer(self, reference, estimate, change, path=None):
         row = self.shrink.stages(reference, estimate, "torch")[0]
-        score = self.shrink.saved_cases.number(row["score"]) + self.change
-        return SimpleNamespace(dist_f32_hex=self.shrink.float32_to_hex(score),
-                               path_len=row["path_length"], path_sha256=row["path_sha256"])
+        word = self.shrink.float32_to_hex(self.shrink.saved_cases.number(row["score"]) + change)
+        return SimpleNamespace(dist_f32_hex=word, distance=self.shrink.saved_cases.number(word),
+                               path_len=row["path_length"], path_sha256=path or row["path_sha256"])
 
-    def eval_f32_files(self, reference, estimate, samples, *, est_samples, verify_distance):
+    def eval_f32_files(self, reference, estimate, samples, *, est_samples=None, verify_distance=False, again=0.0):
         clips = [torch.from_numpy(np.fromfile(path, dtype="<f4")) for path in (reference, estimate)]
-        assert [len(clip) for clip in clips] == [samples, est_samples]
-        return self.answer(*(self.shrink.frames(clip, "torch") for clip in clips))
+        assert [len(clip) for clip in clips] == [samples, est_samples or samples]
+        self.sides = [self.shrink.frames(clip, "torch") for clip in clips]
+        return self.answer(*self.sides, self.change + again, "0" * 64 if self.flips and self.flips(clips[0]) else None)
+
+    def analyze_f32_files(self, reference, estimate, samples, est_samples):
+        given = self.eval_f32_files(reference, estimate, samples, est_samples=est_samples, again=self.again)
+        for path, side in zip((reference, estimate), self.sides):
+            (side.numpy() + np.float32(self.apart)).tofile(f"{path}.spectrogram")
+        return given
 
     def eval_spectra_files(self, reference, estimate, *steps):
-        return self.answer(*(torch.from_numpy(np.fromfile(path, dtype="<f4").reshape(1, n, 128))
-                             for path, n in zip((reference, estimate), steps, strict=True)))
+        change, path = self.aligned if self.flips else (self.change, None)
+        return self.answer(*(torch.from_numpy(np.fromfile(file, dtype="<f4").reshape(1, n, 128))
+                             for file, n in zip((reference, estimate), steps, strict=True)), change, path)
+
+
+# Each of these fails to prove a near tie.
+FALSE_PROOFS = {
+    "another path": {"aligned": (0.0, "1" * 64)}, "another score": {"aligned": (2e-6, None)},
+    "wrong spectrogram": {"apart": 2e-3}, "nonfinite spectrogram": {"apart": float("nan")}, "unrepeated score": {"again": 2e-6},
+}
 
 
 @pytest.mark.parametrize("surface", RECIPES)
@@ -66,6 +87,106 @@ def test_each_surface_is_observed_and_a_wrong_score_is_noticed(tools, tmp_path, 
     assert observer.compare(surface, json.loads(json.dumps(record["recipe"]))) == record
     observer.worker.change = 1e-4
     assert tools.shrink.differs(observer.compare(surface, RECIPES[surface]), 1e-6)
+
+
+def observe(tools, tmp_path, surface, **planted):
+    out = io.StringIO()
+    observer = tools.shrink.Observer(Google(tools.shrink, **planted), tmp_path, ["cpu/torch"], out)
+    record = observer.compare(surface, RECIPES[surface])
+    assert "error" not in record
+    return observer, record, [json.loads(line) for line in out.getvalue().splitlines()]
+
+
+def everywhere(clip):
+    return True
+
+
+@pytest.mark.parametrize("surface", ["short", "boundary", "unequal", "channels", "views"])
+def test_a_proven_near_tie_is_set_aside_with_its_proof(tools, tmp_path, surface):
+    observer, record, saved = observe(tools, tmp_path, surface, flips=everywhere, change=3e-4, apart=5e-4)
+    assert not tools.shrink.differs(record, 1e-6)
+    assert saved == [] and observer.cases == 0
+    # The last line is the only record of it, and holds what the verifier needs to judge the proof.
+    observer.worker.unexpected_restart_count = 0
+    observer.finish()
+    footer = json.loads(observer.out.getvalue())
+    assert footer == {"complete": True, "cases": 0, "near_ties": [record], "worker_restarts": 0}
+    assert [proof["channel"] for proof in record["near_ties"]] == list(range(record["shapes"][0][0]))
+    assert len(record["channels_sha256"]) == record["shapes"][0][0]
+    for proof, row, google in zip(record["near_ties"], record["torch"]["cpu/torch"], record["google"], strict=True):
+        assert proof["google_again"] == google and google["path_sha256"] == "0" * 64
+        assert proof["google_from_our_spectrograms"] == {key: row[key] for key in google}
+        assert proof["spectrogram_difference"] == pytest.approx(5e-4, rel=0.01)
+
+
+@pytest.mark.parametrize("planted", FALSE_PROOFS.values(), ids=FALSE_PROOFS)
+def test_a_false_proof_leaves_a_difference(tools, tmp_path, planted):
+    observer, record, saved = observe(tools, tmp_path, "boundary", flips=everywhere, **planted)
+    assert tools.shrink.differs(record, 1e-6) and saved == [record] and not observer.near_ties
+
+
+def test_a_near_tie_hides_no_other_difference(tools, tmp_path):
+    first = torch.from_numpy(tools.shrink.waveforms(RECIPES["channels"])[0][0].copy())
+    # The other channels keep our path but not our score.
+    observer, record, saved = observe(tools, tmp_path, "channels", flips=lambda clip: torch.equal(clip, first), change=1e-4)
+    assert [proof["channel"] for proof in record["near_ties"]] == [0]
+    assert tools.shrink.differs(record, 1e-6) and saved == [record] and not observer.near_ties
+    # A looser threshold continues the search but still saves the difference.
+    assert not tools.shrink.differs(observer.compare("channels", RECIPES["channels"], threshold=1e-3), 1e-3)
+    assert observer.cases == 2 and not observer.near_ties
+
+
+def test_each_kind_sets_aside_near_ties_on_three_inputs(tools, tmp_path):
+    observer, _, _ = observe(tools, tmp_path, "channels", flips=everywhere)
+
+    def aside(surface, **changes):
+        before = observer.cases, len(observer.near_ties)
+        record = observer.compare(surface, RECIPES[surface] | changes)
+        near = len(observer.near_ties) > before[1]
+        assert near == (observer.cases == before[0]) == (not tools.shrink.differs(record, 1e-6))
+        return near
+
+    assert aside("channels", seed=6) and aside("channels", seed=7)
+    assert not aside("channels", seed=8)
+    # An earlier input may come back, also with fewer channels. A new channel beside its own makes a new input.
+    assert aside("channels", channels=2) and aside("channels", seed=5 + 7919, channels=2)
+    assert not aside("channels", seed=5 + 7919)
+    # Another kind has its own limit. Its clips have another length, so none of them came before.
+    assert all(aside("short", seed=seed) for seed in (5, 6, 7)) and not aside("short", seed=8)
+
+
+def test_a_near_tie_is_saved_if_our_two_public_calls_differ(tools, tmp_path, monkeypatch):
+    public = tools.shrink.public
+    monkeypatch.setattr(tools.shrink, "public", lambda *a: [row | {"details_score": "3f800000"} for row in public(*a)])
+    observer, record, saved = observe(tools, tmp_path, "boundary", flips=everywhere)
+    assert record["near_ties"] and saved == [record] and not observer.near_ties
+
+
+@pytest.mark.parametrize("behind", [False, True], ids=["alone", "before a real difference"])
+def test_the_search_continues_past_a_near_tie(tools, tmp_path, behind):
+    """The first input is a near tie. Behind it, a wrong score needs more than 1,000 samples."""
+    st = pytest.importorskip("hypothesis").strategies
+    seen = []
+
+    class Later(Google):
+        def eval_f32_files(self, reference, estimate, samples, **options):
+            clip = Path(reference).read_bytes()
+            if not seen:
+                seen.append(clip)
+            self.change = 1e-4 if behind and clip != seen[0] and samples > 1000 else 0.0
+            return super().eval_f32_files(reference, estimate, samples, **options)
+
+    google, out = Later(tools.shrink, flips=lambda clip: clip.numpy().tobytes() == seen[0]), io.StringIO()
+    observer = tools.shrink.Observer(google, tmp_path, ["cpu/torch"], out)
+    strategy = st.fixed_dictionaries({key: st.just(value) for key, value in SOUND.items()} | {"samples": st.integers(1, 1700)})
+    found = tools.shrink.search(observer, "boundary", strategy, examples=30, seed=1, threshold=1e-6)
+    saved = [json.loads(line) for line in out.getvalue().splitlines()]
+    wrong = [record for record in saved if tools.shrink.differs(record, 1e-6)]
+    assert found == bool(wrong) == behind
+    if behind:
+        assert wrong[-1]["recipe"]["samples"] == 1001
+    else:
+        assert len(saved) > 5
 
 
 def test_an_error_is_saved_by_type_and_counts_as_a_difference(tools, tmp_path):

@@ -109,7 +109,7 @@ class Worker:
         for file, side in zip(files, expected):
             np.testing.assert_array_equal(np.fromfile(file, dtype="<f4"), side.ravel())
 
-    def analyze_f32_files(self, reference, estimate, samples):
+    def analyze_f32_files(self, reference, estimate, samples, est_samples):
         self.read((reference, estimate), self.pair)
         for file, side in zip((reference, estimate), self.spectrograms(*(side.copy() for side in self.sides))):
             side.tofile(f"{file}.spectrogram")
@@ -258,7 +258,7 @@ def planted_calls(branches, calls, **answer):
             vars(given).update(answer)
         return given
 
-    planted.near_tie = lambda expected, value, *_: (True, value)
+    planted.near_tie = lambda expected, *_: (True, expected)
     return planted
 
 
@@ -305,7 +305,7 @@ def test_the_worst_case_is_the_saved_one_even_if_an_excused_case_differs_more(br
             given.distance, given.path_sha256 = given.distance + 1e-4, "0" * 64
         return given
 
-    planted.near_tie = lambda expected, value, *_: (True, value)
+    planted.near_tie = lambda expected, *_: (True, expected)
     worst, largest = branches.campaign(planted, 20261224, 60)
     excused, record = branches.saved_cases.read(path.read_text())
     (summary,) = branches.saved_cases.counts(path.read_text())

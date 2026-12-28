@@ -7,14 +7,12 @@ from collections import Counter
 from contextlib import nullcontext
 import json
 import os
-from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import torch
 
-from fuzz_driver import (DEFAULT_ABS_TOL, GOOGLE_ZIMTOHRLI_COMMIT, HIGHWAY_COMMIT,
-                         _write_f32, exact_tie, float32_to_hex, hash_alignment_path)
+from fuzz_driver import (DEFAULT_ABS_TOL, GOOGLE_ZIMTOHRLI_COMMIT, HIGHWAY_COMMIT, NEAR_TIES_ALLOWED,
+                         SPECTROGRAM_TOL, exact_tie, float32_to_hex, hash_alignment_path, native)
 import saved_cases
 from torchzimtohrli import _api, _perceptual
 from torchzimtohrli.functional import zimtohrli
@@ -28,11 +26,10 @@ BRANCHES = ("exact tie", "exact tie with sound in both", "off-diagonal path", "r
             "equal peaks", "silent input", "subnormal input", "single frame")
 # Two costs so close that rounding before the alignment picks the path. We saw this about once
 # in 3,000 cases, so we do not excuse a second one in a campaign of 200.
-NEAR_TIE, NEAR_TIES_ALLOWED = "near tie", 1
+NEAR_TIE = "near tie"
 # The clip that first failed the weekly job (https://github.com/turian/torchzimtohrli/issues/598).
 NEAR_TIE_CLIP = {"shape": "onset", "samples": 5177, "gain": -6, "swap": False, "seed": 358714395}
-# Spectrogram values run from 6 to about 64. In 77,000 cases ours differed from Google's by at most 7.8e-4.
-WRONG_SPECTROGRAM, SPECTROGRAM_TOL = "wrong spectrogram", 1e-3
+WRONG_SPECTROGRAM = "wrong spectrogram"
 
 
 def recipe(seed, index):
@@ -127,8 +124,8 @@ def compare(google, case, cases=None, near_ties=NEAR_TIES_ALLOWED):
         if not apart <= SPECTROGRAM_TOL:
             hit = hit | {WRONG_SPECTROGRAM}
         elif not same_path and hasattr(google, "near_tie") and np.isfinite(scores).all():
-            near, probed = google.near_tie(expected, value, length, path)
-            scores.append(probed)
+            near, given = google.near_tie(expected, value, length, path)
+            scores.append(given.distance)
             if near and (cases is None or cases.excused < near_ties):
                 hit = hit | {NEAR_TIE}
     difference, near = abs(value - expected.distance), NEAR_TIE in hit
@@ -227,40 +224,3 @@ def campaign(google, seed, count, near_ties=NEAR_TIES_ALLOWED):
     # The saved comparison names the case.
     print("Worst branch case", json.dumps({"difference_in_2^-24": largest * 2**24}), flush=True)
     return worst, largest
-
-
-def native(worker, directory):
-    directory = Path(directory)
-
-    def write(pair):
-        files = directory / "branch_ref.f32", directory / "branch_est.f32"
-        for file, values in zip(files, pair):
-            _write_f32(file, values.ravel())
-        return files
-
-    def google(ref, est):
-        """Return Google's result, our spectrograms and their largest difference from Google's."""
-        files = write((ref, est))
-        given = worker.analyze_f32_files(*files, len(ref))
-        with torch.no_grad():
-            _, stages = _api._score(*(torch.from_numpy(x)[None, None] for x in (ref, est)), diagnostics=True, backend="torch")
-        ours = [side[0].numpy() for side in (stages.reference, stages.estimate)]
-        theirs = [np.fromfile(f"{file}.spectrogram", dtype="<f4").reshape(-1, side.shape[1]) for file, side in zip(files, ours)]
-        # np.max keeps a NaN from either side.
-        apart = np.max([np.abs(a - b).max() if a.shape == b.shape else np.inf for a, b in zip(ours, theirs)])
-        return SimpleNamespace(distance=given.distance, path_len=given.path_len, path_sha256=given.path_sha256,
-                               spectrograms=ours, spectrogram_difference=float(apart))
-
-    def near_tie(expected, value, length, path):
-        """Return whether Google's alignment takes our path from our spectrograms, and its score.
-
-        A mistake in our scaling, alignment or final score would prevent that. The caller checks
-        the spectrograms.
-        """
-        given = worker.eval_spectra_files(*write(expected.spectrograms), *map(len, expected.spectrograms))
-        same = (given.path_len, given.path_sha256) == (length, path) and abs(given.distance - value) <= DEFAULT_ABS_TOL
-        return same, given.distance
-
-    google.near_tie = near_tie
-    google.compiler, google.worker = worker.ready_info.compiler_version, worker
-    return google

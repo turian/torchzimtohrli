@@ -126,6 +126,8 @@ We know of these differences. 0.9.6 closed one of them.
   L4 for this reason. Its score did not change, but its estimate gradient differed
   from the CPU's by 1.0% in norm (cosine 0.99995). On the CPU's path the
   difference was 6e-7. T4, A10, A100 and L40S gave the same path as the L4.
+  On supplied spectrograms made of repeated frames, such a tie can also
+  [change the score](https://github.com/turian/torchzimtohrli/blob/main/docs/alignment.md), by up to 0.0089 in our search.
 
 ## What remains for 1.0?
 

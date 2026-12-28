@@ -1,9 +1,13 @@
 """Search for, and shorten, inputs on which the scorer and pinned Google C++ differ.
 
-We only observe. Every comparison goes to a private file, one JSON object per line, in the
-order it ran, so the first differing input and its shortened form both stay in it. The
-verdict belongs to verifyzimtohrli's `differential-fuzz check`. Our own threshold decides
-only what Hypothesis shortens. We exit 0 when the search completed, whatever it found.
+We only observe. Comparisons go to a private file, one JSON object per line, in the order
+they ran, so the first differing input and its shortened form both stay in it. The verdict
+belongs to verifyzimtohrli's `differential-fuzz check`. Our own threshold decides only what
+Hypothesis shortens. We exit 0 when the search completed, whatever it found.
+
+A near tie that `fuzz_driver.NearTies` proves does not end the search, for at most three
+distinct inputs of each kind. We keep it in memory and write it with its proof only in the
+last line, so a search that stops early loses it. The verifier judges each proof again.
 
 Inputs may be security-relevant, so we print counts only.
 """
@@ -27,6 +31,8 @@ SCHEMA = 1
 BANDS = 128
 LAYOUTS = ("interleaved", "every_other_sample", "every_other_channel", "repeated_channel")
 SURFACES = ("short", "boundary", "unequal", "channels", "views", "spectra")
+# Among 200 inputs of one kind we met at most two unrelated near ties. verifyzimtohrli has its own limit.
+NEAR_TIES_ALLOWED = 3
 
 
 class Difference(AssertionError):
@@ -150,10 +156,16 @@ class Observer:
     def __init__(self, worker, directory, backends, out):
         self.worker, self.directory, self.backends, self.out = worker, directory, backends, out
         self.cases = 0
+        self.near_ties = []  # The records that near ties explain entirely, for the last line.
+        self.excuses = {surface: driver.NearTies(worker, directory, NEAR_TIES_ALLOWED) for surface in SURFACES}
 
     def write(self, line):
         self.out.write(json.dumps(line, allow_nan=False) + "\n")
         self.out.flush()
+
+    def finish(self):
+        self.write({"complete": True, "cases": self.cases, "near_ties": self.near_ties,
+                    "worker_restarts": self.worker.unexpected_restart_count})
 
     def google(self, reference, estimate, *, spectrogram=False):
         paths = [self.directory / name for name in ("reference.f32", "estimate.f32")]
@@ -167,8 +179,8 @@ class Observer:
         return {"score": result.dist_f32_hex, "path_length": result.path_len, "path_sha256": result.path_sha256}
 
     @torch.no_grad()
-    def compare(self, surface, recipe):
-        """Score one input everywhere, save what we saw and return it."""
+    def compare(self, surface, recipe, threshold=driver.DEFAULT_ABS_TOL):
+        """Score one input everywhere, save what we saw or set it aside, and return it."""
         record = {"surface": surface, "recipe": recipe}
         pair = spectra(recipe) if surface == "spectra" else waveforms(recipe)
         if recipe.get("layout") == "repeated_channel":
@@ -197,12 +209,42 @@ class Observer:
                     record["torch"][key] = public(x, y, backend)
             if surface == "spectra":
                 record |= margins(*(torch.from_numpy(x.copy())[None] for x in pair))
+            elif proofs := self.prove(surface, pair, record):
+                record["near_ties"] = proofs
+                # An input may come back with fewer channels, so the verifier counts inputs by their channels.
+                record["channels_sha256"] = [driver._pair_sha256(*channel) for channel in zip(*pair)]
         except Exception as error:
             # The type alone: a message could quote the input.
             record["error"] = type(error).__name__
+        # A looser threshold must not hide a difference from the verdict.
+        if "near_ties" in record and not differs(record, min(threshold, driver.DEFAULT_ABS_TOL)) and calls_agree(record):
+            self.near_ties.append(record)
+            return record
         self.cases += 1
         self.write(record)
         return record
+
+    def prove(self, surface, pair, record):
+        """Return a proof for each channel whose other path is a near tie.
+
+        Supplied spectrograms never reach this, because both programs then start from the same values.
+        """
+        proofs, pair = [], [np.ascontiguousarray(side) for side in pair]
+        for key, rows in record["torch"].items():
+            device, backend = key.split("/")
+
+            def spectrograms(*clips):
+                return [frames(torch.from_numpy(x.copy()).to(device), backend)[0].cpu().numpy() for x in clips]
+
+            for channel, (row, google) in enumerate(zip(rows, record["google"], strict=True)):
+                if same_path(row, google):
+                    continue
+                theirs, ours = (driver.EvalSnapshot(saved_cases.number(x["score"]), x["path_length"], x["path_sha256"])
+                                for x in (google, row))
+                near, measured = self.excuses[surface].excuse(*pair, channel, theirs, ours, spectrograms)
+                if near:
+                    proofs.append({"backend": key, "channel": channel} | measured)
+        return proofs
 
     @staticmethod
     def refusal(reference, estimate, backend):
@@ -215,14 +257,24 @@ class Observer:
         return None
 
 
+def same_path(row, google):
+    return all(row[key] == google[key] for key in ("path_length", "path_sha256"))
+
+
+def calls_agree(record):
+    """Return whether both public calls gave the same score on every channel."""
+    return all(row.get("details_score", row["score"]) == row["score"] for rows in record["torch"].values() for row in rows)
+
+
 def differs(record, threshold):
+    """Return whether anything but a proven near tie differs."""
     if "error" in record or not all(record.get("public_refusal", {"": True}).values()):
         return True
-    for rows in record["torch"].values():
-        for row, google in zip(rows, record["google"], strict=True):
+    near = {(proof["backend"], proof["channel"]) for proof in record.get("near_ties", ())}
+    for key, rows in record["torch"].items():
+        for channel, (row, google) in enumerate(zip(rows, record["google"], strict=True)):
             distance = abs(saved_cases.number(row["score"]) - saved_cases.number(google["score"]))
-            path = ("path_length", "path_sha256")
-            if not distance <= threshold or any(row[key] != google[key] for key in path):
+            if (key, channel) not in near and not (distance <= threshold and same_path(row, google)):
                 return True
     return False
 
@@ -277,7 +329,7 @@ def search(observer, surface, strategy, *, examples, seed, threshold):
     )
     @given(recipe=strategy)
     def compare(recipe):
-        if differs(observer.compare(surface, recipe), threshold):
+        if differs(observer.compare(surface, recipe, threshold), threshold):
             raise Difference
 
     try:
@@ -321,13 +373,13 @@ def main():
         })
         every = strategies()
         for surface in args.surfaces:
-            before = observer.cases
+            before, near = observer.cases, len(observer.near_ties)
             found = search(observer, surface, every[surface], examples=args.examples, seed=args.seed,
                            threshold=args.threshold)
             print(f"{args.output.stem}: observed {surface}, {observer.cases - before} inputs, "
-                  f"{'found a difference' if found else 'no difference'}", flush=True)
-        observer.write({"complete": True, "cases": observer.cases,
-                        "worker_restarts": worker.unexpected_restart_count})
+                  f"{'found a difference' if found else 'no difference'}, "
+                  f"{len(observer.near_ties) - near} proven near ties", flush=True)
+        observer.finish()
 
 
 if __name__ == "__main__":
