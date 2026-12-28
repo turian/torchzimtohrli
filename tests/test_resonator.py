@@ -138,6 +138,8 @@ def test_irregular_carry_and_reset_control(monkeypatch):
         return _resonate(excitation, x, y)
 
     with monkeypatch.context() as fault:
+        # The C loop does not call _resonate.
+        fault.setattr(_resonator, "loops_for", lambda tensor: None)
         fault.setattr(_resonator, "_resonate", reset_once)
         broken = _run(parts, template, None)
     assert (reference != broken).nonzero()[0].tolist() == [0, 17]

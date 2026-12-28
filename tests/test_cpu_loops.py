@@ -109,7 +109,7 @@ def test_the_other_rounding_is_refused():
     import sys
 
     name = _cpu_loops.LIBRARIES[sys.platform, platform.machine()]
-    library = ctypes.CDLL(str(Path(_cpu_loops.__file__).with_name(name)))
+    library = ctypes.CDLL(str(Path(_cpu_loops.__file__).parent / "libs" / name))
     fused_is_safe = platform.machine() in ("arm64", "aarch64") or torch.backends.cpu.get_cpu_capability() != "DEFAULT"
     matches = []
     for rounding in ("two_roundings", "one_rounding")[: 2 if fused_is_safe else 1]:

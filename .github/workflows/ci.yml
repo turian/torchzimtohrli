@@ -137,7 +137,9 @@ jobs:
             echo "$status" > "$RUNNER_TEMP/metrics-suite.status"
           ) > "$RUNNER_TEMP/metrics-suite.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/metrics-suite.pid"
-          "$torch_only/bin/python" -m pytest -n 2 -q --durations=15
+          # This suite tests the PyTorch loops, and the one beside it the C loops.
+          TORCHZIMTOHRLI_REQUIRE_CPU_LOOPS="" TORCHZIMTOHRLI_TEST_PYTORCH_LOOPS=1 \
+            "$torch_only/bin/python" -m pytest -n 2 -q --durations=15
       - name: Test the source tree
         run: |
           pid="$(cat "$RUNNER_TEMP/metrics-suite.pid")"

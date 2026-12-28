@@ -319,15 +319,16 @@ class DistributionChecks(unittest.TestCase):
             modules = {f"{prefix}{m}.py": b"" for m in MODULES}
             path = f"{prefix}gpu-capabilities.json"
             typed = modules | {f"{prefix}py.typed": b""}
-            complete = typed | {path: data}
+            loops = {f"{prefix}_cpu_loops.c": b""}
+            complete = typed | loops | {path: data}
             with self.subTest(wheel=wheel):
                 self.assertEqual(_module_hashes(complete, wheel=wheel, capabilities=True),
                                  _module_hashes(typed, wheel=wheel))
                 with self.assertRaisesRegex(ValueError, "unexpected archive module inventory"):
                     _module_hashes(complete, wheel=wheel)
                 for bad in (
-                    typed, typed | {path: data.replace(b"custom", b"base")}, modules | {path: data},
-                    typed | {path: data.replace(b"\n", b"\r\n")},
+                    typed, complete | {path: data.replace(b"custom", b"base")}, modules | loops | {path: data},
+                    complete | {path: data.replace(b"\n", b"\r\n")}, typed | {path: data},
                 ):
                     with self.assertRaisesRegex(ValueError, "GPU capability manifest"):
                         _module_hashes(bad, wheel=wheel, capabilities=True)
@@ -344,6 +345,7 @@ class DistributionChecks(unittest.TestCase):
                 for name, marked, prefix in zip(ARCHIVES, (source, wheel), (f"src/{NAME}", NAME), strict=True):
                     files = modules | {"py.typed": b""}
                     if marked:
+                        files["_cpu_loops.c"] = b""
                         files["gpu-capabilities.json"] = (ROOT / "src" / NAME / "gpu-capabilities.json").read_bytes()
                     rows.append({
                         "filename": name, "sha256": write_modules(root / name, files),

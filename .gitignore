@@ -3,4 +3,4 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 dist/
-src/torchzimtohrli/_cpu_loops-*
+src/torchzimtohrli/libs/
