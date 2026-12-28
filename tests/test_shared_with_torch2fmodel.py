@@ -182,7 +182,7 @@ FINGERPRINTS = {
     "compile_times.py:RATE": "f475f4adb5335f837368826ffe492e76e86fad75e1a7c76cfc965df22a815eb1",
     "compile_times.py:installed": "3e4a4afa42cd33b1ad96d95c0b67a3f6e950f6361ba4090f37bf63f420d1abfb",
     "compile_times.py:measure": "7b460aff8bb27a91c55d239f7ec0650a0291c99f79677e161060074aa07863cb",
-    "compile_times.py:main": "eaa88586cac3f6c223611593a03ff105e6f6a8ef39b0f73eec165398a5da0d9a",
+    "compile_times.py:main": "d3cc8194128ef0a01dc643333d54f462b685a0c68c1319a5965765611c23d50c",
     "multigpu_audit.py:_signature": "542a701ccc4f858771e6a224a3c26ee87276b04bd05222bd7574619dac1fcbf7",
     "multigpu_audit.py:_clone_call": "e04d55ea63baebcc165a9094b43a4d7176977fa4b9dbec8f939a72b6f2c97c02",
     "multigpu_audit.py:_free_port": "86e281982bcbdba66bc68b210cb8d49523494fa3f31b303b4b1e87d4997bbba9",

@@ -3,7 +3,7 @@
 
 torchzimtohrli and torch2fmodel hold the same file. We time whichever package is installed, each mode
 in a fresh process. We run the compiled loss twice: first with an empty compiler cache, then with what
-the first run left there, as when we start a program again. Each process prints one JSON line.
+the first run left there, as when we start a program again. We print one JSON line per process.
 
     python -I benchmarks/compile_times.py --device cpu --threads 1
 
@@ -115,16 +115,23 @@ def main(argv=None):
         print(json.dumps(measure(args)), flush=True)
         return 0
     given = sys.argv[1:] if argv is None else list(argv)
+
+    def fresh(mode, cache):
+        # A bytecode, compiler or driver cache from an earlier run would shorten the first call.
+        env = dict(os.environ, TORCHINDUCTOR_CACHE_DIR=cache, CUDA_CACHE_PATH=cache)
+        command = [sys.executable, "-I", os.path.abspath(__file__), *given, "--mode", mode]
+        done = subprocess.run(command, env=env, stdout=subprocess.PIPE, text=True)
+        if done.returncode:
+            raise SystemExit(done.returncode)
+        return json.loads(done.stdout.splitlines()[-1])
+
+    with tempfile.TemporaryDirectory() as cache:
+        # We drop this row. It brings the files of PyTorch into memory for every later process.
+        fresh("loss", cache)
     for mode in MODES:
         with tempfile.TemporaryDirectory() as cache:
-            # A bytecode or compiler cache from an earlier run would shorten the first call.
-            env = dict(os.environ, TORCHINDUCTOR_CACHE_DIR=cache)
             for start in ("empty cache", "kept cache") if mode == "loss" else ("empty cache",):
-                command = [sys.executable, "-I", os.path.abspath(__file__), *given, "--mode", mode]
-                done = subprocess.run(command, env=env, stdout=subprocess.PIPE, text=True)
-                if done.returncode:
-                    return done.returncode
-                print(json.dumps(dict(json.loads(done.stdout.splitlines()[-1]), start=start)), flush=True)
+                print(json.dumps(dict(fresh(mode, cache), start=start)), flush=True)
     return 0
 
 
