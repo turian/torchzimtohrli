@@ -504,8 +504,9 @@ def test_profiler_ops_accept_helpers_but_only_the_engine_may_write_in_place():
         event = SimpleNamespace(name=name, cpu_parent=parent)
         return audit._unrecorded_profiler_ops([event], set(audit._BACKWARD_IN_PLACE))
 
-    for name in audit._IDLE_PROFILER_OPS:
-        assert missed(name, None) == [], name
+    for name in ("as_strided", "empty", "to", "detach_", "reshape", "_reshape_alias"):
+        assert missed(f"aten::{name}", None) == [], name
+    assert missed("aten::gather", None) == ["aten::gather"]
     for name, _ in audit._BACKWARD_IN_PLACE.values():
         assert missed(f"aten::{name}", node) == [], name
         for parent in (None, caller):
