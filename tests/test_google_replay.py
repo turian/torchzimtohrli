@@ -212,11 +212,11 @@ def test_a_campaign_excuses_no_wrong_score_on_the_same_path(tools, tmp_path, mon
 
 @pytest.mark.parametrize("wrong", [0.01, 1e-7])
 def test_a_campaign_excuses_no_public_score_that_the_proof_did_not_check(tools, tmp_path, monkeypatch, wrong):
-    """Only the public call is wrong. The diagnostic call that gives the path is right."""
+    """Only the first public call is wrong. The later calls that give the path are right."""
     from torchzimtohrli import functional
-    real = functional.zimtohrli
+    real, errors = functional.zimtohrli, iter([wrong])
     with monkeypatch.context() as patch:
-        patch.setattr(functional, "zimtohrli", lambda *a, **k: real(*a, **k) + wrong)
+        patch.setattr(functional, "zimtohrli", lambda *a, **k: real(*a, **k) + next(errors, 0.0))
         assert judge(tools, tmp_path, patch)[1] == (1, 0, 0)
     assert judge(tools, tmp_path, monkeypatch)[1] == (0, 1, 0)
 

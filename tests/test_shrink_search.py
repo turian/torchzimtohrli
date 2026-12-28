@@ -38,7 +38,7 @@ class Google:
     `flips` says for which reference clips Google takes another path. We may then plant a false proof:
     `apart` moves Google's spectrogram, and `aligned` changes its score and path on ours.
     """
-    ready_info, unexpected_restart_count = SimpleNamespace(compiler_version="stand-in"), 0
+    ready_info = SimpleNamespace(compiler_version="stand-in")
 
     def __init__(self, shrink, change=0.0, flips=None, apart=0.0, aligned=(0.0, None), again=0.0):
         self.shrink, self.change, self.flips, self.apart = shrink, change, flips, apart
@@ -107,6 +107,7 @@ def test_a_proven_near_tie_is_set_aside_with_its_proof(tools, tmp_path, surface)
     assert not tools.shrink.differs(record, 1e-6)
     assert saved == [] and observer.cases == 0
     # The last line is the only record of it, and holds what the verifier needs to judge the proof.
+    observer.worker.unexpected_restart_count = 0
     observer.finish()
     footer = json.loads(observer.out.getvalue())
     assert footer == {"complete": True, "cases": 0, "near_ties": [record], "worker_restarts": 0}
