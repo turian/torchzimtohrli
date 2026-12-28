@@ -584,6 +584,19 @@ def test_inventory_enforces_setup_uv_checksum_and_case_insensitive_pin_alignment
     with pytest.raises(SystemExit, match="checksum"):
         dependencies.inventory(missing_checksum_repo)
 
+    for version in ({}, {"version": 0.13}):
+        repo = build_repo(
+            {
+                "ci.yml": ci_workflow(
+                    SETUP_UV_REF,
+                    {"checksum": VALID_CHECKSUM_A, **version},
+                    f"actions/checkout@{checkout_sha_a}",
+                )
+            }
+        )
+        with pytest.raises(SystemExit, match="Missing setup-uv version"):
+            dependencies.inventory(repo)
+
     # Planted uppercase action name controls through inventory().
     upper_good_repo = build_repo(
         {
@@ -1130,6 +1143,8 @@ def test_declared_versioned_and_concatenated_pip_commands_pass(command):
     ('cmd = "pip --quiet install extra==2"', "inline pip-install package"),
     ('cmd = "pip3.13t install extra==2"', "inline pip-install package"),
     ('cmd = "pip.exe install extra==2"', "inline pip-install package"),
+    ('cmd = f"pip install{flag} {package}  # install"', "inline pip-install package"),
+    ('cmd = "pip install " + other.join(PACKAGES)', "pip-install expression"),
     ('cmd = ["pip3.13t", "install", extra]', "pip-install argv"),
     (r'cmd = ["C:\\Python\\Scripts\\pip.exe", "install", extra]', "pip-install argv"),
 ])

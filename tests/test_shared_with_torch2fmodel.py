@@ -85,8 +85,8 @@ SHARED = (
     )),
     ("selective_checkpoint_metric.py", CHECKPOINT, ("_bits", "_noise", "_later", "_region", "_run")),
     ("test_cuda_multigpu_audit.py", DEVICE_LINT, (
-        "_import_aliases", "_device_params", "_CACHE_NAMES", "_is_normalize_call", "_normalizes_before",
-        "_normalized_names", "_raw_device_key_line",
+        "_import_aliases", "_device_params", "_CACHE_NAMES", "_is_normalize_call", "_normalized_names",
+        "_device_index", "_passes_normalized", "_raw_device_key_line",
     )),
     ("test_metric_distributed.py", INTERRUPTS, ("_run_traced", "_losing_late_interrupts")),
 )
@@ -156,7 +156,7 @@ FINGERPRINTS = {
     "dependencies.py:_LAUNCHER_PACKAGE_NAMES": "3a133c656129bdd7dc81adda5640c36dc2d53d2a710190b548e9809ebaa388a7",
     "dependencies.py:_PACKAGE_VAR_RE": "1031d3442498b24584b75930b9e5be3896446c6d10004ea8494d6006f70f874e",
     "dependencies.py:_PIP": "0f8a959ca6528a090b7b26ddc0472f9065c99dc5e190cd48f98233c96cf40a64",
-    "dependencies.py:_INLINE_PIP_INSTALL_RE": "da5e3c205cd99b6537e0fa5dfa7b7e98c3bf771ff244fabf275395b74f279d00",
+    "dependencies.py:_INLINE_PIP_INSTALL_RE": "c3fb254a81cbe6a711c50b43d55848c0aba8444c1ba1784ae45937303f64b099",
     "dependencies.py:_INLINE_PIP_STOP_RE": "23b371587eeed191e9ad12e23c1429022bf9b2e7467c46f6bc6753e125c17c08",
     "dependencies.py:_PIP_VALUE_FLAGS": "c9f6c87168e4058ca032fad20fcabd86fa3fe244d9b2af80cfd8ba5e82a5e6df",
     "dependencies.py:_MATRIX_EXPR_RE": "4b7bd3657ed818b9209a6a710517afc01621185ebe25540582c0919b495b868f",
@@ -216,11 +216,12 @@ FINGERPRINTS = {
     "test_cuda_multigpu_audit.py:_device_params": "53c7e0f2ed9edba597696c4f74087734bca824c5d1ef904c8e049baf3820b905",
     "test_cuda_multigpu_audit.py:_CACHE_NAMES": "37e00187ede81a9b4bd575a480a1d671539e01b9cca484772af01ed56ab6f8e1",
     "test_cuda_multigpu_audit.py:_is_normalize_call": "20f2d875c18e87caa0c456b4ccd849b316baa315a6a3370236f1d6cc54f9b32d",
-    "test_cuda_multigpu_audit.py:_normalizes_before": "0dcacaeeb1c0a30eb1c8c6bb070645945cd53a41f450c79c1632f16b41d12a3e",
-    "test_cuda_multigpu_audit.py:_normalized_names": "0d8b1116e35a13531ca6500adb67694c6be8a490c1338905d8d5a58278bfa5ed",
+    "test_cuda_multigpu_audit.py:_normalized_names": "3e57720713b5df103537c1d2f3896e742bf20e33745881c9ddf5429bf2618bf9",
     "test_cuda_multigpu_audit.py:_raw_device_key_line": "38e4b2c14f0005b97ebedac51b0c53669ef5d75ad0f8267574955286662356ae",
     "test_metric_distributed.py:_run_traced": "4396204403985e3ffc16af4a91c8081abed26205624e01e02fca21a97847a973",
     "test_metric_distributed.py:_losing_late_interrupts": "9c5ee274a6178bc865e7ef5d0c7eb812a28e75394f593a194d21571ff856ca27",
+    "test_cuda_multigpu_audit.py:_device_index": "ef84af2b09c2b7fd44dc0681a81e5f0961198f91980528fe077e945d12415ceb",
+    "test_cuda_multigpu_audit.py:_passes_normalized": "a9463c585c3f97d80a5728fbb3c9f3b5535a95f75e77bb6ee43fb793549b0b70",
 }
 
 _RENAMES = (("torchzimtohrli", "torch2fmodel"), ("Zimtohrli", "TwoFModel"), ("sum_distance", "sum_score"),
@@ -282,11 +283,14 @@ def _canonical(node):
 
 
 def _find(body, name):
+    found = []
     for node in body:
-        targets = node.targets if isinstance(node, ast.Assign) else []
+        targets = getattr(node, "targets", None) or [getattr(node, "target", None)]
         if getattr(node, "name", None) == name or any(getattr(t, "id", None) == name for t in targets):
-            return node
-    raise LookupError(f"No definition of {name}")
+            found.append(node)
+    if len(found) != 1:
+        raise LookupError(f"Expected one definition of {name}, found {len(found)}")
+    return found[0]
 
 
 def fingerprint(source, qualified, *, from_first_function=False):
@@ -320,6 +324,9 @@ class SharedCode(unittest.TestCase):
         same = "def f(x):\n    # Another comment.\n    return x > 0\n"
         self.assertEqual(fingerprint(source, "f"), fingerprint(same, "f"))
         self.assertNotEqual(fingerprint(source, "f"), fingerprint(source.replace(">", ">="), "f"))
+        for later in ("def f(x):\n    return False\n", "f = print\n", "f: object = print\n"):
+            with self.subTest(later=later), self.assertRaisesRegex(LookupError, "found 2"):
+                fingerprint(source + later, "f")
 
 
 if __name__ == "__main__":

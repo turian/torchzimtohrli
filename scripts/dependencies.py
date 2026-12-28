@@ -37,9 +37,10 @@ _LAUNCHER_PACKAGE_NAMES = frozenset({"PACKAGES", "PIP_PACKAGES"})
 _PACKAGE_VAR_RE = re.compile(r"^[A-Z0-9_]*PACKAGES$")
 # Installers also ship as pip3, pip3.12, pip-3.12, pip3.13t and pip.exe.
 _PIP = r"pip(?:-?\d+(?:\.\d+)*t?)?(?:\.exe)?"
-# Options, or a part that we cannot read, may stand between pip and install.
+# Options, or a part that we cannot read, may stand between pip and install. The group is lazy,
+# so that a later word "install" cannot hide what follows the first one.
 _INLINE_PIP_INSTALL_RE = re.compile(
-    rf"\b{_PIP}(?:\s+(?:-|[^\s;&|]*\{{dynamic\}})[^;&|\n]*?)?\s+install\b")
+    rf"\b{_PIP}(?:\s+(?:-|[^\s;&|]*\{{dynamic\}})[^;&|\n]*?)??\s+install\b")
 _INLINE_PIP_STOP_RE = re.compile(r"(?:&&|\|\||[;\n])")
 _PIP_VALUE_FLAGS = frozenset({
     "-i", "--index-url", "--extra-index-url", "--python",

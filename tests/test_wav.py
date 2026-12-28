@@ -363,6 +363,10 @@ def test_malformed_and_unsupported_riff_containers_fail_closed(tmp_path):
         with pytest.raises(ValueError, match=pattern):
             read_pcm16(bad_path)
 
+    longest_path = tmp_path / "longest.wav"
+    longest_path.write_bytes(_build_wav(bytes(816_000 * 2), channels=1))
+    assert read_pcm16(longest_path).shape[-1] == 816_000
+
     # Exercise the CLI __main__ entrypoint on a corrupt witness without spawning a subprocess.
     sentinel_path = tmp_path / "riff_sentinel_u32max.wav"
     script_path = Path(score_wav_module.__file__).resolve()
