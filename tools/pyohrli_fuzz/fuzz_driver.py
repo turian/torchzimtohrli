@@ -319,14 +319,14 @@ def native(worker, directory):
                                spectrograms=ours, spectrogram_difference=float(apart))
 
     def near_tie(expected, value, length, path):
-        """Return whether Google's alignment takes our path from our spectrograms, and its score.
+        """Return whether Google's alignment takes our path from our spectrograms, and its result.
 
         A mistake in our scaling, alignment or final score would prevent that. A mistake in our
         spectrograms would move them from Google's by more than rounding does.
         """
         given = worker.eval_spectra_files(*write(expected.spectrograms), *map(len, expected.spectrograms))
         same = (given.path_len, given.path_sha256) == (length, path) and abs(given.distance - value) <= DEFAULT_ABS_TOL
-        return same and expected.spectrogram_difference <= SPECTROGRAM_TOL, given.distance
+        return same and expected.spectrogram_difference <= SPECTROGRAM_TOL, given
 
     google.near_tie = near_tie
     google.compiler, google.worker = worker.ready_info.compiler_version, worker
@@ -343,8 +343,11 @@ class NearTies:
 
     def excuse(
         self, reference, estimate, channel: int, theirs, ours, spectrograms=_spectrograms
-    ) -> tuple[bool, dict[str, float]]:
-        """Return whether a near tie explains our other path on one channel of an input, and what we measured."""
+    ) -> tuple[bool, dict[str, Any]]:
+        """Return whether a near tie explains our other path on one channel of an input, and what we measured.
+
+        verifyzimtohrli judges the measurements again, so they hold every result as Google gave it.
+        """
         pairs = frozenset(map(_pair_sha256, reference, estimate))
         known = any(pairs <= excused for excused in self.excused)
         if not (math.isfinite(theirs.distance) and math.isfinite(ours.distance)) or (
@@ -354,9 +357,10 @@ class NearTies:
         ref, est = reference[channel], estimate[channel]
         google = native(self.worker, self.directory)
         again = google(ref, est, spectrograms)
-        near, distance = google.near_tie(again, ours.distance, ours.path_len, ours.path_sha256)
-        measured = {"google": again.distance, "google_from_our_spectrograms": distance,
-                    "spectrogram_difference": again.spectrogram_difference}
+        near, aligned = google.near_tie(again, ours.distance, ours.path_len, ours.path_sha256)
+        measured = {name: saved_cases.result(float32_to_hex(given.distance), given.path_len, given.path_sha256)
+                    for name, given in (("google_again", again), ("google_from_our_spectrograms", aligned))}
+        measured["spectrogram_difference"] = again.spectrogram_difference
         # Google must also repeat the result that we are explaining.
         near = near and (again.distance, again.path_len, again.path_sha256) == (
             theirs.distance, theirs.path_len, theirs.path_sha256)
@@ -1451,7 +1455,8 @@ def _evaluate_channel_comparison(
             }
         )
 
-    if not same_path and near_tie_fn(torch_snap):
+    # The proof uses the score of the diagnostic call, so the public score must equal it.
+    if not same_path and val_hex == float32_to_hex(torch_snap.distance) and near_tie_fn(torch_snap):
         bstat["near_ties"] += 1
         bstat["max_tie_flip_abs_diff"] = max(bstat["max_tie_flip_abs_diff"], abs_diff)
         return
@@ -1714,7 +1719,7 @@ def _score_pair(
                 near, measured = near_ties.excuse(
                     ref_ct, est_ct, c, cr, snap, partial(_spectrograms, device=d, backend=b)
                 )
-                scores.extend(measured.values())
+                scores.extend(saved_cases.number(x["score"]) if isinstance(x, dict) else x for x in measured.values())
                 return near
 
             def _hashes(c: int = ch) -> tuple[str, str, str]:

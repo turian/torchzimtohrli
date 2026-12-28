@@ -593,7 +593,7 @@ class RunnableExamplesSmoke(unittest.TestCase):
         original_threads = torch.get_num_threads()
         try:
             with (
-                mock.patch.dict(os.environ, {"LOCAL_RANK": "1"}),
+                mock.patch.dict(os.environ, {"LOCAL_RANK": "3"}),
                 mock.patch.object(torch.cuda, "is_available", return_value=True),
                 mock.patch.object(torch.cuda, "set_device", side_effect=fake_set_device),
                 mock.patch.object(dist, "init_process_group", side_effect=fake_init_process_group),
@@ -608,7 +608,7 @@ class RunnableExamplesSmoke(unittest.TestCase):
         self.assertEqual(
             events,
             [
-                ("set_device", torch.device("cuda", 1)),
+                ("set_device", torch.device("cuda", 3)),
                 ("init_process_group", "nccl"),
             ],
         )

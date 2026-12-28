@@ -166,11 +166,11 @@ def test_a_failure_while_shortening_reports_counts_and_hides_the_longer_case(
 
 
 def judge(tools, tmp_path, monkeypatch, recipes=(dict(STEREO, channels=1),), excuse=True, **planted):
-    """Compare each recipe in one stage, while Google takes another path on every input."""
+    """Compare each recipe in one stage, while Google takes another path on every input unless we plant `flips`."""
     path = tmp_path / "cases"
     path.unlink(missing_ok=True)
     monkeypatch.setenv(tools.saved.FILE, str(path))
-    google = test_shrink_search.Google(tools.shrink, flips=test_shrink_search.everywhere, **planted)
+    google = test_shrink_search.Google(tools.shrink, **{"flips": test_shrink_search.everywhere} | planted)
     with tools.driver._start_cases("short", google, "commit") as cases:
         stats, near_ties = tools.driver._new_stats(cases), tools.driver.NearTies(google, tmp_path)
         for recipe in recipes:
@@ -203,6 +203,22 @@ def test_a_campaign_excuses_only_one_proven_near_tie(tools, tmp_path, monkeypatc
 def test_a_campaign_refuses_a_false_proof(tools, tmp_path, monkeypatch, planted):
     failed, excused, withheld = judge(tools, tmp_path, monkeypatch, **planted)[1]
     assert (failed, excused) == (1, 0) and withheld == (planted.get("apart") not in (None, 2e-3))
+
+
+def test_a_campaign_excuses_no_wrong_score_on_the_same_path(tools, tmp_path, monkeypatch):
+    # The proof itself would succeed.
+    assert judge(tools, tmp_path, monkeypatch, flips=lambda clip: False, change=1e-4)[1] == (1, 0, 0)
+
+
+@pytest.mark.parametrize("wrong", [0.01, 1e-7])
+def test_a_campaign_excuses_no_public_score_that_the_proof_did_not_check(tools, tmp_path, monkeypatch, wrong):
+    """Only the first public call is wrong. The later calls that give the path are right."""
+    from torchzimtohrli import functional
+    real, errors = functional.zimtohrli, iter([wrong])
+    with monkeypatch.context() as patch:
+        patch.setattr(functional, "zimtohrli", lambda *a, **k: real(*a, **k) + next(errors, 0.0))
+        assert judge(tools, tmp_path, patch)[1] == (1, 0, 0)
+    assert judge(tools, tmp_path, monkeypatch)[1] == (0, 1, 0)
 
 
 @pytest.mark.parametrize("suite", ["adversarial", "tied", "short"])

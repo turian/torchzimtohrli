@@ -291,7 +291,16 @@ def test_workflow_required_steps_and_planted_step_controls():
     workflow_text = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
     required_by_job = release.workflow_required_steps(workflow_text)
 
-    primary_steps = required_by_job["CPU compatibility"]
+    # The two jobs of one Python version share only the step that stages it.
+    stage = "Stage pinned Python and dependencies"
+    for source, package in release.INSTALLED.items():
+        assert set(required_by_job[source]) & set(required_by_job[package]) == {stage}
+    assert release.INSTALLED["CPU on Python 3.12.16"] == "Installed package on Python 3.12.16"
+
+    def both(source):
+        return tuple(dict.fromkeys(required_by_job[source] + required_by_job[release.INSTALLED[source]]))
+
+    primary_steps = both("CPU compatibility")
     for must_have in (
         "Stage pinned Python and dependencies",
         "Record the short and full directional checks",
@@ -309,7 +318,7 @@ def test_workflow_required_steps_and_planted_step_controls():
     ):
         assert must_have in primary_steps
 
-    secondary_steps = required_by_job["CPU on Python 3.12.16"]
+    secondary_steps = both("CPU on Python 3.12.16")
     assert "Check all tracked Markdown links" not in secondary_steps
     assert "Test the source tree without TorchMetrics" in secondary_steps
     assert release.TORCH_215 not in secondary_steps
@@ -401,6 +410,35 @@ def test_workflow_cannot_remove_qualification_by_changing_the_source():
         release.workflow_required_steps(gated)
 
 
+def _with_one_job(workflow_text):
+    """Return the workflow as it was before a second job checked the archives."""
+    head, _, tail = workflow_text.partition("\n  # The archives, built and installed.")
+    return head + tail[tail.index("      - name: " + release.BUILD):]
+
+
+def test_workflow_splits_the_source_and_package_checks():
+    text = (release.ROOT / ".github/workflows/ci.yml").read_text()
+    split, single = release.workflow_required_steps(text), release.workflow_required_steps(_with_one_job(text))
+    assert sorted(split) == sorted([*release.PYTHONS, *release.INSTALLED.values()])
+    assert sorted(single) == sorted(release.PYTHONS)
+    for source, package in release.INSTALLED.items():
+        assert set(split[source]) | set(split[package]) == set(single[source])
+        assert release.TIE_INSTALL in split[package] and release.TIE_INSTALL not in split[source]
+    matrices = [line for line in text.splitlines() if line.startswith("        python: ")]
+    assert len(matrices) == 2 and len(set(matrices)) == 1
+
+    # A second installation, a job without its steps and a renamed job are refused.
+    install = f"      - name: {release.TIE_INSTALL}\n        run: true\n"
+    clean = "      - name: Check that the tests left the checkout clean\n"
+    with pytest.raises(ValueError, match="exactly one installation step"):
+        release.workflow_required_steps(text.replace(clean, install + clean))
+    head, _, tail = text.partition("\n  installed:\n")
+    with pytest.raises(ValueError, match="missing jobs.installed.steps"):
+        release.workflow_required_steps(head + "\n  installed:\n" + tail.replace("    steps:\n", "    other:\n"))
+    with pytest.raises(ValueError, match="missing required build step"):
+        release.workflow_required_steps(head + "\n  renamed:\n" + tail)
+
+
 def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch):
     workflow_text = (Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text()
     required_by_job = release.workflow_required_steps(workflow_text)
@@ -412,14 +450,17 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
     sdist_sha = hashlib.sha256(sdist.encode()).hexdigest()
     wheel_sha = hashlib.sha256(release.WHEEL.encode()).hexdigest()
 
-    def build_fixture(*, omit_torch_215_in_jobs=False, ci_text=workflow_text, mutate_steps=None):
+    def build_fixture(*, omit_torch_215_in_jobs=False, ci_text=workflow_text, mutate_steps=None,
+                      required_by_job=required_by_job, mutate_jobs=None):
         jobs_list = []
+        pythons = release.PYTHONS | {release.INSTALLED[name]: python for name, python in release.PYTHONS.items()}
         logs_buf = io.BytesIO()
         with zipfile.ZipFile(logs_buf, "w") as logs:
-            for job_name, python in release.PYTHONS.items():
-                req = required_by_job[job_name]
+            for job_name, req in required_by_job.items():
+                python = pythons[job_name]
+                primary = "Installed package" if job_name.startswith("Installed package") else "CPU compatibility"
                 steps = []
-                for idx, step_name in enumerate(required_by_job["CPU compatibility"], 1):
+                for idx, step_name in enumerate(required_by_job[primary], 1):
                     if omit_torch_215_in_jobs and step_name == release.TORCH_215:
                         continue
                     conclusion = "success" if step_name in req else "skipped"
@@ -427,6 +468,8 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
                 if mutate_steps is not None:
                     steps = mutate_steps(job_name, steps)
                 jobs_list.append({"name": job_name, "conclusion": "success", "steps": steps})
+                if release.TIE_INSTALL not in req:
+                    continue
 
                 manifest_obj = {
                     "schema": "torchzimtohrli-distributions-v1",
@@ -456,7 +499,7 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
                      "archive_sha256": wheel_sha, "observation": obs},
                 ]
                 extra_lines = []
-                if job_name == "CPU compatibility":
+                if python == "3.13.18":
                     tie_rows.extend([
                         {"run": "changed", "commit": ref, "archive_name": release.WHEEL,
                          "archive_sha256": "c" * 64, "observation": _tie_observation(python, "d" * 64, changed=True)},
@@ -476,7 +519,7 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
                 install_bytes = installation_log(manifest_obj, log_lines)
                 install_step = next(s for s in steps if s["name"] == release.TIE_INSTALL)
                 logs.writestr(f"{job_name}/{install_step['number']}_{release.TIE_INSTALL}.txt", install_bytes)
-                if job_name == "CPU compatibility" and not omit_torch_215_in_jobs:
+                if python == "3.13.18" and not omit_torch_215_in_jobs:
                     compat_step = next(s for s in steps if s["name"] == release.TORCH_215)
                     manifest_sha = hashlib.sha256(
                         (json.dumps(manifest_obj, indent=2, sort_keys=True) + "\n").encode()
@@ -491,6 +534,8 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
                         f"{job_name}/{compat_step['number']}_{release.TORCH_215}.txt",
                         f"2026-12-15T00:00:00Z INSTALLED_WHEEL {json.dumps(compat_row)}\n".encode(),
                     )
+        if mutate_jobs is not None:
+            jobs_list = mutate_jobs(jobs_list)
         jobs_payload = json.dumps({"total_count": len(jobs_list), "jobs": jobs_list}).encode()
         blobs = {
             "uv.lock": lock_bytes,
@@ -517,6 +562,19 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
         return release.check_run(run, ref)
 
     assert execute() == 0
+
+    # A commit from before the split still passes with its four jobs, and neither layout passes with the other's.
+    single = _with_one_job(workflow_text)
+    one_job = {"required_by_job": release.workflow_required_steps(single)}
+    assert execute(ci_text=single, **one_job) == 0
+    for wrong in (one_job, {"ci_text": single},
+                  {"mutate_jobs": lambda jobs: jobs[:-1]}, {"mutate_jobs": lambda jobs: [*jobs, jobs[-1]]},
+                  {"mutate_jobs": lambda jobs: [*jobs[:-1], jobs[-1] | {"name": "Installed package on Python 3.11.0"}]}):
+        with pytest.raises(ValueError, match="Python job matrix"):
+            execute(**wrong)
+    with pytest.raises(ValueError, match="CPU on Python 3.15.2: completed job required"):
+        execute(mutate_jobs=lambda jobs: [
+            job | {"conclusion": "failure"} if job["name"] == "CPU on Python 3.15.2" else job for job in jobs])
 
     # One historical revision ran the Torch 2.15 step before it logged a receipt.
     # There we still require the step to pass, but we do not read its log.
@@ -550,7 +608,7 @@ def test_check_run_derives_torch_215_and_steps_from_reviewed_ci_yml(monkeypatch)
         execute(
             mutate_steps=lambda name, steps: [
                 (s | {"conclusion": "skipped"})
-                if name == "CPU compatibility" and s["name"] == "Compare the installed wheel, wrong move and restoration with Rust"
+                if name == "Installed package" and s["name"] == "Compare the installed wheel, wrong move and restoration with Rust"
                 else s
                 for s in steps
             ]
@@ -585,26 +643,26 @@ def test_only_a_historical_workflow_may_use_the_older_install_step_name(monkeypa
         release.workflow_required_steps(renamed, ref=ref)
     monkeypatch.setattr(release, "_predates_baseline", lambda commit: commit == ref)
     required = release.workflow_required_steps(renamed, ref=ref)
-    assert all(old in steps for steps in required.values())
+    assert all(old in required[name] for name in release.INSTALLED.values())
 
 
 def test_torch_215_runs_only_on_the_primary_interpreter():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
     required = release.workflow_required_steps(workflow.read_text())
-    primary = required["CPU compatibility"]
+    primary = required["Installed package"]
     steps = [
         {"name": line.strip().removeprefix("- name: "), "number": i, "conclusion": "success"}
-        for i, line in enumerate(workflow.read_text().splitlines(), 1)
+        for i, line in enumerate(workflow.read_text().partition("\n  installed:\n")[2].splitlines(), 1)
         if line.strip().startswith("- name: ")
     ]
     extra, = (step for step in steps if step["name"] == release.TORCH_215)
-    job = {"name": "CPU compatibility", "conclusion": "success", "steps": steps}
+    job = {"name": "Installed package", "conclusion": "success", "steps": steps}
     entry = release.installation_log(job, required_steps=primary)
     assert entry.endswith(f"_{release.TIE_INSTALL}.txt")
     extra["conclusion"] = "skipped"
     with pytest.raises(ValueError, match="Torch 2.15 CPU did not pass"):
         release.installation_log(job, required_steps=primary)
-    secondary = "CPU on Python 3.12.16"
+    secondary = "Installed package on Python 3.12.16"
     release.installation_log(job | {"name": secondary}, required_steps=required[secondary])
     steps.remove(extra)
     with pytest.raises(ValueError, match="exactly one step"):

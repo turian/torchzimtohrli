@@ -124,8 +124,8 @@ def compare(google, case, cases=None, near_ties=NEAR_TIES_ALLOWED):
         if not apart <= SPECTROGRAM_TOL:
             hit = hit | {WRONG_SPECTROGRAM}
         elif not same_path and hasattr(google, "near_tie") and np.isfinite(scores).all():
-            near, probed = google.near_tie(expected, value, length, path)
-            scores.append(probed)
+            near, given = google.near_tie(expected, value, length, path)
+            scores.append(given.distance)
             if near and (cases is None or cases.excused < near_ties):
                 hit = hit | {NEAR_TIE}
     difference, near = abs(value - expected.distance), NEAR_TIE in hit
