@@ -271,8 +271,11 @@ class _UntapedFrameEnergy(_FrameEnergy):
         raise RuntimeError("a mapped drive must use the recorded graph")
 
 
-def frame_energy(drive: Tensor, *, chunk_size: int | None = None) -> Tensor:
-    """Map a float32 [lane, sample] drive to [lane, emitted step, 128] energies."""
+def frame_energy(drive: Tensor, *, chunk_size: int | None = None, compiled: bool = False) -> Tensor:
+    """Map a float32 [lane, sample] drive to [lane, emitted step, 128] energies.
+
+    With compiled=True we run the recurrence in C where loops_for allows it.
+    """
     if drive.ndim != 2 or not all(drive.shape) or drive.dtype != torch.float32:
         raise ValueError("expected a nonempty float32 drive of shape [lanes, samples]")
     if chunk_size is None:
@@ -280,7 +283,7 @@ def frame_energy(drive: Tensor, *, chunk_size: int | None = None) -> Tensor:
     if type(chunk_size) is not int or chunk_size < 1:
         raise ValueError("chunk_size must be a positive integer")
     coeff = _coefficients(drive.device)
-    loops = loops_for(drive)
+    loops = loops_for(drive) if compiled else None
     if loops is not None and all(type(c) is Tensor and not c.requires_grad for c in coeff):
         return loops.bank(drive, _BLOCK, coeff)
     operands = _choose_path(drive)

@@ -382,8 +382,6 @@ def _check_overlap_reset(x, y, monkeypatch, report):
 
     baseline = replay()
     with monkeypatch.context() as fault:
-        # The C loop does not call _process.
-        fault.setattr(_filterbank, "loops_for", lambda tensor: None)
         fault.setattr(_filterbank, "_process", drop_once)
         broken = _diagnose(x, y, chunk_size=size)
     assert reset and torch.equal(broken.drive, baseline["drive"])

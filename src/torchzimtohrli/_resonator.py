@@ -476,6 +476,7 @@ def _run(
     chunks: Iterable[Tensor],
     template: Tensor,
     traces: list[DriveTrace] | None,
+    compiled: bool = False,
 ) -> Tensor:
     """Consume [lanes, time] chunks in order, with exactly one final flush."""
     kernels = torch.tensor((_RESONATOR, _LINEAR), dtype=template.dtype, device=template.device)
@@ -494,7 +495,7 @@ def _run(
         excitation = _dot32(windows, kernels[0])
         linear = _dot32(windows, kernels[1])
 
-        loops = loops_for(excitation) if traces is None else None
+        loops = loops_for(excitation) if compiled else None
         second = []
         if loops is not None:
             acc0, x, y = loops.resonate(excitation, (_MUL0, _MUL1), x, y)
@@ -529,9 +530,12 @@ def _chunks(waveforms: Tensor, chunk_size: int | None) -> Iterable[Tensor]:
     )
 
 
-def drive(waveforms: Tensor, *, chunk_size: int | None = None) -> Tensor:
-    """Return one combined drive sample per physical input sample in each lane."""
-    return _run(_chunks(waveforms, chunk_size), waveforms, None)
+def drive(waveforms: Tensor, *, chunk_size: int | None = None, compiled: bool = False) -> Tensor:
+    """Return one combined drive sample per physical input sample in each lane.
+
+    With compiled=True we run the recurrence in C where loops_for allows it.
+    """
+    return _run(_chunks(waveforms, chunk_size), waveforms, None, compiled)
 
 
 def trace_drive(waveforms: Tensor, *, chunk_size: int | None = None) -> DriveTrace:

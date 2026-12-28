@@ -38,30 +38,20 @@ SIGNALS = {
 }
 
 
-@pytest.fixture
-def pytorch_loops(monkeypatch):
-    def run(function, *args):
-        with monkeypatch.context() as patch:
-            for module in (_resonator, _filterbank):
-                patch.setattr(module, "loops_for", lambda tensor: None)
-            return function(*args)
-    return run
-
-
 @needs_loops
 @pytest.mark.parametrize("name", SIGNALS)
-def test_same_bits_as_the_pytorch_loops(name, pytorch_loops):
+def test_same_bits_as_the_pytorch_loops(name):
     signal = SIGNALS[name]
-    drive = _resonator.drive(signal)
-    assert torch.equal(drive, pytorch_loops(_resonator.drive, signal))
+    drive = _resonator.drive(signal, compiled=True)
+    assert torch.equal(drive, _resonator.drive(signal))
     # A transposed drive is not contiguous in memory.
     for layout in (drive, drive.T.contiguous().T):
-        assert torch.equal(_filterbank.frame_energy(layout), pytorch_loops(_filterbank.frame_energy, drive))
-    assert torch.equal(_resonator.drive(signal, chunk_size=37), drive)
+        assert torch.equal(_filterbank.frame_energy(layout, compiled=True), _filterbank.frame_energy(drive))
+    assert torch.equal(_resonator.drive(signal, chunk_size=37, compiled=True), drive)
 
 
 @needs_loops
-def test_the_public_score_runs_the_c_loops_only_without_gradients(monkeypatch):
+def test_the_public_score_runs_the_c_loops_only_with_auto_and_without_gradients(monkeypatch):
     calls = []
     # A named tuple has no settable methods, so we count at the loader.
     monkeypatch.setattr(_cpu_loops, "_load", lambda: calls.append(1) or LOOPS)
@@ -70,6 +60,7 @@ def test_the_public_score_runs_the_c_loops_only_without_gradients(monkeypatch):
     plain = zimtohrli(preds, target)
     assert len(calls) >= 2
     calls.clear()
+    assert torch.equal(zimtohrli(preds, target, backend="torch"), plain) and not calls
     recorded = zimtohrli(preds.clone().requires_grad_(), target)
     assert not calls and torch.equal(recorded, plain)
     recorded.sum().backward()

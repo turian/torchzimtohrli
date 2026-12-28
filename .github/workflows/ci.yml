@@ -33,7 +33,7 @@ jobs:
       OMP_NUM_THREADS: "1"
       MKL_NUM_THREADS: "1"
       UV_PYTHON: ${{ matrix.python }}
-      # Fail instead of testing only the PyTorch loops.
+      # Fail instead of skipping the tests of the C loops.
       TORCHZIMTOHRLI_REQUIRE_CPU_LOOPS: "1"
       # These start distributed ranks, so they run with no other test process beside them.
       RANK_FILE: tests/test_metric_distributed.py
@@ -137,9 +137,7 @@ jobs:
             echo "$status" > "$RUNNER_TEMP/metrics-suite.status"
           ) > "$RUNNER_TEMP/metrics-suite.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/metrics-suite.pid"
-          # This suite tests the PyTorch loops, and the one beside it the C loops.
-          TORCHZIMTOHRLI_REQUIRE_CPU_LOOPS="" TORCHZIMTOHRLI_TEST_PYTORCH_LOOPS=1 \
-            "$torch_only/bin/python" -m pytest -n 2 -q --durations=15
+          "$torch_only/bin/python" -m pytest -n 2 -q --durations=15
       - name: Test the source tree
         run: |
           pid="$(cat "$RUNNER_TEMP/metrics-suite.pid")"
