@@ -256,6 +256,13 @@ test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$FROZEN_SHA"
 test "$(gh api repos/turian/torchzimtohrli/git/ref/heads/main --jq .object.sha)" = "$FROZEN_SHA"
 ```
 
+**For about 10 minutes after an upload some PyPI servers can still give an old answer.** PyPI
+lets its servers keep each page that long (`cache-control: max-age=600`), and they do not
+all renew it at once. An install can then stop with "there is no version of torchzimtohrli==X.Y.Z", even while
+the index looks right from another machine. [This happened with torch2fmodel 0.9.10](https://github.com/turian/torch2fmodel/issues/743#issuecomment-8174119653).
+So we wait 12 minutes after the upload before our own clean installs. If one still misses the version,
+we keep its log and repeat the whole check, not only the part that failed.
+
 After upload we download both files into a fresh directory with the reviewed
 manifest and repeat the manifest command above with `RESTORED` set to
 that directory. We finish outside both checkouts in an empty environment.
