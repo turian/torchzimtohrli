@@ -575,6 +575,32 @@ class RunnableExamplesSmoke(unittest.TestCase):
         )
         self.assertIn("Distributed stereo Zimtohrli mean (2 ranks):", result.stdout)
 
+    @unittest.skipUnless(
+        HAS_TORCHMETRICS and dist.is_available() and dist.is_gloo_available() and sys.platform != "win32",
+        "requires torchzimtohrli[metrics] and POSIX gloo",
+    )
+    def test_distributed_eval_reports_a_failed_worker(self):
+        ns = runpy.run_path(str(REPO_ROOT / "examples/distributed_eval.py"), run_name="distributed_eval_test")
+        environment = {k: v for k, v in os.environ.items() if k not in ("RANK", "WORLD_SIZE")}
+
+        def run(codes):
+            # Stand in for the two workers. They have exited, each with its own code.
+            workers = [mock.Mock(**{"wait.return_value": code, "poll.return_value": code}) for code in codes]
+            with (
+                mock.patch.dict(os.environ, environment, clear=True),
+                mock.patch.object(sys, "argv", ["distributed_eval.py"]),
+                mock.patch.object(subprocess, "Popen", side_effect=workers) as start,
+            ):
+                try:
+                    ns["main"]()
+                finally:
+                    self.assertEqual(start.call_count, 2)
+
+        run((0, 0))
+        for codes in ((3, 0), (0, 3), (0, -9)):
+            with self.subTest(codes=codes), self.assertRaisesRegex(SystemExit, "Distributed worker exited non-zero"):
+                run(codes)
+
     @unittest.skipUnless(HAS_TORCHMETRICS, "requires torchzimtohrli[metrics]")
     def test_distributed_eval_sets_cuda_device_before_nccl_init(self):
         ns = runpy.run_path(str(REPO_ROOT / "examples/distributed_eval.py"), run_name="distributed_eval_test")

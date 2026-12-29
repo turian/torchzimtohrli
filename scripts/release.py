@@ -39,6 +39,7 @@ LOOPS = tuple(f"C loops for {system}" for system in
 COMPILE = "Compile this system's file and compare its scores with the PyTorch loops"
 COLLECT = "Collect the compiled loops of every system"
 TORCH_215 = "Exercise the installed wheel on Torch 2.15 CPU"
+TORCH_213 = "Exercise the inclusive clamp boundary on Torch 2.13 CPU"
 # The only main revision with the Torch 2.15 step before it logged INSTALLED_WHEEL.
 TORCH_215_STEP_ONLY = "2e3c6877d30f416f13edb465ca9b5ca0592b4a1c"
 TIE_INSTALL = "Check both clean installations and replay the alignment tie offline"
@@ -62,6 +63,7 @@ PRIMARY_MINIMUM = ALL_JOBS_MINIMUM | {
     "Record the short and full directional checks",
     "Check the software citation and update policy",
     "Record CPU recurrence drift on the pinned diagnostic inputs",
+    TORCH_213,
     TORCH_215,
     "Stage the independent alignment checker",
     "Compare the installed wheel, wrong move and restoration with Rust",
@@ -479,6 +481,10 @@ def _predates_baseline(ref):
 
 def workflow_required_steps(workflow_text, *, ref=None):
     """Derive the exact required qualification steps per job from ci.yml."""
+    # A whole job that may fail would let the run succeed. _parse_ci_steps checks the single steps.
+    for value in re.findall(r"""^    ['"]?continue-on-error['"]?\s*:(.*)$""", workflow_text, re.MULTILINE):
+        if _unquote_yaml_value(value).lower() != "false":
+            raise ValueError("continue-on-error is forbidden for a whole job")
     source_steps = _parse_ci_steps(workflow_text)
     split = re.search(r"^  installed:", workflow_text, re.MULTILINE)
     package_steps = _parse_ci_steps(workflow_text, "installed") if split else source_steps
