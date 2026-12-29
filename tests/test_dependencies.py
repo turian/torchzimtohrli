@@ -714,7 +714,7 @@ def test_extract_script_packages_audits_all_repo_remote_launchers():
         ("PyPI", "packaging", "26.4"),
         ("PyPI", "numpy", "2.5.5"),
         ("PyPI", "scipy", "1.18.1"),
-        ("PyPI", "uv-build", "0.13.13"),
+        ("PyPI", "uv-build", "0.13.15"),
         ("PyPI", "pyyaml", "6.0.4"),
         ("PyPI", "uv", "0.13.10"),
     }
@@ -960,21 +960,21 @@ def test_missing_loose_or_duplicated_build_backend_pin_fails(tmp_path):
     for name in files:
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes((REPO_ROOT / name).read_bytes())
-    pin, project, lock = '"uv-build==0.13.13"', "pyproject.toml", "uv.lock"
+    pin, project, lock = '"uv-build==0.13.15"', "pyproject.toml", "uv.lock"
     package, launcher = dependencies.PACKAGE_BUILD, "tools/cuda_audit.py"
-    locked = 'name = "uv-build"\nversion = "0.13.13"'
+    locked = 'name = "uv-build"\nversion = "0.13.15"'
     cases = [
-        (project, '"uv_build==0.13.13"', "", "exactly one uv_build pin"),
-        (project, '"uv_build==0.13.13"', '"uv_build"', "exact pinned package"),
-        (project, '"uv_build==0.13.13"', '"uv_build == 0.13.13"', "exact pinned package"),
-        (project, '"uv_build==0.13.13"', '"uv_build>=0.13.13"', "exact pinned package"),
-        (project, '"uv_build==0.13.13"', f'"uv_build==0.13.13", {pin}', "exactly one uv_build pin"),
-        (project, '"uv_build==0.13.13"', '"uv_build==0.13.12"', "build group"),
+        (project, '"uv_build==0.13.15"', "", "exactly one uv_build pin"),
+        (project, '"uv_build==0.13.15"', '"uv_build"', "exact pinned package"),
+        (project, '"uv_build==0.13.15"', '"uv_build == 0.13.15"', "exact pinned package"),
+        (project, '"uv_build==0.13.15"', '"uv_build>=0.13.15"', "exact pinned package"),
+        (project, '"uv_build==0.13.15"', f'"uv_build==0.13.15", {pin}', "exactly one uv_build pin"),
+        (project, '"uv_build==0.13.15"', '"uv_build==0.13.12"', "build group"),
         (project, 'build-backend = "uv_build"', 'build-backend = "uv_build"\nbackend-path = ["."]', "build-system"),
-        (project, 'requires = ["uv_build==0.13.13"]\n', "", "build-system"),
+        (project, 'requires = ["uv_build==0.13.15"]\n', "", "build-system"),
         (project, f"build = [{pin}]", "build = []", "build group"),
         (project, f"build = [{pin}]", f"build = [{pin}, {pin}]", "build group"),
-        (lock, locked, locked.replace("0.13.13", "0.13.12"), "in uv.lock"),
+        (lock, locked, locked.replace("0.13.15", "0.13.12"), "in uv.lock"),
         (lock, locked, locked.replace("uv-build", "other"), "in uv.lock"),
         (lock, locked, f"{locked}\n\n[[package]]\n{locked}", "in uv.lock"),
         (lock, f'{locked}\nsource = {{ registry = "https://pypi.org/simple" }}',
@@ -1013,7 +1013,7 @@ def test_package_build_without_the_locked_backend_fails():
 
     sync, sdist, wheel = dependencies.PACKAGE_COMMANDS
     good = f"test -z ''  # comment\n{sync}\n{sdist}\n{wheel}"
-    install = 'uv pip install --python "$build_env/bin/python" uv-build==0.13.13'
+    install = 'uv pip install --python "$build_env/bin/python" uv-build==0.13.15'
     plain = good.replace(" --no-build-isolation", "")
     dependencies.check_package_build(workflow(good))
     dependencies.check_package_build(workflow(good.replace(" --wheel", " \\\n  --wheel")))

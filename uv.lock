@@ -209,15 +209,16 @@ wheels = [
 
 [[package]]
 name = "pytest-xdist"
-version = "3.8.0"
+version = "3.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "execnet" },
+    { name = "pluggy" },
     { name = "pytest" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/78/b4/439b179d1ff526791eb921115fca8e44e596a13efeda518b9d845a619450/pytest_xdist-3.8.0.tar.gz", hash = "sha256:7e578125ec9bc6050861aa93f2d59f1d8d085595d6551c2c90b6f4fad8d3a9f1", size = 88069, upload-time = "2025-07-01T13:30:59.346Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c4/b3/4ffa3bf16345aa32a161d0cc68de837fb9a01824e37d855d6bedbe5ee57c/pytest_xdist-3.9.0.tar.gz", hash = "sha256:be6fc4abb8221993f209b7b10ff02a00c98c42b14cf891b917bd56910ac2d1c8", size = 95780, upload-time = "2026-12-11T10:54:03.92Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ca/31/d4e37e9e550c2b92a9cbc2e4d0b7420a27224968580b5a447f420847c975/pytest_xdist-3.8.0-py3-none-any.whl", hash = "sha256:202ca578cfeb7370784a8c33d6d05bc6e13b4f25b5053c30a152269fd10f0b88", size = 46396, upload-time = "2025-07-01T13:30:56.632Z" },
+    { url = "https://files.pythonhosted.org/packages/65/9e/9993bf7c539a34201a31328348358bab41816f938a448eb59f25b31a2f73/pytest_xdist-3.9.0-py3-none-any.whl", hash = "sha256:e382b84c0dbd00d6183b03ca2e10a1f39778e0fadc9f36a50096417bbb577186", size = 48406, upload-time = "2026-12-11T10:54:02.553Z" },
 ]
 
 [[package]]
@@ -440,19 +441,19 @@ requires-dist = [
 provides-extras = ["metrics"]
 
 [package.metadata.requires-dev]
-build = [{ name = "uv-build", specifier = "==0.13.13" }]
+build = [{ name = "uv-build", specifier = "==0.13.15" }]
 dev = [
     { name = "numpy", specifier = "==2.5.5" },
     { name = "packaging", specifier = "==26.4" },
     { name = "pytest", specifier = "==9.2.0" },
-    { name = "pytest-xdist", specifier = "==3.8.0" },
+    { name = "pytest-xdist", specifier = "==3.9.0" },
     { name = "scipy", specifier = "==1.18.1" },
-    { name = "uv-build", specifier = "==0.13.13" },
+    { name = "uv-build", specifier = "==0.13.15" },
 ]
 test = [
     { name = "packaging", specifier = "==26.4" },
     { name = "pytest", specifier = "==9.2.0" },
-    { name = "pytest-xdist", specifier = "==3.8.0" },
+    { name = "pytest-xdist", specifier = "==3.9.0" },
 ]
 
 [[package]]
@@ -466,11 +467,11 @@ wheels = [
 
 [[package]]
 name = "uv-build"
-version = "0.13.13"
+version = "0.13.15"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a9/63/3e75d1a9bfa9c72d8c06c21fa9f983905eb0dd6d96a669db6f0b30e4227e/uv_build-0.13.13.tar.gz", hash = "sha256:4336d47a34f6162f907af241091bbb3b38db7d612436b861de5c931ad9727838", size = 481939, upload-time = "2026-12-04T15:13:30.252Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/fd/37dafd95427f62e61bbdc4dc7ca3a11cf77ff657e4ec617702398eac227d/uv_build-0.13.15.tar.gz", hash = "sha256:b847b769e79dc313110a8256a01eec134cab90bac1d96be6932a8a8077ed26d5", size = 481977, upload-time = "2026-12-12T10:33:52.467Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/28/06/549f763f279f4e5b5b6e1d72e81e44f5467da21ecd7bda4c1ca2861a6312/uv_build-0.13.13-py3-none-macosx_11_0_arm64.whl", hash = "sha256:55c2a7d9e305f071463b74540f9699d25151ea8d70f3ce8f3d2c5e2ea8148c3d", size = 1122581, upload-time = "2026-12-04T15:13:12.468Z" },
-    { url = "https://files.pythonhosted.org/packages/30/93/5ce9a14ceadae18fb3da14bf85819ad3020e75dfe3ecc1ff4752a163190f/uv_build-0.13.13-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:215416892214be38dc1f12ccf9165b6fa76fe4b986111a5793c62cfca2a2594f", size = 1348498, upload-time = "2026-12-04T15:13:19.091Z" },
-    { url = "https://files.pythonhosted.org/packages/a5/2f/17ed0112b0ae2688dbc2c6f61cab61187521f72875b44e95d6a9afa34a07/uv_build-0.13.13-py3-none-musllinux_1_1_x86_64.whl", hash = "sha256:581e4078e236f8df9c4c66b91305b4386502f47325d2ff4a0559d1d94dde3df2", size = 1426483, upload-time = "2026-12-04T15:13:25.821Z" },
+    { url = "https://files.pythonhosted.org/packages/f7/41/344e76a3947931d2ae949731022a579c836b9918aa9e95ff07d1ee5c9f68/uv_build-0.13.15-py3-none-macosx_11_0_arm64.whl", hash = "sha256:e932137aac84fc53f0eb1040cead3e094428530c6ddd1471f473c8b89d24f59f", size = 1122789, upload-time = "2026-12-12T10:33:32.633Z" },
+    { url = "https://files.pythonhosted.org/packages/83/9d/6175e95eaef29b2ebc837e8746ee9ef38c9e01431485cbd3a5ec135e1c79/uv_build-0.13.15-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:573fe488e167bf0a08383bbc5a3ba0b942c4943d337c28f2a8d3fe4c2cee86cb", size = 1349389, upload-time = "2026-12-12T10:33:40.297Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/85/60b47d5b90e190faac0aafbfffe965058f1d9336ec0abe206e9bb6201a32/uv_build-0.13.15-py3-none-musllinux_1_1_x86_64.whl", hash = "sha256:1169bde4bcf2209de649df2783014c2cd8c7037884dc36d55613862eead851df", size = 1426850, upload-time = "2026-12-12T10:33:47.291Z" },
 ]

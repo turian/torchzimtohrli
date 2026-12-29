@@ -44,7 +44,7 @@ workflow directly on GitHub. We use `make help` to see the available targets.
 We leave deployment disabled.
 
 We pin the uv installer to 0.13.10 and the
-[build backend](https://docs.astral.sh/uv/concepts/build-backend/) to 0.13.13.
+[build backend](https://docs.astral.sh/uv/concepts/build-backend/) to 0.13.15.
 We pin Torch separately for Python 3.15. The [lock](../uv.lock) holds
 TorchMetrics at 1.9.0.
 We run the same source suite, package build and offline installation checks
