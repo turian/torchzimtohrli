@@ -2,8 +2,8 @@
 
 ## Scope
 
-[0.9.9](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.9) is published, along with its
-[paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.9). We follow this guide for the next release.
+[0.9.10](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.10) is published, along with its
+[paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.10). We follow this guide for the next release.
 CI keeps the archives of a main commit for seven days and discards those of a pull request. A release publishes
 the kept archives. Public release needs a retained wheel and sdist, independent [artifact qualification](https://github.com/turian/verifyzimtohrli/issues/9) and owner approval on [the release tracking issue](https://github.com/turian/torchzimtohrli/issues/12).
 
@@ -255,6 +255,13 @@ test "$(git cat-file -t "refs/tags/$TAG")" = tag
 test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$FROZEN_SHA"
 test "$(gh api repos/turian/torchzimtohrli/git/ref/heads/main --jq .object.sha)" = "$FROZEN_SHA"
 ```
+
+**In the first minutes after an upload PyPI can still give an old answer.** It lets caches keep
+the index that `uv` and `pip` read for 10 minutes (`cache-control: max-age=600`). `uv` can then stop with
+"there is no version of torchzimtohrli==X.Y.Z". [Three installs of torch2fmodel 0.9.10](https://github.com/turian/torch2fmodel/issues/743#issuecomment-8174119653)
+met this error while others worked, and we infer that some servers still gave out an old index.
+So we wait 12 minutes after the upload before our own clean installs. If one still misses the version,
+we keep its log and repeat the whole check, not only the part that failed.
 
 After upload we download both files into a fresh directory with the reviewed
 manifest and repeat the manifest command above with `RESTORED` set to
