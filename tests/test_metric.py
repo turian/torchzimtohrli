@@ -411,8 +411,9 @@ def test_sync_callback_failure_restores_local_history_and_next_gradient(on_step)
     forward_cache = metric._forward_cache
     assert forward_cache is not None and torch.equal(forward_cache, batch)
     assert not forward_cache.requires_grad
-    # For compute failure we need a cache miss to reach the callback.
-    cached = metric.compute() if on_step else None
+    # For compute failure we need a cache miss to reach the callback. A synchronized compute()
+    # keeps no mean, so we save one here to see that the failure leaves it alone.
+    cached = metric._computed = metric.compute() if on_step else None
     previous = metric.sum_distance.clone(), metric._cache
     failing = True
     with pytest.raises(RuntimeError) as raised:
@@ -1573,7 +1574,8 @@ class TestMetricStateContractHardening:
             before_total = metric.total.clone()
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
-                before_computed = metric.compute()
+                # A synchronized compute() keeps no mean, so we save it ourselves.
+                before_computed = metric._computed = metric.compute()
 
             with pytest.raises(OverflowError, match="int64"):
                 metric.update(pair_pred, pair_ref)
