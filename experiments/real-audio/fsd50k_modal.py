@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tools"))
-PACKAGES = ("torch2fmodel==0.9.8", "numpy==2.5.5", "scipy==1.18.1", "imageio-ffmpeg==0.8.2", "uv-build==0.13.13")
+PACKAGES = ("torch2fmodel==0.9.8", "numpy==2.5.5", "scipy==1.18.1", "imageio-ffmpeg==0.8.2", "uv-build==0.13.15")
 VOLUME = "real-audio-fsd50k"
 WORKERS, CORES, GIB = 8, 2, 16
 # Modal's list prices per second on 2026-12-27: an L4, a core and a GiB.
