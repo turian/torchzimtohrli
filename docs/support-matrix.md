@@ -31,6 +31,7 @@ Earlier releases accept the affected version.
 | Same run | 3.15.2 | 2.15.0+cpu | CPU suite and archive checks passed |
 | [Release commit, macOS arm64, Windows x86-64 and Linux arm64](https://github.com/turian/torchzimtohrli/actions/runs/52406772195) | 3.13 | 2.14.1 | CPU smoke checks passed. We run them on every change to `main`. The same workflow checked Linux x86-64 with Python 3.11 and Torch 2.4.0. |
 | [Both files from PyPI, Linux](https://github.com/turian/torchzimtohrli/issues/12#issuecomment-8170103936) | 3.13.18 | 2.16.0+cpu | The tensor and WAV examples ran from the wheel and from the source archive. |
+| [Retained wheel, clean Linux installs](https://modal.com/apps/turian/main/ap-8NUzhhr3ktEvwSwYRTY7Ho) | 3.13.18 and 3.11.18 | 2.14.1 and 2.4.0 | Both gave the same example scores. We tried 3.13.18 with and without TorchMetrics. |
 
 The release commit rows used CI builds, and we published those files. From 0.9.10 one machine
 cannot build them again, because each of the four systems compiles its own C file. We
@@ -52,6 +53,7 @@ commit of 0.9.9.
 
 We ran the ODAQ comparison with 0.9.10 on one A100, and part of the GPU test suite beside it. **The other rows are from 0.9.9.**
 We did not repeat them, because [the kernels are the same files](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-8168888736).
+Three Python files on the way to them changed. On a GPU only the A100 run and the L4 search above cover those.
 
 | Device | Evidence and limits |
 | --- | --- |
@@ -108,6 +110,9 @@ These gaps remain in 0.9.6 and later:
   can still be zero.
 - With `dist_sync_on_step=True`, a batch that one rank skips before `forward()`
   [can go unnoticed](api.md#mixed-precision-collections-and-distributed-training).
+- After a `compute()` over several ranks, a second `compute()` with synchronization switched off
+  still returns the mean over all ranks, unless new audio came in between. `main` [has the fix](https://github.com/turian/torchzimtohrli/pull/629),
+  and 0.9.10 does not.
 
 We list the known differences from Google [below](#how-do-scores-differ-from-google).
 

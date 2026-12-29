@@ -607,7 +607,8 @@ on all ranks every time. It bypasses local `_computed` caching so
 every rank enters the collective even when only a subset of ranks called
 `update()` since the previous `compute()` without `reset()`. We do not keep the
 global mean either, so a `compute()` after synchronization ends returns the local
-mean. Single-process `compute()` caching remains intact.
+mean. Releases up to 0.9.10 can still return the global mean there. Single-process
+`compute()` caching remains intact.
 
 With `dist_sync_on_step=True`, every `forward()` call synchronizes too, so every
 rank must make the same `forward()` and `compute()` calls in the same order. Before
