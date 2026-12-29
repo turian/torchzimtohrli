@@ -1126,15 +1126,22 @@ class ModalStagingProvenanceAndCliValidationTests(unittest.TestCase):
                 self.assertEqual(modal_fuzz.main([]), 2)
 
     def test_staging_never_writes_through_a_linked_folder(self):
+        for inside in (False, True):
+            with self.subTest(inside=inside):
+                self._check_a_linked_folder(inside)
+
+    def _check_a_linked_folder(self, inside):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            repo, outside = base / "repo", base / "outside"
+            repo, stage = base / "repo", base / "stage"
             repo.mkdir()
             self._init_temp_git_repo(repo)
-            outside.mkdir()
-            (outside / "changed").write_text("private\n", encoding="utf-8")
+            # The link names another folder of the commit, or one outside it.
+            target = repo / "src" / "other" if inside else base / "outside"
+            target.mkdir()
+            (target / "changed").write_text("private\n", encoding="utf-8")
             folder = repo / "tools" / "pyohrli_fuzz" / "folder"
-            folder.symlink_to(outside)
+            folder.symlink_to(Path("../../src/other") if inside else target)
             subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-q", "-m", "link"], cwd=repo, check=True)
             head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True,
@@ -1142,10 +1149,11 @@ class ModalStagingProvenanceAndCliValidationTests(unittest.TestCase):
             folder.unlink()
             folder.mkdir()
             (folder / "changed").write_text("ours\n", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "its folder is a link out of the staged tree"):
-                modal_fuzz.stage_inputs(base / "stage", scorer_commit=head, local_harness=False, local_repo=True,
+            with self.assertRaisesRegex(ValueError, "its folder is a link in the commit"):
+                modal_fuzz.stage_inputs(stage, scorer_commit=head, local_harness=False, local_repo=True,
                                         verify_repo=False, repo_root=repo)
-            self.assertEqual((outside / "changed").read_text(), "private\n")
+            staged = stage / "repo" / "src" / "other" if inside else target
+            self.assertEqual((staged / "changed").read_text(), "private\n")
 
     def test_stage_inputs_binds_to_scorer_commit_and_records_deterministic_digest(self):
         with tempfile.TemporaryDirectory() as tmp:

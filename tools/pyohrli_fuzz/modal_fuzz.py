@@ -86,7 +86,7 @@ class StagingProvenance:
     staged_source_sha256: str
 
 PIP_INDEX_URL = "https://download.pytorch.org/whl/cu130"
-# All pins respect the 14-day cooldown policy (every release uploaded on or before 2026-11-30).
+# A pin must be at least 14 days old when we add it.
 PIP_PACKAGES = (
     "torch==2.14.1+cu130",
     "torchmetrics==1.9.0",
@@ -464,9 +464,10 @@ def stage_inputs(
         for rel in dirty_paths:
             src = repo_root / rel
             dst = repo_dir / rel
-            # The commit may hold a link where the working tree now has a folder.
-            if not Path(os.path.realpath(dst.parent)).is_relative_to(os.path.realpath(repo_dir)):
-                raise ValueError(f"Cannot stage {rel!r}: its folder is a link out of the staged tree")
+            # The commit may hold a link where the working tree now has a folder. Writing through it
+            # would change another file, here or outside the staged tree.
+            if Path(os.path.realpath(dst.parent)) != Path(os.path.realpath(repo_dir), rel).parent:
+                raise ValueError(f"Cannot stage {rel!r}: its folder is a link in the commit")
             if src.is_symlink() or src.is_file():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 # Never write through a link, and never copy what a link points to.
