@@ -44,10 +44,18 @@ _OPERATIONS = {
     "cast": lambda metric, source: metric.to(torch.float32),
     "clone each state": lambda metric, source: metric._apply(torch.clone),
     "load": lambda metric, source: metric.load_state_dict(source.state_dict()),
+    "refused load": lambda metric, source: _refused_load(metric, source.state_dict()),
     "load through a parent": lambda metric, source: _parent(metric).load_state_dict(_parent(source).state_dict()),
     "sync": lambda metric, source: metric.sync(
         dist_sync_fn=lambda value, group=None: [value.clone()], distributed_available=lambda: True),
 }
+
+
+def _refused_load(metric: Zimtohrli, state: dict) -> None:
+    # PyTorch refuses the key only after it has loaded our state, so we put the old totals back.
+    with pytest.raises(RuntimeError, match="Unexpected key"):
+        metric.load_state_dict({**state, "other": torch.tensor(0.0)})
+
 
 _TRANSFORMS = {
     "grad": lambda body: torch.func.grad(body)(torch.tensor(0.0)),
@@ -88,6 +96,9 @@ def test_state_written_inside_a_transform_holds_no_wrappers(transform, operation
     _TRANSFORMS[transform](body)
     if operation == "construct":
         metric = made[0]
+        # The update would remove a wrapper.
+        for state in (metric.sum_distance, metric.total, *metric._defaults.values()):
+            assert not torch._C._functorch.is_functorch_wrapped_tensor(state)
         metric.update(*_pair())
     if operation == "sync":
         # A synchronized metric also keeps its own totals, which unsync() puts back.

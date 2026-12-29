@@ -440,7 +440,9 @@ def test_a_recomputation_that_changes_path_is_refused(monkeypatch, records):
         assert _error(wrong, right) > 0.5
 
 
-def _extra_score_gradients(region_score, extra, tail_shapes, early_stop=True, around=nullcontext):
+def _extra_score_gradients(
+    region_score, extra, tail_shapes, early_stop=True, around=nullcontext, check="default"
+):
     """The gradients of later terms when only the recomputation runs an extra score.
 
     extra(score, e, w) runs that score. The tails' gradient is their cosine.
@@ -460,7 +462,7 @@ def _extra_score_gradients(region_score, extra, tail_shapes, early_stop=True, ar
         return out + sum(tail.sin().sum() for tail in tails)
 
     with set_checkpoint_early_stop(early_stop), around():
-        out = _checkpoint(region, e, w, *tails)
+        out = checkpoint(region, e, w, *tails, use_reentrant=False, determinism_check=check)
     gradients = torch.autograd.grad(out, tails, retain_graph=True)
     assert len(passes) == 2
     return gradients, [tail.detach().cos() for tail in tails]
@@ -485,11 +487,38 @@ def test_an_extra_score_in_the_recomputation_is_refused(monkeypatch, extra, late
     for early_stop in (True, False):
         with pytest.raises(CheckpointError, match="in another way than its forward pass"):
             _extra_score_gradients(region_score, run, shapes[:later], early_stop)
-    # Without our check PyTorch pairs the extra score's tensors with the later terms.
     monkeypatch.setattr(_api, "_refuse_extra_score", lambda waveforms: None)
+    if later == len(shapes):
+        # Backward still needs a tensor when the extra score reaches its first filter, whose
+        # call is beyond the forward pass's list.
+        with pytest.raises(CheckpointError, match="in another way than its forward pass"):
+            _extra_score_gradients(region_score, run, shapes[:later])
+    # Without our checks PyTorch pairs the extra score's tensors with the later terms.
     monkeypatch.setattr(_resonator, "_refuse_if_needed", lambda pack, frame: None)
     wrong, right = _extra_score_gradients(region_score, run, shapes[:later])
     assert min(map(_error, wrong, right)) > 0.1
+
+
+@pytest.mark.parametrize("early_stop", [True, False])
+@pytest.mark.parametrize("grad,detach", [(False, False), (True, True)], ids=["no_grad", "plain waveforms"])
+def test_an_extra_score_that_saves_nothing_is_allowed(grad, detach, early_stop):
+    def run(score, e, w):
+        with torch.set_grad_enabled(grad):
+            score(e.detach() if detach else e * w)
+
+    actual, expected = _extra_score_gradients(True, run, EXTRA_SCORES["of a leaf"][1], early_stop)
+    assert all(map(torch.equal, actual, expected))
+
+
+@pytest.mark.skipif(not HAS_NESTING_FIX, reason="we compare the two passes from PyTorch 2.12")
+def test_an_extra_score_keeps_its_outcome_if_the_checkpoint_compares_no_shapes(monkeypatch):
+    # The caller turned PyTorch's comparison off, so we leave the value as PyTorch gives it.
+    run, shapes = EXTRA_SCORES["of a leaf"]
+    call = lambda: _extra_score_gradients(True, run, shapes[:1], check="none")
+    (actual,), (right,) = call()
+    monkeypatch.setattr(_api, "_refuse_extra_score", lambda waveforms: None)
+    (expected,), _ = call()
+    assert torch.equal(actual, expected) and _error(actual, right) > 0.1
 
 
 @pytest.mark.skipif(not HAS_NESTING_FIX, reason="we compare the two passes from PyTorch 2.12")
@@ -902,7 +931,7 @@ def test_both_passes_of_a_cuda_checkpoint_would_record(context_fn):
     assert chosen == [(False, False)] * 2
 
 
-def test_only_first_order_reverse_mode_takes_an_adjoint():
+def test_forward_mode_transforms_and_saved_tensor_hooks_take_no_adjoint():
     from torchzimtohrli import _cuda_fused
 
     def routes(x):
