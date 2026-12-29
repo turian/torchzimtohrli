@@ -216,7 +216,7 @@ mkdir -p /tmp/test-run
 cp -r /tmp/work/torchzimtohrli/{tests,tools,benchmarks} /tmp/test-run/
 cd /tmp/test-run
 # Verify torchzimtohrli imports from site-packages, NOT checkout
-python -I -c 'import torchzimtohrli; assert "/tmp/work/" not in torchzimtohrli.__file__ and "/tmp/test-run/" not in torchzimtohrli.__file__, torchzimtohrli.__file__'
+python -I -B -c 'import torchzimtohrli; assert "/tmp/work/" not in torchzimtohrli.__file__ and "/tmp/test-run/" not in torchzimtohrli.__file__, torchzimtohrli.__file__'
 PYTHONPATH=/tmp/test-run python -m pytest -q -rs -p no:cacheprovider \
   tests/test_cuda.py \
   tests/test_cuda_fused.py \
@@ -269,11 +269,11 @@ with torch.no_grad():
 out_path.write_text(json.dumps({"device": device, "rows": rows}))
 PY
 
-python -I /tmp/run_synth_cuda.py cuda /tmp/synth_cuda_1.json
-python -I /tmp/run_synth_cuda.py cuda /tmp/synth_cuda_2.json
-python -I /tmp/run_synth_cuda.py cpu /tmp/synth_cpu_local.json
+python -I -B /tmp/run_synth_cuda.py cuda /tmp/synth_cuda_1.json
+python -I -B /tmp/run_synth_cuda.py cuda /tmp/synth_cuda_2.json
+python -I -B /tmp/run_synth_cuda.py cpu /tmp/synth_cpu_local.json
 
-CUDA_CTRL_SUMMARY=$(python -I - <<'PY'
+CUDA_CTRL_SUMMARY=$(python -I -B - <<'PY'
 import hashlib, json, struct, sys
 from pathlib import Path
 import numpy as np
@@ -337,9 +337,11 @@ echo "CUDA_CTRL_SUMMARY=$CUDA_CTRL_SUMMARY"
 printf %s "$CUDA_CTRL_SUMMARY" > /tmp/ctrl.summary
 
 # 3. signs-96 directional gradient probe on installed wheel (CUDA)
-CUDA_GRAD=$(python -I /tmp/work/torchzimtohrli/tools/probe_gradients.py --device cuda --case signs-96)
+CUDA_GRAD=$(python -I -B /tmp/work/torchzimtohrli/tools/probe_gradients.py --device cuda --case signs-96)
 echo "CUDA_GRAD=$CUDA_GRAD"
 printf %s "$CUDA_GRAD" > /tmp/grad.summary
+# The scoring refuses an installed package with any extra file, such as __pycache__. -I ignores PYTHONDONTWRITEBYTECODE, hence -B above.
+$VIRTUAL_ENV/bin/python -I -B /tmp/obs/tools/verification/verify_wheel.py --check-only || { echo 'the GPU checks changed the installed package'; return 1; }
 }
 
 chain recordings_and_google recordings_and_google > /tmp/chain.recordings_and_google.log 2>&1 & RECORDINGS=$!
