@@ -9,10 +9,12 @@ exception details as strict JSON without expectations or verdicts.
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext, suppress
 import hashlib
 import importlib.metadata
 import json
 import math
+import os
 import platform
 import struct
 import sys
@@ -345,23 +347,22 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional output path for the metric-state-observation-v1 JSON (defaults to stdout).",
     )
     args = parser.parse_args(argv)
-    # Read standard input first, because the shell may have opened the output file as our input.
-    raw_recipe = sys.stdin.buffer.read() if args.recipe == "-" else None
-    if args.output is not None:
-        recipe = Path(args.recipe)
-        if raw_recipe is None and recipe.exists() and args.output.exists() and args.output.samefile(recipe):
-            parser.error("--output is the recipe file")
-        # Empty an older output, so that a run that fails cannot leave it as its result.
-        args.output.write_text("", encoding="utf-8")
-    if raw_recipe is None:
-        raw_recipe = Path(args.recipe).read_bytes()
-
-    observation = observe_recipe_bytes(raw_recipe)
-    encoded = json.dumps(observation, allow_nan=False, separators=(",", ":"))
-    if args.output is not None:
-        args.output.write_text(encoded + "\n", encoding="utf-8")
-    else:
-        print(encoded)
+    if args.output is not None and args.recipe != "-":
+        with suppress(OSError):
+            if os.path.samefile(args.recipe, args.output):
+                parser.error("--output is the recipe file")
+    # Read the recipe first, because the shell may have opened the output file as our input.
+    try:
+        raw_recipe = sys.stdin.buffer.read() if args.recipe == "-" else Path(args.recipe).read_bytes()
+    except BaseException:
+        # A run that fails must not leave an older output as its result.
+        if args.output is not None:
+            args.output.write_text("", encoding="utf-8")
+        raise
+    # Opening empties an older output too. We open once, because the reader of a pipe leaves when we close it.
+    with nullcontext(sys.stdout) if args.output is None else args.output.open("w", encoding="utf-8") as stream:
+        observation = observe_recipe_bytes(raw_recipe)
+        print(json.dumps(observation, allow_nan=False, separators=(",", ":")), file=stream)
     return 0
 
 

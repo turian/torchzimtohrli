@@ -11,7 +11,7 @@ harness, not an approved release tolerance or verification verdict.
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from functools import partial
 import hashlib
@@ -2349,7 +2349,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Opt-in local debug only: print full witness payloads to stdout instead of summary-only",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.output_json is not None:
+        # We empty the report before we start the worker.
+        with suppress(OSError):
+            if os.path.samefile(args.output_json, args.worker_bin):
+                parser.error("--output-json is the --worker-bin file")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
