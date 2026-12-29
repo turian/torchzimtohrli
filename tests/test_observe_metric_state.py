@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import threading
+import time
 
 import pytest
 
@@ -194,10 +195,14 @@ def test_a_failed_run_leaves_no_old_output(tmp_path, monkeypatch):
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
 def test_the_output_may_be_a_named_pipe(tmp_path, monkeypatch):
     observer, recipe, pipe, seen = _load_observer(), tmp_path / "recipe.json", tmp_path / "pipe", []
-    monkeypatch.setattr(observer, "observe_recipe_bytes", lambda raw: {"read": raw.decode()})
+
+    def observe(raw):
+        time.sleep(1)  # The reader leaves if we closed the pipe before this. A second open() would then wait for ever.
+        return {"read": raw.decode()}
+
+    monkeypatch.setattr(observer, "observe_recipe_bytes", observe)
     recipe.write_text("{}")
     os.mkfifo(pipe)
-    # The reader leaves at the first end of file. A second open() would then wait for ever.
     threads = [threading.Thread(target=target, daemon=True) for target in (
         lambda: seen.append(pipe.read_text()), lambda: observer.main(["--recipe", str(recipe), "--output", str(pipe)]))]
     for thread in threads:
