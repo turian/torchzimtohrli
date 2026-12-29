@@ -95,6 +95,15 @@ def test_small_public_cpu_replay(monkeypatch, capsys):
     assert report["synchronization"] == "synchronous CPU return"
     assert "gpu" not in report and "nvidia_driver" not in report
 
+    # We record the loops that ran, not those of the installed file.
+    from torchzimtohrli import _cpu_loops, _filterbank, _resonator
+
+    assert report["cpu_loops"] == ["torch" if _cpu_loops._load() is None else "c"]
+    assert _filterbank.loops_for is _resonator.loops_for is _cpu_loops.loops_for
+    monkeypatch.setattr(_cpu_loops, "_load", lambda: None)
+    assert measure.main() == 0
+    assert json.loads(capsys.readouterr().out)["cpu_loops"] == ["torch"]
+
 
 def test_unavailable_precision_is_distinct_from_a_reported_setting():
     assert measure.fp32_precision(SimpleNamespace()) is None

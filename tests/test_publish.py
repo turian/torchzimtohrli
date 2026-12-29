@@ -341,6 +341,14 @@ class Promotion(unittest.TestCase):
                     bad_art, bad_run, bad_attempt, repository=repo, commit=COMMIT, artifact_id=str(artifact_id)
                 )
 
+    def test_release_workflows_name_only_this_version(self):
+        for name in ("publish.yml", "stage.yml"):
+            text = (dist.ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+            # A comment such as "# v7.0.1" gives the version of an action.
+            versions = re.findall(rf"(?:(?<!# )\bv|{dist.NAME}[-/ ])(\d+\.\d+\.\d+)", text)
+            with self.subTest(workflow=name):
+                self.assertEqual(set(versions), {dist.VERSION})
+
     def test_publish_workflow_preflight_binds_stage_workflow_attempt_and_artifact_name(self):
         publish_wf = (dist.ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
         stage_wf = (dist.ROOT / ".github/workflows/stage.yml").read_text(encoding="utf-8")

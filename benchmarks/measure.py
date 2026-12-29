@@ -304,6 +304,28 @@ def observe_dispatch(stack):
     return decisions
 
 
+def observe_loops(stack):
+    """Observe which sample loops a CPU call really runs, because scorer_sha256 covers no compiled file."""
+    from torchzimtohrli import _filterbank, _resonator
+
+    ran = set()
+
+    def watch(module, choose):
+        def record(tensor):
+            loops = choose(tensor)
+            ran.add("torch" if loops is None else "c")
+            return loops
+
+        stack.callback(setattr, module, "loops_for", choose)
+        module.loops_for = record
+
+    for module in (_filterbank, _resonator):
+        # A release before 0.9.10 has only the PyTorch loops, and we then record none.
+        if hasattr(module, "loops_for"):
+            watch(module, module.loops_for)
+    return ran
+
+
 def workload(args, report):
     """Check the requested calls before allocating PCM. Count stereo time once."""
     shape = args.batch, args.channels, SAMPLES[args.case]
@@ -341,6 +363,7 @@ def measure(args, report):
         if args.profile not in NATIVE:
             decisions = observe_dispatch(stack)
             calls = args.batch if args.profile == "sequential" else 1
+            loops = observe_loops(stack) if args.device == "cpu" else None
         synchronize(args.device)
         report["setup_seconds"] = time.perf_counter() - start
         samples = []
@@ -376,6 +399,8 @@ def measure(args, report):
         report.update(stats(samples, audio_seconds))
         if args.profile not in NATIVE:
             report.update(backend="auto", resolved_backend=resolved)
+            if loops is not None:
+                report["cpu_loops"] = sorted(loops)
         if args.device == "cuda":
             import torch
 

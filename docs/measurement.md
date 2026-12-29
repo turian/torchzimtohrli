@@ -22,7 +22,8 @@ the imported Torch version, its Git revision, the SHA-256 of
 filename order. For each file we append its UTF-8 filename, a zero byte
 and the 32-byte SHA-256 of its contents to a running SHA-256. This binds
 the current Python sources. We still need the archive digest to identify
-a particular wheel.
+a particular wheel. On a CPU `cpu_loops` lists the sample loops that ran:
+`c` for the compiled ones, `torch` for those in PyTorch.
 
 We record the actual output dtype, default dtype, inference mode,
 ambient autocast and its configured dtype. The scorer disables autocast

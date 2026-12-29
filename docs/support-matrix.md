@@ -53,7 +53,8 @@ commit of 0.9.9.
 
 We ran the ODAQ comparison with 0.9.10 on one A100, and part of the GPU test suite beside it. **The other rows are from 0.9.9.**
 We did not repeat them, because [the kernels are the same files](https://github.com/turian/verifyzimtohrli/issues/9#issuecomment-8168888736).
-Three Python files on the way to them changed. On a GPU only the A100 run and the L4 search above cover those.
+Three Python files on the way to them changed. On a GPU only the A100 run, the L4 search above and a
+[loader check on an L40S](https://modal.com/apps/turian/main/ap-QktyMjMyLeLAXl9WGOF7YF) with the 0.9.10 wheel cover those.
 
 | Device | Evidence and limits |
 | --- | --- |
