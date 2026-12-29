@@ -134,19 +134,26 @@ def _held_names(fn: ast.FunctionDef | ast.AsyncFunctionDef, lineno: int) -> dict
         for node in body:
             if node.lineno >= lineno:
                 break
-            blocks = [getattr(node, field, None) or [] for field in ("body", "orelse", "finalbody")]
-            blocks += [part.body for field in ("handlers", "cases") for part in getattr(node, field, ())]
+            # In the order that they can run.
+            blocks = [getattr(node, "body", []), *(part.body for field in ("handlers", "cases")
+                                                   for part in getattr(node, field, ()))]
+            blocks += [getattr(node, field, []) for field in ("orelse", "finalbody")]
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 if node.end_lineno < lineno:
                     continue
                 if not isinstance(node, ast.ClassDef):
                     names = names | dict.fromkeys(_device_params(node), "raw")
             if node.end_lineno >= lineno:
-                inside = [b for b in blocks if b and b[0].lineno <= lineno <= b[-1].end_lineno]
-                return follow(inside[0], names) if inside else names
+                for block in blocks:
+                    if block and block[0].lineno <= lineno <= block[-1].end_lineno:
+                        return follow(block, names)
+                    if not isinstance(node, (ast.If, ast.Match)):  # An earlier block may have run before this one.
+                        names = either(names, follow(block, names))
+                return names
             if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                stored = [n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)]
+                stored = [n.id for t in targets for n in ast.walk(t)
+                          if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)]
                 kind = _held(node.value, names)
                 names = names | {n: kind or ("raw" if n in _device_params(fn) else None) for n in stored}
             elif isinstance(node, (ast.With, ast.AsyncWith)):
@@ -525,6 +532,17 @@ _CACHE = "unnormalized-device-cache"
             )
         ),
         ([_CACHE], "_cache = {}\ndef probe(device):\n    _cache[str(device)] = 1\n"),
+        # A store into another table reads the key and does not assign it.
+        ([_CACHE], "_cache = {}\n_hits = {}\ndef probe(device, n):\n    key = (device, n)\n"
+                   "    _hits[key] = 1\n    return _cache.get(key)\n"),
+        ([], "_cache = {}\ndef probe(device):\n    device = _normalize_device(device)\n"
+             "    _cache[device] = 1\n    return _cache[device]\n"),
+        # A block sees the names of the blocks that ran before it.
+        *(([_CACHE], f"_cache = {{}}\ndef probe(device, n):\n    {first}\n        key = (device, n)\n{later}\n"
+                     "        return _cache.get(key)\n")
+          for first, later in (("try:", "    except ValueError:\n        pass\n    else:"),
+                               ("try:", "    except ValueError:"), ("try:", "    finally:"),
+                               ("for _ in range(n):", "    else:"))),
         ([_CACHE], "_cache = {}\ndef probe(device):\n    key: tuple = (device, 1)\n    _cache[key] = 1\n"),
     ],
 )

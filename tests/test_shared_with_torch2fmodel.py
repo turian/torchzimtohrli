@@ -227,7 +227,7 @@ FINGERPRINTS = {
     "test_cuda_multigpu_audit.py:_CACHE_NAMES": "37e00187ede81a9b4bd575a480a1d671539e01b9cca484772af01ed56ab6f8e1",
     "test_cuda_multigpu_audit.py:_is_normalize_call": "20f2d875c18e87caa0c456b4ccd849b316baa315a6a3370236f1d6cc54f9b32d",
     "test_cuda_multigpu_audit.py:_held": "83da66a51d00d6b5bb76d9be7728fc137795e9048bd1fcbc74ff678cdfaffcde",
-    "test_cuda_multigpu_audit.py:_held_names": "ad4d7c4276e8adf50f01b8700906748b3ef68fb7b9e39ef062bcd710ca5f067d",
+    "test_cuda_multigpu_audit.py:_held_names": "e15c0f0295418f30a92c8371e01ebbfcae14f19905a21f46a507306b7bb443a6",
     "test_cuda_multigpu_audit.py:_device_index": "ea852edb896bb3758950e8a9d659847f12667106b821b24ecec3c2e015281754",
     "test_cuda_multigpu_audit.py:_passes_normalized": "8a3b98584d80745f0b9ed7f9f13fb6182ec723454d73d50c60f24ea7e60a964f",
     "test_cuda_multigpu_audit.py:_raw_device_key_line": "cee65359612f423b209e77e4d3bc3fff359c5b5de16226f6303b795433dd5b37",
