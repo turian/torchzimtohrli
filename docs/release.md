@@ -2,8 +2,8 @@
 
 ## Scope
 
-[0.9.9](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.9) is published, along with its
-[paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.9). We follow this guide for the next release.
+[0.9.10](https://github.com/turian/torchzimtohrli/releases/tag/v0.9.10) is published, along with its
+[paired verifier](https://github.com/turian/verifyzimtohrli/releases/tag/v0.9.10). We follow this guide for the next release.
 CI keeps the archives of a main commit for seven days and discards those of a pull request. A release publishes
 the kept archives. Public release needs a retained wheel and sdist, independent [artifact qualification](https://github.com/turian/verifyzimtohrli/issues/9) and owner approval on [the release tracking issue](https://github.com/turian/torchzimtohrli/issues/12).
 
