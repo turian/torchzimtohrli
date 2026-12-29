@@ -643,8 +643,8 @@ _BACKWARD_IN_PLACE = {
 def _signature(op_name: str, args: Any, kwargs: Any) -> tuple[Any, ...]:
     """Key one recorded call by everything that can change its CUDA path.
 
-    Tensors keep dtype, shape, strides, byte alignment of the storage offset and which
-    arguments share storage. Scalars keep their values.
+    Tensors keep device, dtype, shape, strides, byte alignment of the storage offset and
+    which arguments share storage. Scalars keep their values.
     """
     import torch
 
@@ -653,13 +653,13 @@ def _signature(op_name: str, args: Any, kwargs: Any) -> tuple[Any, ...]:
     def item(x: Any) -> Any:
         if isinstance(x, torch.Tensor):
             if x._is_zerotensor():  # an undefined gradient in double backward; no storage
-                return ("Z", str(x.dtype), x.device.type, tuple(x.shape))
+                return ("Z", str(x.dtype), str(x.device), tuple(x.shape))
             storage = x.untyped_storage()
             key = (str(x.device), storage.data_ptr() if storage.nbytes() else -id(x))
             return (
                 "T",
                 str(x.dtype),
-                x.device.type,
+                str(x.device),
                 tuple(x.shape),
                 x.stride(),
                 (x.storage_offset() * x.element_size()) % 64,
@@ -668,7 +668,7 @@ def _signature(op_name: str, args: Any, kwargs: Any) -> tuple[Any, ...]:
         if isinstance(x, (list, tuple)):
             return (type(x).__name__, tuple(item(i) for i in x))
         if isinstance(x, torch.device):
-            return ("D", x.type, x.index is None)  # without an index it means the current device
+            return ("D", str(x))  # without an index it means the current device
         if isinstance(
             x, (bool, int, float, str, type(None), torch.dtype, torch.layout, torch.memory_format)
         ):

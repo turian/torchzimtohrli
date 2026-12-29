@@ -108,48 +108,78 @@ def _is_normalize_call(node: ast.AST) -> bool:
     return isinstance(node, ast.Call) and (_dotted_name(node.func) or "").rsplit(".", 1)[-1] == "_normalize_device"
 
 
-def _normalized_names(fn: ast.AST, lineno: int) -> set[str]:
-    """Return the names that hold a normalized device, or a key made from one, before this line."""
-    raw = _device_params(fn)
-    found: set[str] = set()
-    assigned = [n for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.lineno < lineno]
-    for node in sorted(assigned, key=lambda n: n.lineno):
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        names = {t.id for t in targets if isinstance(t, ast.Name)}
-        parts = {e.id for e in getattr(node.value, "elts", ()) if isinstance(e, ast.Name)}
-        clean = _is_normalize_call(node.value) or (parts & found and not parts & (raw - found))
-        found = found | names if clean else found - names
-    return found
+def _held(node: ast.AST, names: dict[str, str | None]) -> str | None:
+    """Say whether an expression holds a raw or a normalized device, or a key made from one."""
+    if _is_normalize_call(node):
+        return "normalized"
+    if isinstance(node, ast.Name):
+        return names.get(node.id)
+    if isinstance(node, ast.Attribute):  # device.type and device.index are not devices.
+        return None
+    parts = [node.body, node.orelse] if isinstance(node, ast.IfExp) else ast.iter_child_nodes(node)
+    kinds = [_held(part, names) for part in parts]
+    if "raw" in kinds:
+        return "raw"
+    clean = "normalized" in kinds if isinstance(node, ast.Tuple) else isinstance(node, ast.IfExp) and None not in kinds
+    return "normalized" if clean else None
+
+
+def _held_names(fn: ast.FunctionDef | ast.AsyncFunctionDef, lineno: int) -> dict[str, str | None]:
+    """Follow a function up to this line, and say which names then hold a raw or a normalized device."""
+    def either(a: dict, b: dict) -> dict:
+        pairs = {name: (a.get(name), b.get(name)) for name in a | b}
+        return {name: "raw" if "raw" in pair else pair[0] and pair[1] for name, pair in pairs.items()}
+
+    def follow(body: list[ast.stmt], names: dict) -> dict:
+        for node in body:
+            if node.lineno >= lineno:
+                break
+            blocks = [getattr(node, field, None) or [] for field in ("body", "orelse", "finalbody")]
+            blocks += [part.body for field in ("handlers", "cases") for part in getattr(node, field, ())]
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.end_lineno < lineno:
+                    continue
+                if not isinstance(node, ast.ClassDef):
+                    names = names | dict.fromkeys(_device_params(node), "raw")
+            if node.end_lineno >= lineno:
+                inside = [b for b in blocks if b and b[0].lineno <= lineno <= b[-1].end_lineno]
+                return follow(inside[0], names) if inside else names
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                stored = [n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)]
+                kind = _held(node.value, names)
+                names = names | {n: kind or ("raw" if n in _device_params(fn) else None) for n in stored}
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                names = follow(node.body, names)
+            elif isinstance(node, ast.If):
+                # A device that has an index is normalized already.
+                test = ast.unparse(node.test)
+                indexed = {name: "normalized" for name in names if test == f"{name}.index is None"}
+                names = either(follow(node.body, names), follow(node.orelse, names | indexed))
+            else:
+                for block in blocks:
+                    names = either(names, follow(block, names))
+        return names
+
+    return follow(fn.body, dict.fromkeys(_device_params(fn), "raw"))
 
 
 def _device_index(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     params = [arg.arg for arg in (*fn.args.posonlyargs, *fn.args.args)]
+    params = params[params[:1] in (["self"], ["cls"]):]  # A call of a method does not pass these.
     devices = _device_params(fn)
     return next((i for i, name in enumerate(params) if name in devices), len(params))
 
 
 def _passes_normalized(call: ast.Call, index: int, fn: ast.AST | None) -> bool:
-    """Whether a call to a private cache passes a name that holds a normalized device."""
+    """Whether a call to a private cache passes a normalized device."""
     passed = call.args[index:index + 1] or [kw.value for kw in call.keywords if kw.arg == "device"]
-    return (
-        fn is not None and bool(passed) and isinstance(passed[0], ast.Name)
-        and passed[0].id in _normalized_names(fn, call.lineno)
-    )
+    names = {} if fn is None else _held_names(fn, call.lineno)
+    return bool(passed) and _held(passed[0], names) == "normalized"
 
 
 def _raw_device_key_line(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int | None:
     """Return the first line where a dict cache is keyed by an un-normalized device parameter."""
-    raw = _device_params(fn)
-
-    def is_raw(node: ast.AST) -> bool:
-        if isinstance(node, ast.Name):
-            return node.id in raw and node.id not in _normalized_names(fn, node.lineno)
-        return isinstance(node, ast.Tuple) and any(is_raw(e) for e in node.elts)
-
-    for node in ast.walk(fn):
-        if isinstance(node, ast.Assign) and is_raw(node.value):
-            raw |= {t.id for t in node.targets if isinstance(t, ast.Name)}
-
     lines = []
     for node in ast.walk(fn):
         if isinstance(node, ast.Subscript):
@@ -164,7 +194,7 @@ def _raw_device_key_line(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int | No
         else:
             continue
         name = (_dotted_name(table) or "").lower()
-        if ("cache" in name or "locks" in name) and is_raw(key):
+        if ("cache" in name or "locks" in name) and _held(key, _held_names(fn, node.lineno)) == "raw":
             lines.append(node.lineno)
     return min(lines, default=None)
 
@@ -463,6 +493,39 @@ _CACHE = "unnormalized-device-cache"
                    "def f(device):\n    return _probe(device)\n"),
         ([], "_cache = {}\ndef _probe(device):\n    return _cache.get(device)\n"
              "def f(device):\n    device = _normalize_device(device)\n    return _probe(device)\n"),
+        # A raw device hides in a key under another name, in a call or in a nested tuple.
+        *(
+            ([_CACHE], "_cache = {}\ndef _probe(key: tuple[torch.device, int]):\n    return _cache.get(key)\n"
+                       "def f(device):\n    fixed = _normalize_device(device)\n    other = device\n"
+                       f"    key = (fixed, {hidden})\n    return _probe(key)\n")
+            for hidden in ("other", "str(device)", "(device, 1)")
+        ),
+        # A device may be normalized in every branch, but not in one of two.
+        *(
+            (rules, "_cache = {}\ndef _probe(device):\n    return _cache.get(device)\n"
+                    f"def f(device, flag):\n    if {test}:\n        device = _normalize_device(device)\n{other}"
+                    "    return _probe(device)\n")
+            for rules, test, other in (
+                ([_CACHE], "flag", ""),
+                ([], "flag", "    else:\n        device = _normalize_device(flag)\n"),
+                ([], "device.index is None", ""),
+                ([_CACHE], "device.index is not None", ""),
+            )
+        ),
+        # The ways to pass a device to a private cache.
+        *(
+            (rules, "_cache = {}\nclass A:\n"
+                    f"    def _probe(self, {parameters}):\n        return _cache.get(device)\n"
+                    "    def f(self, device):\n        fixed: torch.device = _normalize_device(device)\n"
+                    f"        return self._probe({passed}), fixed\n")
+            for rules, parameters, passed in (
+                ([], "device", "_normalize_device(device)"), ([], "device", "fixed"), ([_CACHE], "device", "device"),
+                ([], "device, /", "fixed"), ([_CACHE], "device, /", "device"), ([_CACHE], "device, /", ""),
+                ([], "size, device", "1, device=fixed"), ([_CACHE], "size, device", "1, device=device"),
+            )
+        ),
+        ([_CACHE], "_cache = {}\ndef probe(device):\n    _cache[str(device)] = 1\n"),
+        ([_CACHE], "_cache = {}\ndef probe(device):\n    key: tuple = (device, 1)\n    _cache[key] = 1\n"),
     ],
 )
 def test_src_ast_multigpu_lint_widened_controls(rules, source):
@@ -529,7 +592,14 @@ def test_replay_keys_separate_a_bare_device_and_undefined_gradients():
 
     # A bare "cuda" means the current device, so an indexed call must not stand in for it.
     assert key(torch.device("cuda")) != key(torch.device("cuda", 1))
-    assert key(torch.device("cuda", 0)) == key(torch.device("cuda", 1))
+    assert key(torch.device("cuda", 0)) != key(torch.device("cuda", 1))
+
+    def on(index):
+        # We need no GPU, because the key reads only the device that a tensor names.
+        named = type("Named", (torch.Tensor,), {"device": torch.device("cuda", index)})
+        return audit._signature("aten.neg.default", (torch.ones(2).as_subclass(named),), {})
+
+    assert on(0) == on(0) != on(1)
 
     # Double backward passes a tensor without storage for an undefined gradient.
     zero = torch._efficientzerotensor((2, 3), dtype=torch.float64)

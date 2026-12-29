@@ -1121,6 +1121,7 @@ _LAUNCHER = '# /// script\n# dependencies = ["modal==1.7.0"]\n# ///\nimport moda
     """cmd = "pip3.12 --version; " + "pip-3.12 install " + " ".join(PACKAGES) + "; echo " + state""",
     """cmd = ["/usr/bin/pip3.12"] + ["--version"]""",
     'cmd = "pip " + verb + "; echo install " + extra',
+    'import shlex\ncmd = "pip install " + shlex.join(PACKAGES)',
     'cmd = "pip install --require-hashes -r /tmp/pyohrli/requirements.lock"',
     'cmd = "pip install --no-deps /tmp/wheel/torchzimtohrli-*.whl"',
 ])
@@ -1149,6 +1150,14 @@ def test_declared_versioned_and_concatenated_pip_commands_pass(command):
     ('cmd = "pip --quiet install extra==2"', "inline pip-install package"),
     ('cmd = "pip3.13t install extra==2"', "inline pip-install package"),
     ('cmd = "pip.exe install extra==2"', "inline pip-install package"),
+    ('cmd = f"pip{version} install extra"', "inline pip-install package"),
+    ('cmd = f"pip3.{minor} install extra"', "inline pip-install package"),
+    ('cmd = "pip$V install extra"', "inline pip-install package"),
+    ('cmd = "pip $FLAGS install extra"', "inline pip-install package"),
+    *((f'{rebound}\ncmd = "pip install " + shlex.join(PACKAGES)', "Rebound shlex") for rebound in (
+        "shlex = other", "import other as shlex", "from other import shlex", "shlex.join = other",
+        "def shlex(): pass", "def f(shlex): pass", "try: pass\nexcept OSError as shlex: pass",
+    )),
     ('cmd = f"pip install{flag} {package}  # install"', "inline pip-install package"),
     ('cmd = "pip install " + other.join(PACKAGES)', "pip-install expression"),
     ('cmd = ["pip3.13t", "install", extra]', "pip-install argv"),
