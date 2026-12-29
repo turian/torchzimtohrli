@@ -286,11 +286,15 @@ def command(tmp_path, monkeypatch, *options, change=None, limits=(64, 64 * split
     """Run the whole command. Only the scoring processes are replaced, by written records."""
     (tmp_path / "manifest.json").write_bytes(RAW_MANIFEST)
     launched = []
+    for name in split.THREADS:
+        monkeypatch.setenv(name, "8")
 
     def launch(jobs, limit):
         launched.append((len(jobs), limit))
         printed = {}
-        for key, (argv, _) in jobs.items():
+        for key, (argv, env) in jobs.items():
+            # A part takes one thread, whatever its caller uses.
+            assert {env[name] for name in split.THREADS} == {"1"}
             spec = json.loads(argv[-2])
             item = copy.deepcopy(record(spec["repeat"], spec["part"], spec["batches"]))
             item["run"] = spec["run"]
@@ -335,6 +339,24 @@ def test_command_refuses_repeats_that_disagree(tmp_path, monkeypatch, capsys, ch
     assert not (tmp_path / "new").exists()
 
 
+def test_a_signal_leaves_no_output_directory(tmp_path, monkeypatch):
+    monkeypatch.setattr(split, "_stops", [])
+    with pytest.raises(SystemExit) as exit:
+        command(tmp_path, monkeypatch, change=lambda item: split._stops.append(signal.SIGTERM))
+    assert exit.value.code == 128 + signal.SIGTERM
+    assert not (tmp_path / "new").exists()
+
+
+@pytest.mark.parametrize("ignored", [[], [signal.SIGHUP]], ids=["shell", "nohup"])
+def test_command_leaves_an_ignored_signal_ignored(monkeypatch, ignored):
+    handled = []
+    monkeypatch.setattr(signal, "getsignal", lambda number: signal.SIG_IGN if number in ignored else signal.SIG_DFL)
+    monkeypatch.setattr(signal, "signal", lambda number, _: handled.append(number))
+    monkeypatch.setattr(split, "run", lambda args: {})
+    split.main(["scorer", "stage", "pin", "new"])
+    assert set(handled) == {signal.SIGTERM, signal.SIGHUP} - set(ignored)
+
+
 @pytest.mark.parametrize("limits, options, processes", [
     ((64, 64), [], 16), ((5, 64), [], 5), ((64, 6), [], 6), ((64, 0.5), [], 1),
     ((64, 64), ["--cpus", "3"], 3), ((2, 64), ["--cpus", "3"], 2),
@@ -346,6 +368,8 @@ def test_command_starts_no_more_processes_than_fit(tmp_path, monkeypatch, limits
     assert launched == (16, processes)
     names = {f"{r}.json{s}" for r in (1, 2) for s in (*split.EXACT, ".resources", ".process")}
     assert {path.name for path in (tmp_path / "new").iterdir()} == names
+    # Its files hold private distances.
+    assert (tmp_path / "new").stat().st_mode & 0o777 == 0o700
 
 
 def test_command_keeps_an_existing_directory(tmp_path, monkeypatch, capsys):
@@ -393,6 +417,18 @@ def test_limits_read_the_cpus_the_worker_really_has(tmp_path, monkeypatch, files
     assert split._limits(tmp_path) == (cpus or 8, memory)
 
 
+def test_limits_of_every_control_group_above_us_apply(tmp_path, monkeypatch):
+    read = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *arguments, **options: (
+        "0::/job/step\n" if self == Path("/proc/self/cgroup") else read(self, *arguments, **options)))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(8)), raising=False)
+    (tmp_path / "job/step").mkdir(parents=True)
+    (tmp_path / "memory.max").write_text("4096\n")
+    (tmp_path / "job/memory.max").write_text("1024\n")
+    (tmp_path / "job/step/cpu.max").write_text("300000 100000\n")
+    assert split._limits(tmp_path) == (3, 1024)
+
+
 def job(code, *arguments):
     return [sys.executable, "-c", code, *map(str, arguments)], dict(os.environ)
 
@@ -438,23 +474,33 @@ open(name, "w").close(); time.sleep(0.3); print(len(os.listdir(sys.argv[1]))); o
 
 
 @pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
-def test_a_signal_to_the_command_stops_every_part(tmp_path, name):
-    code = """import json, signal, sys
+@pytest.mark.parametrize("starting", [False, True], ids=["running", "starting"])
+def test_a_signal_to_the_command_stops_every_part(tmp_path, name, starting):
+    code = """import json, os, signal, sys, time
 from tools.verification import odaq_split as split
 signal.signal(signal.SIGHUP, signal.SIG_DFL)  # A runner under nohup would ignore it.
+popen = split.subprocess.Popen
+def start(*arguments, **options):
+    # Two signals arrive before launch() can keep the process that just started.
+    child = popen(*arguments, **options)
+    while not os.path.exists(sys.argv[2]): time.sleep(0.01)
+    for _ in range(2): os.kill(os.getpid(), int(sys.argv[3]))
+    return child
+if sys.argv[3] != "0": split.subprocess.Popen = start
 split.run = lambda args: split.launch({(1, 1): (json.loads(sys.argv[1]), None)}, 1)
 split.main(["scorer", "stage", "pin", "new"])"""
     pid = tmp_path / "pid"
     command, _ = job(SLEEP, pid)
-    parent = subprocess.Popen([sys.executable, "-c", code, json.dumps(command)],
+    number = getattr(signal, name)
+    parent = subprocess.Popen([sys.executable, "-c", code, json.dumps(command), str(pid), str(number * starting)],
                               cwd=Path(split.__file__).parents[2])
     try:
         deadline = time.monotonic() + 120
         while not pid.exists():
-            assert parent.poll() is None and time.monotonic() < deadline
+            assert (parent.poll() is None or pid.exists()) and time.monotonic() < deadline
             time.sleep(0.01)
-        number = getattr(signal, name)
-        parent.send_signal(number)
+        if not starting:
+            parent.send_signal(number)
         assert parent.wait(timeout=60) == 128 + number
         assert_gone(pid)
     finally:

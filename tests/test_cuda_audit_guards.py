@@ -156,6 +156,8 @@ def test_no_gpu_section_has_disappeared():
         "cpu_vs_cuda_differential", "non_contiguous_views", "heterogeneous_8lane_isolation", "backward_finiteness"]
     (optional,) = (node for node in sections.body if isinstance(node, ast.If) and recorded(node.body))
     assert ast.unparse(optional.test) == "not args.skip_cpp" and recorded(optional.body) == ["google_cpp_crosscheck"]
+    # An early return would skip the later sections.
+    assert not [node.lineno for node in ast.walk(sections) if isinstance(node, ast.Return)]
 
 
 def test_update_finite_max_rejects_nan_and_infinities():

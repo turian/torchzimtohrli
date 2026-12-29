@@ -313,6 +313,7 @@ def test_workflow_required_steps_and_planted_step_controls():
         release.BUILD,
         release.TIE_INSTALL,
         "Record the two public 31-sample CPU controls and cosine sensitivity",
+        release.TORCH_213,
         release.TORCH_215,
         "Stage the independent alignment checker",
         "Compare the installed wheel, wrong move and restoration with Rust",
@@ -393,7 +394,7 @@ def test_workflow_cannot_remove_qualification_by_changing_the_source():
     workflow = (release.ROOT / ".github/workflows/ci.yml").read_text()
     rust = "Compare the installed wheel, wrong move and restoration with Rust"
     torch_only = "Test the source tree without TorchMetrics"
-    for label in (rust, torch_only, release.COSINE_CONTROL):
+    for label in (rust, torch_only, release.COSINE_CONTROL, release.TORCH_213):
         before, found, after = workflow.partition(f"      - name: {label}\n")
         assert found
         _, next_name, remaining = after.partition("\n      - name:")
@@ -404,6 +405,19 @@ def test_workflow_cannot_remove_qualification_by_changing_the_source():
             with pytest.raises(ValueError, match="continue-on-error"):
                 release.workflow_required_steps(before + found + f"        continue-on-error: {value}\n" + after)
         assert release.workflow_required_steps(before + found + "        continue-on-error: false\n" + after)
+        with pytest.raises(ValueError, match="missing qualification steps"):
+            release.workflow_required_steps(workflow.replace(f"- name: {label}\n", f"- name: {label} (renamed)\n"))
+
+    # Nor may a whole job fail, wherever the job says so.
+    for job in ("cpu", "loops", "installed"):
+        for value in ("true", "'true'", "${{ matrix.python == '3.15.2' }}"):
+            with pytest.raises(ValueError, match="whole job"):
+                release.workflow_required_steps(
+                    workflow.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: {value}\n"))
+        assert release.workflow_required_steps(
+            workflow.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: false\n"))
+    with pytest.raises(ValueError, match="whole job"):
+        release.workflow_required_steps(workflow + "    continue-on-error: true\n")
 
     # The primary interpreter still sees the step, the secondary ones lose it.
     gated = workflow.replace(f"- name: {torch_only}", f"- name: {torch_only}\n        if: matrix.python == '3.13.18'")

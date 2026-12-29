@@ -1,4 +1,5 @@
 """Check that a saved Google comparison replays exactly, with a stand-in for Google's program."""
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
 import json
@@ -196,6 +197,10 @@ def test_a_campaign_excuses_only_one_proven_near_tie(tools, tmp_path, monkeypatc
     # Hypothesis may repeat an input. Another input fails, and so does the first one if we excuse none.
     assert judge(tools, tmp_path, monkeypatch, [mono, mono], change=change)[1] == (0, 2, 0)
     assert judge(tools, tmp_path, monkeypatch, [mono, dict(mono, seed=12, freq_hz=700.0)], change=change)[1] == (1, 1, 0)
+    # Here the other input has the same reference.
+    noise = [dict(mono, family="broadband_noise", noise_level=level) for level in (0.1, 0.2)]
+    assert np.array_equal(*(tools.driver._make_waveform_pair(**recipe)[0] for recipe in noise))
+    assert judge(tools, tmp_path, monkeypatch, noise, change=change)[1] == (1, 1, 0)
     assert judge(tools, tmp_path, monkeypatch, excuse=False, change=change)[1] == (1, 0, 0)
 
 
@@ -219,6 +224,25 @@ def test_a_campaign_excuses_no_public_score_that_the_proof_did_not_check(tools, 
         patch.setattr(functional, "zimtohrli", lambda *a, **k: real(*a, **k) + next(errors, 0.0))
         assert judge(tools, tmp_path, patch)[1] == (1, 0, 0)
     assert judge(tools, tmp_path, monkeypatch)[1] == (0, 1, 0)
+
+
+@pytest.mark.parametrize("excused", [False, True])
+@pytest.mark.parametrize("stage", ["short", "long"])
+def test_both_random_stages_excuse_near_ties_only_if_asked(tools, monkeypatch, stage, excused):
+    driver, asked = tools.driver, []
+
+    def campaign(*arguments, tier, excuse_near_tie=False, **options):
+        asked.append((tier, excuse_near_tie))
+        raise RuntimeError("worker stopped")
+
+    monkeypatch.setattr(driver, "run_hypothesis_campaign", campaign)
+    monkeypatch.setattr(driver, "collect_environment", lambda path: {"cuda_fused_available": True})
+    monkeypatch.setattr(driver, "run_tied_suite", lambda *arguments, **options: driver._new_stats())
+    monkeypatch.setattr(driver, "PersistentPyohrliWorker", lambda command: nullcontext(Google(tools)))
+    monkeypatch.setattr("torch.set_num_threads", lambda count: None)
+    with pytest.raises(RuntimeError, match="worker stopped"):
+        driver.main(["--worker-bin", "worker", "--mode", stage, *["--excuse-near-tie"] * excused])
+    assert asked == [(stage, excused)]
 
 
 @pytest.mark.parametrize("suite", ["adversarial", "tied", "short"])

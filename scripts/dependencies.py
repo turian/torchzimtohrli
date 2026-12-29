@@ -37,10 +37,12 @@ _LAUNCHER_PACKAGE_NAMES = frozenset({"PACKAGES", "PIP_PACKAGES"})
 _PACKAGE_VAR_RE = re.compile(r"^[A-Z0-9_]*PACKAGES$")
 # Installers also ship as pip3, pip3.12, pip-3.12, pip3.13t and pip.exe.
 _PIP = r"pip(?:-?\d+(?:\.\d+)*t?)?(?:\.exe)?"
+# We cannot read an interpolation or a shell variable. It may end the installer's name.
+_UNREAD = r"(?:\{dynamic\}|\$)"
 # Options, or a part that we cannot read, may stand between pip and install. The group is lazy,
 # so that a later word "install" cannot hide what follows the first one.
 _INLINE_PIP_INSTALL_RE = re.compile(
-    rf"\b{_PIP}(?:\s+(?:-|[^\s;&|]*\{{dynamic\}})[^;&|\n]*?)??\s+install\b")
+    rf"\b{_PIP}(?:[\d.-]*{_UNREAD}[^\s;&|]*)?(?:\s+(?:-|[^\s;&|]*{_UNREAD})[^;&|\n]*?)??\s+install\b")
 _INLINE_PIP_STOP_RE = re.compile(r"(?:&&|\|\||[;\n])")
 _PIP_VALUE_FLAGS = frozenset({
     "-i", "--index-url", "--extra-index-url", "--python",
@@ -255,6 +257,22 @@ def _package_join(node, declared):
             or (isinstance(receiver, ast.Name) and receiver.id == "shlex"))
 
 
+def _rebinds_shlex(node):
+    """Whether a node gives another meaning to shlex, whose join we trust, or to one of its functions."""
+    if isinstance(node, ast.Import):
+        return any(alias.asname == "shlex" != alias.name for alias in node.names)
+    if isinstance(node, ast.ImportFrom):
+        return any((alias.asname or alias.name) == "shlex" for alias in node.names)
+    if isinstance(node, ast.Attribute):
+        return not isinstance(node.ctx, ast.Load) and isinstance(node.value, ast.Name) and node.value.id == "shlex"
+    if isinstance(node, ast.Name):
+        return not isinstance(node.ctx, ast.Load) and node.id == "shlex"
+    if isinstance(node, ast.arg):
+        return node.arg == "shlex"
+    # Functions, classes, caught errors and patterns have a name.
+    return not isinstance(node, ast.alias) and getattr(node, "name", None) == "shlex"
+
+
 def _added_terms(node):
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         return [*_added_terms(node.left), *_added_terms(node.right)]
@@ -366,6 +384,7 @@ def extract_script_packages(text, filename, *, check_inline_pip=False):
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and node.id in _LAUNCHER_PACKAGE_NAMES:
             require(node in declarations or isinstance(node.ctx, ast.Load), f"Rebound {node.id} in {filename}")
+        require(not _rebinds_shlex(node), f"Rebound shlex in {filename}")
         if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.value, ast.Name):
             require(node.value.id not in declared_vars, f"Indirect access to {node.value.id} in {filename}")
         if isinstance(node, ast.arg):

@@ -212,7 +212,14 @@ it has replaced every tensor. We do so in recorded checkpoints too, except with
 `determinism_check="none"` or before PyTorch 2.12. **We cannot see every such region.** A gradient can still be silently
 wrong if the extra operations before the score, such as the product in `score(e * w)`, already
 replace all tensors that are left. It can also be wrong if the extra score runs before one of the
-region's own scores, because we compare only their number.
+region's own scores, because we compare only their number. We do not see an extra score inside a
+checkpoint of its own either: with early stop on, as by default, it stayed silently wrong on
+PyTorch 2.12.0 to 2.16.0.
+
+A region that catches a failed score and calls it again does not run the same operations in both
+passes if the score fails only once. The second call then counts as an extra score. We made each of the
+first 60 operations of a score fail in the recomputation, on PyTorch 2.12.0 to 2.16.0. For 10 of them
+we raise although PyTorch alone would give the right gradient.
 
 [Tests](../tests/test_fast_backward.py) compare checkpointed calls with the same
 checkpoint around the recorded graph, over several regions and ways of pulling

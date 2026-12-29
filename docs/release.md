@@ -123,11 +123,14 @@ We record the three digests and suite and policy pins on
 [the release-candidate issue](https://github.com/turian/torchzimtohrli/issues/25).
 
 We fetch the archives that the job `Installed package` tested, within seven days of the run. We
-cannot build them again, because each system compiles its own file. We compare the manifest's digest with the
-one that the job printed in its log.
+cannot build them again, because each system compiles its own file. `RUN_ID` is the run that the check above
+printed. The last line below prints the folder with the three files, which the next step needs. We compare the
+manifest's digest with the one that the job printed in its log.
 
 ```sh
-gh run download "$RUN_ID" --repo turian/torchzimtohrli --pattern 'candidate-*' --dir "$(mktemp -d)"
+CANDIDATE=$(mktemp -d)
+gh run download "$RUN_ID" --repo turian/torchzimtohrli --pattern 'candidate-*' --dir "$CANDIDATE"
+ls -d "$CANDIDATE"/candidate-*
 ```
 
 On the approved build worker we follow the [retention procedure](retain.md)

@@ -38,6 +38,8 @@ THREADS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
 DIGEST = re.compile("[0-9a-f]{64}")
 # The files that must agree bit for bit between repeats.
 EXACT = ("", ".installed.json", ".calls.json", ".paths", ".peaks")
+# The signals that asked us to stop.
+_stops = []
 
 
 class Refused(ValueError):
@@ -340,6 +342,11 @@ def compare_repeats(repeats):
 # Run everything.
 
 
+def _stop_if_asked():
+    if _stops:
+        sys.exit(128 + _stops[0])
+
+
 def write(path, data):
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "wb") as stream:
@@ -351,6 +358,7 @@ def launch(jobs, limit):
     waiting, running, printed, times = list(jobs.items()), {}, {}, {}
     try:
         while waiting or running:
+            _stop_if_asked()
             while waiting and len(running) < limit:
                 key, (command, env) = waiting.pop(0)
                 running[key] = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, text=True)
@@ -408,7 +416,9 @@ def run(args):
     except OSError:
         raise Refused("cannot create a new output directory") from None
     try:
-        return _run_parts(args, plan, at_once, cpus, batches, pairs, common, expected)
+        result = _run_parts(args, plan, at_once, cpus, batches, pairs, common, expected)
+        _stop_if_asked()
+        return result
     except BaseException:
         # We made this directory, and it holds no complete result.
         shutil.rmtree(args.output, ignore_errors=True)
@@ -489,10 +499,11 @@ def main(argv=None):
     if args.parts is not None and args.parts < 1:
         parser.error("--parts must be at least 1")
     # Python would leave the other processes running if one of these signals ended this one.
+    # We only note a signal, so that none can end us between starting a process and keeping it.
     # nohup ignores SIGHUP, and we leave that as it is.
     for number in (signal.SIGTERM, signal.SIGHUP):
         if signal.getsignal(number) != signal.SIG_IGN:
-            signal.signal(number, lambda number, _: sys.exit(128 + number))
+            signal.signal(number, lambda number, _: _stops.append(number))
     try:
         print(json.dumps(run(args)))
     except (ValueError, KeyError) as error:

@@ -107,12 +107,16 @@ class CompareTimings(unittest.TestCase):
             self.assertEqual(result["harness_sha256"], previous)
             self.assertEqual(result["backend"], "UNRECORDED")
             self.assertEqual(result["resolved_backend"], "UNRECORDED")
+        # Runs from before we recorded the CPU loops still name their backend.
+        google, functional = reports()
+        google["harness_sha256"] = functional["harness_sha256"] = timing.BEFORE_LOOPS
+        self.assertEqual(timing.compare(google, functional)["resolved_backend"], "torch")
 
     def test_google_report_rejects_torch_only_fields(self):
         # Every name measure.py writes in a Torch run and never in a Google run.
         names = """
             ambient_autocast api autocast_dtype backend baseline_allocated_bytes
-            baseline_reserved_bytes call_shape cuda cuda_matmul_fp32_precision
+            baseline_reserved_bytes call_shape cpu_loops cuda cuda_matmul_fp32_precision
             cuda_runtime_version cudnn_benchmark cudnn_deterministic cudnn_fp32_precision
             cudnn_version default_dtype deterministic_algorithms deterministic_warn_only
             fp32_precision gpu gpu_capability gpu_free_after_bytes gpu_total_bytes

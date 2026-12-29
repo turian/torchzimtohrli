@@ -3,7 +3,10 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
+import threading
+import time
 
 import pytest
 
@@ -166,8 +169,7 @@ def test_observer_names_itself():
     assert observed["observer_sha256"] == hashlib.sha256(OBSERVER_PATH.read_bytes()).hexdigest()
 
 
-
-def test_a_failed_run_leaves_no_old_output(tmp_path):
+def test_a_failed_run_leaves_no_old_output(tmp_path, monkeypatch):
     recipe, output = tmp_path / "recipe.json", tmp_path / "observation.json"
     for error in (FileNotFoundError, ValueError):  # A missing recipe, then an invalid one.
         output.write_text("old")
@@ -178,3 +180,33 @@ def test_a_failed_run_leaves_no_old_output(tmp_path):
     with pytest.raises(SystemExit):
         _load_observer().main(["--recipe", str(recipe), "--output", str(recipe)])
     assert recipe.read_text() == "{}"
+    # Standard input is closed, the name is too long, or we may not read the folder. Root may read it.
+    monkeypatch.setattr("sys.stdin", None)
+    folder = tmp_path / "folder"
+    folder.mkdir(mode=0)
+    for name in ("-", "x" * 300, str(folder / "recipe.json")):
+        output.write_text("old")
+        with pytest.raises((OSError, AttributeError)):
+            _load_observer().main(["--recipe", name, "--output", str(output)])
+        assert output.read_text() == "", name
+    folder.chmod(0o700)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs named pipes")
+def test_the_output_may_be_a_named_pipe(tmp_path, monkeypatch):
+    observer, recipe, pipe, seen = _load_observer(), tmp_path / "recipe.json", tmp_path / "pipe", []
+
+    def observe(raw):
+        time.sleep(1)  # The reader leaves if we closed the pipe before this. A second open() would then wait for ever.
+        return {"read": raw.decode()}
+
+    monkeypatch.setattr(observer, "observe_recipe_bytes", observe)
+    recipe.write_text("{}")
+    os.mkfifo(pipe)
+    threads = [threading.Thread(target=target, daemon=True) for target in (
+        lambda: seen.append(pipe.read_text()), lambda: observer.main(["--recipe", str(recipe), "--output", str(pipe)]))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert seen == ['{"read":"{}"}\n'] and not any(thread.is_alive() for thread in threads)

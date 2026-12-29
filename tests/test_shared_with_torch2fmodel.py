@@ -66,11 +66,11 @@ SHARED = (
     ("compiled_jacobian.py", COMPILED, ("_compiled", "observe_recipe")),
     ("dependencies.py", DEPENDENCIES, (
         "_COMMENT_RE", "_WORD", "_UV_BUILD_RE", "_PINNED_SPEC_RE", "_PEP723_START_RE", "_PEP723_BLOCK_RE",
-        "_LAUNCHER_PACKAGE_NAMES", "_PACKAGE_VAR_RE", "_PIP", "_INLINE_PIP_INSTALL_RE", "_INLINE_PIP_STOP_RE",
+        "_LAUNCHER_PACKAGE_NAMES", "_PACKAGE_VAR_RE", "_PIP", "_UNREAD", "_INLINE_PIP_INSTALL_RE", "_INLINE_PIP_STOP_RE",
         "_PIP_VALUE_FLAGS", "_MATRIX_EXPR_RE", "require", "_resolve_matrix_rows", "parse_pinned_spec",
         "_check_inline_pip_string", "_added_terms", "_command_text", "_check_pip_argv",
         "_check_launcher_command", "_docstring_nodes", "_commands", "_cache_is_off", "audit",
-        "HEX64", "require_setup_uv_checksum", "_package_join", "github_tags", "audit_queries",
+        "HEX64", "require_setup_uv_checksum", "_package_join", "_rebinds_shlex", "github_tags", "audit_queries",
     )),
     ("citation.py", CITATION, ("git", "check_schema", "citation")),
     ("compile_times.py", COMPILE_TIMES, ("SCORERS", "MODES", "RATE", "installed", "measure", "main")),
@@ -87,7 +87,7 @@ SHARED = (
     )),
     ("selective_checkpoint_metric.py", CHECKPOINT, ("_bits", "_noise", "_later", "_region", "_run")),
     ("test_cuda_multigpu_audit.py", DEVICE_LINT, (
-        "_import_aliases", "_device_params", "_CACHE_NAMES", "_is_normalize_call", "_normalized_names",
+        "_import_aliases", "_device_params", "_CACHE_NAMES", "_is_normalize_call", "_held", "_held_names",
         "_device_index", "_passes_normalized", "_raw_device_key_line",
     )),
     ("test_metric_distributed.py", INTERRUPTS, ("_run_traced", "_losing_late_interrupts")),
@@ -138,6 +138,9 @@ FINGERPRINTS = {
     "multigpu_audit.py:_VIEW_POSITIONS": "abc97dc628e85aa64ff26957dff379f27b0dde1cfb15b26fcbd5122d716c9ad3",
     "multigpu_audit.py:_unrecorded_profiler_ops": "acf82c6b676055e4f576563eb71420726090bf3d8de15e614029f483cde29458",
     "multigpu_audit.py:_backward_in_place_replays": "3eaa2b2cfbef24aa4bec83549b6970411b048725836c5bd3d2e26838775cc930",
+    "multigpu_audit.py:_signature": "b468018db619bc9df4233a40bb04c55f20f7b41fdc65de03995c824678e2642a",
+    "multigpu_audit.py:_clone_call": "e04d55ea63baebcc165a9094b43a4d7176977fa4b9dbec8f939a72b6f2c97c02",
+    "multigpu_audit.py:_free_port": "86e281982bcbdba66bc68b210cb8d49523494fa3f31b303b4b1e87d4997bbba9",
     "metric_dist_sync.py:_pair": "81c8eef099d785776b8350dd97a272b1ee305d710a111d5f74e1941f483fd707",
     "metric_dist_sync.py:_outcome": "ef861c16558dcd20f71f4c88bf6f89bdddf48698418b2b711c99928ddea137b0",
     "metric_dist_sync.py:observe_rank": "a77fb161146017a26c16b06ae786e770e06d226869764558de32fe603ed9263b",
@@ -158,7 +161,8 @@ FINGERPRINTS = {
     "dependencies.py:_LAUNCHER_PACKAGE_NAMES": "3a133c656129bdd7dc81adda5640c36dc2d53d2a710190b548e9809ebaa388a7",
     "dependencies.py:_PACKAGE_VAR_RE": "1031d3442498b24584b75930b9e5be3896446c6d10004ea8494d6006f70f874e",
     "dependencies.py:_PIP": "0f8a959ca6528a090b7b26ddc0472f9065c99dc5e190cd48f98233c96cf40a64",
-    "dependencies.py:_INLINE_PIP_INSTALL_RE": "c3fb254a81cbe6a711c50b43d55848c0aba8444c1ba1784ae45937303f64b099",
+    "dependencies.py:_UNREAD": "38e4e54d9d030f7ab87c61799fb39a21d38617016049dff9f1702b71e818c347",
+    "dependencies.py:_INLINE_PIP_INSTALL_RE": "8cd3bf7695838d0f73442471075f22ba030350c9e1ed35c0b492b790637e40f8",
     "dependencies.py:_INLINE_PIP_STOP_RE": "23b371587eeed191e9ad12e23c1429022bf9b2e7467c46f6bc6753e125c17c08",
     "dependencies.py:_PIP_VALUE_FLAGS": "c9f6c87168e4058ca032fad20fcabd86fa3fe244d9b2af80cfd8ba5e82a5e6df",
     "dependencies.py:_MATRIX_EXPR_RE": "4b7bd3657ed818b9209a6a710517afc01621185ebe25540582c0919b495b868f",
@@ -174,6 +178,12 @@ FINGERPRINTS = {
     "dependencies.py:_commands": "a924c6f5ab0265dc051ac2ce29f911b4246e0170bad4af566dd11996bf798377",
     "dependencies.py:_cache_is_off": "cb8df77eec12b959ca2cb05b38f634d2f60744093daeecc9b29c7c2afdea9d27",
     "dependencies.py:audit": "0ff180678e00e8c9ceb7501281938a5fb646392ef65cd669ba0c187a3193d9ff",
+    "dependencies.py:HEX64": "4897304be47fb6ca6bbb110dd3a722e351b7de142d1b7bc102952a4d5e1a80b9",
+    "dependencies.py:require_setup_uv_checksum": "0320de4433a99238ffe47188850e000d61eed1ed791a8b204384ccab955329f0",
+    "dependencies.py:_package_join": "50c0ecc584df8e58dec3faa12f42cd3f9eb13ab68ba2d97e58a3bb7fd5313977",
+    "dependencies.py:_rebinds_shlex": "ca324580e4b44fec7ae7017087dc82833f0b76b7bd650bf80031520facc10793",
+    "dependencies.py:github_tags": "9829007e5a598b227c25637923bcef2375511088e03806fadf3ff8361e42dd25",
+    "dependencies.py:audit_queries": "26fdec46d02e26e4826d7e1a91eb6020606cda1f3d56b688c1058930ec822f1e",
     "citation.py:git": "e457d074d7e56b473bef3fd076764839cdd33d5e9985783ea741382661233950",
     "citation.py:check_schema": "a04a63ba27bdac0d9b8d6bbe3a23ad7a158dc9f53f986941bf154737aab899ae",
     "citation.py:citation": "5fcd96a07cf8353ba27d5105a52cf73396e1b2d1efbc788b720460b126851089",
@@ -183,13 +193,6 @@ FINGERPRINTS = {
     "compile_times.py:installed": "3e4a4afa42cd33b1ad96d95c0b67a3f6e950f6361ba4090f37bf63f420d1abfb",
     "compile_times.py:measure": "c1914b6931c72fb30c34cb747eaa49c3d2909da2497aff121310b71c9676c5e0",
     "compile_times.py:main": "2064a8ea7c0971726136d91d2745f748bbe49f4848658e976123c336e9c53c43",
-    "multigpu_audit.py:_signature": "542a701ccc4f858771e6a224a3c26ee87276b04bd05222bd7574619dac1fcbf7",
-    "multigpu_audit.py:_clone_call": "e04d55ea63baebcc165a9094b43a4d7176977fa4b9dbec8f939a72b6f2c97c02",
-    "multigpu_audit.py:_free_port": "86e281982bcbdba66bc68b210cb8d49523494fa3f31b303b4b1e87d4997bbba9",
-    "dependencies.py:HEX64": "4897304be47fb6ca6bbb110dd3a722e351b7de142d1b7bc102952a4d5e1a80b9",
-    "dependencies.py:require_setup_uv_checksum": "0320de4433a99238ffe47188850e000d61eed1ed791a8b204384ccab955329f0",
-    "dependencies.py:_package_join": "50c0ecc584df8e58dec3faa12f42cd3f9eb13ab68ba2d97e58a3bb7fd5313977",
-    "dependencies.py:github_tags": "9829007e5a598b227c25637923bcef2375511088e03806fadf3ff8361e42dd25",
     "cuda_audit.py:_CUDA_REPO": "a8a66f903288efbfa804748bf108ddf1ac6dcd0019ff706e442d2af9c0aecc17",
     "cuda_audit.py:CUDA_KEYRING_SHA256": "e8ae78493422dd111bc6de12d269fa52c353da413a9f506b42da33472443e120",
     "cuda_audit.py:SANITIZER_VERSION": "0064930c1b022055baf8c8b878fb5ab18168e4c0ae54529711721f6769438123",
@@ -205,7 +208,6 @@ FINGERPRINTS = {
     "score_wav.py:_read_regular_bytes": "6b4505f0ffd6906f3e6c09e33f5accbc81d4fcb011b0ec59917bee722ee53ade",
     "score_wav.py:_read_pcm16_samples": "453e8f5ea20e81413f88e6cf24973f6703ca08ef39f7d5ee31efce90ac9169c2",
     "distributed_eval.py:main": "9c4b692bd902245eb22e6affe491523da845866a5c5198dbee4ad42bc913ab4d",
-    "dependencies.py:audit_queries": "26fdec46d02e26e4826d7e1a91eb6020606cda1f3d56b688c1058930ec822f1e",
     "metric_state_v2.py:_DTYPES": "b55e425ef8efc0922da2e77541da2dc4c56e45dda92f78c5dbb8624d87450aa4",
     "metric_state_v2.py:tensor": "09733501e14d1b5eacee4fcabad76b7a55567667282d9ebca90827b29bd499ff",
     "metric_state_v2.py:state": "b43fcd1e15ed807657d0be0f71c3095cd2b92f8cdbc513a18b6dbaa3e3b39fb8",
@@ -224,12 +226,13 @@ FINGERPRINTS = {
     "test_cuda_multigpu_audit.py:_device_params": "53c7e0f2ed9edba597696c4f74087734bca824c5d1ef904c8e049baf3820b905",
     "test_cuda_multigpu_audit.py:_CACHE_NAMES": "37e00187ede81a9b4bd575a480a1d671539e01b9cca484772af01ed56ab6f8e1",
     "test_cuda_multigpu_audit.py:_is_normalize_call": "20f2d875c18e87caa0c456b4ccd849b316baa315a6a3370236f1d6cc54f9b32d",
-    "test_cuda_multigpu_audit.py:_normalized_names": "3e57720713b5df103537c1d2f3896e742bf20e33745881c9ddf5429bf2618bf9",
-    "test_cuda_multigpu_audit.py:_raw_device_key_line": "38e4b2c14f0005b97ebedac51b0c53669ef5d75ad0f8267574955286662356ae",
+    "test_cuda_multigpu_audit.py:_held": "83da66a51d00d6b5bb76d9be7728fc137795e9048bd1fcbc74ff678cdfaffcde",
+    "test_cuda_multigpu_audit.py:_held_names": "e15c0f0295418f30a92c8371e01ebbfcae14f19905a21f46a507306b7bb443a6",
+    "test_cuda_multigpu_audit.py:_device_index": "ea852edb896bb3758950e8a9d659847f12667106b821b24ecec3c2e015281754",
+    "test_cuda_multigpu_audit.py:_passes_normalized": "8a3b98584d80745f0b9ed7f9f13fb6182ec723454d73d50c60f24ea7e60a964f",
+    "test_cuda_multigpu_audit.py:_raw_device_key_line": "cee65359612f423b209e77e4d3bc3fff359c5b5de16226f6303b795433dd5b37",
     "test_metric_distributed.py:_run_traced": "4396204403985e3ffc16af4a91c8081abed26205624e01e02fca21a97847a973",
     "test_metric_distributed.py:_losing_late_interrupts": "9c5ee274a6178bc865e7ef5d0c7eb812a28e75394f593a194d21571ff856ca27",
-    "test_cuda_multigpu_audit.py:_device_index": "ef84af2b09c2b7fd44dc0681a81e5f0961198f91980528fe077e945d12415ceb",
-    "test_cuda_multigpu_audit.py:_passes_normalized": "a9463c585c3f97d80a5728fbb3c9f3b5535a95f75e77bb6ee43fb793549b0b70",
 }
 
 _RENAMES = (("torchzimtohrli", "torch2fmodel"), ("Zimtohrli", "TwoFModel"), ("sum_distance", "sum_score"),
@@ -290,12 +293,21 @@ def _canonical(node):
     return f"{type(node).__name__}({fields})"
 
 
+def _bound(node):
+    """Return every name that a statement binds in its own scope, also inside an if or a try."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.alias):
+        return [node.asname or node.name.partition(".")[0]]
+    if isinstance(node, ast.Name):
+        return [node.id] if isinstance(node.ctx, ast.Store) else []
+    if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+        return []
+    return [name for child in ast.iter_child_nodes(node) for name in _bound(child)]
+
+
 def _find(body, name):
-    found = []
-    for node in body:
-        targets = getattr(node, "targets", None) or [getattr(node, "target", None)]
-        if getattr(node, "name", None) == name or any(getattr(t, "id", None) == name for t in targets):
-            found.append(node)
+    found = [node for node in body for bound in _bound(node) if bound == name]
     if len(found) != 1:
         raise LookupError(f"Expected one definition of {name}, found {len(found)}")
     return found[0]
@@ -332,7 +344,9 @@ class SharedCode(unittest.TestCase):
         same = "def f(x):\n    # Another comment.\n    return x > 0\n"
         self.assertEqual(fingerprint(source, "f"), fingerprint(same, "f"))
         self.assertNotEqual(fingerprint(source, "f"), fingerprint(source.replace(">", ">="), "f"))
-        for later in ("def f(x):\n    return False\n", "f = print\n", "f: object = print\n"):
+        for later in ("def f(x):\n    return False\n", "f = print\n", "f: object = print\n", "f, g = print, 1\n",
+                      "if g:\n    def f(x):\n        return False\n", "try:\n    pass\nexcept OSError:\n    f = print\n",
+                      "from builtins import print as f\n", "import f.g\n"):
             with self.subTest(later=later), self.assertRaisesRegex(LookupError, "found 2"):
                 fingerprint(source + later, "f")
 

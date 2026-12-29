@@ -188,6 +188,15 @@ class DistributionChecks(unittest.TestCase):
         for wheel in (False, True):
             valid = build_files(wheel=wheel, version=VERSION)
             self.assertEqual(validate(valid, wheel=wheel, citation=citation)["version"], VERSION)
+            package = NAME if wheel else f"src/{NAME}"
+            for library, other in zip(sorted(LIBRARIES), sorted(LIBRARIES, reverse=True), strict=True):
+                key = f"{package}/{library}"
+                with self.subTest(wheel=wheel, library=library):
+                    missing = {name: data for name, data in valid.items() if name != key}
+                    with self.assertRaisesRegex(ValueError, "unexpected or missing distribution files"):
+                        validate(missing, wheel=wheel, citation=citation)
+                    with self.assertRaisesRegex(ValueError, "another system"):
+                        validate(valid | {key: LIBRARY_HEADERS[other]}, wheel=wheel, citation=citation)
             for wrong in ("0.9.8", "0.9.9", "0.9.11"):
                 with self.subTest(wheel=wheel, wrong=wrong):
                     matching_citation = citation.replace(
@@ -366,18 +375,20 @@ class DistributionChecks(unittest.TestCase):
             root = Path(directory)
             manifest = root / "manifest.json"
 
-            def check(source, wheel, library=b""):
+            def check(source, wheel, library=b"", in_wheel=b""):
                 rows = []
                 for name, marked, prefix in zip(ARCHIVES, (source, wheel), (f"src/{NAME}", NAME), strict=True):
                     files = modules | {"py.typed": b""}
+                    # The digests of an archive describe its own files, unless we plant another library.
+                    compiled = in_wheel if name.endswith(".whl") else b""
                     if marked:
-                        files |= {name: b"" for name in ("_cpu_loops.c", *LIBRARIES)}
+                        files |= {"_cpu_loops.c": b""} | dict.fromkeys(LIBRARIES, compiled)
                         files["gpu-capabilities.json"] = (ROOT / "src" / NAME / "gpu-capabilities.json").read_bytes()
                     rows.append({
                         "filename": name, "sha256": write_modules(root / name, files),
                         "metadata": {"name": NAME, "version": VERSION}, "module_sha256": digests,
                         "files": [f"{prefix}/{path}" for path in files],
-                        "library_sha256": dict.fromkeys(LIBRARIES if marked else (), hashlib.sha256(library).hexdigest()),
+                        "library_sha256": dict.fromkeys(LIBRARIES if marked else (), hashlib.sha256(library or compiled).hexdigest()),
                     })
                 data = json.dumps({"schema": SCHEMA, "artifacts": rows}).encode()
                 manifest.write_bytes(data)
@@ -389,6 +400,8 @@ class DistributionChecks(unittest.TestCase):
                     check(source, not source)
             with self.assertRaisesRegex(ValueError, "compiled file SHA-256 mismatch"):
                 check(True, True, library=b"another file")
+            with self.assertRaisesRegex(ValueError, "differ in their compiled files"):
+                check(True, True, in_wheel=b"another file")
             check(True, True)
 
     def test_legacy_module_hashes_allow_only_empty_package_data(self):
