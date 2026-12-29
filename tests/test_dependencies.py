@@ -963,7 +963,9 @@ def test_missing_loose_or_duplicated_build_backend_pin_fails(tmp_path):
     pin, project, lock = '"uv-build==0.13.15"', "pyproject.toml", "uv.lock"
     package, launcher = dependencies.PACKAGE_BUILD, "tools/cuda_audit.py"
     locked = 'name = "uv-build"\nversion = "0.13.15"'
-    digest = re.search(re.escape(locked) + r'.*?hash = "(sha256:[0-9a-f]{64})"', (REPO_ROOT / lock).read_text(), re.S)[1]
+    entry = (REPO_ROOT / lock).read_text().split(locked)[1].split("[[package]]")[0]
+    digests = re.findall(r'hash = "(sha256:[0-9a-f]{64})"', entry)
+    assert len(digests) > 1  # The source archive and the wheels.
     cases = [
         (project, '"uv_build==0.13.15"', "", "exactly one uv_build pin"),
         (project, '"uv_build==0.13.15"', '"uv_build"', "exact pinned package"),
@@ -980,7 +982,7 @@ def test_missing_loose_or_duplicated_build_backend_pin_fails(tmp_path):
         (lock, locked, f"{locked}\n\n[[package]]\n{locked}", "in uv.lock"),
         (lock, f'{locked}\nsource = {{ registry = "https://pypi.org/simple" }}',
          f'{locked}\nsource = {{ registry = "https://example.invalid/simple" }}', "from PyPI"),
-        (lock, digest, digest.replace("sha256", "md5"), "Expected SHA-256 hashes"),
+        *((lock, digest, digest.replace("sha256", "md5"), "Expected SHA-256 hashes") for digest in digests),
         *((name, pin, new, message)
           for name in (launcher, "tools/modal_cuda.py", "tools/multigpu_audit.py",
                        "tools/pyohrli_fuzz/modal_fuzz.py")
