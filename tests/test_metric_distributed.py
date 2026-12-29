@@ -887,6 +887,22 @@ def test_compute_leaves_a_manual_sync_in_place(cached):
     assert metric._should_unsync
 
 
+def test_a_global_mean_does_not_answer_after_syncing_ends():
+    preds, target = _mono_pairs()
+    syncing = True
+    # The other rank holds the same count and three times the sum, so the global mean is twice ours.
+    metric = Zimtohrli(
+        distributed_available_fn=lambda: syncing,
+        dist_sync_fn=lambda value, group=None: [value, 3 * value if value.is_floating_point() else value],
+    )
+    metric.update(preds, target)
+    local = metric.sum_distance.item() / metric.total.item()
+    assert metric.compute().item() == pytest.approx(2 * local, rel=1e-6)
+    syncing = False
+    for _ in range(2):
+        assert metric.compute().item() == pytest.approx(local, rel=1e-6)
+
+
 def test_interrupted_unsync_can_be_repeated():
     class Interrupting(dict):
         def items(self):
